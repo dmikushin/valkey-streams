@@ -770,9 +770,6 @@ static long long activeDefragTimeProc(struct aeEventLoop *eventLoop, long long i
     monotime endtime = starttime + dutyCycleUs;
     bool haveMoreWork = true;
 
-    mstime_t latency;
-    latencyStartMonitor(latency);
-
     do {
         if (!defrag.current_stage) {
             defrag.current_stage = listNodeValue(listFirst(defrag.remaining_stages));
@@ -794,9 +791,6 @@ static long long activeDefragTimeProc(struct aeEventLoop *eventLoop, long long i
          * starvation protection has increased the duty-cycle. */
     } while (haveMoreWork && getMonotonicUs() <= endtime - server.active_defrag_cycle_us);
 
-    latencyEndMonitor(latency);
-    latencyAddSampleIfNeeded("active-defrag-cycle", latency);
-    latencyTraceIfNeeded(db, active_defrag_cycle, latency);
     if (haveMoreWork) {
         return computeDelayMs(endtime);
     } else {

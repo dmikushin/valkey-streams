@@ -31,7 +31,6 @@
 #include "io_threads.h"
 #include "sds.h"
 #include "server.h"
-#include "hotkeys.h"
 #include "connection.h"
 #include "bio.h"
 #include "lrulfu.h"
@@ -827,20 +826,11 @@ void configSetCommand(client *c) {
             continue;
         }
 
-        /* Note: it's important we run over ALL passed configs and check if we need to call
-         * `redactClientCommandArgument()`. This is in order to avoid anyone using this command for a
-         * log/commandlog/monitor/etc. displaying sensitive info. So even if we encounter an error we still continue
-         * running over the remaining arguments. */
-        if (config->flags & SENSITIVE_CONFIG) {
-            redactClientCommandArgument(c, 2 + i * 2 + 1);
-        }
-
-        /* We continue to make sure we redact all the configs */
+        /* Keep the first error. */
         if (invalid_args) continue;
 
         if (config->flags & IMMUTABLE_CONFIG ||
             (config->flags & PROTECTED_CONFIG && !allowProtectedAction(server.enable_protected_configs, c))) {
-            /* Note: we don't abort the loop since we still want to handle redacting sensitive configs (above) */
             errstr = (config->flags & IMMUTABLE_CONFIG) ? "can't set immutable config" : "can't set protected config";
             err_arg_name = objectGetVal(c->argv[2 + i * 2]);
             invalid_args = 1;
@@ -848,7 +838,6 @@ void configSetCommand(client *c) {
         }
 
         if (server.loading && config->flags & DENY_LOADING_CONFIG) {
-            /* Note: we don't abort the loop since we still want to handle redacting sensitive configs (above) */
             deny_loading_error = 1;
             invalid_args = 1;
             continue;
@@ -857,7 +846,6 @@ void configSetCommand(client *c) {
         /* If this config appears twice then fail */
         for (j = 0; j < i; j++) {
             if (set_configs[j] == config) {
-                /* Note: we don't abort the loop since we still want to handle redacting sensitive configs (above) */
                 errstr = "duplicate parameter";
                 err_arg_name = objectGetVal(c->argv[2 + i * 2]);
                 invalid_args = 1;
@@ -2036,13 +2024,6 @@ static int numericParseString(standardConfig *config, sds value, const char **er
         int memerr;
         *res = memtoull(value, &memerr);
         if (!memerr) return 1;
-
-        /* memtoull rejects negative values, but some memory configs accept
-         * special negative values (e.g. -1 to disable a limit). Fall back
-         * to plain integer parsing for those. */
-        if (config->data.numeric.flags & SIGNED_MEMORY_CONFIG) {
-            if (string2ll(value, sdslen(value), res)) return 1;
-        }
     }
 
     /* Attempt to parse as percent */
@@ -2116,8 +2097,6 @@ static sds numericConfigGet(standardConfig *config) {
         int len = ll2string(buf, sizeof(buf), -value);
         buf[len] = '%';
         buf[len + 1] = '\0';
-    } else if (config->data.numeric.flags & SIGNED_MEMORY_CONFIG && value < 0) {
-        ll2string(buf, sizeof(buf), value);
     } else if (config->data.numeric.flags & MEMORY_CONFIG) {
         ull2string(buf, sizeof(buf), value);
     } else if (config->data.numeric.flags & OCTAL_CONFIG) {
@@ -2137,8 +2116,6 @@ static void numericConfigRewrite(standardConfig *config, const char *name, struc
 
     if (config->data.numeric.flags & PERCENT_CONFIG && value < 0) {
         rewriteConfigPercentOption(state, name, -value, config->data.numeric.default_value);
-    } else if (config->data.numeric.flags & SIGNED_MEMORY_CONFIG && value < 0) {
-        rewriteConfigNumericalOption(state, name, value, config->data.numeric.default_value);
     } else if (config->data.numeric.flags & MEMORY_CONFIG) {
         rewriteConfigBytesOption(state, name, value, config->data.numeric.default_value);
     } else if (config->data.numeric.flags & OCTAL_CONFIG) {
@@ -2853,76 +2830,6 @@ int allowProtectedAction(int config, client *c) {
 }
 
 
-static int
-setConfigLatencyTrackingInfoPercentilesOutputOption(standardConfig *config, sds *argv, int argc, const char **err) {
-    UNUSED(config);
-    zfree(server.latency_tracking_info_percentiles);
-    server.latency_tracking_info_percentiles = NULL;
-    server.latency_tracking_info_percentiles_len = argc;
-
-    /* Special case: treat single arg "" as zero args indicating empty percentile configuration */
-    if (argc == 1 && sdslen(argv[0]) == 0)
-        server.latency_tracking_info_percentiles_len = 0;
-    else
-        server.latency_tracking_info_percentiles = zmalloc(sizeof(double) * argc);
-
-    for (int j = 0; j < server.latency_tracking_info_percentiles_len; j++) {
-        double percentile;
-        if (!string2d(argv[j], sdslen(argv[j]), &percentile)) {
-            *err = "Invalid latency-tracking-info-percentiles parameters";
-            goto configerr;
-        }
-        if (percentile > 100.0 || percentile < 0.0) {
-            *err = "latency-tracking-info-percentiles parameters should sit between [0.0,100.0]";
-            goto configerr;
-        }
-        server.latency_tracking_info_percentiles[j] = percentile;
-    }
-
-    return 1;
-configerr:
-    zfree(server.latency_tracking_info_percentiles);
-    server.latency_tracking_info_percentiles = NULL;
-    server.latency_tracking_info_percentiles_len = 0;
-    return 0;
-}
-
-static sds getConfigLatencyTrackingInfoPercentilesOutputOption(standardConfig *config) {
-    UNUSED(config);
-    sds buf = sdsempty();
-    for (int j = 0; j < server.latency_tracking_info_percentiles_len; j++) {
-        char fbuf[128];
-        size_t len = snprintf(fbuf, sizeof(fbuf), "%f", server.latency_tracking_info_percentiles[j]);
-        len = trimDoubleString(fbuf, len);
-        buf = sdscatlen(buf, fbuf, len);
-        if (j != server.latency_tracking_info_percentiles_len - 1) buf = sdscatlen(buf, " ", 1);
-    }
-    return buf;
-}
-
-/* Rewrite the latency-tracking-info-percentiles option. */
-void rewriteConfigLatencyTrackingInfoPercentilesOutputOption(standardConfig *config,
-                                                             const char *name,
-                                                             struct rewriteConfigState *state) {
-    UNUSED(config);
-    sds line = sdsnew(name);
-    /* Rewrite latency-tracking-info-percentiles parameters,
-     * or an empty 'latency-tracking-info-percentiles ""' line to avoid the
-     * defaults from being used.
-     */
-    if (!server.latency_tracking_info_percentiles_len) {
-        line = sdscat(line, " \"\"");
-    } else {
-        for (int j = 0; j < server.latency_tracking_info_percentiles_len; j++) {
-            char fbuf[128];
-            size_t len = snprintf(fbuf, sizeof(fbuf), " %f", server.latency_tracking_info_percentiles[j]);
-            len = trimDoubleString(fbuf, len);
-            line = sdscatlen(line, fbuf, len);
-        }
-    }
-    rewriteConfigRewriteLine(state, name, line, 1);
-}
-
 static int applyClientMaxMemoryUsage(const char **err) {
     UNUSED(err);
     listIter li;
@@ -2989,7 +2896,6 @@ standardConfig static_configs[] = {
     createBoolConfig("crash-memcheck-enabled", NULL, MODIFIABLE_CONFIG, server.memcheck_enabled, 1, NULL, NULL),
     createBoolConfig("use-exit-on-panic", NULL, MODIFIABLE_CONFIG | HIDDEN_CONFIG, server.use_exit_on_panic, 0, NULL, NULL),
     createBoolConfig("disable-thp", NULL, IMMUTABLE_CONFIG, server.disable_thp, 1, NULL, NULL),
-    createBoolConfig("latency-tracking", NULL, MODIFIABLE_CONFIG, server.latency_tracking_enabled, 1, NULL, NULL),
     createBoolConfig("aof-disable-auto-gc", NULL, MODIFIABLE_CONFIG | HIDDEN_CONFIG, server.aof_disable_auto_gc, 0, NULL, updateAofAutoGCEnabled),
     createBoolConfig("extended-redis-compatibility", NULL, MODIFIABLE_CONFIG, server.extended_redis_compat, 0, NULL, updateExtendedRedisCompat),
     createBoolConfig("enable-debug-assert", NULL, IMMUTABLE_CONFIG | HIDDEN_CONFIG, server.enable_debug_assert, 0, NULL, NULL),
@@ -3075,9 +2981,6 @@ standardConfig static_configs[] = {
     createIntConfig("rdma-port", NULL, MODIFIABLE_CONFIG, 0, 65535, server.rdma_ctx_config.port, 0, INTEGER_CONFIG, NULL, updateRdmaPort),
     createIntConfig("rdma-rx-size", NULL, IMMUTABLE_CONFIG, 64 * 1024, 16 * 1024 * 1024, server.rdma_ctx_config.rx_size, 1024 * 1024, INTEGER_CONFIG, NULL, NULL),
     createIntConfig("rdma-completion-vector", NULL, IMMUTABLE_CONFIG, -1, 1024, server.rdma_ctx_config.completion_vector, -1, INTEGER_CONFIG, NULL, NULL),
-    createIntConfig("hotkeys-sampling-percentage", NULL, MODIFIABLE_CONFIG, 1, 100, server.hotkeys_sampling_percentage, 1, INTEGER_CONFIG, NULL, hotkeysSamplingCallback),
-    createIntConfig("hotkeys-top-k", NULL, MODIFIABLE_CONFIG, 0, 1000, server.hotkeys_top_k, 0, INTEGER_CONFIG, NULL, hotkeysTopKCallback),
-    createIntConfig("hotkeys-window-seconds", NULL, MODIFIABLE_CONFIG, 1, 300, server.hotkeys_window_seconds, 1, INTEGER_CONFIG, NULL, hotkeysWindowCallback),
 
     /* Unsigned int configs */
     createUIntConfig("maxclients", NULL, MODIFIABLE_CONFIG, 1, UINT_MAX, server.maxclients, 10000, INTEGER_CONFIG, NULL, updateMaxclients),
@@ -3093,16 +2996,9 @@ standardConfig static_configs[] = {
 
     /* Unsigned Long configs */
     createULongConfig("active-defrag-max-scan-fields", NULL, MODIFIABLE_CONFIG, 1, LONG_MAX, server.active_defrag_max_scan_fields, 1000, INTEGER_CONFIG, NULL, NULL), /* Default: keys with more than 1000 fields will be processed separately */
-    createULongConfig("commandlog-slow-execution-max-len", "slowlog-max-len", MODIFIABLE_CONFIG, 0, LONG_MAX, server.commandlog[COMMANDLOG_TYPE_SLOW].max_len, 128, INTEGER_CONFIG, NULL, NULL),
-    createULongConfig("commandlog-large-request-max-len", NULL, MODIFIABLE_CONFIG, 0, LONG_MAX, server.commandlog[COMMANDLOG_TYPE_LARGE_REQUEST].max_len, 128, INTEGER_CONFIG, NULL, NULL),
-    createULongConfig("commandlog-large-reply-max-len", NULL, MODIFIABLE_CONFIG, 0, LONG_MAX, server.commandlog[COMMANDLOG_TYPE_LARGE_REPLY].max_len, 128, INTEGER_CONFIG, NULL, NULL),
     createULongConfig("acllog-max-len", NULL, MODIFIABLE_CONFIG, 0, LONG_MAX, server.acllog_max_len, 128, INTEGER_CONFIG, NULL, NULL),
 
     /* Long Long configs */
-    createLongLongConfig("commandlog-execution-slower-than", "slowlog-log-slower-than", MODIFIABLE_CONFIG, -1, LLONG_MAX, server.commandlog[COMMANDLOG_TYPE_SLOW].threshold, 10000, INTEGER_CONFIG, NULL, NULL),
-    createLongLongConfig("commandlog-request-larger-than", NULL, MODIFIABLE_CONFIG, -1, LLONG_MAX, server.commandlog[COMMANDLOG_TYPE_LARGE_REQUEST].threshold, 1024 * 1024, MEMORY_CONFIG | SIGNED_MEMORY_CONFIG, NULL, NULL),
-    createLongLongConfig("commandlog-reply-larger-than", NULL, MODIFIABLE_CONFIG, -1, LLONG_MAX, server.commandlog[COMMANDLOG_TYPE_LARGE_REPLY].threshold, 1024 * 1024, MEMORY_CONFIG | SIGNED_MEMORY_CONFIG, NULL, NULL),
-    createLongLongConfig("latency-monitor-threshold", NULL, MODIFIABLE_CONFIG, 0, LLONG_MAX, server.latency_monitor_threshold, 0, INTEGER_CONFIG, NULL, NULL),
     createLongLongConfig("proto-max-bulk-len", NULL, DEBUG_CONFIG | MODIFIABLE_CONFIG, 1024 * 1024, LONG_MAX, server.proto_max_bulk_len, 512ll * 1024 * 1024, MEMORY_CONFIG, NULL, NULL), /* Bulk request max size */
     createLongLongConfig("stream-node-max-entries", NULL, MODIFIABLE_CONFIG, 0, LLONG_MAX, server.stream_node_max_entries, 100, INTEGER_CONFIG, NULL, NULL),
 
@@ -3151,7 +3047,6 @@ standardConfig static_configs[] = {
     createSpecialConfig("oom-score-adj-values", NULL, MODIFIABLE_CONFIG | MULTI_ARG_CONFIG, setConfigOOMScoreAdjValuesOption, getConfigOOMScoreAdjValuesOption, rewriteConfigOOMScoreAdjValuesOption, updateOOMScoreAdj),
     createSpecialConfig("bind", NULL, MODIFIABLE_CONFIG | MULTI_ARG_CONFIG, setConfigSocketBindOption, getConfigBindOption, rewriteConfigSocketBindOption, applyBind),
     createSpecialConfig("rdma-bind", NULL, MODIFIABLE_CONFIG | MULTI_ARG_CONFIG, setConfigRdmaBindOption, getConfigRdmaBindOption, rewriteConfigRdmaBindOption, applyRdmaBind),
-    createSpecialConfig("latency-tracking-info-percentiles", NULL, MODIFIABLE_CONFIG | MULTI_ARG_CONFIG, setConfigLatencyTrackingInfoPercentilesOutputOption, getConfigLatencyTrackingInfoPercentilesOutputOption, rewriteConfigLatencyTrackingInfoPercentilesOutputOption, NULL),
 
     /* NULL Terminator, this is dropped when we convert to the runtime array. */
     {NULL},
@@ -3178,17 +3073,6 @@ void initConfigValues(void) {
     dictExpand(configs, sizeof(static_configs) / sizeof(standardConfig));
     for (standardConfig *config = static_configs; config->name != NULL; config++) {
         if (config->interface.init) config->interface.init(config);
-
-        if (config->type == NUMERIC_CONFIG) {
-            /* SIGNED_MEMORY_CONFIG must be used together with MEMORY_CONFIG. */
-            serverAssert(!(config->data.numeric.flags & SIGNED_MEMORY_CONFIG) ||
-                         (config->data.numeric.flags & MEMORY_CONFIG));
-
-            /* PERCENT_CONFIG and SIGNED_MEMORY_CONFIG both use negative values
-             * with different semantics, so they must not be combined. */
-            serverAssert(!((config->data.numeric.flags & PERCENT_CONFIG) &&
-                           (config->data.numeric.flags & SIGNED_MEMORY_CONFIG)));
-        }
 
         /* Add the primary config to the dictionary. */
         int ret = registerConfigValue(config->name, config, 0);

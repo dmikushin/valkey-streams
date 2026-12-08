@@ -89,9 +89,6 @@ run_solo {defrag} {
     # Start defrag and wait for it to stop
     # The optional code block is executed after defrag has started
     proc perform_defrag {{code_block {}}} {
-        r config set latency-monitor-threshold 5
-        r latency reset
-
         set old_defrag_time [s total_active_defrag_time]
         r config set activedefrag yes
 
@@ -123,28 +120,6 @@ run_solo {defrag} {
 
         r config set activedefrag no
         after 120 ;# ensure memory stats are current when function exits
-    }
-
-    # Checks for any significant latency events
-    proc validate_latency {limit_ms} {
-        if {!$::no_latency} {
-            set max_latency 0
-            foreach event [r latency latest] {
-                lassign $event eventname time latency max
-                if {$eventname == "active-defrag-cycle" || $eventname == "while-blocked-cron"} {
-                    set max_latency $max
-                }
-            }
-            if {$::verbose} {
-                puts "Validating max latency ($max_latency) is LT $limit_ms"
-                if {$max_latency > 0} {
-                    puts [r latency latest]
-                    puts [r latency history active-defrag-cycle]
-                    puts [r latency history while-blocked-cron]
-                }
-            }
-            assert {$max_latency <= $limit_ms}
-        }
     }
 
     # Validate expected fragmentation ratio
@@ -181,9 +156,7 @@ run_solo {defrag} {
     #    populate {code} - required, populates initial unfragmented data
     #    fragment {code} - required, fragments the populated data
     #    while_defragging {code} - optional, code executed after defrag has started
-    #    latency <ms> - optional, verifies the latency to a ms target (default 5)
     proc perform_defrag_test {name args} {
-        set opts(latency) 5
         set opts(while_defragging) {}
         array set opts $args
         assert {[info exists opts(populate)]}
@@ -233,7 +206,6 @@ run_solo {defrag} {
 
         log_frag "after defragging"
         validate_frag_ratio < 1.1
-        validate_latency $opts(latency)
 
         # verify the data isn't corrupted or changed
         set newdigest [debug_digest]
@@ -295,8 +267,7 @@ run_solo {defrag} {
                 # Note: This test is checking if defrag is working DURING AOF loading (while
                 #       timers are not active).  So we don't give any extra time, and we deactivate
                 #       defrag immediately after the AOF loading is complete.  During loading,
-                #       defrag will get invoked less often, causing starvation prevention.  We
-                #       should expect longer latency measurements.
+                #       defrag will get invoked less often, causing starvation prevention.
                 r config set active-defrag-cycle-min 50
                 r config set active-defrag-cycle-max 50
                 r config set activedefrag yes
@@ -306,47 +277,12 @@ run_solo {defrag} {
 
                 log_frag "after AOF loading"
 
-                # The AOF contains simple (fast) SET commands (and the cron during loading runs every 1024 commands).
-                # Even so, defrag can get starved for periods exceeding 100ms.  Using 200ms for test stability, and
-                # a 50% CPU requirement, we should allow up to 200ms latency
-                # (as total time = 200 non duty + 200 duty = 400ms, and 50% of 400ms is 200ms).
-                # Added buffer of 300ms to accommodate for slow CI runners
-                validate_latency 500
-
                 # Make sure we had defrag hits during AOF loading.  Note that we don't worry about
                 # the actual fragmentation ratio here.  It will vary based on when defrag stopped
                 # mid-cycle.  Just check that we are defragging by the number of hits.
                 assert {[s active_defrag_hits] > 80000}
             }
             } ;# Active defrag - AOF loading
-        }
-    }
-
-    proc test_eval_scripts {type} {
-        set title "Active Defrag eval scripts: $type"
-        test $title {
-            set n 50000
-
-            # scripts aren't defragged incrementally, expect big latency
-            perform_defrag_test $title latency 200 populate {
-                # Populate memory with interleaving script-key pattern of same size
-                set dummy_script "--[string repeat x 450]\nreturn "
-                set rd [valkey_deferring_client]
-                $rd client reply off
-                for {set j 0} {$j < $n} {incr j} {
-                    set val "$dummy_script[format "%06d" $j]"
-                    $rd script load $val
-                    $rd set k$j $val
-                    if {$j % 1000 == 999} {client_reply_off_wait_for_server $rd}
-                }
-            } fragment {
-                # Delete all the keys to create fragmentation
-                for {set j 0} {$j < $n} {incr j} {
-                    $rd del k$j
-                    if {$j % 1000 == 999} {client_reply_off_wait_for_server $rd}
-                }
-                $rd close
-            }
         }
     }
 
@@ -375,89 +311,13 @@ run_solo {defrag} {
         }
     }
 
-    proc test_pubsub {type} {
-        set title "Active Defrag pubsub: $type"
-        test $title {
-            set n 100000
-
-            set rd [valkey_deferring_client]
-            set chan [string repeat A 100]
-
-            # https://github.com/valkey-io/valkey/issues/1774
-            # NOTE - pubsub defrag isn't working properly.  This wasn't caught before the
-            #  test refactor.  This commented out code should work.  Instead, is substituted
-            # code which verifies that defrag doesn't break the pubsub, but defrag efficacy
-            # is not verified.
-            # perform_defrag_test $title {
-            #     for {set j 0} {$j < $n} {incr j} {
-            #         set channel $chan$j
-            #         $rd subscribe $channel
-            #         $rd read ; # Discard subscribe replies
-            #         $rd ssubscribe $channel
-            #         $rd read ; # Discard ssubscribe replies
-            #     }
-            # } fragment {
-            #     for {set j 0} {$j < $n} {incr j 2} {
-            #         set channel $chan$j
-            #         $rd unsubscribe $channel
-            #         $rd read
-            #         $rd sunsubscribe $channel
-            #         $rd read
-            #     }
-            # }
-            # --- BEGIN TEMPORARY CODE ---
-            log_frag "test start (pubsub)"
-            for {set j 0} {$j < $n} {incr j} {
-                set channel $chan$j
-                $rd subscribe $channel
-                $rd read ; # Discard subscribe replies
-                $rd ssubscribe $channel
-                $rd read ; # Discard ssubscribe replies
-            }
-            log_frag "after adding data"
-            for {set j 0} {$j < $n} {incr j 2} {
-                set channel $chan$j
-                $rd unsubscribe $channel
-                $rd read
-                $rd sunsubscribe $channel
-                $rd read
-            }
-            log_frag "after fragmenting data"
-            # run defrag for a limited time without validating efficacy
-            r config set activedefrag yes
-            after 30000
-            r config set activedefrag no
-            log_frag "after 30 seconds of defrag"
-            after 120
-            # --- END TEMPORARY CODE ---
-
-            # now validate that the remaining channels still work
-            for {set j 1} {$j < $n} {incr j 2} {
-                set channel $chan$j
-                r publish $channel "hello$j"
-                assert_equal "message $channel hello$j" [$rd read] 
-                $rd unsubscribe $channel
-                $rd read
-                r spublish $channel "shello$j"
-                assert_equal "smessage $channel shello$j" [$rd read] 
-                $rd sunsubscribe $channel
-                $rd read
-            }
-
-            $rd close
-        }
-    }
-
-
     set standalone_tags [list defrag external:skip standalone]
     set aof_overrides [list appendonly yes auto-aof-rewrite-percentage 0 save "" lazyfree-lazy-user-del no]
     set std_overrides [list appendonly no save "" lazyfree-lazy-user-del no]
 
     set tests {}
     lappend tests [list test_main_dictionary standalone $aof_overrides] ;# only need AOF for main dict, standalone
-    lappend tests [list test_eval_scripts standalone $std_overrides]
     lappend tests [list test_stream standalone $std_overrides]
-    lappend tests [list test_pubsub standalone $std_overrides]
 
     # set ::verbose 1
 

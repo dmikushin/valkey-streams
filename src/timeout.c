@@ -54,7 +54,6 @@ int clientsCronHandleTimeout(client *c, mstime_t now_ms) {
 
     if (server.maxidletime &&
         /* This handles the idle clients connection timeout if set. */
-        !c->flag.monitor &&   /* No timeout for monitors */
         !mustObeyClient(c) && /* No timeout for AOF */
         !c->flag.blocked &&   /* No timeout for XREAD BLOCK */
         (now - c->last_interaction > server.maxidletime)) {

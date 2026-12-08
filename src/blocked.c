@@ -65,8 +65,6 @@
  */
 
 #include "server.h"
-#include "commandlog.h"
-#include "latency.h"
 #include "monotonic.h"
 
 /* forward declarations */
@@ -110,7 +108,7 @@ void blockClient(client *c, int btype) {
  * he will attempt to reprocess the command which will update the statistics.
  * However in case the client was timed out
  * the command will not be reprocessed and we need to make stats update.
- * This function will make updates to the commandstats, slot-stats, commandlog and monitors.
+ * This function will make updates to the commandstats.
  * The failed_or_rejected parameter is an indication that the blocked command was either failed internally or
  * rejected/aborted externally. In case the command was rejected the value ERROR_COMMAND_REJECTED should be passed.
  * In case the command failed internally, ERROR_COMMAND_FAILED should be passed.
@@ -130,14 +128,8 @@ void updateStatsOnUnblock(client *c, long blocked_us, long reply_us, int failed_
         else
             debugServerAssertWithInfo(c, NULL, 0);
     }
-    if (server.latency_tracking_enabled)
-        updateCommandLatencyHistogram(&(c->lastcmd->latency_histogram), c->duration * 1000);
-    /* Log the command into the commandlog if needed. */
-    commandlogPushCurrentCommand(c, c->lastcmd);
     c->duration = 0;
     /* Log the reply duration event. */
-    latencyAddSampleIfNeeded("command-unblocking", reply_us);
-    latencyTraceIfNeeded(server, command_unblocking, reply_us);
 }
 
 /* This function is called in the beforeSleep() function of the event loop

@@ -46,23 +46,8 @@ Future validations:
 IGNORED_COMMANDS = {
     # Commands that don't work in a req-res manner (see logreqres.c)
     "debug",  # because of DEBUG SEGFAULT
-    "sync",
-    "psync",
-    "monitor",
-    "subscribe",
-    "unsubscribe",
-    "ssubscribe",
-    "sunsubscribe",
-    "psubscribe",
-    "punsubscribe",
     # Commands to which we decided not write a reply schema
-    "pfdebug",
     "lolwut",
-    # Slot migration commands are not tested for RC1
-    "cluster|syncslots",
-    "cluster|cancelslotmigrations",
-    "cluster|getslotmigrations",
-    "cluster|migrateslots",
 }
 
 class Request(object):

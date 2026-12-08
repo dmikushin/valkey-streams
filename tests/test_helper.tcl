@@ -48,7 +48,6 @@ set ::quiet 0
 set ::denytags {}
 set ::skiptests {}
 set ::skipunits {}
-set ::no_latency 0
 set ::allowtags {}
 set ::only_tests {}
 set ::single_tests {}
@@ -745,7 +744,6 @@ proc print_help_screen {} {
         "                   top-level-only tags are possible in the allow list."
         "--dont-clean       Don't delete valkey log files after the run."
         "--dont-pre-clean   Don't delete existing valkey log files before the run."
-        "--no-latency       Skip latency measurements and validation by some tests."
         "--fastfail         Exit immediately once the first test fails."
         "--stop             Blocks once the first test fails."
         "--loop             Execute the specified set of tests forever."
@@ -892,8 +890,6 @@ for {set j 0} {$j < [llength $argv]} {incr j} {
         set ::dont_clean 1
     } elseif {$opt eq {--dont-pre-clean}} {
         set ::dont_pre_clean 1
-    } elseif {$opt eq {--no-latency}} {
-        set ::no_latency 1
     } elseif {$opt eq {--wait-server}} {
         set ::wait_server 1
     } elseif {$opt eq {--dump-logs}} {

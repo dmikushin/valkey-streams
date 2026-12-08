@@ -108,8 +108,7 @@ typedef struct __attribute__((__packed__)) payloadHeader {
     size_t payload_len;       /* payload length in a reply buffer */
     size_t reply_len;         /* actual reply length for non-plain payloads */
     uint8_t payload_type : 1; /* one of payloadType */
-    uint8_t track_bytes : 1;  /* 1 if net bytes tracking was enabled when reply was added */
-    uint8_t reserved : 6;     /* reserved */
+    uint8_t reserved : 7;     /* reserved */
     /* tracked_for_cob is placed after the bitfield byte so it is byte aligned.
      * _Atomic(uint8_t) has alignment 1, this is safe inside __packed__
      * because the compiler will not insert padding before it */
@@ -141,8 +140,7 @@ static int parseMultibulk(client *c,
                           int *argc,
                           robj ***argv,
                           int *argv_len,
-                          size_t *argv_len_sum,
-                          unsigned long long *net_input_bytes_curr_cmd);
+                          size_t *argv_len_sum);
 
 int ProcessingEventsWhileBlocked = 0; /* See processEventsWhileBlocked(). */
 _Thread_local sds thread_shared_qb = NULL;
@@ -323,9 +321,6 @@ client *createClient(connection *conn) {
     c->argv = NULL;
     c->argv_len = 0;
     c->argv_len_sum = 0;
-    c->original_argc = 0;
-    c->original_argv = NULL;
-    c->redact_arg_bitmap = 0;
     c->nread = 0;
     c->read_flags = 0;
     c->write_flags = 0;
@@ -359,9 +354,7 @@ client *createClient(connection *conn) {
     c->mem_usage_bucket_node = NULL;
     if (conn) linkClient(c);
     c->net_input_bytes = 0;
-    c->net_input_bytes_curr_cmd = 0;
     c->net_output_bytes = 0;
-    c->net_output_bytes_curr_cmd = 0;
     c->io_tracked_reply_len = 0;
     c->commands_processed = 0;
     c->io_last_reply_block = NULL;
@@ -506,7 +499,6 @@ static size_t upsertPayloadHeader(char *buf,
                                   payloadHeader **last_header,
                                   uint8_t type,
                                   size_t len,
-                                  int track_bytes,
                                   size_t available) {
     /* Enforce min len for BULK_STR_REF chunks as whole pointers must be written to the buffer */
     size_t min_len = (type == BULK_STR_REF ? len : 1);
@@ -515,7 +507,6 @@ static size_t upsertPayloadHeader(char *buf,
 
     /* Try to add payload to last chunk if possible */
     if (*last_header != NULL && (*last_header)->payload_type == type &&
-        (*last_header)->track_bytes == track_bytes &&
         !atomic_load_explicit(&(*last_header)->tracked_for_cob, memory_order_acquire)) {
         (*last_header)->payload_len += allowed_len;
         return allowed_len;
@@ -532,7 +523,6 @@ static size_t upsertPayloadHeader(char *buf,
     (*last_header)->payload_type = type;
     (*last_header)->payload_len = allowed_len;
     (*last_header)->reply_len = 0;
-    (*last_header)->track_bytes = track_bytes;
     (*last_header)->tracked_for_cob = 0;
     (*last_header)->reserved = 0;
 
@@ -558,8 +548,7 @@ static size_t _addReplyPayloadToBuffer(client *c, const void *payload, size_t le
     size_t available = c->buf_usable_size - c->bufpos;
     size_t reply_len = min(available, len);
     if (c->flag.buf_encoded) {
-        int track_bytes = (server.commandlog[COMMANDLOG_TYPE_LARGE_REPLY].threshold != -1);
-        reply_len = upsertPayloadHeader(c->buf, &c->bufpos, &c->last_header, payload_type, len, track_bytes, available);
+        reply_len = upsertPayloadHeader(c->buf, &c->bufpos, &c->last_header, payload_type, len, available);
     }
     if (!reply_len) return 0;
 
@@ -608,8 +597,7 @@ static void _addReplyPayloadToList(client *c, list *reply_list, const char *payl
         size_t copy = avail >= len ? len : avail;
 
         if (tail->flag.buf_encoded) {
-            int track_bytes = (server.commandlog[COMMANDLOG_TYPE_LARGE_REPLY].threshold != -1);
-            copy = upsertPayloadHeader(tail->buf, &tail->used, &tail->last_header, payload_type, len, track_bytes, avail);
+            copy = upsertPayloadHeader(tail->buf, &tail->used, &tail->last_header, payload_type, len, avail);
         } else if (encoded) {
             /* If encoded buffer is required but tail is unencoded then pretend nothing can be added to it
              * and, as consequence, cause addition of a new tail */
@@ -636,8 +624,7 @@ static void _addReplyPayloadToList(client *c, list *reply_list, const char *payl
         tail->flag.buf_encoded = encoded;
         tail->last_header = NULL;
         if (tail->flag.buf_encoded) {
-            int track_bytes = (server.commandlog[COMMANDLOG_TYPE_LARGE_REPLY].threshold != -1);
-            upsertPayloadHeader(tail->buf, &tail->used, &tail->last_header, payload_type, len, track_bytes, tail->size);
+            upsertPayloadHeader(tail->buf, &tail->used, &tail->last_header, payload_type, len, tail->size);
         }
         memcpy(tail->buf + tail->used, payload, len);
         tail->used += len;
@@ -661,7 +648,6 @@ static void _addBulkStrRefToToList(client *c, const void *payload, size_t len) {
 void _addReplyToBufferOrList(client *c, const char *s, size_t len) {
     if (c->flag.close_after_reply) return;
 
-    c->net_output_bytes_curr_cmd += len;
     /* We call it here because this function may affect the reply
      * buffer offset (see function comment) */
     reqresSaveClientReplyOffset(c);
@@ -1026,7 +1012,6 @@ void setDeferredReply(client *c, void *node, const char *s, size_t length) {
         size_t len_to_copy = prev->size - prev->used;
         if (len_to_copy > length) len_to_copy = length;
         memcpy(prev->buf + prev->used, s, len_to_copy);
-        c->net_output_bytes_curr_cmd += len_to_copy;
         prev->used += len_to_copy;
         length -= len_to_copy;
         if (length == 0) {
@@ -1041,7 +1026,6 @@ void setDeferredReply(client *c, void *node, const char *s, size_t length) {
         next->buf != c->io_last_written.buf && !next->flag.buf_encoded) {
         memmove(next->buf + length, next->buf, next->used);
         memcpy(next->buf, s, length);
-        c->net_output_bytes_curr_cmd += length;
         next->used += length;
         listDelNode(c->reply, ln);
     } else {
@@ -1053,7 +1037,6 @@ void setDeferredReply(client *c, void *node, const char *s, size_t length) {
         buf->used = length;
         buf->flag.buf_encoded = 0;
         memcpy(buf->buf, s, length);
-        c->net_output_bytes_curr_cmd += length;
         listNodeValue(ln) = buf;
         c->reply_bytes += buf->size;
 
@@ -1291,17 +1274,6 @@ static int tryAvoidBulkStrCopyToReply(client *c, robj *obj) {
 /* Add an Object as a bulk reply */
 void addReplyBulk(client *c, robj *obj) {
     if (tryAvoidBulkStrCopyToReply(c, obj) == C_OK) {
-        /* If copy avoidance allowed, then we explicitly maintain net_output_bytes_curr_cmd.
-         * We determine per-reply if tracking is enabled by checking the config in the main thread. */
-        if (server.commandlog[COMMANDLOG_TYPE_LARGE_REPLY].threshold != -1) {
-            serverAssert(obj->encoding == OBJ_ENCODING_RAW);
-            size_t str_len = sdslen(objectGetVal(obj));
-            uint32_t num_len = digits10(str_len);
-            /* RESP encodes bulk strings as $<length>\r\n<data>\r\n */
-            c->net_output_bytes_curr_cmd += (num_len + 3); /* $<length>\r\n */
-            c->net_output_bytes_curr_cmd += str_len;       /* <data> */
-            c->net_output_bytes_curr_cmd += 2;             /* \r\n */
-        }
         return;
     }
     addReplyBulkLen(c, obj);
@@ -1682,23 +1654,8 @@ void acceptCommonHandler(connection *conn, struct ClientFlags flags, char *ip) {
     }
 }
 
-void freeClientOriginalArgv(client *c) {
-    /* We didn't rewrite this client */
-    if (!c->original_argv) return;
-
-    if (tryOffloadFreeArgvToIOThreads(c, c->original_argc, c->original_argv) == C_ERR) {
-        for (int j = 0; j < c->original_argc; j++) decrRefCount(c->original_argv[j]);
-        zfree(c->original_argv);
-    }
-
-    c->original_argv = NULL;
-    c->original_argc = 0;
-}
-
 void freeClientArgv(client *c) {
-    /* If original_argv exists, 'c->argv' was allocated by the main thread,
-     * so it's more efficient to free it directly here rather than offloading to IO threads */
-    if (c->original_argv || tryOffloadFreeArgvToIOThreads(c, c->argc, c->argv) == C_ERR) {
+    if (tryOffloadFreeArgvToIOThreads(c, c->argc, c->argv) == C_ERR) {
         for (int j = 0; j < c->argc; j++) decrRefCount(c->argv[j]);
         zfree(c->argv);
     }
@@ -1770,16 +1727,6 @@ void unlinkClient(client *c) {
 
 /* Clear the client state to resemble a newly connected client. */
 void clearClientConnectionState(client *c) {
-    listNode *ln;
-
-    if (c->flag.monitor) {
-        ln = listSearchKey(server.monitors, c);
-        serverAssert(ln != NULL);
-        listDelNode(server.monitors, ln);
-
-        c->flag.monitor = 0;
-    }
-
     selectDb(c, 0);
 #ifdef LOG_REQ_RES
     c->resp = server.client_default_resp;
@@ -1850,7 +1797,6 @@ int freeClient(client *c) {
     c->buf = NULL;
 
     freeClientArgv(c);
-    freeClientOriginalArgv(c);
     discardCommandQueue(c);
 #ifdef LOG_REQ_RES
     reqresReset(c, 1);
@@ -1869,12 +1815,6 @@ int freeClient(client *c) {
      * handlers, and remove references of the client from different
      * places where active clients may be referenced. */
     unlinkClient(c);
-
-    if (c->flag.monitor) {
-        ln = listSearchKey(server.monitors, c);
-        serverAssert(ln != NULL);
-        listDelNode(server.monitors, ln);
-    }
 
     /* Remove client from memory usage buckets */
     if (c->mem_usage_bucket) {
@@ -2804,11 +2744,7 @@ int handleClientsWithPendingWrites(void) {
 /* resetClient prepare the client to process the next command */
 void resetClient(client *c) {
     freeClientArgv(c);
-    freeClientOriginalArgv(c);
-    c->redact_arg_bitmap = 0;
-    c->net_input_bytes_curr_cmd = 0;
     c->flag.executing_command = 0;
-    c->net_output_bytes_curr_cmd = 0;
 
     /* Make sure the duration has been recorded to some command. */
     serverAssert(c->duration == 0);
@@ -2945,19 +2881,6 @@ void parseInlineBuffer(client *c) {
     }
     zfree(argv);
 
-    /* Network bytes-in calculation.
-     *
-     * We calculate and store the current command's ingress bytes under
-     * c->net_input_bytes_curr_cmd, which is reported by the commandlog.
-     *
-     * Calculation: For inline buffer, every whitespace is of length 1,
-     * with the exception of the trailing '\r\n' being length 2.
-     *
-     * For example;
-     * Command) SET key value
-     * Inline) SET key value\r\n
-     * */
-    c->net_input_bytes_curr_cmd = (c->argv_len_sum + (c->argc - 1) + 2);
     c->read_flags |= READ_FLAGS_PARSING_COMPLETED;
     c->reqtype = 0;
 }
@@ -3008,7 +2931,7 @@ static void setProtocolError(const char *errstr, client *c) {
  * to be '*'. Otherwise, for inline commands parseInlineBuffer() is called. */
 void parseMultibulkBuffer(client *c) {
     int flag = parseMultibulk(c, &c->argc, &c->argv, &c->argv_len,
-                              &c->argv_len_sum, &c->net_input_bytes_curr_cmd);
+                              &c->argv_len_sum);
     c->read_flags |= flag;
 
     if (c->read_flags & READ_FLAGS_AUTH_REQUIRED) {
@@ -3038,7 +2961,7 @@ void parseMultibulkBuffer(client *c) {
         parsedCommand *p = &queue->cmds[queue->len++];
         memset(p, 0, sizeof(*p));
         flag = parseMultibulk(c, &p->argc, &p->argv, &p->argv_len,
-                              &p->argv_len_sum, &p->input_bytes);
+                              &p->argv_len_sum);
         p->read_flags = flag;
     }
 }
@@ -3061,8 +2984,7 @@ static int parseMultibulk(client *c,
                           int *argc,
                           robj ***argv,
                           int *argv_len,
-                          size_t *argv_len_sum,
-                          unsigned long long *net_input_bytes_curr_cmd) {
+                          size_t *argv_len_sum) {
     char *newline = NULL;
     int ok;
     long long ll;
@@ -3114,38 +3036,6 @@ static int parseMultibulk(client *c,
         *argv_len = min(c->multibulklen, 1024);
         *argv = zmalloc(sizeof(robj *) * *argv_len);
         *argv_len_sum = 0;
-
-        /* Network bytes-in calculation.
-         *
-         * We calculate and store the current command's ingress bytes under
-         * c->net_input_bytes_curr_cmd, which is reported by the commandlog.
-         *
-         * Calculation: For multi bulk buffer, we accumulate four factors, namely;
-         *
-         * 1) multibulklen_slen + 3
-         *    Cumulative string length (and not the value of) of multibulklen,
-         *    including the first "*" byte and last "\r\n" 2 bytes from RESP.
-         * 2) bulklen_slen + 3
-         *    Cumulative string length (and not the value of) of bulklen,
-         *    including +3 from RESP first "$" byte and last "\r\n" 2 bytes per argument count.
-         * 3) c->argv_len_sum
-         *    Cumulative string length of all argument vectors.
-         * 4) c->argc * 2
-         *    Cumulative string length of the arguments' white-spaces, for which there exists a total of
-         *    "\r\n" 2 bytes per argument.
-         *
-         * For example;
-         * Command) SET key value
-         * RESP) *3\r\n$3\r\nSET\r\n$3\r\nkey\r\n$5\r\nvalue\r\n
-         *
-         * 1) String length of "*3\r\n" is 4, obtained from (multibulklen_slen + 3).
-         * 2) String length of "$3\r\n" "$3\r\n" "$5\r\n" is 12, obtained from (bulklen_slen + 3).
-         * 3) String length of "SET" "key" "value" is 11, obtained from (c->argv_len_sum).
-         * 4) String length of the 3 arguments' white-spaces "\r\n" is 6, obtained from (c->argc * 2).
-         *
-         * The 1st component is calculated within the below line.
-         * */
-        *net_input_bytes_curr_cmd += (multibulklen_slen + 3);
     }
 
     serverAssertWithInfo(c, NULL, c->multibulklen > 0);
@@ -3207,8 +3097,6 @@ static int parseMultibulk(client *c,
                 }
             }
             c->bulklen = ll;
-            /* Per-slot network bytes-in calculation, 2nd component. */
-            *net_input_bytes_curr_cmd += (bulklen_slen + 3);
         }
 
         /* Read bulk argument */
@@ -3253,8 +3141,6 @@ static int parseMultibulk(client *c,
 
     /* We're done when c->multibulklen == 0 */
     if (c->multibulklen == 0) {
-        /* Per-slot network bytes-in calculation, 3rd and 4th components. */
-        *net_input_bytes_curr_cmd += (*argv_len_sum + (*argc * 2));
         c->reqtype = 0;
         return READ_FLAGS_PARSING_COMPLETED;
     }
@@ -3441,7 +3327,6 @@ static bool consumeCommandQueue(client *c) {
     c->argv = p->argv;
     c->argv_len = p->argv_len;
     c->argv_len_sum = p->argv_len_sum;
-    c->net_input_bytes_curr_cmd = p->input_bytes;
     c->parsed_cmd = p->cmd;
     if (queue->off == queue->len) {
         /* The queue is empty. Don't free it here, because if parsing is done in
@@ -3778,7 +3663,6 @@ sds catClientInfoString(sds s, client *client, int hide_user_data) {
     char flags[32], events[3], conninfo[CONN_INFO_LEN], *p;
 
     p = flags;
-    if (client->flag.monitor) *p++ = 'O';
     if (client->flag.multi) *p++ = 'x';
     if (client->flag.blocked) *p++ = 'b';
     if (client->flag.dirty_cas) *p++ = 'd';
@@ -4314,9 +4198,6 @@ static int clientMatchesFlagFilter(client *c, sds flag_filter) {
 
         /* Check each flag */
         switch (flag) {
-        case 'O': /* client in MONITOR mode */
-            if (!c->flag.monitor) return 0;
-            break;
         case 'x': /* client is in a MULTI/EXEC context */
             if (!c->flag.multi) return 0;
             break;
@@ -4351,8 +4232,7 @@ static int clientMatchesFlagFilter(client *c, sds flag_filter) {
             if (!connIsPriority(c->conn)) return 0;
             break;
         case 'N': /* Check for no flags */
-            if (c->flag.monitor ||
-                c->flag.multi || c->flag.blocked ||
+            if (c->flag.multi || c->flag.blocked ||
                 c->flag.dirty_cas || c->flag.close_after_reply ||
                 c->flag.unblocked || c->flag.close_asap ||
                 c->flag.unix_socket ||
@@ -4753,15 +4633,6 @@ void helloCommand(client *c) {
     long long ver = 0;
     int next_arg = 1;
 
-    /* Redact credentials before any validation, since a rejected command is
-     * still shown in MONITOR and the commandlog. */
-    for (int j = 1; j < c->argc; j++) {
-        if (strcasecmp(objectGetVal(c->argv[j]), "AUTH")) continue;
-        if (j + 1 < c->argc) redactClientCommandArgument(c, j + 1);
-        if (j + 2 < c->argc) redactClientCommandArgument(c, j + 2);
-        j += 2;
-    }
-
     if (c->argc >= 2) {
         if (getLongLongFromObjectOrReply(c, c->argv[next_arg++], &ver,
                                          "Protocol version is not an integer or out of range") != C_OK) {
@@ -4883,39 +4754,26 @@ void securityWarningCommand(client *c) {
     freeClientAsync(c);
 }
 
-/* This function preserves the original command arguments for accurate commandlog recording.
+/* Update the client argument vector.
  *
- * It performs the following operations:
- * - Stores the initial command vector if not already saved
- * - Manages memory allocation for command argument modifications
- *
- * new_argc - The new number of arguments to allocate space for if necessary.
- * new_argv - Optional pointer to a new argument vector. If NULL, space will be
- *                allocated for new_argc arguments, preserving the existing arguments.
+ * new_argc - The new number of arguments.
+ * new_argv - Optional pointer to a new argument vector, which replaces the
+ *            current one. If NULL, the current vector is kept when it is big
+ *            enough, and otherwise reallocated for new_argc arguments, the new
+ *            slots set to NULL.
  */
-static void backupAndUpdateClientArgv(client *c, int new_argc, robj **new_argv) {
+static void updateClientArgv(client *c, int new_argc, robj **new_argv) {
     robj **old_argv = c->argv;
     int old_argc = c->argc;
 
-    /* Store original arguments if not already saved */
-    if (!c->original_argv) {
-        c->original_argc = old_argc;
-        c->original_argv = old_argv;
-    }
-
-    /* Handle direct argv replacement */
     if (new_argv) {
         c->argv = new_argv;
-    } else if (c->original_argv == old_argv || new_argc > old_argc) {
-        /* Allocate new array if necessary */
+    } else if (new_argc > old_argc) {
         c->argv = zmalloc(sizeof(robj *) * new_argc);
-
-        for (int i = 0; i < old_argc && i < new_argc; i++) {
+        for (int i = 0; i < old_argc; i++) {
             c->argv[i] = old_argv[i];
             incrRefCount(c->argv[i]);
         }
-
-        /* Initialize new argument slots to NULL */
         for (int i = old_argc; i < new_argc; i++) {
             c->argv[i] = NULL;
         }
@@ -4924,32 +4782,11 @@ static void backupAndUpdateClientArgv(client *c, int new_argc, robj **new_argv) 
     c->argc = new_argc;
     c->argv_len = new_argc;
 
-    /* Clean up old argv if necessary */
-    if (c->argv != old_argv && c->original_argv != old_argv) {
+    if (c->argv != old_argv) {
         for (int i = 0; i < old_argc; i++) {
             if (old_argv[i]) decrRefCount(old_argv[i]);
         }
         zfree(old_argv);
-    }
-}
-
-bool clientCommandArgShouldBeRedacted(client *c, int arg_index) {
-    if (arg_index < 1) return false;
-    if (arg_index >= 32) return c->redact_arg_bitmap & 1U;
-    return (c->redact_arg_bitmap >> arg_index) & 1;
-}
-
-/* Redact a given argument to prevent it from being shown
- * in the commandlog. The argument index is recorded in a bitmap.
- * For indices in the range [1, 31] the corresponding bit is set.
- * For indices >= 32, bit 0 is set as a sentinel to indicate that all
- * arguments beyond the bitmap range should also be redacted. */
-void redactClientCommandArgument(client *c, int argc) {
-    serverAssert(argc >= 1);
-    if (argc < 32) {
-        c->redact_arg_bitmap |= (1U << argc);
-    } else {
-        c->redact_arg_bitmap |= 1U;
     }
 }
 
@@ -4976,7 +4813,7 @@ void rewriteClientCommandVector(client *c, int argc, ...) {
 
 /* Completely replace the client command vector with the provided one. */
 void replaceClientCommandVector(client *c, int argc, robj **argv) {
-    backupAndUpdateClientArgv(c, argc, argv);
+    updateClientArgv(c, argc, argv);
     c->argv_len_sum = 0;
     for (int j = 0; j < c->argc; j++)
         if (c->argv[j]) c->argv_len_sum += getStringObjectLen(c->argv[j]);
@@ -4998,7 +4835,7 @@ void replaceClientCommandVector(client *c, int argc, robj **argv) {
 void rewriteClientCommandArgument(client *c, int i, robj *newval) {
     robj *oldval;
     int new_argc = (i >= c->argc) ? i + 1 : c->argc;
-    backupAndUpdateClientArgv(c, new_argc, NULL);
+    updateClientArgv(c, new_argc, NULL);
 
     oldval = c->argv[i];
     if (oldval) c->argv_len_sum -= getStringObjectLen(oldval);
@@ -5516,12 +5353,12 @@ void ioThreadWriteToClient(client *c) {
     sendToMainThread(c, JOB_RES_WRITE_CLIENT);
 }
 
-void testOnlyBackupAndUpdateClientArgv(client *c, int new_argc, robj **new_argv) {
-    backupAndUpdateClientArgv(c, new_argc, new_argv);
+void testOnlyUpdateClientArgv(client *c, int new_argc, robj **new_argv) {
+    updateClientArgv(c, new_argc, new_argv);
 }
 
 size_t testOnlyUpsertPayloadHeader(char *buf, size_t *bufpos, payloadHeader **last_header, uint8_t type, size_t len, size_t available) {
-    return upsertPayloadHeader(buf, bufpos, last_header, type, len, 0, available);
+    return upsertPayloadHeader(buf, bufpos, last_header, type, len, available);
 }
 
 int testOnlyIsCopyAvoidPreferred(client *c, robj *obj) {

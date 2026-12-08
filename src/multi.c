@@ -184,14 +184,6 @@ void execCommandAbort(client *c, sds error) {
 
     if (error[0] == '-') error++;
     addReplyErrorFormat(c, "-EXECABORT Transaction discarded because of: %s", error);
-
-    /* Send EXEC to clients waiting data from MONITOR. We did send a MULTI
-     * already, and didn't send any of the queued commands, now we'll just send
-     * EXEC so it is clear that the transaction is over. If called from call(),
-     * it will feed monitors when it returns. */
-    if (!c->flag.executing_command) {
-        feedMonitors(c, server.monitors, c->db->id, c->argv, c->argc);
-    }
 }
 
 typedef enum {
@@ -405,10 +397,6 @@ void execCommand(client *c) {
         c->mstate->commands[j].argv = c->argv;
         c->mstate->commands[j].argv_len = c->argv_len;
         c->mstate->commands[j].cmd = c->cmd;
-
-        /* The original argv has already been processed for commandlog and monitor,
-         * so we can safely free it before proceeding to the next command. */
-        freeClientOriginalArgv(c);
     }
 
     // restore old DENY_BLOCKING value

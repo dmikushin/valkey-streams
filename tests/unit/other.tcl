@@ -9,8 +9,6 @@ start_server {tags {"other"}} {
     test {Coverage: HELP commands} {
         assert_match "*OBJECT <subcommand> *" [r OBJECT HELP]
         assert_match "*MEMORY <subcommand> *" [r MEMORY HELP]
-        assert_match "*SLOWLOG <subcommand> *" [r SLOWLOG HELP]
-        assert_match "*COMMANDLOG <subcommand> *" [r COMMANDLOG HELP]
         assert_match "*CLIENT <subcommand> *" [r CLIENT HELP]
         assert_match "*COMMAND <subcommand> *" [r COMMAND HELP]
         assert_match "*CONFIG <subcommand> *" [r CONFIG HELP]
@@ -109,16 +107,16 @@ start_server {tags {"other"}} {
     }
 
     test {CONFIG INFO alias for config with alias} {
-        set result [r CONFIG INFO commandlog-slow-execution-max-len]
+        set result [r CONFIG INFO server-cpulist]
         set info [lindex $result 0]
-        assert_equal [dict get $info alias] "slowlog-max-len"
+        assert_equal [dict get $info alias] "server_cpulist"
     }
 
     test {CONFIG INFO looking up by alias name includes alias flag and points back to primary name} {
-        set result [r CONFIG INFO slowlog-max-len]
+        set result [r CONFIG INFO server_cpulist]
         set info [lindex $result 0]
-        assert_equal [dict get $info name] "slowlog-max-len"
-        assert_equal [dict get $info alias] "commandlog-slow-execution-max-len"
+        assert_equal [dict get $info name] "server_cpulist"
+        assert_equal [dict get $info alias] "server-cpulist"
         assert {[lsearch [dict get $info flags] "alias"] >= 0}
     }
 
@@ -436,18 +434,6 @@ start_server {tags {"other"}} {
         set client [r client list]
         assert_match {*name= *} $client
         assert_match {*flags=N *} $client
-    } {} {needs:reset}
-
-    test {RESET clears MONITOR state} {
-        set rd [valkey_deferring_client]
-        $rd monitor
-        assert_equal [$rd read] "OK"
-
-        $rd reset
-        assert_equal [$rd read] "RESET"
-        $rd close
-
-        assert_no_match {*flags=O*} [r client list]
     } {} {needs:reset}
 
     test {RESET clears and discards MULTI state} {

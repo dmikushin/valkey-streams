@@ -29,8 +29,6 @@
 
 #include "server.h"
 #include "listpack.h"
-#include "hotkeys.h"
-#include "latency.h"
 #include "io_threads.h"
 #include "vector.h"
 #include "expire.h"
@@ -103,10 +101,6 @@ robj *lookupKey(serverDb *db, robj *key, int flags) {
         if (!(flags & (LOOKUP_NOSTATS | LOOKUP_WRITE))) server.stat_keyspace_misses++;
         /* TODO: Use separate misses stats and notify event for WRITE */
     }
-
-    /* Charge this lookup to hot-key detection. All the policy (whether detection
-     * is on, which lookups count, and sampling) lives in hotkeys.c. */
-    hotkeysRecordLookup(key, db->id, flags);
 
     return val;
 }
@@ -382,12 +376,11 @@ robj *dbRandomKey(serverDb *db) {
     }
 }
 
-int dbGenericDeleteWithDictIndex(serverDb *db, robj *key, int async, int flags, int dict_index) {
+int dbGenericDeleteWithDictIndex(serverDb *db, robj *key, int async, int dict_index) {
     hashtablePosition pos;
     void **ref = kvstoreHashtableTwoPhasePopFindRef(db->keys, dict_index, objectGetVal(key), &pos);
     if (ref != NULL) {
         bgIteration_keyDelete(db->id, (sds)objectGetVal(key));
-        hotkeysRecordDelete(key, db->id, flags);
 
         robj *val = *ref;
         /* We want to try to unblock clients using a blocking XREADGROUP */
@@ -416,26 +409,26 @@ int dbGenericDeleteWithDictIndex(serverDb *db, robj *key, int async, int flags, 
 }
 
 /* Helper for sync and async delete. */
-int dbGenericDelete(serverDb *db, robj *key, int async, int flags) {
+int dbGenericDelete(serverDb *db, robj *key, int async) {
     int dict_index = 0;
-    return dbGenericDeleteWithDictIndex(db, key, async, flags, dict_index);
+    return dbGenericDeleteWithDictIndex(db, key, async, dict_index);
 }
 
 /* Delete a key, value, and associated expiration entry if any, from the DB */
 int dbSyncDelete(serverDb *db, robj *key) {
-    return dbGenericDelete(db, key, 0, DB_FLAG_KEY_DELETED);
+    return dbGenericDelete(db, key, 0);
 }
 
 /* Delete a key, value, and associated expiration entry if any, from the DB. If
  * the value consists of many allocations, it may be freed asynchronously. */
 int dbAsyncDelete(serverDb *db, robj *key) {
-    return dbGenericDelete(db, key, 1, DB_FLAG_KEY_DELETED);
+    return dbGenericDelete(db, key, 1);
 }
 
 /* This is a wrapper whose behavior depends on the server lazy free
  * configuration. Deletes the key synchronously or asynchronously. */
 int dbDelete(serverDb *db, robj *key) {
-    return dbGenericDelete(db, key, server.lazyfree_lazy_server_del, DB_FLAG_KEY_DELETED);
+    return dbGenericDelete(db, key, server.lazyfree_lazy_server_del);
 }
 
 /* Prepare the string object stored at 'key' to be modified destructively
@@ -553,13 +546,6 @@ long long emptyData(int dbnum, int flags) {
 
     /* Empty the database structure. */
     removed = emptyDbStructure(dbnum, async);
-
-    if (hotkeysEnabled()) {
-        if (dbnum == -1)
-            hotkeysPurgeAll();
-        else
-            hotkeysPurgeDb(dbnum);
-    }
 
     return removed;
 }
@@ -1394,13 +1380,8 @@ long long getExpire(serverDb *db, robj *key) {
  * propagate the read command on lazy expire. Caller needs to increment
  * it themselves if necessary. */
 void deleteExpiredKeyAndPropagateWithDictIndex(serverDb *db, robj *keyobj, int dict_index) {
-    mstime_t expire_latency;
-    latencyStartMonitor(expire_latency);
-    int deleted = dbGenericDeleteWithDictIndex(db, keyobj, server.lazyfree_lazy_expire, DB_FLAG_KEY_EXPIRED, dict_index);
+    int deleted = dbGenericDeleteWithDictIndex(db, keyobj, server.lazyfree_lazy_expire, dict_index);
     serverAssertWithInfo(NULL, keyobj, deleted);
-    latencyEndMonitor(expire_latency);
-    latencyAddSampleIfNeeded("expire-del", expire_latency);
-    latencyTraceIfNeeded(db, expire_del, expire_latency);
     signalModifiedKey(db, keyobj);
     propagateDeletion(db, keyobj, server.lazyfree_lazy_expire);
     server.stat_expiredkeys++;
@@ -1409,7 +1390,7 @@ void deleteExpiredKeyAndPropagateWithDictIndex(serverDb *db, robj *keyobj, int d
 
 /* Delete the specified expired key from overwriting and propagate the DEL or UNLINK. */
 void deleteExpiredKeyFromOverwriteAndPropagate(client *c, robj *keyobj) {
-    int deleted = dbGenericDelete(c->db, keyobj, server.lazyfree_lazy_expire, DB_FLAG_KEY_EXPIRED);
+    int deleted = dbGenericDelete(c->db, keyobj, server.lazyfree_lazy_expire);
     serverAssertWithInfo(c, keyobj, deleted);
     server.dirty++;
 

@@ -245,7 +245,6 @@ start_server {tags {"maxmemory external:skip"}} {
 
 start_server {tags {"maxmemory external:skip"}} {
     test {Don't rehash if used memory exceeds maxmemory after rehash} {
-        r config set latency-tracking no
         r config set maxmemory 0
         r config set maxmemory-policy allkeys-random
         set dbnum [expr {$::singledb ? 0 : 9}]

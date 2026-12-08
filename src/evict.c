@@ -342,7 +342,6 @@ static unsigned long evictionTimeLimitUs(void) {
  * Returns the amount of memory freed (in bytes). */
 static long long evictSingleKey(serverDb *db, robj *keyobj) {
     long long delta;
-    mstime_t eviction_latency;
 
     /* We compute the amount of memory freed by db*Delete() alone.
      * It is possible that actually the memory needed to propagate
@@ -359,12 +358,8 @@ static long long evictSingleKey(serverDb *db, robj *keyobj) {
      * the read command on key eviction. */
     enterExecutionUnit(1, 0);
     delta = (long long)zmalloc_used_memory();
-    latencyStartMonitor(eviction_latency);
-    int deleted = dbGenericDelete(db, keyobj, server.lazyfree_lazy_eviction, DB_FLAG_KEY_EVICTED);
+    int deleted = dbGenericDelete(db, keyobj, server.lazyfree_lazy_eviction);
     serverAssertWithInfo(NULL, keyobj, deleted);
-    latencyEndMonitor(eviction_latency);
-    latencyAddSampleIfNeeded("eviction-del", eviction_latency);
-    latencyTraceIfNeeded(db, eviction_del, eviction_latency);
     delta -= (long long)zmalloc_used_memory();
     server.stat_evictedkeys++;
     signalModifiedKey(db, keyobj);
@@ -407,7 +402,6 @@ int performEvictions(void) {
     int keys_freed = 0;
     size_t mem_reported, mem_tofree;
     long long mem_freed = 0; /* Maybe become negative */
-    mstime_t latency;
     long long delta;
     int result = EVICT_FAIL;
 
@@ -422,8 +416,6 @@ int performEvictions(void) {
     }
 
     unsigned long eviction_time_limit_us = evictionTimeLimitUs();
-
-    latencyStartMonitor(latency);
 
     monotime evictionTimer;
     elapsedStart(&evictionTimer);
@@ -581,8 +573,6 @@ cant_free:
         /* At this point, we have run out of evictable items.  It's possible
          * that some items are being freed in the lazyfree thread.  Perform a
          * short wait here if such jobs exist, but don't wait long.  */
-        mstime_t lazyfree_latency;
-        latencyStartMonitor(lazyfree_latency);
         while (bioPendingJobsOfType(BIO_LAZY_FREE) && elapsedUs(evictionTimer) < eviction_time_limit_us) {
             if (getMaxmemoryState(NULL, NULL, NULL, NULL) == C_OK) {
                 result = EVICT_OK;
@@ -590,14 +580,7 @@ cant_free:
             }
             usleep(eviction_time_limit_us < 1000 ? eviction_time_limit_us : 1000);
         }
-        latencyEndMonitor(lazyfree_latency);
-        latencyAddSampleIfNeeded("eviction-lazyfree", lazyfree_latency);
-        latencyTraceIfNeeded(db, eviction_lazyfree, lazyfree_latency);
     }
-
-    latencyEndMonitor(latency);
-    latencyAddSampleIfNeeded("eviction-cycle", latency);
-    latencyTraceIfNeeded(db, eviction_cycle, latency);
 
 update_metrics:
     if (result == EVICT_RUNNING || result == EVICT_FAIL) {

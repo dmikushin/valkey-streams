@@ -135,8 +135,6 @@ static struct config {
     int dbnum; /* db num currently selected */
     int interactive;
     int shutdown;
-    int monitor_mode;
-    int blocking_state_aborted; /* used to abort monitor_mode. */
     int latency_mode;
     int latency_dist_mode;
     int latency_history;
@@ -1881,12 +1879,6 @@ static int cliReadReply(int output_raw_strings) {
         freeReplyObject(_reply);
     }
     if (status != VALKEY_OK) {
-        if (config.blocking_state_aborted) {
-            config.blocking_state_aborted = 0;
-            config.monitor_mode = 0;
-            return cliConnect(CC_FORCE);
-        }
-
         if (config.shutdown) {
             valkeyFree(context);
             context = NULL;
@@ -1936,9 +1928,7 @@ static int cliSendCommand(int argc, char **argv, long repeat) {
         (argc >= 2 && !strcasecmp(command, "memory") &&
          (!strcasecmp(argv[1], "malloc-stats") || !strcasecmp(argv[1], "doctor"))) ||
         (argc >= 2 && !strcasecmp(command, "client") &&
-         (!strcasecmp(argv[1], "list") || !strcasecmp(argv[1], "info"))) ||
-        (argc == 3 && !strcasecmp(command, "latency") && !strcasecmp(argv[1], "graph")) ||
-        (argc == 2 && !strcasecmp(command, "latency") && !strcasecmp(argv[1], "doctor"))) {
+         (!strcasecmp(argv[1], "list") || !strcasecmp(argv[1], "info")))) {
         output_raw = 1;
     }
 
@@ -1946,7 +1936,6 @@ static int cliSendCommand(int argc, char **argv, long repeat) {
     if (config.in_multi) output_raw = 0;
 
     if (!strcasecmp(command, "shutdown")) config.shutdown = 1;
-    if (!strcasecmp(command, "monitor")) config.monitor_mode = 1;
 
     /* Set up argument length */
     argvlen = zmalloc(argc * sizeof(size_t));
@@ -1956,21 +1945,6 @@ static int cliSendCommand(int argc, char **argv, long repeat) {
        works well with the interval option. */
     while (repeat < 0 || repeat-- > 0) {
         valkeyAppendCommandArgv(context, argc, (const char **)argv, argvlen);
-
-        if (config.monitor_mode) {
-            do {
-                if (cliReadReply(output_raw) != VALKEY_OK) {
-                    cliPrintContextError();
-                    exit(1);
-                }
-                fflush(stdout);
-
-                /* This happens when the MONITOR command returns an error. */
-                if (config.last_cmd_type == VALKEY_REPLY_ERROR) config.monitor_mode = 0;
-            } while (config.monitor_mode);
-            zfree(argvlen);
-            return VALKEY_OK;
-        }
 
         while (1) {
             if (cliReadReply(output_raw) != VALKEY_OK) {
@@ -3875,13 +3849,7 @@ unsigned long compute_something_fast(void) {
 static void sigIntHandler(int s) {
     UNUSED(s);
 
-    if (config.monitor_mode) {
-        close(context->fd);
-        context->fd = VALKEY_INVALID_FD;
-        config.blocking_state_aborted = 1;
-    } else {
-        exit(1);
-    }
+    exit(1);
 }
 
 static void intrinsicLatencyMode(void) {
@@ -4032,8 +4000,6 @@ int main(int argc, char **argv) {
     config.conn_info.input_dbnum = 0;
     config.interactive = 0;
     config.shutdown = 0;
-    config.monitor_mode = 0;
-    config.blocking_state_aborted = 0;
     config.latency_mode = 0;
     config.latency_dist_mode = 0;
     config.latency_history = 0;

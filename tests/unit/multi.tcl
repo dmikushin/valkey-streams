@@ -107,23 +107,6 @@ start_server {tags {"multi"}} {
         list [r ping] [r get destination{t}]
     } {PONG {}}
 
-    test {EXEC condition syntax error logs to MONITOR only once} {
-        set rd [valkey_deferring_client]
-        $rd monitor
-        assert_match {*OK*} [$rd read]
-        r multi
-        r set destination{t} committed
-        assert_error {EXECABORT*invalid check condition syntax*} {r exec ifeq condition{t}}
-        r ping
-        set m1 [$rd read]
-        set m2 [$rd read]
-        set m3 [$rd read]
-        $rd close
-        assert_match {*"multi"*} $m1
-        assert_match {*"exec" "ifeq"*} $m2
-        assert_match {*"ping"*} $m3
-    }
-
     test {EXEC skips conditions when WATCH already aborted the transaction} {
         r del watched{t} condition{t} destination{t}
         r set watched{t} value

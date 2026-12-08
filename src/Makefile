@@ -342,11 +342,6 @@ ifeq ($(MALLOC),jemalloc)
 	FINAL_LIBS := ../deps/jemalloc/lib/libjemalloc.a $(FINAL_LIBS)
 endif
 
-ifeq ($(USE_LTTNG),yes)
-	FINAL_CFLAGS+=-DUSE_LTTNG
-	FINAL_LIBS += -llttng-ust
-endif
-
 # LIBSSL & LIBCRYPTO
 LIBSSL_LIBS=
 LIBSSL_PKGCONFIG := $(shell $(PKG_CONFIG) --exists libssl && echo $$?)
@@ -445,13 +440,6 @@ endif
 
 ENGINE_NAME=valkey
 SERVER_NAME=$(ENGINE_NAME)-server$(PROG_SUFFIX)
-ENGINE_TRACE_OBJ = \
-    trace/trace.o \
-    trace/trace_aof.o \
-    trace/trace_commands.o \
-    trace/trace_db.o \
-    trace/trace_rdb.o \
-    trace/trace_server.o
 ENGINE_SERVER_OBJ = \
     acl.o \
     adlist.o \
@@ -463,7 +451,6 @@ ENGINE_SERVER_OBJ = \
     bio.o \
     blocked.o \
     childinfo.o \
-    commandlog.o \
     commands.o \
     compression.o \
     compression_lz4.o \
@@ -482,12 +469,9 @@ ENGINE_SERVER_OBJ = \
     fifo.o \
 	forkless.o \
     hashtable.o \
-    hotkeys.o \
     intset.o \
-    space_saving.o \
     io_threads.o \
     kvstore.o \
-    latency.o \
     lazyfree.o \
     listpack.o \
     localtime.o \
@@ -520,7 +504,6 @@ ENGINE_SERVER_OBJ = \
     sha256.o \
     siphash.o \
     socket.o \
-    sparkline.o \
     strl.o \
     syscheck.o \
     t_stream.o \
@@ -536,7 +519,6 @@ ENGINE_SERVER_OBJ = \
     vector.o \
     zmalloc.o \
     queues.o
-ENGINE_SERVER_OBJ+=$(ENGINE_TRACE_OBJ)
 ENGINE_CLI_NAME=$(ENGINE_NAME)-cli$(PROG_SUFFIX)
 ENGINE_CLI_OBJ = \
     adlist.o \
@@ -697,8 +679,6 @@ DEP = $(ENGINE_SERVER_OBJ:%.o=%.d) $(ENGINE_CLI_OBJ:%.o=%.d) $(ENGINE_BENCHMARK_
 %.o: %.c .make-prerequisites
 	$(SERVER_CC) -MMD -o $@ -c $<
 
-trace/%.o: trace/%.c .make-prerequisites
-	$(SERVER_CC) -Itrace -MMD -o $@ -c $<
 
 # The following files are checked in and don't normally need to be rebuilt. They
 # are built only if python is available and their prereqs are modified.
@@ -715,7 +695,7 @@ endif
 commands.c: $(COMMANDS_DEF_FILENAME).def
 
 clean:
-	rm -rf $(SERVER_NAME) $(ENGINE_CLI_NAME) $(ENGINE_BENCHMARK_NAME) $(ENGINE_CHECK_RDB_NAME) $(ENGINE_CHECK_AOF_NAME) $(ENGINE_UNIT_GTESTS) $(ENGINE_LIB_NAME) trace/*.o trace/*.d *.o *.gcda *.gcno *.gcov valkey.info lcov-html Makefile.dep *.so
+	rm -rf $(SERVER_NAME) $(ENGINE_CLI_NAME) $(ENGINE_BENCHMARK_NAME) $(ENGINE_CHECK_RDB_NAME) $(ENGINE_CHECK_AOF_NAME) $(ENGINE_UNIT_GTESTS) $(ENGINE_LIB_NAME) *.o *.gcda *.gcno *.gcov valkey.info lcov-html Makefile.dep *.so
 	rm -f $(DEP)
 
 .PHONY: clean

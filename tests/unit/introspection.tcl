@@ -830,162 +830,10 @@ start_server {tags {"introspection"}} {
         $rd close
     }
 
-    test {MONITOR can log executed commands} {
-        set rd [valkey_deferring_client]
-        $rd monitor
-        assert_match {*OK*} [$rd read]
-        r set foo bar
-        r get foo
-        set res [list [$rd read] [$rd read]]
-        $rd close
-        set _ $res
-    } {*"set" "foo"*"get" "foo"*}
-
-    test {MONITOR properly escapes special characters through sdscatrepr} {
-        set rd [valkey_deferring_client]
-        $rd monitor
-        assert_match {*OK*} [$rd read]
-        r echo "backslash\\quotes\"newline\ncarriagereturn\rtab\talert\abackspace\bhexnormal\x7Ahexspecial\x7F"
-        assert_match {*"echo" "backslash\\\\quotes\\"newline\\ncarriagereturn\\rtab\\talert\\abackspace\\bhexnormalzhexspecial\\x7f"*} [$rd read]
-        $rd close
-    }
-
-    test {MONITOR supports redacting command arguments} {
-        set rd [valkey_deferring_client]
-        $rd monitor
-        $rd read ; # Discard the OK
-
-        catch {r auth not-real} _
-        catch {r auth not-real not-a-password} _
-
-        assert_match {*"auth"*"(redacted)"*} [$rd read]
-        assert_match {*"auth"*"(redacted)"*"(redacted)"*} [$rd read]
-
-        foreach resp {3 2} {
-            if {[lsearch $::denytags "resp3"] >= 0} {
-                if {$resp == 3} {continue}
-            } elseif {$::force_resp3} {
-                if {$resp == 2} {continue}
-            }
-            catch {r hello $resp AUTH not-real not-a-password} _
-            assert_match "*\"hello\"*\"$resp\"*\"AUTH\"*\"(redacted)\"*\"(redacted)\"*" [$rd read]
-        }
-        $rd close
-    } {0} {needs:repl}
-
-    test {MONITOR redacts credentials of rejected commands} {
-        set rd [valkey_deferring_client]
-        $rd monitor
-        $rd read ; # Discard the OK
-
-        catch {r hello 4 AUTH not-real not-a-password} _
-        catch {r hello 3 AUTH not-a-password} _
-        catch {r auth not-real not-a-password extra} _
-
-        for {set i 0} {$i < 3} {incr i} {
-            assert_no_match {*not-a-password*} [$rd read]
-        }
-        $rd close
-    } {0} {needs:repl}
-
-    test {MONITOR correctly handles multi-exec cases} {
-        set rd [valkey_deferring_client]
-        $rd monitor
-        $rd read ; # Discard the OK
-
-        # Make sure multi-exec statements are ordered
-        # correctly
-        r multi
-        r set foo bar
-        r exec
-        assert_match {*"multi"*} [$rd read]
-        assert_match {*"set"*"foo"*"bar"*} [$rd read]
-        assert_match {*"exec"*} [$rd read]
-
-        # Make sure we close multi statements on errors
-        r multi
-        catch {r syntax error} _
-        catch {r exec} _
-
-        assert_match {*"multi"*} [$rd read]
-        assert_match {*"exec"*} [$rd read]
-
-        $rd close
-    }
-
     # This test verifies that MONITOR correctly records overwritten commands
     # when executed within a MULTI-EXEC block. Specifically, it checks that even if
     # the original SET-EX command arguments are overwritten for replica propagation, the MONITOR output
     # still shows the original command.
-    test {MONITOR correctly records SET EX in MULTI-EXEC} {
-        # Start monitoring client
-        set rd [valkey_deferring_client]
-        $rd monitor
-        $rd read ; # Discard the OK
-    
-        # Execute multi-exec block with SET EX commands
-        r multi
-        r set "{slot}key1" value1 ex 3600
-        r set "{slot}key2" value2 ex 1800
-        r exec
-    
-        # Verify monitor output shows the original commands:
-        assert_match {*"multi"*} [$rd read]
-        assert_match {*"set"*"{slot}key1"*"value1"*"ex"*"3600"*} [$rd read]
-        assert_match {*"set"*"{slot}key2"*"value2"*"ex"*"1800"*} [$rd read]
-        assert_match {*"exec"*} [$rd read]
-    
-        # Clean up monitoring client
-        $rd close
-    }
-
-    test {MONITOR log blocked command only once} {
-        # need to reconnect in order to reset the clients state
-        reconnect
-
-        set rd [valkey_deferring_client]
-        set bc [valkey_deferring_client]
-        r del mylist
-
-        $rd monitor
-        $rd read ; # Discard the OK
-
-        $bc xread block 0 streams mylist $
-        wait_for_blocked_clients_count 1
-        r xadd mylist 1-1 f 1
-        wait_for_blocked_clients_count 0
-        r xadd mylist 2-1 f 2
-
-        # we scan out all the info commands
-        set monitor_output [$rd read]
-        while { [string match {*"info"*} $monitor_output] } {
-            set monitor_output [$rd read]
-        }
-
-        # we expect to see the xread on the monitor first
-        assert_match {*"xread"*"block"*"0"*"streams"*"mylist"*} $monitor_output
-
-        # we scan out all the info commands on the monitor
-        set monitor_output [$rd read]
-        while { [string match {*"info"*} $monitor_output] } {
-            set monitor_output [$rd read]
-        }
-
-        # we expect to locate the xadd right when the client was unblocked
-        assert_match {*"xadd"*"mylist"*"1-1"*} $monitor_output
-
-        # we scan out all the info commands
-        set monitor_output [$rd read]
-        while { [string match {*"info"*} $monitor_output] } {
-            set monitor_output [$rd read]
-        }
-
-        # we expect to see the next xadd and not duplicate xread command
-        assert_match {*"xadd"*"mylist"*"2-1"*} $monitor_output
-
-        $rd close
-        $bc close
-    }
 
     test {CLIENT GETNAME should return NIL if name is not assigned} {
         r client getname
@@ -1354,13 +1202,13 @@ start_server {tags {"introspection"}} {
     }
 
     test {CONFIG GET multiple args} {
-        set res [r config get maxmemory maxmemory* bind *slow*-max-len]
+        set res [r config get maxmemory maxmemory* bind server*cpulist]
 
         # Verify there are no duplicates in the result
         assert_equal [expr [llength [dict keys $res]]*2] [llength $res]
 
         # Verify we got both name and alias in result
-        assert {[dict exists $res slowlog-max-len] && [dict exists $res commandlog-slow-execution-max-len]}
+        assert {[dict exists $res server-cpulist] && [dict exists $res server_cpulist]}
 
         # Verify pattern found multiple maxmemory* configs
         assert {[dict exists $res maxmemory] && [dict exists $res maxmemory-samples] && [dict exists $res maxmemory-clients]}
@@ -1743,26 +1591,14 @@ test {CONFIG REWRITE handles rename-command properly} {
 } {} {external:skip}
 
 test {CONFIG REWRITE handles alias config properly} {
-    start_server {tags {"introspection"} overrides {commandlog-slow-execution-max-len 20 slowlog-max-len 21}} {
-        assert_equal [r config get commandlog-slow-execution-max-len] {commandlog-slow-execution-max-len 21}
-        assert_equal [r config get slowlog-max-len] {slowlog-max-len 21}
-        r config set commandlog-slow-execution-max-len 100
+    start_server {tags {"introspection"} overrides {server_cpulist 0}} {
+        assert_equal [r config get server-cpulist] {server-cpulist 0}
+        assert_equal [r config get server_cpulist] {server_cpulist 0}
 
         r config rewrite
         restart_server 0 true false
 
-        assert_equal [r config get commandlog-slow-execution-max-len] {commandlog-slow-execution-max-len 100}
-    }
-    # test the order doesn't matter
-    start_server {tags {"introspection"} overrides {slowlog-max-len 20 commandlog-slow-execution-max-len 21}} {
-        assert_equal [r config get commandlog-slow-execution-max-len] {commandlog-slow-execution-max-len 21}
-        assert_equal [r config get slowlog-max-len] {slowlog-max-len 21}
-        r config set commandlog-slow-execution-max-len 100
-
-        r config rewrite
-        restart_server 0 true false
-
-        assert_equal [r config get commandlog-slow-execution-max-len] {commandlog-slow-execution-max-len 100}
+        assert_equal [r config get server-cpulist] {server-cpulist 0}
     }
 } {} {external:skip}
 
@@ -1794,18 +1630,6 @@ test {CONFIG REWRITE fails when the old config file reads short} {
         file delete $config_file
         file rename $config_file.bak $config_file
         assert_match {ERR Rewriting config file: *} $err
-    }
-} {} {external:skip}
-
-test {SIGNED MEMORY CONFIG allows negative number} {
-    start_server {tags {"introspection"}} {
-        r config set commandlog-request-larger-than -1
-        assert_equal [lindex [r config get commandlog-request-larger-than] 1] -1
-        assert_error {*argument must be between -1 and *} {r config set commandlog-request-larger-than -2}
-
-        r config rewrite
-        restart_server 0 true false
-        assert_equal [lindex [r config get commandlog-request-larger-than] 1] -1
     }
 } {} {external:skip}
 

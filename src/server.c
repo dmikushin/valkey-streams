@@ -32,14 +32,10 @@
  * SPDX-License-Identifier: BSD-3-Clause
  */
 #include "server.h"
-#include "hotkeys.h"
 #include "connection.h"
 #include "monotonic.h"
-#include "commandlog.h"
 #include "bio.h"
-#include "latency.h"
 #include "mt19937-64.h"
-#include "hdr_histogram.h"
 #include "syscheck.h"
 #include "threads_mngr.h"
 #include "fmtargs.h"
@@ -52,7 +48,6 @@
 
 #include "bgiteration.h"
 
-#include "trace/trace_commands.h"
 
 #include <time.h>
 #include <signal.h>
@@ -1200,10 +1195,6 @@ void databasesCron(void) {
             }
         }
     }
-
-    /* Close any elapsed hot-key detection window, so a completed window is
-     * frozen on schedule even when there is no traffic. */
-    hotkeysCron();
 }
 
 static inline void updateCachedTimeWithUs(int update_daylight_info, const ustime_t ustime) {
@@ -1551,8 +1542,7 @@ void whileBlockedCron(void) {
     serverAssert(server.blocked_last_cron);
 
     /* In case we were called too soon, leave right away. This way one time
-     * jobs after the loop below don't need an if. and we don't bother to start
-     * latency monitor if this function is called too often. */
+     * jobs after the loop below don't need an if. */
     if (server.blocked_last_cron >= server.mstime) return;
 
     /* Increment server.cronloops so that run_with_period works. */
@@ -1561,9 +1551,6 @@ void whileBlockedCron(void) {
     server.blocked_last_cron += cronloops * hz_ms;
     server.cronloops += cronloops;
 
-    mstime_t latency;
-    latencyStartMonitor(latency);
-
     defragWhileBlocked();
 
     /* serverCron() doesn't run while blocked, so refresh the cached daylight-saving info here. */
@@ -1571,10 +1558,6 @@ void whileBlockedCron(void) {
 
     /* Update memory stats during loading */
     if (server.loading) cronUpdateMemoryStats();
-
-    latencyEndMonitor(latency);
-    latencyAddSampleIfNeeded("while-blocked-cron", latency);
-    latencyTraceIfNeeded(server, while_blocked_cron, latency);
 
     /* We received a SIGTERM during loading, shutting down here in a safe way,
      * as it isn't ok doing so inside the signal handler. */
@@ -1678,7 +1661,6 @@ void beforeSleep(struct aeEventLoop *eventLoop) {
     /* Record time consumption of AOF writing. */
     monotime aof_duration = getMonotonicUs() - aof_start_time;
     durationAddSample(EL_DURATION_TYPE_AOF, aof_duration);
-    latencyTraceIfNeeded(aof, aof_flush, aof_duration);
 
     /* Handle writes with pending output buffers. */
     int client_writes = handleClientsWithPendingWrites();
@@ -1711,7 +1693,6 @@ void beforeSleep(struct aeEventLoop *eventLoop) {
     if (server.el_start > 0) {
         monotime el_duration = current_time - server.el_start;
         durationAddSample(EL_DURATION_TYPE_EL, el_duration);
-        latencyTraceIfNeeded(server, eventloop, el_duration);
 
         /* Accumulate time only for active cycles */
         if (server.el_iteration_active) {
@@ -1723,7 +1704,6 @@ void beforeSleep(struct aeEventLoop *eventLoop) {
     }
     server.el_cron_duration += duration_before_aof + duration_after_write;
     durationAddSample(EL_DURATION_TYPE_CRON, server.el_cron_duration);
-    latencyTraceIfNeeded(server, eventloop_cron, server.el_cron_duration);
     server.el_cron_duration = 0;
     /* Record max command count per cycle. */
     if (server.stat_numcommands > server.el_cmd_cnt_start) {
@@ -1916,7 +1896,6 @@ void createSharedObjects(void) {
     shared.createconsumer = createSharedString("CREATECONSUMER");
     shared.special_asterisk = createSharedString("*");
     shared.special_equals = createSharedString("=");
-    shared.redacted = createSharedString("(redacted)");
     shared.finish = createSharedString("FINISH");
     shared.state = createSharedString("STATE");
     shared.success = createSharedString("SUCCESS");
@@ -2010,12 +1989,6 @@ void initServerConfig(void) {
     server.debug_force_tls_write_error = 0;
     server.dict_resizing = 1;
     server.import_mode = 0;
-
-    server.latency_tracking_info_percentiles_len = 3;
-    server.latency_tracking_info_percentiles = zmalloc(sizeof(double) * (server.latency_tracking_info_percentiles_len));
-    server.latency_tracking_info_percentiles[0] = 50.0; /* p50 */
-    server.latency_tracking_info_percentiles[1] = 99.0; /* p99 */
-    server.latency_tracking_info_percentiles[2] = 99.9; /* p999 */
 
     server.tls_server_cert_expire_time = 0;
     server.tls_server_alt_cert_expire_time = 0;
@@ -2548,7 +2521,6 @@ void initServer(void) {
     server.clients = listCreate();
     server.clients_index = raxNew();
     server.clients_to_close = listCreate();
-    server.monitors = listCreate();
     server.clients_pending_write = listCreate();
     server.clients_timeout_table = raxNew();
     server.unblocked_clients = listCreate();
@@ -2683,8 +2655,6 @@ void initServer(void) {
         server.maxmemory_policy = MAXMEMORY_NO_EVICTION;
     }
 
-    commandlogInit();
-    latencyMonitorInit();
     initSharedQueryBuf();
     bgIteration_init();
 
@@ -2694,9 +2664,6 @@ void initServer(void) {
     applyWatchdogPeriod();
 
     if (server.maxmemory_clients != 0) initServerClientMemUsageBuckets();
-
-    /* Initialization hotkey */
-    hotkeysInit();
 
     /* Initialize priority subnets if configured */
     if (updatePrioritySubnets(server.priority_subnets) != C_OK) {
@@ -2909,10 +2876,6 @@ void commandAddSubcommand(struct serverCommand *parent, struct serverCommand *su
  * On success, the function return C_OK. Otherwise, C_ERR is returned and we won't
  * add this command in the commands dict. */
 int populateCommandStructure(struct serverCommand *c) {
-    /* We start with an unallocated histogram and only allocate memory when a command
-     * has been issued for the first time */
-    c->latency_histogram = NULL;
-
     /* Initialize command info cache */
     for (int i = 0; i < RESP_CACHE_INDEX_MAX; i++) {
         c->info_cache[i] = NULL;
@@ -2976,10 +2939,6 @@ void resetCommandTableStats(hashtable *commands) {
         c->calls = 0;
         c->rejected_calls = 0;
         c->failed_calls = 0;
-        if (c->latency_histogram) {
-            hdr_close(c->latency_histogram);
-            c->latency_histogram = NULL;
-        }
         if (c->subcommands_ht) resetCommandTableStats(c->subcommands_ht);
     }
     hashtableCleanupIterator(&iter);
@@ -3180,23 +3139,23 @@ void forceCommandPropagation(client *c) {
     c->flag.force_aof = 1;
 }
 
+void durationAddSample(int type, monotime duration) {
+    if (type >= EL_DURATION_TYPE_NUM) {
+        return;
+    }
+    durationStats *ds = &server.duration_stats[type];
+    ds->cnt++;
+    ds->sum += duration;
+    if (duration > ds->max) {
+        ds->max = duration;
+    }
+}
+
 /* Avoid that the executed command is propagated at all. This way we
  * are free to just propagate what we want using the alsoPropagate()
  * API. */
 void preventCommandPropagation(client *c) {
     c->flag.prevent_prop = 1;
-}
-
-/* This function is called in order to update the total command histogram duration.
- * The latency unit is nano-seconds.
- * If needed it will allocate the histogram memory and trim the duration to the upper/lower tracking limits*/
-void updateCommandLatencyHistogram(struct hdr_histogram **latency_histogram, int64_t duration_hist) {
-    if (duration_hist < LATENCY_HISTOGRAM_MIN_VALUE) duration_hist = LATENCY_HISTOGRAM_MIN_VALUE;
-    if (duration_hist > LATENCY_HISTOGRAM_MAX_VALUE) duration_hist = LATENCY_HISTOGRAM_MAX_VALUE;
-    if (*latency_histogram == NULL)
-        hdr_init(LATENCY_HISTOGRAM_MIN_VALUE, LATENCY_HISTOGRAM_MAX_VALUE, LATENCY_HISTOGRAM_PRECISION,
-                 latency_histogram);
-    hdr_record_value(*latency_histogram, duration_hist);
 }
 
 /* Handle the alsoPropagate() API to handle commands that want to propagate
@@ -3335,26 +3294,13 @@ void call(client *c, int flags) {
     server.executing_client = c;
 
     /* When call() is issued during loading the AOF we don't want commands
-     * to go into the commandlog or to populate statistics. */
+     * to populate statistics. */
     int update_command_stats = !isAOFLoadingContext();
-
-    /* We want to be aware of a client which is making a first time attempt to execute this command
-     * and a client which is reprocessing command again (after being unblocked).
-     * Blocked clients can be blocked in different places and not always it means the call() function has been
-     * called. For example this is required for avoiding double logging to monitors.*/
-    int reprocessing_command = c->flag.reexecuting_command ? 1 : 0;
 
     /* Initialization: clear the flags that must be set by the command on
      * demand, and initialize the array for additional commands propagation. */
     c->flag.force_aof = 0;
     c->flag.prevent_prop = 0;
-
-    /* The redaction bitmap describes the argv of the command about to execute and
-     * is set on demand by the command itself. Clearing it here covers every case
-     * where one client executes several commands without an intervening
-     * resetClient(): the queued commands of a MULTI. Stale bits would otherwise
-     * redact the wrong argument of a later command. */
-    c->redact_arg_bitmap = 0;
 
     /* Call the command. */
     dirty = server.dirty;
@@ -3388,7 +3334,6 @@ void call(client *c, int flags) {
     else
         duration = ustime() - call_timer;
 
-    valkey_commands_trace(valkey_commands, command_call, connGetType(c->conn), getClientPeerId(c), getClientSockname(c), real_cmd->declared_name, duration);
     c->duration += duration;
     dirty = server.dirty - dirty;
     if (dirty < 0) dirty = 0;
@@ -3407,17 +3352,9 @@ void call(client *c, int flags) {
      * c->cmd and c->lastcmd may be different, in case of MULTI-EXEC or
      * re-written commands such as EXPIRE, GEOADD, etc. */
 
-    /* Record the latency this command induced on the main thread.
-     * unless instructed by the caller not to log. (happens when processing
-     * a MULTI-EXEC from inside an AOF). */
+    /* Record the duration of this command on the main thread,
+     * unless it is executed while loading the AOF. */
     if (update_command_stats) {
-        char *latency_event = (real_cmd->flags & CMD_FAST) ? "fast-command" : "command";
-        latencyAddSampleIfNeeded(latency_event, duration);
-        if (real_cmd->flags & CMD_FAST) {
-            latencyTraceIfNeeded(server, fast_command, duration);
-        } else {
-            latencyTraceIfNeeded(server, command, duration);
-        }
         if (server.execution_nesting == 0) {
             durationAddSample(EL_DURATION_TYPE_CMD, duration);
             /* Attribute command execution latency for high-priority client connections. */
@@ -3427,27 +3364,11 @@ void call(client *c, int flags) {
         }
     }
 
-    /* Log the command into the commandlog if needed.
-     * If the client is blocked we will handle commandlog when it is unblocked. */
-    if (update_command_stats && !c->flag.blocked) commandlogPushCurrentCommand(c, real_cmd);
-
-    /* Send the command to clients in MONITOR mode if applicable,
-     * since some administrative commands are considered too dangerous to be shown.
-     * Other exceptions is a client which is unblocked and retrying to process the command
-     * or we are currently in the process of loading AOF. */
-    if (update_command_stats && !reprocessing_command && !(c->cmd->flags & (CMD_SKIP_MONITOR | CMD_ADMIN))) {
-        robj **argv = c->original_argv ? c->original_argv : c->argv;
-        int argc = c->original_argv ? c->original_argc : c->argc;
-        feedMonitors(c, server.monitors, c->db->id, argv, argc);
-    }
-
-    /* Populate the per-command and per-slot statistics that we show in INFO commandstats and CLUSTER SLOT-STATS,
-     * respectively. If the client is blocked we will handle latency stats and duration when it is unblocked. */
+    /* Populate the per-command statistics that we show in INFO commandstats.
+     * If the client is blocked we will handle duration when it is unblocked. */
     if (update_command_stats && !c->flag.blocked) {
         real_cmd->calls++;
         real_cmd->microseconds += c->duration;
-        if (server.latency_tracking_enabled)
-            updateCommandLatencyHistogram(&(real_cmd->latency_histogram), c->duration * 1000);
     }
 
     /* The duration needs to be reset after each call except for a blocked command,
@@ -3700,7 +3621,6 @@ int processCommand(client *c) {
     int combined_flags = cmd_flags | ms_flags;
     int combined_inv_flags = (~cmd_flags | ms_inv_flags);
 
-    int is_read_command = (combined_flags & CMD_READONLY);
     int is_write_command = (combined_flags & CMD_WRITE);
     int is_denyoom_command = (combined_flags & CMD_DENYOOM);
     int is_denyloading_command = (combined_inv_flags & CMD_LOADING);
@@ -3762,19 +3682,8 @@ int processCommand(client *c) {
         return C_OK;
     }
 
-    /* Prevent a MONITOR client from sending commands that access the keyspace.
-     * The main objective here is to prevent abuse of client pause check
-     * from which MONITOR clients are exempt. */
-    if (c->flag.monitor && (is_write_command || is_read_command)) {
-        sds monitor_err = sdsnew("MONITOR client can't interact with the keyspace");
-        rejectCommandSds(c, monitor_err);
-        return C_OK;
-    }
-
-    /* If the server is paused, block the client until the pause has ended.
-     * MONITOR clients are never paused. */
-    if (!c->flag.monitor &&
-        ((isPausedActions(PAUSE_ACTION_CLIENT_ALL)) || ((isPausedActions(PAUSE_ACTION_CLIENT_WRITE)) && is_write_command))) {
+    /* If the server is paused, block the client until the pause has ended. */
+    if (((isPausedActions(PAUSE_ACTION_CLIENT_ALL)) || ((isPausedActions(PAUSE_ACTION_CLIENT_WRITE)) && is_write_command))) {
         blockPostponeClient(c);
         return C_OK;
     }
@@ -4058,8 +3967,6 @@ void addReplyFlagsForCommand(client *c, struct serverCommand *cmd) {
                                   {CMD_ADMIN, "admin"},
                                   {CMD_BLOCKING, "blocking"},
                                   {CMD_LOADING, "loading"},
-                                  {CMD_SKIP_MONITOR, "skip_monitor"},
-                                  {CMD_SKIP_COMMANDLOG, "skip_commandlog"},
                                   {CMD_FAST, "fast"},
                                   {CMD_NO_AUTH, "no_auth"},
                                   {CMD_NO_MANDATORY_KEYS, "no_mandatory_keys"},
@@ -4785,22 +4692,6 @@ void bytesToHuman(char *s, size_t size, unsigned long long n) {
     }
 }
 
-/* Fill percentile distribution of latencies. */
-sds fillPercentileDistributionLatencies(sds info, const char *histogram_name, struct hdr_histogram *histogram) {
-    info = sdscatfmt(info, "latency_percentiles_usec_%s:", histogram_name);
-    for (int j = 0; j < server.latency_tracking_info_percentiles_len; j++) {
-        char fbuf[128];
-        size_t len = snprintf(fbuf, sizeof(fbuf), "%f", server.latency_tracking_info_percentiles[j]);
-        trimDoubleString(fbuf, len);
-        info = sdscatprintf(info, "p%s=%.3f", fbuf,
-                            ((double)hdr_value_at_percentile(histogram, server.latency_tracking_info_percentiles[j])) /
-                                1000.0f);
-        if (j != server.latency_tracking_info_percentiles_len - 1) info = sdscatlen(info, ",", 1);
-    }
-    info = sdscatprintf(info, "\r\n");
-    return info;
-}
-
 /* Characters we sanitize on INFO output to maintain expected format. */
 static char unsafe_info_chars[] = "#:\n\r";
 static char unsafe_info_chars_substs[] = "____"; /* Must be same length as above */
@@ -4854,27 +4745,6 @@ sds genValkeyInfoStringACLStats(sds info) {
                         server.acl_info.user_auth_failures, server.acl_info.invalid_cmd_accesses,
                         server.acl_info.invalid_key_accesses,
                         server.acl_info.acl_access_denied_tls_cert, server.acl_info.invalid_db_accesses);
-    return info;
-}
-
-sds genValkeyInfoStringLatencyStats(sds info, hashtable *commands) {
-    hashtableIterator iter;
-    void *next;
-    hashtableInitIterator(&iter, commands, HASHTABLE_ITER_SAFE);
-    while (hashtableNext(&iter, &next)) {
-        struct serverCommand *c = next;
-        char *tmpsafe;
-        if (c->latency_histogram) {
-            info = fillPercentileDistributionLatencies(
-                info, getSafeInfoString(c->fullname, sdslen(c->fullname), &tmpsafe), c->latency_histogram);
-            if (tmpsafe != NULL) zfree(tmpsafe);
-        }
-        if (c->subcommands_ht) {
-            info = genValkeyInfoStringLatencyStats(info, c->subcommands_ht);
-        }
-    }
-    hashtableCleanupIterator(&iter);
-
     return info;
 }
 
@@ -5425,15 +5295,6 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
         raxStop(&ri);
     }
 
-    /* Latency by percentile distribution per command */
-    if (all_sections || (dictFind(section_dict, "latencystats") != NULL)) {
-        if (sections++) info = sdscat(info, "\r\n");
-        info = sdscatprintf(info, "# Latencystats\r\n");
-        if (server.latency_tracking_enabled) {
-            info = genValkeyInfoStringLatencyStats(info, server.commands);
-        }
-    }
-
     /* Key space */
     if (all_sections || (dictFind(section_dict, "keyspace") != NULL)) {
         if (sections++) info = sdscat(info, "\r\n");
@@ -5483,63 +5344,6 @@ void infoCommand(client *c) {
     sdsfree(info);
     releaseInfoSectionDict(sections_dict);
     return;
-}
-
-void feedMonitors(client *c, list *monitors, int dictid, robj **argv, int argc) {
-    /* Fast path to return if the monitors list is empty or the server is in loading. */
-    if (monitors == NULL || listLength(monitors) == 0 || server.loading) return;
-    listNode *ln;
-    listIter li;
-    int j;
-    sds cmdrepr = sdsnew("+");
-    robj *cmdobj;
-    struct timeval tv;
-
-    gettimeofday(&tv, NULL);
-    cmdrepr = sdscatprintf(cmdrepr, "%ld.%06ld ", (long)tv.tv_sec, (long)tv.tv_usec);
-    if (c->flag.unix_socket) {
-        cmdrepr = sdscatprintf(cmdrepr, "[%d unix:%s] ", dictid, server.unixsocket);
-    } else {
-        cmdrepr = sdscatprintf(cmdrepr, "[%d %s] ", dictid, getClientPeerId(c));
-    }
-
-    for (j = 0; j < argc; j++) {
-        if (clientCommandArgShouldBeRedacted(c, j)) {
-            cmdrepr = sdscatrepr(cmdrepr, (char *)objectGetVal(shared.redacted), sdslen(objectGetVal(shared.redacted)));
-        } else if (argv[j]->encoding == OBJ_ENCODING_INT) {
-            cmdrepr = sdscatprintf(cmdrepr, "\"%ld\"", (long)objectGetVal(argv[j]));
-        } else {
-            cmdrepr = sdscatrepr(cmdrepr, (char *)objectGetVal(argv[j]), sdslen(objectGetVal(argv[j])));
-        }
-        if (j != argc - 1) cmdrepr = sdscatlen(cmdrepr, " ", 1);
-    }
-    cmdrepr = sdscatlen(cmdrepr, "\r\n", 2);
-    cmdobj = createObject(OBJ_STRING, cmdrepr);
-
-    listRewind(monitors, &li);
-    while ((ln = listNext(&li))) {
-        client *monitor = ln->value;
-        addReply(monitor, cmdobj);
-        updateClientMemUsageAndBucket(monitor);
-    }
-    decrRefCount(cmdobj);
-}
-
-void monitorCommand(client *c) {
-    if (c->flag.deny_blocking) {
-        /**
-         * A client that has CLIENT_DENY_BLOCKING flag on
-         * expects a reply per command and so can't execute MONITOR. */
-        addReplyError(c, "MONITOR isn't allowed for DENY BLOCKING client");
-        return;
-    }
-
-    /* ignore MONITOR if already in monitor mode */
-    if (c->flag.monitor) return;
-
-    c->flag.monitor = 1;
-    listAddNodeTail(server.monitors, c);
-    addReply(c, shared.ok);
 }
 
 /* =================================== Main! ================================ */
@@ -5609,7 +5413,7 @@ void createPidFile(void) {
 void daemonize(void) {
     int fd;
 
-    if (valkey_fork() != 0) exit(0); /* parent exits */
+    if (fork() != 0) exit(0); /* parent exits */
     setsid();                        /* create a new session */
 
     /* Every output goes to /dev/null. If the server is daemonized but
@@ -5800,7 +5604,7 @@ int serverFork(int purpose) {
 
     int childpid;
     ustime_t start = ustime();
-    if ((childpid = valkey_fork()) == 0) {
+    if ((childpid = fork()) == 0) {
         /* Child.
          *
          * The order of setting things up follows some reasoning:
@@ -5830,11 +5634,8 @@ int serverFork(int purpose) {
         server.stat_fork_time = ustime() - start;
         server.stat_fork_rate =
             (double)zmalloc_used_memory() * 1000000 / server.stat_fork_time / (1024 * 1024 * 1024); /* GB per second. */
-        latencyAddSampleIfNeeded("fork", server.stat_fork_time);
         if (purpose == CHILD_TYPE_RDB) {
-            latencyTraceIfNeeded(rdb, fork, server.stat_fork_time);
         } else if (purpose == CHILD_TYPE_AOF) {
-            latencyTraceIfNeeded(aof, fork, server.stat_fork_time);
         }
 
         server.child_pid = childpid;

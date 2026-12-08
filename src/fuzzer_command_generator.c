@@ -133,8 +133,6 @@ static int mapFlagType(const sds flagStr) {
         {CMD_ADMIN, "admin"},
         {CMD_BLOCKING, "blocking"},
         {CMD_LOADING, "loading"},
-        {CMD_SKIP_MONITOR, "skip_monitor"},
-        {CMD_SKIP_COMMANDLOG, "skip_commandlog"},
         {CMD_FAST, "fast"},
         {CMD_NO_AUTH, "no_auth"},
         {CMD_NO_MANDATORY_KEYS, "no_mandatory_keys"},
@@ -145,9 +143,9 @@ static int mapFlagType(const sds flagStr) {
         {0, NULL}};
 
     /* Compile-time check: Ensure we have entries for all flags up to bit 28
-     * (bits 3, 5, 6, 7, 10, 13, 16, 17, 18, 21, 22, 23, 26 and 27 are unused). If this fails, new CMD_* flags
-     * were added to commands.h - update flagNames array above. */
-    _Static_assert(sizeof(flagNames) / sizeof(flagNames[0]) > 15,
+     * (bits 3, 5, 6, 7, 10, 11, 12, 13, 16, 17, 18, 21, 22, 23, 26 and 27 are unused). If this fails, new CMD_*
+     * flags were added to commands.h - update flagNames array above. */
+    _Static_assert(sizeof(flagNames) / sizeof(flagNames[0]) > 13,
                    "flagNames array missing entries - update mapFlagType when CMD_* flags are added to server.h");
 
     if (!flagStr) return 0;

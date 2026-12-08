@@ -690,12 +690,6 @@ proc errorrstat {cmd r} {
     }
 }
 
-proc latencyrstat_percentiles {cmd r} {
-    if {[regexp "\r\nlatency_percentiles_usec_$cmd:(.*?)\r\n" [$r info latencystats] _ value]} {
-        set _ $value
-    }
-}
-
 # When adding a new data type & its commands here, do create a key of that type
 # in generate_types in tests/integration/corrupt-dump-fuzzer.tcl, otherwise the
 # fuzzer has no coverage for it.

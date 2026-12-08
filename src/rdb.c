@@ -2245,14 +2245,8 @@ static void backgroundSaveDoneHandlerDisk(int exitcode, int bysignal, time_t sav
         }
         rdbRecordEndMetrics(RDB_BGSAVE_TYPE_FORK, (exitcode == 0) ? C_OK : C_ERR, save_end);
     } else {
-        mstime_t latency;
-
         serverLog(LL_WARNING, "Background saving terminated by signal %d", bysignal);
-        latencyStartMonitor(latency);
         rdbRemoveTempFile(server.child_pid, 0);
-        latencyEndMonitor(latency);
-        latencyAddSampleIfNeeded("rdb-unlink-temp-file", latency);
-        latencyTraceIfNeeded(rdb, rdb_unlink_temp_file, latency);
         /* SIGUSR1 is whitelisted, so we have a way to kill a child without
          * triggering an error condition. */
         if (bysignal != SIGUSR1) rdbRecordEndMetrics(RDB_BGSAVE_TYPE_FORK, C_ERR, save_end);

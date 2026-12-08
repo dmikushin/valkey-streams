@@ -74,13 +74,10 @@
 #include "anet.h"       /* Networking the easy way */
 #include "version.h"    /* Version macro */
 #include "util.h"       /* Misc functions useful in many places */
-#include "latency.h"    /* Latency monitor API */
-#include "sparkline.h"  /* ASCII graphs API */
 #include "expire.h"     /* Expiration public API */
 #include "rax.h"        /* Radix tree */
 #include "connection.h" /* Connection abstraction */
 #include "memory_prefetch.h"
-#include "trace/trace.h"
 #include "lrulfu.h"
 
 /*
@@ -90,12 +87,6 @@
  */
 #include <sys/types.h>
 static_assert(sizeof(off_t) >= 8, "off_t must be 64-bit; ensure _FILE_OFFSET_BITS=64 is in effect before system headers");
-
-#ifdef USE_LTTNG
-#define valkey_fork() do_fork()
-#else
-#define valkey_fork() fork()
-#endif
 
 #define dismissMemory zmadvise_dontneed
 
@@ -116,7 +107,6 @@ typedef struct serverObject dbEntry; // Explicitly a key/value pair
 #include "endianconv.h"
 #include "crc64.h"
 
-struct hdr_histogram;
 
 
 /* helpers */
@@ -200,6 +190,24 @@ typedef enum {
     STATS_METRIC_COUNT                    /* Total count */
 } instantaneous_metric_type;
 
+/* Event loop duration statistics. */
+typedef struct durationStats {
+    unsigned long long cnt;
+    unsigned long long sum;
+    unsigned long long max;
+} durationStats;
+
+typedef enum {
+    EL_DURATION_TYPE_EL = 0,       // cumulative time duration metric of the whole eventloop
+    EL_DURATION_TYPE_CMD,          // cumulative time duration metric of executing commands
+    EL_DURATION_TYPE_AOF,          // cumulative time duration metric of flushing AOF in eventloop
+    EL_DURATION_TYPE_CRON,         // cumulative time duration metric of cron (serverCron and beforeSleep, but excluding IO and
+                                   // AOF)
+    EL_DURATION_TYPE_PRIORITY_EL,  // cumulative time duration metric of priority eventloop
+    EL_DURATION_TYPE_PRIORITY_CMD, // cumulative time duration metric of priority commands execution
+    EL_DURATION_TYPE_NUM
+} DurationType;
+
 /* Protocol and I/O related defines */
 #define PROTO_IOBUF_LEN (1024 * 16)         /* Generic I/O buffer size */
 #define PROTO_REPLY_CHUNK_BYTES (16 * 1024) /* 16k output buffer */
@@ -278,12 +286,6 @@ extern int configOOMScoreAdjValuesDefaults[CONFIG_OOM_COUNT];
 /* Key flags for when access type is unknown */
 #define CMD_KEY_FULL_ACCESS (CMD_KEY_RW | CMD_KEY_ACCESS | CMD_KEY_UPDATE)
 
-/* Key flags for how key is removed */
-#define DB_FLAG_KEY_NONE 0
-#define DB_FLAG_KEY_DELETED (1ULL << 0)
-#define DB_FLAG_KEY_EXPIRED (1ULL << 1)
-#define DB_FLAG_KEY_EVICTED (1ULL << 2)
-
 /* Channel flags share the same flag space as the key flags */
 
 /* AOF states */
@@ -327,24 +329,8 @@ typedef enum blocking_type {
 
 /* Client classes for client limits, currently used only for
  * the max-client-output-buffer limit implementation. */
-#define CLIENT_TYPE_NORMAL 0 /* Normal req-reply clients + MONITORs */
+#define CLIENT_TYPE_NORMAL 0 /* Normal req-reply clients */
 #define CLIENT_TYPE_COUNT 1  /* Total number of client types. */
-
-/* Type of commandlog */
-typedef enum {
-    COMMANDLOG_TYPE_SLOW = 0,
-    COMMANDLOG_TYPE_LARGE_REQUEST,
-    COMMANDLOG_TYPE_LARGE_REPLY,
-    COMMANDLOG_TYPE_NUM
-} commandlog_type;
-
-/* Configuration and entry list of different types of command logs */
-typedef struct commandlog {
-    list *entries;
-    long long entry_id;
-    long long threshold;
-    unsigned long max_len;
-} commandlog;
 
 /* Log levels */
 #define LL_DEBUG 0
@@ -513,13 +499,6 @@ typedef enum {
  * operation, but are valuable for debugging or testing. */
 #define debugServerAssert(...) (server.enable_debug_assert ? serverAssert(__VA_ARGS__) : (void)0)
 #define debugServerAssertWithInfo(...) (server.enable_debug_assert ? serverAssertWithInfo(__VA_ARGS__) : (void)0)
-
-/* latency histogram per command init settings */
-#define LATENCY_HISTOGRAM_MIN_VALUE 1L          /* >= 1 nanosec */
-#define LATENCY_HISTOGRAM_MAX_VALUE 1000000000L /* <= 1 secs */
-#define LATENCY_HISTOGRAM_PRECISION 2           /* Maintain a value precision of 2 significant digits across LATENCY_HISTOGRAM_MIN_VALUE and                  \
-                                                 * LATENCY_HISTOGRAM_MAX_VALUE range. Value quantization within the range will thus be no larger than 1/100th \
-                                                 * (or 1%) of any value. The total size per histogram should sit around 40 KiB Bytes. */
 
 /* IO poll */
 typedef enum {
@@ -844,7 +823,6 @@ typedef enum {
 } clientIOState;
 
 typedef struct ClientFlags {
-    uint64_t monitor : 1;                  /* This client is a MONITOR */
     uint64_t multi : 1;                    /* This client is in a MULTI context */
     uint64_t blocked : 1;                  /* The client is waiting in a blocking operation */
     uint64_t dirty_cas : 1;                /* Watched keys modified. EXEC will fail. */
@@ -890,7 +868,6 @@ typedef struct parsedCommand {
     robj **argv;
     int argv_len;
     size_t argv_len_sum;
-    unsigned long long input_bytes;
     struct serverCommand *cmd;
 } parsedCommand;
 
@@ -947,9 +924,6 @@ typedef struct client {
     listNode clients_pending_write_node; /* list node in clients_pending_write or in clients_pending_io_write list */
     size_t bufpos;
     payloadHeader *last_header; /* Pointer to the last header in a buffer when using copy avoidance */
-    int original_argc;          /* Num of arguments of original command if arguments were rewritten. */
-    robj **original_argv;       /* Arguments of original command if arguments were rewritten. */
-    uint32_t redact_arg_bitmap; /* Bitmap of argument indexes that should be redacted in logs. */
     /* Client flags and state indicators */
     union {
         struct {
@@ -970,10 +944,8 @@ typedef struct client {
      * before adding it the new value. */
     /* Statistics and metrics */
     unsigned long long net_input_bytes;           /* Total network input bytes read from this client. */
-    unsigned long long net_input_bytes_curr_cmd;  /* Total network input bytes read for the* execution of this client's current command. */
     unsigned long long net_output_bytes;          /* Total network output bytes sent to this client. */
     unsigned long long commands_processed;        /* Total count of commands this client executed. */
-    unsigned long long net_output_bytes_curr_cmd; /* Total network output bytes sent to this client, by the current command. */
     _Atomic(size_t) io_tracked_reply_len;         /* Total size of BULK_STR_REF replies tracked by I/O threads. */
     size_t buf_peak;                              /* Peak used size of buffer in last 5 sec interval. */
     int nwritten;                                 /* Number of bytes of the last write. */
@@ -1036,7 +1008,7 @@ struct sharedObjectsStruct {
         *emptyscan, *multi, *exec,
         *xgroup, *xclaim, *xdel, *xack, *persist, *set, *pexpireat, *pexpire, *time, *pxat, *absttl,
         *retrycount, *force, *justid, *entriesread, *lastid, *ping, *setid, *keepttl, *load, *createconsumer,
-        *special_asterisk, *special_equals, *default_username, *redacted, *ssubscribebulk, *sunsubscribebulk,
+        *special_asterisk, *special_equals, *default_username, *ssubscribebulk, *sunsubscribebulk,
         *finish, *state, *success, *failed, *name, *message,
         *smessagebulk, *select[PROTO_SHARED_SELECT_CMDS], *integers[OBJ_SHARED_INTEGERS],
         *mbulkhdr[OBJ_SHARED_BULKHDR_LEN], /* "*<value>\r\n" */
@@ -1281,7 +1253,6 @@ struct valkeyServer {
     list *clients;                         /* List of active clients */
     list *clients_to_close;                /* Clients to close asynchronously */
     list *clients_pending_write;           /* There is to write or install handler. */
-    list *monitors;                        /* List of MONITORs */
     client *current_client;                /* The client that triggered the command execution (External or AOF). */
     client *executing_client;              /* The client executing the current command. */
 
@@ -1357,7 +1328,6 @@ struct valkeyServer {
     long long stat_rejected_conn;                          /* Clients rejected because of maxclients */
     long long stat_rejected_priority_conn;                 /* Prioritized clients rejected because of maxclients */
     long long stat_num_active_priority_clients;            /* Number of active prioritized clients */
-    commandlog commandlog[COMMANDLOG_TYPE_NUM];            /* Logs of commands. */
     struct malloc_stats cron_malloc_stats;                 /* sampled in serverCron(). */
     long long stat_net_input_bytes;                        /* Bytes read from network. */
     long long stat_net_output_bytes;                       /* Bytes written to network. */
@@ -1445,9 +1415,6 @@ struct valkeyServer {
     int extended_redis_compat;                 /* True if extended Redis OSS compatibility is enabled */
     int pause_cron;                            /* Don't run cron tasks (debug) */
     int dict_resizing;                         /* Whether to allow main dict and expired dict to be resized (debug) */
-    int latency_tracking_enabled;              /* 1 if extended latency tracking is enabled, 0 otherwise. */
-    double *latency_tracking_info_percentiles; /* Extended latency tracking info output percentile list configuration. */
-    int latency_tracking_info_percentiles_len;
     unsigned int max_new_tls_conns_per_cycle; /* The maximum number of tls connections that will be accepted during each
                                                     invocation of the event loop. */
     unsigned int max_new_conns_per_cycle;     /* The maximum number of tcp connections that will be accepted during each
@@ -1589,9 +1556,6 @@ struct valkeyServer {
     int lazyfree_lazy_server_del;
     int lazyfree_lazy_user_del;
     int lazyfree_lazy_user_flush;
-    /* Latency monitor */
-    long long latency_monitor_threshold;
-    dict *latency_events;
     /* ACLs */
     char *acl_filename;           /* ACL Users file. NULL if not configured. */
     unsigned long acllog_max_len; /* Maximum length of the ACL LOG list. */
@@ -1629,10 +1593,6 @@ struct valkeyServer {
     char *debug_context; /* A free-form string that has no impact on server except being included in a crash report. */
     int debug_force_tls_write_error;
     /* Hot key detection parameters */
-    int hotkeys_sampling_percentage; /* Percentage (1-100) of key accesses sampled for hot-key detection. */
-    int hotkeys_top_k;               /* Number of top keys to track (Space-Saving K); 0 disables detection. */
-    int hotkeys_window_seconds;      /* Length of the QPS accounting window in seconds. */
-    struct spaceSavingManager *hotkeys_manager;
 };
 
 #define MAX_KEYS_BUFFER 256
@@ -1827,10 +1787,6 @@ typedef int *commandDbIdArgs(robj **argv, int argc, int *count);
  *
  * CMD_LOADING:     Allow the command while loading the database.
  *
- * CMD_SKIP_MONITOR:  Do not automatically propagate the command on MONITOR.
- *
- * CMD_SKIP_COMMANDLOG:  Do not automatically propagate the command to the commandlog.
- *
  * CMD_FAST:        Fast command: O(1) or O(log(N)) command that should never
  *                  delay its execution as long as the kernel scheduler is giving
  *                  us time. Note that commands that may trigger a DEL as a side
@@ -1913,8 +1869,6 @@ struct serverCommand {
                          bit set in the bitmap of allowed commands. */
     sds fullname;     /* Includes parent name if any: "parentcmd|childcmd". Unchanged if command is renamed. */
     sds current_name; /* Same as fullname, becomes a separate string if command is renamed. */
-    struct hdr_histogram
-        *latency_histogram;        /* Points to the command latency command histogram (unit of time nanosecond). */
     keySpec legacy_range_key_spec; /* The legacy (first,last,step) key spec is
                                     * still maintained (if applicable) so that
                                     * we can still support the reply format of
@@ -2022,7 +1976,6 @@ void beforeNextClient(client *c);
 void clearClientConnectionState(client *c);
 void resetClient(client *c);
 void discardCommandQueue(client *c);
-void freeClientOriginalArgv(client *c);
 void freeClientArgv(client *c);
 void sendReplyToClient(connection *conn);
 void *addReplyDeferredLen(client *c);
@@ -2085,11 +2038,9 @@ sds aggregateClientOutputBuffer(client *c);
 sds catClientInfoShortString(sds s, client *client, int hide_user_data);
 sds getAllClientsInfoString(int hide_user_data);
 int clientSetName(client *c, robj *name, const char **err);
-bool clientCommandArgShouldBeRedacted(client *c, int arg_index);
 void rewriteClientCommandVector(client *c, int argc, ...);
 void rewriteClientCommandArgument(client *c, int i, robj *newval);
 void replaceClientCommandVector(client *c, int argc, robj **argv);
-void redactClientCommandArgument(client *c, int argc);
 size_t getClientOutputBufferMemoryUsage(client *c);
 size_t getClientMemoryUsage(client *c, size_t *output_buffer_mem_usage);
 int freeClientsInAsyncFreeQueue(void);
@@ -2246,8 +2197,6 @@ size_t objectGetMetadataSize(const robj *o);
 void *objectGetMetadata(const robj *o);
 void objectCopyMetadata(robj *dst, const robj *src);
 
-/* MONITOR */
-void feedMonitors(client *c, list *monitors, int dictid, robj **argv, int argc);
 int rdbRegisterAuxField(char *auxfield, rdbAuxFieldEncoder encoder, rdbAuxFieldDecoder decoder);
 
 /* Generic persistence functions */
@@ -2369,6 +2318,7 @@ int overMaxmemoryAfterAlloc(size_t moremem);
 void prepareCommand(client *c);
 void prepareCommandQueue(client *c);
 int processCommand(client *c);
+void durationAddSample(int type, monotime duration);
 int processPendingCommandAndInputBuffer(client *c);
 int processCommandAndResetClient(client *c);
 void setupSignalHandlers(void);
@@ -2395,8 +2345,6 @@ void postExecutionUnitOperations(void);
 void serverOpArrayFree(serverOpArray *oa);
 void forceCommandPropagation(client *c);
 void preventCommandPropagation(client *c);
-void commandlogPushCurrentCommand(client *c, struct serverCommand *cmd);
-void updateCommandLatencyHistogram(struct hdr_histogram **latency_histogram, int64_t duration_hist);
 int prepareForShutdown(client *c, int flags);
 void afterCommand(client *c);
 int mustObeyClient(client *c);
@@ -2479,7 +2427,6 @@ unsigned long long dbSize(serverDb *db);
 #define PERCENT_CONFIG (1 << 1)       /* Indicates if this value can be loaded as a percent (and stored as a negative int) */
 #define OCTAL_CONFIG (1 << 2)         /* This value uses octal representation */
 #define UNSIGNED_CONFIG (1 << 3)      /* This value uses unsigned representation */
-#define SIGNED_MEMORY_CONFIG (1 << 4) /* A MEMORY_CONFIG that also accepts plain negative integers */
 
 /* Enum Configs contain an array of configEnum objects that match a string with an integer. */
 typedef struct configEnum {
@@ -2550,7 +2497,7 @@ void dbReplaceValue(serverDb *db, robj *key, robj **valref);
 #define SETKEY_ADD_OR_UPDATE 16 /* Key most likely doesn't exists */
 void setKey(serverDb *db, robj *key, robj **valref, int flags);
 robj *dbRandomKey(serverDb *db);
-int dbGenericDelete(serverDb *db, robj *key, int async, int flags);
+int dbGenericDelete(serverDb *db, robj *key, int async);
 int dbSyncDelete(serverDb *db, robj *key);
 int dbDelete(serverDb *db, robj *key);
 robj *dbUnshareStringValue(serverDb *db, robj *key, robj *o);
@@ -2715,8 +2662,6 @@ void saveCommand(client *c);
 void bgsaveCommand(client *c);
 void bgrewriteaofCommand(client *c);
 void shutdownCommand(client *c);
-void slowlogCommand(client *c);
-void commandlogCommand(client *c);
 void moveCommand(client *c);
 void copyCommand(client *c);
 void renameCommand(client *c);
@@ -2726,7 +2671,6 @@ void flushdbCommand(client *c);
 void flushallCommand(client *c);
 void infoCommand(client *c);
 void mgetCommand(client *c);
-void monitorCommand(client *c);
 void expireCommand(client *c);
 void expireatCommand(client *c);
 void pexpireCommand(client *c);
@@ -2778,7 +2722,6 @@ void clientImportSourceCommand(client *c);
 void helloCommand(client *c);
 void clientSetinfoCommand(client *c);
 void timeCommand(client *c);
-void latencyCommand(client *c);
 void securityWarningCommand(client *c);
 void xaddCommand(client *c);
 void xrangeCommand(client *c);
@@ -2801,9 +2744,6 @@ void aclCommand(client *c);
 void lcsCommand(client *c);
 void quitCommand(client *c);
 void resetCommand(client *c);
-void hotkeysGetCommand(client *c);
-void hotkeysResetCommand(client *c);
-void hotkeysHelpCommand(client *c);
 
 /* Helper functions for getting database id args from argv, argc */
 int *selectDbIdArgs(robj **argv, int argc, int *count);

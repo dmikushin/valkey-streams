@@ -2059,7 +2059,6 @@ void streamRewriteTrimArgument(client *c, stream *s, int trim_strategy, int idx)
  * Returns the number of arguments removed. */
 static int streamRewriteStripAllLimits(client *c, int limit_idx, int end) {
     serverAssert(limit_idx > 0 && limit_idx + 1 < end && end <= c->argc);
-    serverAssert(c->argv != c->original_argv);
 
     /* Compact argv in a single pass. Shifting the tail once per pair is
      * quadratic in the number of pairs. */

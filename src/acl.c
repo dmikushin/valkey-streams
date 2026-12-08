@@ -3178,12 +3178,6 @@ static int aclAddReplySelectorDescription(client *c, aclSelector *s) {
 void aclCommand(client *c) {
     char *sub = objectGetVal(c->argv[1]);
     if (!strcasecmp(sub, "setuser") && c->argc >= 3) {
-        /* Initially redact all of the arguments to not leak any information
-         * about the user. */
-        for (int j = 2; j < c->argc; j++) {
-            redactClientCommandArgument(c, j);
-        }
-
         sds username = objectGetVal(c->argv[2]);
         /* Check username validity. */
         if (ACLStringHasSpaces(username, sdslen(username))) {
@@ -3205,10 +3199,6 @@ void aclCommand(client *c) {
         }
         return;
     } else if (!strcasecmp(sub, "deluser") && c->argc >= 3) {
-        /* Initially redact all the arguments to not leak any information
-         * about the users. */
-        for (int j = 2; j < c->argc; j++) redactClientCommandArgument(c, j);
-
         int deleted = 0;
         for (int j = 2; j < c->argc; j++) {
             sds username = objectGetVal(c->argv[j]);
@@ -3228,9 +3218,6 @@ void aclCommand(client *c) {
         }
         addReplyLongLong(c, deleted);
     } else if (!strcasecmp(sub, "getuser") && c->argc == 3) {
-        /* Redact the username to not leak any information about the user. */
-        redactClientCommandArgument(c, 2);
-
         user *u = ACLGetUserByName(objectGetVal(c->argv[2]), sdslen(objectGetVal(c->argv[2])));
         if (u == NULL) {
             addReplyNull(c);
@@ -3658,10 +3645,6 @@ void addReplyCommandCategories(client *c, struct serverCommand *cmd) {
  * When the user is omitted it means that we are trying to authenticate
  * against the default user. */
 void authCommand(client *c) {
-    /* Redact every argument before the syntax check, since a rejected command
-     * is still shown in MONITOR and the commandlog. */
-    for (int j = 1; j < c->argc; j++) redactClientCommandArgument(c, j);
-
     /* Only two or three argument forms are allowed. */
     if (c->argc > 3) {
         addReplyErrorObject(c, shared.syntaxerr);

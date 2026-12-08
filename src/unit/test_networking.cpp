@@ -30,8 +30,7 @@ typedef struct __attribute__((__packed__)) payloadHeader {
     size_t payload_len;
     size_t reply_len;
     uint8_t payload_type : 1;
-    uint8_t track_bytes : 1;
-    uint8_t reserved : 6;
+    uint8_t reserved : 7;
     _Atomic(uint8_t) tracked_for_cob;
 } payloadHeader;
 
@@ -61,7 +60,7 @@ void _addReplyToBufferOrList(client *c, const char *s, size_t len);
 int inMainThread(void);
 
 /* Wrapper functions for static functions in networking.c */
-void testOnlyBackupAndUpdateClientArgv(client *c, int new_argc, robj **new_argv);
+void testOnlyUpdateClientArgv(client *c, int new_argc, robj **new_argv);
 size_t testOnlyUpsertPayloadHeader(char *buf, size_t *bufpos, payloadHeader **last_header, uint8_t type, size_t len, size_t available);
 int testOnlyIsCopyAvoidPreferred(client *c, robj *obj);
 size_t testOnlyAddReplyPayloadToBuffer(client *c, const void *payload, size_t len, uint8_t payload_type);
@@ -87,65 +86,53 @@ class NetworkingTest : public ::testing::Test {
   protected:
     void SetUp() override {
         /* Initialize server fields that are accessed by networking functions */
-        server.commandlog[COMMANDLOG_TYPE_LARGE_REPLY].threshold = -1; /* Disable tracking */
         server.debug_client_enforce_reply_list = 0;
     }
 };
 
-TEST_F(NetworkingTest, TestBackupAndUpdateClientArgv) {
+TEST_F(NetworkingTest, TestUpdateClientArgv) {
     client *c = (client *)(zmalloc(sizeof(client)));
-    /* Test 1: Initial backup of arguments */
+    /* Test 1: Expanding argc reallocates and keeps the arguments */
     c->argc = 2;
     robj **initial_argv = (robj **)(zmalloc(sizeof(robj *) * 2));
     c->argv = initial_argv;
     c->argv[0] = createObject(OBJ_STRING, sdscatfmt(sdsempty(), "test"));
     c->argv[1] = createObject(OBJ_STRING, sdscatfmt(sdsempty(), "test2"));
-    c->original_argv = nullptr;
+    robj *arg0 = c->argv[0];
 
-    testOnlyBackupAndUpdateClientArgv(c, 3, nullptr);
+    testOnlyUpdateClientArgv(c, 3, nullptr);
 
     ASSERT_NE(c->argv, initial_argv);
-    ASSERT_EQ(c->original_argv, initial_argv);
-    ASSERT_EQ(c->original_argc, 2);
     ASSERT_EQ(c->argc, 3);
     ASSERT_EQ(c->argv_len, 3);
-    ASSERT_EQ(c->argv[0]->refcount, 2u);
-    ASSERT_EQ(c->argv[1]->refcount, 2u);
+    ASSERT_EQ(c->argv[0], arg0);
+    ASSERT_EQ(c->argv[0]->refcount, 1u);
+    ASSERT_EQ(c->argv[1]->refcount, 1u);
     ASSERT_EQ(c->argv[2], nullptr);
 
-    /* Test 2: Direct argv replacement */
+    /* Test 2: Direct argv replacement frees the old vector */
     robj **new_argv = (robj **)(zmalloc(sizeof(robj *) * 2));
     new_argv[0] = createObject(OBJ_STRING, sdscatfmt(sdsempty(), "test"));
     new_argv[1] = createObject(OBJ_STRING, sdscatfmt(sdsempty(), "test2"));
 
-    testOnlyBackupAndUpdateClientArgv(c, 2, new_argv);
+    testOnlyUpdateClientArgv(c, 2, new_argv);
 
     ASSERT_EQ(c->argv, new_argv);
     ASSERT_EQ(c->argc, 2);
     ASSERT_EQ(c->argv_len, 2);
-    ASSERT_NE(c->original_argv, c->argv);
-    ASSERT_EQ(c->original_argv, initial_argv);
-    ASSERT_EQ(c->original_argc, 2);
-    ASSERT_EQ(c->original_argv[0]->refcount, 1u);
-    ASSERT_EQ(c->original_argv[1]->refcount, 1u);
 
-    /* Test 3: Expanding argc */
-    testOnlyBackupAndUpdateClientArgv(c, 4, nullptr);
+    /* Test 3: Shrinking argc keeps the vector in place */
+    robj **argv_before = c->argv;
+    robj *dropped = c->argv[1];
+    c->argv[1] = nullptr;
+    decrRefCount(dropped);
+    testOnlyUpdateClientArgv(c, 1, nullptr);
 
-    ASSERT_EQ(c->argc, 4);
-    ASSERT_EQ(c->argv_len, 4);
-    ASSERT_NE(c->argv[0], nullptr);
-    ASSERT_NE(c->argv[1], nullptr);
-    ASSERT_EQ(c->argv[2], nullptr);
-    ASSERT_EQ(c->argv[3], nullptr);
-    ASSERT_EQ(c->original_argv, initial_argv);
+    ASSERT_EQ(c->argv, argv_before);
+    ASSERT_EQ(c->argc, 1);
+    ASSERT_EQ(c->argv_len, 1);
 
     /* Cleanup */
-    for (int i = 0; i < c->original_argc; i++) {
-        decrRefCount(c->original_argv[i]);
-    }
-    zfree(c->original_argv);
-
     for (int i = 0; i < c->argc; i++) {
         if (c->argv[i]) decrRefCount(c->argv[i]);
     }
@@ -158,7 +145,6 @@ TEST_F(NetworkingTest, TestRewriteClientCommandArgument) {
     c->argc = 3;
     robj **initial_argv = (robj **)(zmalloc(sizeof(robj *) * 3));
     c->argv = initial_argv;
-    c->original_argv = nullptr;
     c->argv_len_sum = 0;
 
     /* Initialize client with command "SET key value" */
@@ -168,36 +154,29 @@ TEST_F(NetworkingTest, TestRewriteClientCommandArgument) {
     c->argv[2] = createStringObject("value", 5);
     c->argv_len_sum = 11; // 3 + 3 + 5
 
-    /* Test 1: Rewrite existing argument */
+    /* Test 1: Rewrite existing argument in place */
     robj *newval = createStringObject("newkey", 6);
     rewriteClientCommandArgument(c, 1, newval);
 
+    ASSERT_EQ(c->argv, initial_argv);
     ASSERT_EQ(c->argv[1], newval);
     ASSERT_EQ(c->argv[1]->refcount, 2u);
     ASSERT_EQ(c->argv_len_sum, 14u); // 3 + 6 + 5
-    ASSERT_EQ(c->original_argv, initial_argv);
-    ASSERT_EQ(c->original_argv[1], original_key);
-    ASSERT_EQ(c->original_argv[1]->refcount, 1u);
 
     /* Test 2: Extend argument vector */
     robj *extraval = createStringObject("extra", 5);
     rewriteClientCommandArgument(c, 3, extraval);
 
     ASSERT_EQ(c->argc, 4);
+    ASSERT_EQ(c->argv[1], newval);
     ASSERT_EQ(c->argv[3], extraval);
     ASSERT_EQ(c->argv_len_sum, 19u); // 3 + 6 + 5 + 5
-    ASSERT_EQ(c->original_argv, initial_argv);
 
     /* Cleanup */
     for (int i = 0; i < c->argc; i++) {
         if (c->argv[i]) decrRefCount(c->argv[i]);
     }
     zfree(c->argv);
-
-    for (int i = 0; i < c->original_argc; i++) {
-        if (c->original_argv[i]) decrRefCount(c->original_argv[i]);
-    }
-    zfree(c->original_argv);
 
     decrRefCount(newval);
     decrRefCount(extraval);

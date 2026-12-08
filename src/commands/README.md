@@ -55,26 +55,15 @@ following keys. To be safe, assume all of them are optional.
 * `"command_flags"`: An array of flags represented as strings. Command flags:
   * `"ADMIN"`
   * `"ALL_DBS"`
-  * `"ALLOW_BUSY"`
-  * `"ASKING"`
   * `"BLOCKING"`
   * `"DENYOOM"`
   * `"FAST"`
   * `"LOADING"`
-  * `"MAY_REPLICATE"`
-  * `"NO_ASYNC_LOADING"`
   * `"NO_AUTH"`
   * `"NO_MANDATORY_KEYS"`
   * `"NO_MULTI"`
-  * `"NOSCRIPT"`
-  * `"ONLY_SENTINEL"`
   * `"PROTECTED"`
-  * `"PUBSUB"`
   * `"READONLY"`
-  * `"SENTINEL"`
-  * `"SKIP_MONITOR"`
-  * `"SKIP_SLOWLOG"`
-  * `"STALE"`
   * `"TOUCHES_ARBITRARY_KEYS"`
   * `"WRITE"`
 * `"acl_categories"`: A list of ACL categories in uppercase. Note that the

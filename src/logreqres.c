@@ -80,9 +80,6 @@ static int reqresShouldLog(client *c) {
     /* Only log real network clients. */
     if (c->flag.fake || c->conn == NULL) return 0;
 
-    /* Ignore client with streaming non-standard response */
-    if (c->flag.monitor) return 0;
-
     return 1;
 }
 
@@ -179,10 +176,7 @@ size_t reqresAppendRequest(client *c) {
 
     /* Ignore commands that have streaming non-standard response */
     sds cmd = objectGetVal(argv[0]);
-    if (!strcasecmp(cmd, "debug") || /* because of DEBUG SEGFAULT */
-        !strcasecmp(cmd, "monitor") ||
-        !strcasecmp(cmd, "subscribe") || !strcasecmp(cmd, "unsubscribe") || !strcasecmp(cmd, "ssubscribe") ||
-        !strcasecmp(cmd, "sunsubscribe") || !strcasecmp(cmd, "psubscribe") || !strcasecmp(cmd, "punsubscribe")) {
+    if (!strcasecmp(cmd, "debug")) { /* because of DEBUG SEGFAULT */
         return 0;
     }
 

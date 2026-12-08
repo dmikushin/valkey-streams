@@ -127,7 +127,6 @@ start_server {tags {"obuf-limits external:skip logreqres:skip"}} {
     }
 
     test {No response for single command if client output buffer hard limit is enforced} {
-        r config set latency-tracking no
         r config set client-output-buffer-limit {normal 100000 0 0}
         # Total size of all items must be more than 100k
         set item [string repeat "x" 1000]
@@ -383,7 +382,6 @@ start_server {tags {"obuf-limits external:skip logreqres:skip"}} {
     test {Copy avoidance spill to reply list returns omem to zero after drain} {
         r config set min-io-threads-avoid-copy-reply 1
         r config set io-threads 4
-        r config set commandlog-reply-larger-than 1
         r config set client-output-buffer-limit {normal 0 0 0}
 
         set value [string repeat "q" [expr 16*1024]]
@@ -456,7 +454,6 @@ start_server {tags {"obuf-limits external:skip logreqres:skip"}} {
         set omem [get_field_in_client_list $client_id [r client list] omem]
 
         $rd close
-        r config set commandlog-reply-larger-than -1
         r config set min-io-threads-avoid-copy-reply 0
         r config set io-threads 1
 

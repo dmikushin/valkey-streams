@@ -348,7 +348,6 @@ static ustime_t activeExpireCycleJob(int cycleType, ustime_t timelimit_us) {
     }
 
     ustime_t elapsed = (ustime_t)elapsedUs(start);
-    latencyTraceIfNeeded(db, expire_cycle_keys, elapsed);
 
     /* Update our estimate of keys existing but yet to be expired.
      * Running average with this sample accounting for 5%. */
@@ -406,8 +405,6 @@ ustime_t activeExpireCycle(int type) {
 
     ustime_t elapsed = activeExpireCycleJob(type, timelimit_us);
     server.stat_expire_cycle_time_used += elapsed;
-    latencyAddSampleIfNeeded("expire-cycle", elapsed);
-    latencyTraceIfNeeded(db, expire_cycle, elapsed);
     return elapsed;
 }
 
