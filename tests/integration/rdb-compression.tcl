@@ -68,17 +68,6 @@ start_server {overrides {save "" enable-debug-command local}} {
         lappend ::rdbcompression_modes zstd
     }
 
-    test {DUMP and RESTORE remain independent of whole-RDB compression} {
-        r config set rdbcompression lz4
-        set dump_value [string repeat "dump-restore-value " 100]
-        r set dump-restore:key $dump_value
-        set serialized [r dump dump-restore:key]
-        assert_not_equal "VCS" [string range $serialized 0 2]
-        r del dump-restore:key
-        assert_equal "OK" [r restore dump-restore:key 0 $serialized]
-        assert_equal $dump_value [r get dump-restore:key]
-    }
-
     foreach mode $::rdbcompression_modes {
         test "RDB save and load round-trip with [string toupper $mode] compression" {
             r config set rdbcompression $mode

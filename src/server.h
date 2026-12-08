@@ -964,7 +964,7 @@ struct sharedObjectsStruct {
         *execaborterr, *noautherr, *busykeyerr, *oomerr,
         *del, *unlink,
         *multi, *exec,
-        *xgroup, *xclaim, *xdel, *xack, *set, *pexpireat, *time, *pxat, *absttl,
+        *xgroup, *xclaim, *xdel, *xack, *set, *pexpireat, *time, *pxat,
         *retrycount, *force, *justid, *entriesread, *lastid, *setid, *createconsumer,
         *special_equals, *default_username,
         *integers[OBJ_SHARED_INTEGERS],
@@ -2415,17 +2415,14 @@ robj *lookupKeyReadOrReply(client *c, robj *key, robj *reply);
 robj *lookupKeyWriteOrReply(client *c, robj *key, robj *reply);
 robj *lookupKeyReadWithFlags(serverDb *db, robj *key, int flags);
 robj *lookupKeyWriteWithFlags(serverDb *db, robj *key, int flags);
-robj *objectCommandLookup(client *c, robj *key);
-robj *objectCommandLookupOrReply(client *c, robj *key, robj *reply);
 int objectSetLRUOrLFU(robj *val, long long lfu_freq, long long lru_idle_secs);
 #define LOOKUP_NONE 0
 #define LOOKUP_NOTOUCH (1 << 0)   /* Don't update LRU. */
 #define LOOKUP_NOSTATS (1 << 2)   /* Don't update keyspace hits/misses counters. */
 #define LOOKUP_WRITE (1 << 3)     /* Delete expired keys even in replicas. */
 #define LOOKUP_NOEXPIRE (1 << 4)  /* Avoid deleting lazy expired keys. */
-#define LOOKUP_NOHOTKEYS (1 << 5) /* Don't feed hot-key detection (introspection). */
 #define LOOKUP_NOEFFECTS \
-    (LOOKUP_NOSTATS | LOOKUP_NOTOUCH | LOOKUP_NOEXPIRE | LOOKUP_NOHOTKEYS) /* Avoid any effects from fetching the key */
+    (LOOKUP_NOSTATS | LOOKUP_NOTOUCH | LOOKUP_NOEXPIRE) /* Avoid any effects from fetching the key */
 
 void dbAdd(serverDb *db, robj *key, robj **valref);
 int dbAddRDBLoad(serverDb *db, sds key, robj **valref);
@@ -2437,7 +2434,6 @@ void dbReplaceValue(serverDb *db, robj *key, robj **valref);
 #define SETKEY_DOESNT_EXIST 8
 #define SETKEY_ADD_OR_UPDATE 16 /* Key most likely doesn't exists */
 void setKey(serverDb *db, robj *key, robj **valref, int flags);
-robj *dbRandomKey(serverDb *db);
 int dbGenericDelete(serverDb *db, robj *key, int async);
 int dbSyncDelete(serverDb *db, robj *key);
 int dbDelete(serverDb *db, robj *key);
@@ -2574,8 +2570,6 @@ void delCommand(client *c);
 void unlinkCommand(client *c);
 void existsCommand(client *c);
 void selectCommand(client *c);
-void swapdbCommand(client *c);
-void randomkeyCommand(client *c);
 void keysCommand(client *c);
 void scanCommand(client *c);
 void dbsizeCommand(client *c);
@@ -2584,10 +2578,6 @@ void saveCommand(client *c);
 void bgsaveCommand(client *c);
 void bgrewriteaofCommand(client *c);
 void shutdownCommand(client *c);
-void moveCommand(client *c);
-void copyCommand(client *c);
-void renameCommand(client *c);
-void renamenxCommand(client *c);
 void typeCommand(client *c);
 void flushdbCommand(client *c);
 void flushallCommand(client *c);
@@ -2597,11 +2587,9 @@ void expireatCommand(client *c);
 void pexpireCommand(client *c);
 void pexpireatCommand(client *c);
 void ttlCommand(client *c);
-void touchCommand(client *c);
 void pttlCommand(client *c);
 void expiretimeCommand(client *c);
 void pexpiretimeCommand(client *c);
-void persistCommand(client *c);
 void debugCommand(client *c);
 void multiCommand(client *c);
 void execCommand(client *c);
@@ -2614,11 +2602,6 @@ void configHelpCommand(client *c);
 void configInfoCommand(client *c);
 void watchCommand(client *c);
 void unwatchCommand(client *c);
-void restoreCommand(client *c);
-int verifyDumpPayload(unsigned char *p, size_t len, uint16_t *rdbver_ptr);
-void dumpCommand(client *c);
-void objectCommand(client *c);
-void memoryCommand(client *c);
 void clientCommand(client *c);
 void clientHelpCommand(client *c);
 void clientIDCommand(client *c);
@@ -2653,9 +2636,6 @@ void resetCommand(client *c);
 
 /* Helper functions for getting database id args from argv, argc */
 int *selectDbIdArgs(robj **argv, int argc, int *count);
-int *swapdbDbIdArgs(robj **argv, int argc, int *count);
-int *moveDbIdArgs(robj **argv, int argc, int *count);
-int *copyDbIdArgs(robj **argv, int argc, int *count);
 
 #if defined(__GNUC__)
 void *calloc(size_t count, size_t size) __attribute__((deprecated));

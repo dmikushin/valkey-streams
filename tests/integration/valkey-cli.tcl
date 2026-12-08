@@ -425,43 +425,6 @@ start_server {tags {"cli logreqres:skip"}} {
         assert_error "*tag not match*" {run_cli_with_input_pipe X "echo foo" set key wrong_tag}
     }
 
-    test "Option --hotkeys-count rejects a negative count" {
-        assert_error "*Invalid hotkeys count*" {run_cli --hotkeys-count -1}
-    }
-
-    test "DUMP RESTORE with -x option" {
-        set cmdline [valkeycli [srv host] [srv port]]
-
-        exec {*}$cmdline DEL set new_set
-        for {set i 1} {$i <= 6} {incr i} {
-            exec {*}$cmdline XADD set $i-1 f $i
-        }
-        assert_equal 6 [exec {*}$cmdline XLEN set]
-
-        assert_equal "OK" [exec {*}$cmdline -D "" --raw DUMP set | \
-                                {*}$cmdline -x RESTORE new_set 0]
-
-        assert_equal 6 [exec {*}$cmdline XLEN new_set]
-        assert_equal "1-1\nf\n1" [exec {*}$cmdline XRANGE new_set - + COUNT 1]
-        assert_equal "6-1\nf\n6" [exec {*}$cmdline XREVRANGE new_set + - COUNT 1]
-    }
-
-    test "DUMP RESTORE with -X option" {
-        set cmdline [valkeycli [srv host] [srv port]]
-
-        exec {*}$cmdline DEL zset new_zset
-        exec {*}$cmdline XADD zset 1-1 a 1
-        exec {*}$cmdline XADD zset 2-1 b 2
-        exec {*}$cmdline XADD zset 3-1 c 3
-        assert_equal 3 [exec {*}$cmdline XLEN zset]
-
-        assert_equal "OK" [exec {*}$cmdline -D "" --raw DUMP zset | \
-                                {*}$cmdline -X dump_tag RESTORE new_zset 0 dump_tag REPLACE]
-
-        assert_equal 3 [exec {*}$cmdline XLEN new_zset]
-        assert_equal "1-1\na\n1\n2-1\nb\n2\n3-1\nc\n3" [exec {*}$cmdline XRANGE new_zset - +]
-    }
-
     test "valkey-cli make sure selected db survives connection drops" {    
         set fd [open_cli]
         test_defer [list close_cli $fd]

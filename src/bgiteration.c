@@ -34,73 +34,6 @@ static bool hasMainThreadExclusivity(void) {
 }
 
 
-/* Parse a parameters robj, extracting a valid DBID.
- * Returns FALSE if DBID isn't valid. */
-static bool getDbIdFromRobj(robj *obj, int *db_id) {
-    long long value;
-    if (getLongLongFromObject(obj, &value) != C_OK) return false;
-    if ((value < 0) || (value >= server.dbnum)) return false;
-    *db_id = (int)value;
-    return true;
-}
-
-/* Parse the parameters of the COPY command, extracting the target DBID.
- * Returns FALSE if the command would not run. */
-static bool getTargetDbIdForCopyCommand(int argc, robj **argv, int selected_dbid, int *target_dbid) {
-    const int COPY_COMMAND_OPTIONAL_ARG_START_INDEX = 3;
-
-    *target_dbid = selected_dbid;
-
-    for (int i = COPY_COMMAND_OPTIONAL_ARG_START_INDEX; i < argc; i++) {
-        if (!strcasecmp((char *)objectGetVal(argv[i]), "replace")) {
-            continue;
-        } else if (!strcasecmp((char *)objectGetVal(argv[i]), "db") && (i + 1 < argc)) {
-            /* Note the parsing here needs to perfectly match what we have in copyCommand.  The
-             * following command is considered OK so we can't return here, but must continue to
-             * parse till the last db which is the one that's effectively used.
-             *    COPY key1 key2 db 1 db 2 db 3    (This will use db 3) */
-            if (!getDbIdFromRobj(argv[i + 1], target_dbid)) {
-                return false; // parse failure
-            }
-            i++; // Consume additional argument
-        } else {
-            return false; // parse failure
-        }
-    }
-    return true;
-}
-
-/* Get parameters for the SWAPDB command.
- * The optional permission_client allows for checking of a client's permission for swapdb.
- * Returns true if command would be executed. */
-static bool getParamsForSwapdb(int argc, robj **argv, client *permission_client, int *id1_p, int *id2_p) {
-    static struct serverCommand *swapdb_cmd = NULL;
-
-    // We don't need to check permissions in the replication phase
-    if (permission_client != NULL) {
-        if (swapdb_cmd == NULL) {
-            swapdb_cmd = lookupCommandByCString("swapdb");
-            serverAssert(swapdb_cmd != NULL);
-        }
-
-        int idxptr;
-        if (ACLCheckAllUserCommandPerm(permission_client->user, swapdb_cmd, argv, argc,
-                                       permission_client->db->id, &idxptr) != ACL_OK) return false;
-    }
-
-    long long dbid1, dbid2;
-    if (argc != 3) return false;
-    if (getLongLongFromObject(argv[1], &dbid1) != C_OK) return false;
-    if (getLongLongFromObject(argv[2], &dbid2) != C_OK) return false;
-    if (dbid1 < 0 || dbid1 >= server.dbnum) return false;
-    if (dbid2 < 0 || dbid2 >= server.dbnum) return false;
-    if (dbid1 == dbid2) return false; // Valid, but doesn't do anything
-
-    *id1_p = (int)dbid1;
-    *id2_p = (int)dbid2;
-    return true;
-}
-
 /* Get parameters for the SELECT command.
  * The optional permission_client allows for checking of a client's permission for select.
  * Returns true if command would be executed. */
@@ -985,83 +918,6 @@ static bool iteratorHasPassedKey(bgIterator *it, int dbid, const_sds key, dbEntr
 }
 
 
-// This expedites a single key and doesn't attempt to avoid expediting through optimization.
-static bool expediteSingleKeyWithoutOptimization(bgIterator *it,
-                                                 int dbid,
-                                                 robj *oKey,
-                                                 hashtable *waitingOnKeys) {
-    bool mustBlock = false;
-
-    sds key = objectGetVal(oKey);
-    dbEntry *de = (server.db[dbid]) ? dbFind(server.db[dbid], key) : NULL;
-    if (de != NULL) {
-        if (!iteratorHasPassedKey(it, dbid, key, de)) {
-            if (addEarlyIterationKey(it, de, dbid)) {
-                mustBlock = true;
-                hashtableAdd(waitingOnKeys, oKey);
-            }
-        } else {
-            if (isEntryInuseByAnyIterator(de)) {
-                mustBlock = true;
-                hashtableAdd(waitingOnKeys, oKey);
-            }
-        }
-    }
-
-    return mustBlock;
-}
-
-
-// MOVE/COPY are unfortunate special commands.  They work on 2 DBs at once.
-const int MOVE_COMMAND_DBID_ARG_INDEX = 2;
-static bool expediteKeysForMove(bgIterator *it,
-                                int dbid,
-                                int argc,
-                                robj **argv,
-                                hashtable *waitingOnKeys) {
-    if (argc <= MOVE_COMMAND_DBID_ARG_INDEX) return false;
-
-    int destDbid;
-    if (!getDbIdFromRobj(argv[MOVE_COMMAND_DBID_ARG_INDEX], &destDbid)) return false;
-
-    bool mustBlock = false;
-    robj *key = argv[1];
-
-    /* Not looking for special cases to optimize here.  Just try to expedite both src and dest
-     * keys.  Note that the dest key might exist (and need iteration) but could be expired and
-     * could be overwritten by MOVE.  In this case, a DEL would replicate due to the expiry.  So
-     * even if the target is expired, we need to replicate it before executing the command. */
-    if (expediteSingleKeyWithoutOptimization(it, dbid, key, waitingOnKeys)) mustBlock = true;
-    if (expediteSingleKeyWithoutOptimization(it, destDbid, key, waitingOnKeys)) mustBlock = true;
-
-    it->cur_cmd_may_replicate = true;
-    return mustBlock;
-}
-
-
-// MOVE/COPY are unfortunate special commands.  They work on 2 DBs at once.
-static bool expediteKeysForCopy(bgIterator *it,
-                                int dbid,
-                                int argc,
-                                robj **argv,
-                                hashtable *waitingOnKeys) {
-    int destDbid;
-    if (!getTargetDbIdForCopyCommand(argc, argv, dbid, &destDbid)) return false;
-
-    bool mustBlock = false;
-    robj *srcKey = argv[1];
-    robj *destKey = argv[2];
-
-    /* Not trying to optimize COPY.  Just expedite source and destination (if it exists).  We
-     * don't really care if the value is overwritten or not (so no need to parse REPLACE option). */
-    if (expediteSingleKeyWithoutOptimization(it, dbid, srcKey, waitingOnKeys)) mustBlock = true;
-    if (expediteSingleKeyWithoutOptimization(it, destDbid, destKey, waitingOnKeys)) mustBlock = true;
-
-    it->cur_cmd_may_replicate = true;
-    return mustBlock;
-}
-
-
 /* There are several cases where a client must be blocked on write operations.  (Clients never need
  * to be blocked for read operations.)
  *
@@ -1088,8 +944,6 @@ static bool expediteKeysForCopy(bgIterator *it,
  *   - Block and immediately queue any key (read or write) that has not already been iterated */
 static bool expediteKeysForWrite(bgIterator *it,
                                  int dbid,
-                                 struct serverCommand *cmd,
-                                 int argc,
                                  robj **argv,
                                  keyReference *keyrefs,
                                  int numKeys,
@@ -1105,16 +959,6 @@ static bool expediteKeysForWrite(bgIterator *it,
     /* If it's not in the iteration scope for the current iterator, then we don't need to do
      * anything with this command. */
     if (!it->keyset_iter->isKeyInScope(it->keyset_iter, key)) return false;
-
-    if (cmd->proc == moveCommand) {
-        // Special case for MOVE
-        return expediteKeysForMove(it, dbid, argc, argv, waitingOnKeys);
-    }
-
-    if (cmd->proc == copyCommand) {
-        // Similar special case for COPY
-        return expediteKeysForCopy(it, dbid, argc, argv, waitingOnKeys);
-    }
 
     if (it->iteration_flags & BGITERATOR_FLAG_CONSISTENT) {
         // CONSISTENT = YES, REPLICATION = YES / NO
@@ -1590,39 +1434,6 @@ static void resetReplicationFlagForIterators(client *c) {
 }
 
 
-static void handleSwapdb(int db1, int db2) {
-    serverAssert(hasMainThreadExclusivity());
-    serverAssert(bgIteration_iterationActive());
-
-    listIter li;
-    listNode *node;
-    listRewind(allIterators, &li);
-    while ((node = listNext(&li)) != NULL) {
-        bgIterator *it = listNodeValue(node);
-        if (it->completed || it->terminated) continue;
-
-        // Let the iterator internal mechanism know
-        it->keyset_iter->swapDb(it->keyset_iter, db1, db2);
-
-        // Let the background client know
-        if (!(it->iteration_flags & BGITERATOR_FLAG_CONSISTENT)) {
-            if (BGITERATION_DEBUG) {
-                debugBuffer = sdscatprintf(debugBuffer, "SWAP: %d %d\n", db1, db2);
-            }
-
-            bgIteratorItem *item = itemFreeList_getElementOrAllocate();
-            item->type = BGITERATOR_ITEM_SWAPDB;
-            item->dbid = db1;
-            item->u.dbid2 = db2;
-            it->swapdb_queued++;
-            it->added_since_feed++;
-            it->barrier_items++;
-            mutexQueueAdd(it->items_for_iterator, item);
-        }
-    }
-}
-
-
 static bool isDbSignificant(int dbid) {
     unsigned long long totalKeys = 0;
     for (int i = 0; i < server.dbnum; i++) {
@@ -1673,8 +1484,6 @@ static void handleFlushdb(int dbid) {
 
 
 static bool expediteKeysForWriteOnAllIterators(int dbid,
-                                               struct serverCommand *cmd,
-                                               int argc,
                                                robj **argv,
                                                keyReference *keyrefs,
                                                int numKeys,
@@ -1686,7 +1495,7 @@ static bool expediteKeysForWriteOnAllIterators(int dbid,
     listRewind(allIterators, &li);
     while ((node = listNext(&li)) != NULL) {
         bgIterator *it = listNodeValue(node);
-        if (expediteKeysForWrite(it, dbid, cmd, argc, argv, keyrefs, numKeys, waitingOnKeys))
+        if (expediteKeysForWrite(it, dbid, argv, keyrefs, numKeys, waitingOnKeys))
             mustBlock = true;
     }
 
@@ -1712,8 +1521,8 @@ static bool expediteKeysForMultiExec(client *c, hashtable *waitingOnKeys) {
 
     /* For MULTI/EXEC, Valkey buffers all of the commands until hitting the EXEC.
      * At this point, the client holds all of the commands to be executed.  This function searches
-     * for all of the keys used by any of the buffered write commands.  In addition, if SWAPDB or
-     * SELECT is used, this tracks the DBIDs through various swap/select operations. */
+     * for all of the keys used by any of the buffered write commands.  In addition, if SELECT is
+     * used, this tracks the DBIDs through the select operations. */
 
     /* There's a special concern for a NON-consistent iteration with replication.  If the keys are
      * all "future" keys (which haven't been processed by the iterator yet), then we don't expedite
@@ -1741,27 +1550,12 @@ static bool expediteKeysForMultiExec(client *c, hashtable *waitingOnKeys) {
     bool initiallyAnIteratorWillReplicate = anIteratorWillReplicateForThisCommand();
 
     bool mustBlock = false;
-    int *cur_to_orig_db = NULL;
 
     int curDb = c->db->id;
     for (int cmdNum = 0; cmdNum < c->mstate->count; cmdNum++) {
         struct serverCommand *cmd = c->mstate->commands[cmdNum].cmd;
         robj **argv = c->mstate->commands[cmdNum].argv;
         int argc = c->mstate->commands[cmdNum].argc;
-
-        if (cmd->proc == swapdbCommand) {
-            int id1, id2;
-            if (getParamsForSwapdb(argc, argv, c, &id1, &id2)) {
-                if (cur_to_orig_db == NULL) {
-                    cur_to_orig_db = zmalloc(sizeof(int) * server.dbnum);
-                    for (int i = 0; i < server.dbnum; i++) cur_to_orig_db[i] = i;
-                }
-                int temp = cur_to_orig_db[id1];
-                cur_to_orig_db[id1] = cur_to_orig_db[id2];
-                cur_to_orig_db[id2] = temp;
-            }
-            continue;
-        }
 
         if (cmd->proc == selectCommand) {
             int id;
@@ -1782,15 +1576,11 @@ static bool expediteKeysForMultiExec(client *c, hashtable *waitingOnKeys) {
             continue; // Write command with no keys - like FLUSHDB
         }
 
-        if (expediteKeysForWriteOnAllIterators(
-                cur_to_orig_db ? cur_to_orig_db[curDb] : curDb,
-                cmd, argc, argv, keyrefs, numkeys, waitingOnKeys)) {
+        if (expediteKeysForWriteOnAllIterators(curDb, argv, keyrefs, numkeys, waitingOnKeys)) {
             mustBlock = true;
         }
         getKeysFreeResult(&result);
     }
-
-    zfree(cur_to_orig_db);
 
     if (!initiallyAnIteratorWillReplicate && anIteratorWillReplicateForThisCommand()) {
         /* We've decided to replicate.  Re-process the MULTI/EXEC just once more to make sure that
@@ -2121,12 +1911,6 @@ void bgIteration_flushall(void) {
 
 
 // PUBLIC API
-void bgIteration_swapdb(int db1, int db2) {
-    if (bgIteration_iterationActive()) handleSwapdb(db1, db2);
-}
-
-
-// PUBLIC API
 bool bgIteration_blockClientIfRequired(client *c) {
     serverAssert(hasMainThreadExclusivity());
     // Don't clear this when in a nested command (like a GET inside a MULTI)
@@ -2167,8 +1951,7 @@ bool bgIteration_blockClientIfRequired(client *c) {
         int numkeys = getKeysFromCommand(c->cmd, c->argv, c->argc, &result);
         keyReference *keyrefs = result.keys;
         if (numkeys > 0) {
-            mustBlock = expediteKeysForWriteOnAllIterators(
-                c->db->id, c->cmd, c->argc, c->argv, keyrefs, numkeys, waitOnKeys);
+            mustBlock = expediteKeysForWriteOnAllIterators(c->db->id, c->argv, keyrefs, numkeys, waitOnKeys);
             // We shouldn't need to block on a command within a multi
             serverAssert(!(mustBlock && c->flag.multi));
         } else {
@@ -2251,36 +2034,6 @@ void bgIteration_handleCommandReplication(int dbid,
         listEmpty(curCmdMissingKeys);
     }
 
-    /* In the case that a key is touched in a different DB (COPY/MOVE) the key is recorded as
-     *  a "special" key and than handled below. */
-    int special_dbid = 0;
-    sds special_key = NULL;
-    dbEntry *special_dbEntry = NULL;
-    if (cmd->proc == moveCommand) {
-        /* The MOVE command succeeded.  However MOVE requires special handling as it creates a new
-         * key in a different database.  We need to make sure that we don't later try to iterate
-         * on the key as it would be a duplicate key at that point.  So, instead, we will mark the
-         * newly created key as "early iterated". */
-        bool success = getDbIdFromRobj(argv[MOVE_COMMAND_DBID_ARG_INDEX], &special_dbid);
-        serverAssert(success); // the command already succeeded, so this should work!
-
-        robj *oKey = argv[1];
-        special_key = (sds)objectGetVal(oKey);
-
-        special_dbEntry = dbFind(server.db[special_dbid], special_key);
-    }
-    if (cmd->proc == copyCommand) {
-        // The COPY command succeeded.  However COPY requires special handling (like MOVE).
-        bool success = getTargetDbIdForCopyCommand(argc, argv, dbid, &special_dbid);
-        serverAssert(success); // the command already succeeded, so this should work!
-
-        // Find the newly created entry.
-        robj *oKey = argv[2];
-        special_key = (sds)objectGetVal(oKey);
-
-        special_dbEntry = dbFind(server.db[special_dbid], special_key);
-    }
-
     /* Implementation note regarding MULTI:  MULTI-EXEC blocks must be
      * treated atomically.  We need to ensure that either ALL of the replication (or none of the
      * replication) for the atomic operation is processed by the iterator(s).  This is handled
@@ -2300,25 +2053,7 @@ void bgIteration_handleCommandReplication(int dbid,
          * was missing before the command, and exists now. */
 
         if (!(it->iteration_flags & BGITERATOR_FLAG_CONSISTENT)) {
-            // Handle the special case of a key moved to a different DB
-            if (special_dbEntry != NULL) {
-                if (it->cur_cmd_may_replicate &&
-                    !it->keyset_iter->hasPassedItem(it->keyset_iter, special_key, special_dbid)) {
-                    hashtableAdd(it->early_iterate_entries, special_dbEntry);
-                    if (BGITERATION_DEBUG) {
-                        sds entryString = createEntryString(special_dbid, special_dbEntry);
-                        debugBuffer = sdscatprintf(debugBuffer, "EARLY(special): %s\n", entryString);
-                        sdsfree(entryString);
-                    }
-                }
-
-                /* Note: In the cases where there's a special command, we are copying or moving an
-                 *       item to a different DB.  In these limited cases, we can only possibly be
-                 *       creating a single key.  And if we've handled it here, we don't need to
-                 *       handle it as a "missing key" below.  If we were to try to handle it as a
-                 *       standard "missing key", we would get the DBID incorrect. */
-
-            } else if (listLength(curCmdMissingKeys) > 0 && cmd->proc != multiCommand &&
+            if (listLength(curCmdMissingKeys) > 0 && cmd->proc != multiCommand &&
                        cmd->proc != execCommand && !isDeleteCmd(cmd)) {
                 /* MULTI/EXEC are ignored because they are injected around a transaction by
                  * propagateToBgIteration without passing through bgIteration_blockClientIfRequired.

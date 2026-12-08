@@ -59,43 +59,6 @@ start_server {tags {"string"}} {
         } {10000}
     }
 
-    test {memoryusage of string} {
-        # Simple test
-        set key "key"
-        set value "value"
-        r set $key $value
-        assert_lessthan_equal [expr [string length $key] + [string length $value]] [r memory usage key]
-
-        # Big value
-        set key "key"
-        set value [string repeat A 100000]
-        r set $key $value
-        assert_lessthan_equal [expr [string length $key] + [string length $value]] [r memory usage key]
-
-        # Big key
-        set key [string repeat A 100000]
-        set value "value"
-        r set $key $value
-        assert_lessthan_equal [expr [string length $key] + [string length $value]] [r memory usage key]
-
-        # Big key for int
-        set key [string repeat B 100000]
-        r set $key 1
-        assert_lessthan_equal [string length $key] [r memory usage $key]
-    }
-
-    
-if {[string match {*jemalloc*} [s mem_allocator]]} {
-    test {trim on SET with big value} {
-        # set a big value to trigger increasing the query buf
-        r set key [string repeat A 100000] 
-        # set a smaller value but > PROTO_MBULK_BIG_ARG (32*1024) the server will try to save the query buf itself on the DB.
-        r set key [string repeat A 33000]
-        # asset the value was trimmed
-        assert {[r memory usage key] < 42000}; # 42K to count for Jemalloc's additional memory overhead. 
-    }
-} ;# if jemalloc
-
     test {Extended SET can detect syntax errors} {
         set e {}
         catch {r set foo bar non-existing-option} e
@@ -344,42 +307,4 @@ if {[string match {*jemalloc*} [s mem_allocator]]} {
         }
         close_propagation_stream $repl
     } {} {needs:repl}
-
-    # DELEX tests
-
-if {[string match {*jemalloc*} [s mem_allocator]]} {
-    test {Memory usage of embedded string value} {
-        # Check that we can fit 9 bytes of key + value into a 24 byte
-        # allocation, including the serverObject itself.
-        r set quux xyzzy
-        assert_lessthan_equal [r memory usage quux] 24
-
-        # Check that the SDS overhead of the embedded key and value is 6 bytes
-        # (sds5 + sds8). This is the memory layout:
-        #
-        # +-------------------+----------+---------------+----------------+
-        # | robj header       | key sds  | sds5 key      | sds8 value     |
-        # | excluding val_ptr | hdr size | hdr "quux" \0 | hdr "xyzzy" \0 |
-        # | 8 bytes           | 1        | 1  + 4    + 1 | 3  + 5     + 1 |
-        # +-------------------+----------+---------------+----------------+
-        #
-        # The test must work when the server is compiled for 32 bit and TCL is
-        # compiled and run on a 64 bit system or vice versa. The size of a
-        # pointer in the server is what matters.
-        set info_server [r info server]
-        regexp {arch_bits:(\d+)} $info_server _ arch_bits
-        set pointer_size [expr {$arch_bits / 8}]
-
-        set content_size [expr {[string length quux] + [string length xyzzy]}]
-        regexp {robj:(\d+)} [r debug structsize] _ obj_header_size
-        # remove the size of the void *ptr (which is reused when value is embedded)
-        set obj_header_size [expr {$obj_header_size - $pointer_size}]
-        set debug_sdslen [r debug sdslen quux]
-        regexp {key_sds_len:4 key_sds_avail:0 obj_alloc:(\d+)} $debug_sdslen _ obj_alloc
-        regexp {val_sds_len:5 val_sds_avail:(\d+) val_alloc:(\d+)} $debug_sdslen _ avail val_alloc
-        set sds_overhead [expr {$obj_alloc + $val_alloc - $obj_header_size - 1 - $content_size - $avail}]
-        assert_equal 6 $sds_overhead
-    } {} {needs:debug}
-} ; # if jemalloc
-
 }

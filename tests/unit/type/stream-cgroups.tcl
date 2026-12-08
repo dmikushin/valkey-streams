@@ -374,41 +374,6 @@ start_server {
         $rd close
     }
 
-    test {Blocking XREADGROUP: swapped DB, key doesn't exist} {
-        r SELECT 4
-        r FLUSHDB
-        r SELECT 9
-        r DEL mystream
-        r XADD mystream 666 f v
-        r XGROUP CREATE mystream mygroup $
-        set rd [valkey_deferring_client]
-        $rd SELECT 9
-        $rd read
-        $rd XREADGROUP GROUP mygroup Alice BLOCK 0 STREAMS mystream ">"
-        wait_for_blocked_clients_count 1
-        r SWAPDB 4 9
-        assert_error "*NOGROUP*" {$rd read}
-        $rd close
-    } {0} {singledb:skip}
-
-    test {Blocking XREADGROUP: swapped DB, key is not a stream} {
-        r SELECT 4
-        r FLUSHDB
-        r SET mystream e1
-        r SELECT 9
-        r DEL mystream
-        r XADD mystream 666 f v
-        r XGROUP CREATE mystream mygroup $
-        set rd [valkey_deferring_client]
-        $rd SELECT 9
-        $rd read
-        $rd XREADGROUP GROUP mygroup Alice BLOCK 0 STREAMS mystream ">"
-        wait_for_blocked_clients_count 1
-        r SWAPDB 4 9
-        assert_error "*WRONGTYPE*" {$rd read}
-        $rd close
-    } {0} {singledb:skip}
-
     test {XREAD and XREADGROUP against wrong parameter} {
         r DEL mystream
         r XADD mystream 666 f v
@@ -637,31 +602,6 @@ start_server {
         assert_match {*count=1*} [errorrstat NOGROUP r]
         assert_match {*calls=1,*,rejected_calls=0,failed_calls=1} [cmdrstat xreadgroup r]
         assert_equal [s total_error_replies] 1
-    }
-
-    test {RENAME can unblock XREADGROUP with data} {
-        r del mystream{t}
-        r XGROUP CREATE mystream{t} mygroup $ MKSTREAM
-        set rd [valkey_deferring_client]
-        $rd XREADGROUP GROUP mygroup Alice BLOCK 0 STREAMS mystream{t} ">"
-        wait_for_blocked_clients_count 1
-        r XGROUP CREATE mystream2{t} mygroup $ MKSTREAM
-        r XADD mystream2{t} 100 f1 v1
-        r RENAME mystream2{t} mystream{t}
-        assert_equal "{mystream{t} {{100-0 {f1 v1}}}}" [$rd read] ;# mystream2{t} had mygroup before RENAME
-        $rd close
-    }
-
-    test {RENAME can unblock XREADGROUP with -NOGROUP} {
-        r del mystream{t}
-        r XGROUP CREATE mystream{t} mygroup $ MKSTREAM
-        set rd [valkey_deferring_client]
-        $rd XREADGROUP GROUP mygroup Alice BLOCK 0 STREAMS mystream{t} ">"
-        wait_for_blocked_clients_count 1
-        r XADD mystream2{t} 100 f1 v1
-        r RENAME mystream2{t} mystream{t}
-        assert_error "*NOGROUP*" {$rd read} ;# mystream2{t} didn't have mygroup before RENAME
-        $rd close
     }
 
     test {XCLAIM can claim PEL items from another consumer} {
@@ -1046,16 +986,14 @@ start_server {
         set prev_seen [dict get $consumer seen-time]
         set prev_active [dict get $consumer active-time]
 
-        set dump [r DUMP mystream]
-        r DEL mystream
-        r RESTORE mystream 0 $dump
+        r DEBUG RELOAD
 
         set reply [r XINFO STREAM mystream FULL]
         set group [lindex [dict get $reply groups] 0]
         set consumer [lindex [dict get $group consumers] 0]
         assert_equal $prev_seen [dict get $consumer seen-time]
         assert_equal $prev_active [dict get $consumer active-time]
-    }
+    } {} {needs:debug}
 
     test {XGROUP CREATECONSUMER: create consumer if does not exist} {
         r del mystream
@@ -1448,48 +1386,6 @@ start_server {
         set group [lindex [dict get $reply groups] 0]
         assert_equal [dict get $group entries-read] 8
         assert_equal [dict get $group lag] 0
-    }
-
-    test {Loading from legacy (Redis <= v6.2.x, rdb_ver < 10) persistence} {
-        # The payload was DUMPed from a v5 instance after:
-        # XADD x 1-0 data a
-        # XADD x 2-0 data b
-        # XADD x 3-0 data c
-        # XADD x 4-0 data d
-        # XADD x 5-0 data e
-        # XADD x 6-0 data f
-        # XDEL x 3-0
-        # XGROUP CREATE x g1 0
-        # XGROUP CREATE x g2 0
-        # XREADGROUP GROUP g1 c11 COUNT 4 STREAMS x >
-        # XTRIM x MAXLEN = 2
-
-        r DEL x
-        r RESTORE x 0 "\x0F\x01\x10\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\xC3\x40\x4A\x40\x57\x16\x57\x00\x00\x00\x23\x00\x02\x01\x04\x01\x01\x01\x84\x64\x61\x74\x61\x05\x00\x01\x03\x01\x00\x20\x01\x03\x81\x61\x02\x04\x20\x0A\x00\x01\x40\x0A\x00\x62\x60\x0A\x00\x02\x40\x0A\x00\x63\x60\x0A\x40\x22\x01\x81\x64\x20\x0A\x40\x39\x20\x0A\x00\x65\x60\x0A\x00\x05\x40\x0A\x00\x66\x20\x0A\x00\xFF\x02\x06\x00\x02\x02\x67\x31\x05\x00\x04\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x3E\xF7\x83\x43\x7A\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x02\x00\x00\x00\x00\x00\x00\x00\x00\x3E\xF7\x83\x43\x7A\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x04\x00\x00\x00\x00\x00\x00\x00\x00\x3E\xF7\x83\x43\x7A\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x05\x00\x00\x00\x00\x00\x00\x00\x00\x3E\xF7\x83\x43\x7A\x01\x00\x00\x01\x01\x03\x63\x31\x31\x3E\xF7\x83\x43\x7A\x01\x00\x00\x04\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x04\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x05\x00\x00\x00\x00\x00\x00\x00\x00\x02\x67\x32\x00\x00\x00\x00\x09\x00\x3D\x52\xEF\x68\x67\x52\x1D\xFA"
-
-        set reply [r XINFO STREAM x FULL]
-        assert_equal [dict get $reply max-deleted-entry-id] "0-0"
-        assert_equal [dict get $reply entries-added] 2
-        set group [lindex [dict get $reply groups] 0]
-        assert_equal [dict get $group entries-read] 1
-        assert_equal [dict get $group lag] 1
-        set group [lindex [dict get $reply groups] 1]
-        assert_equal [dict get $group entries-read] 0
-        assert_equal [dict get $group lag] 2
-    }
-
-    test {Loading from legacy (Redis <= v7.0.x, rdb_ver < 11) persistence} {
-        # The payload was DUMPed from a v7 instance after:
-        # XGROUP CREATE x g $ MKSTREAM
-        # XADD x 1-1 f v
-        # XREADGROUP GROUP g Alice STREAMS x >
-
-        r DEL x
-        r RESTORE x 0 "\x13\x01\x10\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x01\x1D\x1D\x00\x00\x00\x0A\x00\x01\x01\x00\x01\x01\x01\x81\x66\x02\x00\x01\x02\x01\x00\x01\x00\x01\x81\x76\x02\x04\x01\xFF\x01\x01\x01\x01\x01\x00\x00\x01\x01\x01\x67\x01\x01\x01\x01\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x01\xF5\x5A\x71\xC7\x84\x01\x00\x00\x01\x01\x05\x41\x6C\x69\x63\x65\xF5\x5A\x71\xC7\x84\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x01\x0B\x00\xA7\xA9\x14\xA5\x27\xFF\x9B\x9B"
-        set reply [r XINFO STREAM x FULL]
-        set group [lindex [dict get $reply groups] 0]
-        set consumer [lindex [dict get $group consumers] 0]
-        assert_equal [dict get $consumer seen-time] [dict get $consumer active-time]
     }
 
     start_server {tags {"stream needs:debug"} overrides {appendonly yes aof-use-rdb-preamble no}} {

@@ -487,7 +487,6 @@ proc find_valgrind_errors {stderr on_termination} {
 
     # Look for stack trace (" at 0x") and other errors (Invalid, Mismatched, etc).
     # Look for "Warnings", but not the "set address range perms". These don't indicate any real concern.
-    # corrupt-dump unit, not sure why but it seems they don't indicate any real concern.
     if {[regexp -- { at 0x} $buf] ||
         [regexp -- {^(?=.*Warning)(?:(?!set address range perms).)*$} $buf] ||
         [regexp -- {Invalid} $buf] ||
@@ -688,112 +687,6 @@ proc errorrstat {cmd r} {
     if {[regexp "\r\nerrorstat_$cmd:(.*?)\r\n" [$r info errorstats] _ value]} {
         set _ $value
     }
-}
-
-# When adding a new data type & its commands here, do create a key of that type
-# in generate_types in tests/integration/corrupt-dump-fuzzer.tcl, otherwise the
-# fuzzer has no coverage for it.
-proc fuzzy_traffic_commands_by_type {} {
-    # Commands per type, blocking commands removed
-    # TODO: extract these from COMMAND DOCS, and improve to include other types
-    set string_commands {DELIFEQ GET SET}
-    set stream_commands {XACK XADD XCLAIM XDEL XGROUP XINFO XLEN XPENDING XRANGE XREAD XREADGROUP XREVRANGE XTRIM}
-    return [dict create string $string_commands stream $stream_commands]
-}
-
-proc generate_fuzzy_traffic_on_key {key duration} {
-    set commands [fuzzy_traffic_commands_by_type]
-
-    set type [r type $key]
-    # A type missing from the list above would fail with an opaque "key not known in dictionary" error.
-    if {![dict exists $commands $type]} {
-        error "generate_fuzzy_traffic_on_key: no command list for type '$type', add one to fuzzy_traffic_commands_by_type"
-    }
-    set cmds [dict get $commands $type]
-    set start_time [clock seconds]
-    set sent {}
-    set succeeded 0
-    while {([clock seconds]-$start_time) < $duration} {
-        # find a random command for our key type
-        set cmd_idx [expr {int(rand()*[llength $cmds])}]
-        set cmd [lindex $cmds $cmd_idx]
-        # get the command details from the server
-        if { [ catch {
-            set cmd_info [lindex [r command info $cmd] 0]
-        } err ] } {
-            # if we failed, it means the server crashed after the previous command
-            return $sent
-        }
-        # try to build a valid command argument
-        set arity [lindex $cmd_info 1]
-        set arity [expr $arity < 0 ? - $arity: $arity]
-        set firstkey [lindex $cmd_info 3]
-        set lastkey [lindex $cmd_info 4]
-        set i 1
-        if {$cmd == "XINFO"} {
-            lappend cmd "STREAM"
-            lappend cmd $key
-            lappend cmd "FULL"
-            incr i 3
-        }
-        if {$cmd == "XREAD"} {
-            lappend cmd "STREAMS"
-            lappend cmd $key
-            randpath {
-                lappend cmd \$
-            } {
-                lappend cmd [randomValue]
-            }
-            incr i 3
-        }
-        if {$cmd == "XADD"} {
-            lappend cmd $key
-            randpath {
-                lappend cmd "*"
-            } {
-                lappend cmd [randomValue]
-            }
-            lappend cmd [randomValue]
-            lappend cmd [randomValue]
-            incr i 4
-        }
-        for {} {$i < $arity} {incr i} {
-            if {$i == $firstkey || $i == $lastkey} {
-                lappend cmd $key
-            } else {
-                lappend cmd [randomValue]
-            }
-        }
-        # execute the command, we expect commands to fail on syntax errors
-        lappend sent $cmd
-        if { ! [ catch {
-            r {*}$cmd
-        } err ] } {
-            incr succeeded
-        } else {
-            set err [format "%s" $err] ;# convert to string for pattern matching
-            if {[string match "*SIGTERM*" $err]} {
-                puts "commands caused test to hang:"
-                foreach cmd $sent {
-                    foreach arg $cmd {
-                        puts -nonewline "[string2printable $arg] "
-                    }
-                    puts ""
-                }
-                # Re-raise, let handler up the stack take care of this.
-                error $err $::errorInfo
-            }
-        }
-    }
-
-    # print stats so that we know if we managed to generate commands that actually made sense
-    #if {$::verbose} {
-    #    set count [llength $sent]
-    #    puts "Fuzzy traffic sent: $count, succeeded: $succeeded"
-    #}
-
-    # return the list of commands we sent
-    return $sent
 }
 
 proc string2printable s {
@@ -1071,24 +964,6 @@ proc read_big_bulk {code {compare no} {prefix ""}} {
     return $resp_len
 }
 
-proc prepare_value {size} {
-    set _v "c"
-    for {set i 1} {$i < $size} {incr i} {
-        append _v 0
-    }
-    return $_v
-}
-
-proc memory_usage {key} {
-    set usage [r memory usage $key]
-    if {![string match {*jemalloc*} [s mem_allocator]]} {
-        # libc allocator can sometimes return a different size allocation for the same requested size
-        # this makes tests that rely on MEMORY USAGE unreliable, so instead we return a constant 1
-        set usage 1
-    }
-    return $usage
-}
-
 # forward compatibility, lmap missing in TCL 8.5
 proc lmap args {
     set body [lindex $args end]
@@ -1282,3 +1157,13 @@ proc file_has_pattern {path pattern} {
     return [regexp $pattern [read_file $path]]
 }
 
+# Return a field of the DEBUG OBJECT output of a key, e.g. lru_seconds_idle or lfu_freq.
+proc debug_object_field {key field} {
+    foreach info [r debug object $key] {
+        set kvinfo [split $info ":"]
+        if {[lindex $kvinfo 0] eq $field} {
+            return [lindex $kvinfo 1]
+        }
+    }
+    fail "Can't get $field with DEBUG OBJECT"
+}

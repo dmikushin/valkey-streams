@@ -449,7 +449,6 @@ void loadServerConfigFromString(sds config) {
         {"io-threads-do-reads", 2, 2},
         {"dynamic-hz", 2, 2},
         {"events-per-io-thread", 2, 2},
-        {"sanitize-dump-payload", 2, 2},
         {NULL, 0},
     };
     char buf[1024];

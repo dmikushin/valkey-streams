@@ -7,8 +7,6 @@ start_server {tags {"other"}} {
     }
 
     test {Coverage: HELP commands} {
-        assert_match "*OBJECT <subcommand> *" [r OBJECT HELP]
-        assert_match "*MEMORY <subcommand> *" [r MEMORY HELP]
         assert_match "*CLIENT <subcommand> *" [r CLIENT HELP]
         assert_match "*COMMAND <subcommand> *" [r COMMAND HELP]
         assert_match "*CONFIG <subcommand> *" [r CONFIG HELP]
@@ -170,18 +168,6 @@ start_server {tags {"other"}} {
         # All orderings should be identical
         assert_equal $info_names1 $info_names2
         assert_equal $info_names1 $get_names1
-    }
-
-    test {Coverage: MEMORY MALLOC-STATS} {
-        if {[string match {*jemalloc*} [s mem_allocator]]} {
-            assert_match "*jemalloc*" [r memory malloc-stats]
-        }
-    }
-
-    test {Coverage: MEMORY PURGE} {
-        if {[string match {*jemalloc*} [s mem_allocator]]} {
-            assert_equal {OK} [r memory purge]
-        }
     }
 
     test {Coverage: ECHO} {
@@ -565,11 +551,10 @@ start_server {tags {"other external:skip"}} {
         for {set j 1} {$j <= 128} {incr j} {
             r del $j{b}
         }
-        # The dict containing 128 keys must have expanded,
-        # its hash table itself takes a lot more than 400 bytes
-        set dbnum [expr {$::singledb ? 0 : 9}]
+        # The dict containing 128 keys must have expanded to at least 128
+        # buckets worth of entries; once empty it must shrink back.
         wait_for_condition 100 50 {
-            [dict get [r memory stats] db.$dbnum overhead.hashtable.main] < 400
+            [main_hash_table_size] < 64
         } else {
             fail "dict did not resize in time"
         }

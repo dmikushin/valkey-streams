@@ -155,8 +155,11 @@ start_server {tags {"acl external:skip"}} {
         $r2 auth key-permission-RW password
         assert_equal PONG [$r2 PING]
         r set read bar
-        $r2 copy read write
-        catch {$r2 copy write read} err
+        assert_equal bar [$r2 get read]
+        catch {$r2 set read baz} err
+        assert_match "*NOPERM*key*" $err
+        assert_equal OK [$r2 set write baz]
+        catch {$r2 get write} err
         assert_match "*NOPERM*key*" $err
     }
 
@@ -199,12 +202,6 @@ start_server {tags {"acl external:skip"}} {
         catch {$r2 set readstr bar} err
         assert_match "*NOPERM*key*" $err
         catch {$r2 get notread} err
-        assert_match "*NOPERM*key*" $err
-
-        # Verify they don't combine
-        catch {$r2 copy read write} err
-        assert_match "*NOPERM*key*" $err
-        catch {$r2 copy write read} err
         assert_match "*NOPERM*key*" $err
     }
 
@@ -425,20 +422,10 @@ start_server {tags {"acl external:skip"}} {
     # requirement.
 
     test {Test general keyspace commands require some type of permission to execute} {
-        assert_equal "OK" [r ACL DRYRUN command-test touch read]
-        assert_equal "OK" [r ACL DRYRUN command-test touch write]
-        assert_equal "OK" [r ACL DRYRUN command-test touch rw]
-        assert_match {*has no permissions to access the 'nothing' key*} [r ACL DRYRUN command-test touch nothing]
-
         assert_equal "OK" [r ACL DRYRUN command-test exists read]
         assert_equal "OK" [r ACL DRYRUN command-test exists write]
         assert_equal "OK" [r ACL DRYRUN command-test exists rw]
         assert_match {*has no permissions to access the 'nothing' key*} [r ACL DRYRUN command-test exists nothing]
-
-        assert_equal "OK" [r ACL DRYRUN command-test MEMORY USAGE read]
-        assert_equal "OK" [r ACL DRYRUN command-test MEMORY USAGE write]
-        assert_equal "OK" [r ACL DRYRUN command-test MEMORY USAGE rw]
-        assert_match {*has no permissions to access the 'nothing' key*} [r ACL DRYRUN command-test MEMORY USAGE nothing]
 
         assert_equal "OK" [r ACL DRYRUN command-test TYPE read]
         assert_equal "OK" [r ACL DRYRUN command-test TYPE write]
@@ -706,66 +693,6 @@ start_server {tags {"acl external:skip"}} {
         $r2 select 0
     }
 
-    test {Test SWAPDB with database permissions} {
-        r ACL SETUSER swapdb-user on nopass +@all ~* db=0,1
-        $r2 auth swapdb-user password
-        
-        assert_equal "OK" [$r2 swapdb 0 1]
-        
-        catch {$r2 swapdb 0 2} e
-        assert_match "*NOPERM*database*" $e
-    }
-
-    test {Test MOVE with database permissions} {
-        r ACL SETUSER move-user on nopass +move +set ~* db=0,1
-        $r2 auth move-user password
-        $r2 set move-key value
-        assert_equal "1" [$r2 move move-key 1]
-
-        catch {$r2 move move-key 2} e
-        assert_match "*NOPERM*database*" $e
-    }
-
-    test {Test COPY with database permissions} {
-        r ACL SETUSER copy-user on nopass +copy +set +get +del +select ~* db=0,1
-        $r2 auth copy-user password
-
-        $r2 select 0
-        $r2 set copy-key value
-        $r2 set copy-key2 value
-        assert_equal "1" [$r2 copy copy-key copy-key-dest DB 1]
-        assert_equal "1" [$r2 copy copy-key copy-key-dest DB 1 REPLACE]
-        assert_equal "1" [$r2 copy copy-key copy-key-dest REPLACE DB 1]
-        assert_equal "1" [$r2 copy copy-key2 copy-key-dest2 DB 1 DB 1]
-        assert_equal "1" [$r2 copy copy-key2 copy-key-dest2 DB 1 DB 1 REPLACE]
-        assert_equal "1" [$r2 copy copy-key2 copy-key-dest2 REPLACE DB 1 DB 1]
-
-        $r2 select 1
-        assert_equal "value" [$r2 get copy-key-dest]
-        assert_equal "value" [$r2 get copy-key-dest2]
-        $r2 del copy-key-dest copy-key-dest2
-
-        $r2 select 0
-        assert_error "*NOPERM*database*" {$r2 copy copy-key copy-key-dest2 DB 2}
-        assert_error "*NOPERM*database*" {$r2 copy copy-key copy-key-dest2 DB 2 REPLACE}
-        assert_error "*NOPERM*database*" {$r2 copy copy-key copy-key-dest2 REPLACE DB 2}
-        assert_error "*NOPERM*database*" {$r2 copy copy-key copy-key-dest2 DB 1 DB 2}
-        assert_error "*NOPERM*database*" {$r2 copy copy-key copy-key-dest2 DB 1 DB 2 REPLACE}
-        assert_error "*NOPERM*database*" {$r2 copy copy-key copy-key-dest2 DB 1 REPLACE DB 2}
-        assert_error "*NOPERM*database*" {$r2 copy copy-key copy-key-dest2 REPLACE DB 1 DB 2}
-        assert_error "*NOPERM*database*" {$r2 copy copy-key copy-key-dest2 DB 2 DB 1}
-        assert_error "*NOPERM*database*" {$r2 copy copy-key copy-key-dest2 DB 2 DB 1 REPLACE}
-        assert_error "*NOPERM*database*" {$r2 copy copy-key copy-key-dest2 DB 2 REPLACE DB 1}
-        assert_error "*NOPERM*database*" {$r2 copy copy-key copy-key-dest2 REPLACE DB 2 DB 1}
-
-
-        r select 2
-        assert_equal {} [r get copy-key-dest2]
-
-        # cleanup
-        r select 0
-    }
-
     test {Test duplicate database IDs in db= are handled correctly} {
         r ACL SETUSER db-dup-user on nopass +@all ~* db=0,0,1,1,0
         $r2 auth db-dup-user password
@@ -865,20 +792,6 @@ start_server {tags {"acl external:skip"}} {
         
         # The denied error message should point at the specific dbid.
         assert_match "*has no permissions to access database 2*" [r ACL DRYRUN db-dryrun SELECT 2]
-        assert_match "*has no permissions to access database 2*" [r ACL DRYRUN db-dryrun MOVE key 2]
-        assert_match "*has no permissions to access database 2*" [r ACL DRYRUN db-dryrun SWAPDB 0 2]
-
-        assert_equal "OK" [r ACL DRYRUN db-dryrun COPY key1 key2 DB 1]
-        assert_equal "OK" [r ACL DRYRUN db-dryrun COPY key1 key2 DB 1 REPLACE]
-        assert_equal "OK" [r ACL DRYRUN db-dryrun COPY key1 key2 REPLACE DB 1]
-        assert_match "*has no permissions to access database 2*" [r ACL DRYRUN db-dryrun COPY key1 key2 DB 2]
-        assert_match "*has no permissions to access database 2*" [r ACL DRYRUN db-dryrun COPY key1 key2 DB 2 REPLACE]
-        assert_match "*has no permissions to access database 2*" [r ACL DRYRUN db-dryrun COPY key1 key2 REPLACE DB 2]
-
-        # When DB appears more than once in COPY, the error should
-        # name the first denied dbid (here DB 2 is the offending one).
-        assert_match "*has no permissions to access database 2*" [r ACL DRYRUN db-dryrun COPY key1 key2 DB 2 DB 1]
-        assert_match "*has no permissions to access database 2*" [r ACL DRYRUN db-dryrun COPY key1 key2 DB 1 DB 2]
     }
 
     test {Test db= with maximum database ID} {
@@ -1190,23 +1103,8 @@ start_server {tags {"acl external:skip"}} {
         $r2 select 0
         $r2 set src hello
 
-        # Each command exercises a different argv position for the dbid.
         foreach {cmd expected} {
             {SELECT 2}                        "2"
-            {MOVE k 2}                        "2"
-            {SWAPDB 2 0}                      "2"
-            {SWAPDB 0 2}                      "2"
-            {COPY src dst DB 2}               "2"
-            {COPY src dst REPLACE DB 2}       "2"
-            {COPY src dst DB 2 REPLACE}       "2"
-            {COPY src dst DB 1 DB 2}          "2"
-            {COPY src dst REPLACE DB 1 DB 2}  "2"
-            {COPY src dst DB 1 REPLACE DB 2}  "2"
-            {COPY src dst DB 1 DB 2 REPLACE}  "2"
-            {COPY src dst DB 2 DB 1}          "2"
-            {COPY src dst REPLACE DB 2 DB 1}  "2"
-            {COPY src dst DB 2 REPLACE DB 1}  "2"
-            {COPY src dst DB 2 DB 1 REPLACE}  "2"
             {FLUSHALL}                        "flushall"
         } {
             r ACL LOG RESET
@@ -1215,56 +1113,6 @@ start_server {tags {"acl external:skip"}} {
             assert_equal "database" [dict get $entry reason]
             assert_equal $expected [dict get $entry object]
         }
-    }
-
-    test {MOVE cannot leak data out of an unauthorized current DB} {
-        r select 0
-        r set secret-move "top-secret-db0"
-
-        r ACL SETUSER leak-move on nopass +@all ~* db=1
-
-        # Fresh raw client that never issues SELECT, so it stays on DB 0.
-        set rc [valkey [srv 0 host] [srv 0 port] 0 $::tls]
-        $rc auth leak-move password
-
-        # A direct read on the current DB 0 is denied ...
-        assert_error "*NOPERM*database*" {$rc get secret-move}
-
-        # ... and MOVE is denied too, because the source (current) DB 0 is validated.
-        assert_error "*NOPERM*database*" {$rc move secret-move 1}
-
-        # The secret never reached DB 1.
-        $rc select 1
-        assert_equal {} [$rc get secret-move]
-
-        # cleanup
-        $rc close
-        r del secret-move
-        r ACL DELUSER leak-move
-    }
-
-    test {COPY cannot leak data out of an unauthorized current DB} {
-        r select 0
-        r set secret-copy "top-secret-db0"
-
-        r ACL SETUSER leak-copy on nopass +@all ~* db=1
-
-        set rc [valkey [srv 0 host] [srv 0 port] 0 $::tls]
-        $rc auth leak-copy password
-
-        assert_error "*NOPERM*database*" {$rc get secret-copy}
-
-        # COPY is denied because the current (source) DB 0 is validated as well.
-        assert_error "*NOPERM*database*" {$rc copy secret-copy stolen DB 1}
-
-        $rc select 1
-        assert_equal {} [$rc get stolen]
-
-        # cleanup
-        $rc close
-        r select 0
-        r del secret-copy
-        r ACL DELUSER leak-copy
     }
 
     $r2 close

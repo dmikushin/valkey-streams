@@ -356,20 +356,16 @@ start_server {tags {"maxmemory" "external:skip"}} {
     test {lru/lfu value of the key just added} {
         r config set maxmemory-policy allkeys-lru
         r set foo a
-        assert {[r object idletime foo] <= 2}
+        assert {[debug_object_field foo lru_seconds_idle] <= 2}
         r del foo
         r set foo 1
         r get foo
-        assert {[r object idletime foo] <= 2}
+        assert {[debug_object_field foo lru_seconds_idle] <= 2}
 
         r config set maxmemory-policy allkeys-lfu
-        r del foo 
+        r del foo
         r set foo a
-        assert {[r object freq foo] == 5}
-        set rd [valkey_client]
-        test_defer [list $rd close]
-        $rd readraw 1
-        assert_equal [expr {$::force_resp3 ? {_} : {$-1}}] [$rd object freq missing]
-    }
+        assert {[debug_object_field foo lfu_freq] == 5}
+    } {} {needs:debug}
 }
 

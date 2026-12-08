@@ -214,14 +214,14 @@ start_server {tags {"acl external:skip"}} {
     } {*NOPERM*debug*}
 
     test {ACLs set can include subcommands, if already full command exists} {
-        r ACL setuser bob +memory|doctor
+        r ACL setuser bob +config|help
         set cmdstr [dict get [r ACL getuser bob] commands]
-        assert_equal {-@all +memory|doctor} $cmdstr
+        assert_equal {-@all +config|help} $cmdstr
 
-        # Validate the commands have got engulfed to +memory.
-        r ACL setuser bob +memory
+        # Validate the commands have got engulfed to +config.
+        r ACL setuser bob +config
         set cmdstr [dict get [r ACL getuser bob] commands]
-        assert_equal {-@all +memory} $cmdstr
+        assert_equal {-@all +config} $cmdstr
 
         # Appending to the existing access string of bob.
         r ACL setuser bob +@all +client|id
@@ -233,27 +233,27 @@ start_server {tags {"acl external:skip"}} {
         r ACL setuser bob >passwd1 on
         r AUTH bob passwd1
         r CLIENT ID; # Should not fail
-        r MEMORY DOCTOR; # Should not fail
+        r CONFIG HELP; # Should not fail
     }
 
     test {ACLs set can exclude subcommands, if already full command exists} {
-        r ACL setuser alice +@all -memory|doctor
+        r ACL setuser alice +@all -config|help
         set cmdstr [dict get [r ACL getuser alice] commands]
-        assert_equal {+@all -memory|doctor} $cmdstr
+        assert_equal {+@all -config|help} $cmdstr
 
         r ACL setuser alice >passwd1 on
         r AUTH alice passwd1
 
-        assert_error {*NOPERM*memory|doctor*} {r MEMORY DOCTOR}
-        r MEMORY STATS ;# should work
+        assert_error {*NOPERM*config|help*} {r CONFIG HELP}
+        r CONFIG GET maxmemory ;# should work
 
-        # Validate the commands have got engulfed to -memory.
-        r ACL setuser alice +@all -memory
+        # Validate the commands have got engulfed to -config.
+        r ACL setuser alice +@all -config
         set cmdstr [dict get [r ACL getuser alice] commands]
-        assert_equal {+@all -memory} $cmdstr
+        assert_equal {+@all -config} $cmdstr
 
-        assert_error {*NOPERM*memory|doctor*} {r MEMORY DOCTOR}
-        assert_error {*NOPERM*memory|stats*} {r MEMORY STATS}
+        assert_error {*NOPERM*config|help*} {r CONFIG HELP}
+        assert_error {*NOPERM*config|get*} {r CONFIG GET maxmemory}
 
         # Appending to the existing access string of alice.
         r ACL setuser alice -@all
@@ -268,7 +268,7 @@ start_server {tags {"acl external:skip"}} {
         r AUTH alice passwd1
 
         assert_error {*NOPERM*get*} {r GET key}
-        assert_error {*NOPERM*memory|stats*} {r MEMORY STATS}
+        assert_error {*NOPERM*config|get*} {r CONFIG GET maxmemory}
 
         # Auth newuser before the next test
         r AUTH newuser passwd1
@@ -495,7 +495,6 @@ start_server {tags {"acl external:skip"}} {
         r AUTH dbuser password
         
         catch {r SELECT 1}
-        catch {r SWAPDB 0 2}
         catch {r FLUSHALL}
         
         set log [r ACL LOG]
@@ -503,9 +502,6 @@ start_server {tags {"acl external:skip"}} {
         assert {[dict get $entry reason] eq {database}}
         assert {[dict get $entry object] eq {flushall}}
         set entry [lindex $log 1]
-        assert {[dict get $entry reason] eq {database}}
-        assert {[dict get $entry object] eq {2}}
-        set entry [lindex $log 2]
         assert {[dict get $entry reason] eq {database}}
         assert {[dict get $entry object] eq {1}}
     }

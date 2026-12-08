@@ -645,29 +645,6 @@ void pexpiretimeCommand(client *c) {
     ttlGenericCommand(c, 1, 1);
 }
 
-/* PERSIST key */
-void persistCommand(client *c) {
-    if (lookupKeyWrite(c->db, c->argv[1])) {
-        if (removeExpire(c->db, c->argv[1])) {
-            signalModifiedKey(c->db, c->argv[1]);
-            addReply(c, shared.cone);
-            server.dirty++;
-        } else {
-            addReply(c, shared.czero);
-        }
-    } else {
-        addReply(c, shared.czero);
-    }
-}
-
-/* TOUCH key1 [key2 key3 ... keyN] */
-void touchCommand(client *c) {
-    int touched = 0;
-    for (int j = 1; j < c->argc; j++)
-        if (lookupKeyRead(c->db, c->argv[j]) != NULL) touched++;
-    addReplyLongLong(c, touched);
-}
-
 /* Returns true if the provided timestamp represents an expired time, false otherwise.
  * A negative value means no expiration. */
 bool timestampIsExpired(mstime_t when) {

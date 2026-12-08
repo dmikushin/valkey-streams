@@ -95,7 +95,6 @@
 #define CLI_PORT_ENV "VALKEYCLI_PORT"
 
 
-#define HOTKEYS_COUNT 16
 
 /* cliConnect() flags. */
 #define CC_FORCE (1 << 0) /* Re-connect if already connected. */
@@ -148,11 +147,6 @@ static struct config {
     int intrinsic_latency_mode;
     int intrinsic_latency_duration;
     sds pattern;
-    int bigkeys;
-    int memkeys;
-    unsigned memkeys_samples;
-    int hotkeys;
-    unsigned hotkeys_count;
     int stdin_lastarg;    /* get last arg from stdin. (-x option) */
     int stdin_tag_arg;    /* get <tag> arg from stdin. (-X option) */
     char *stdin_tag_name; /* Placeholder(tag name) for user input. */
@@ -1925,8 +1919,6 @@ static int cliSendCommand(int argc, char **argv, long repeat) {
         (argc >= 2 && !strcasecmp(command, "debug") && !strcasecmp(argv[1], "htstats")) ||
         (argc >= 2 && !strcasecmp(command, "debug") && !strcasecmp(argv[1], "htstats-key")) ||
         (argc >= 2 && !strcasecmp(command, "debug") && !strcasecmp(argv[1], "client-eviction")) ||
-        (argc >= 2 && !strcasecmp(command, "memory") &&
-         (!strcasecmp(argv[1], "malloc-stats") || !strcasecmp(argv[1], "doctor"))) ||
         (argc >= 2 && !strcasecmp(command, "client") &&
          (!strcasecmp(argv[1], "list") || !strcasecmp(argv[1], "info")))) {
         output_raw = 1;
@@ -2160,25 +2152,6 @@ static int parseOptions(int argc, char **argv) {
             config.pipe_mode = 1;
         } else if (!strcmp(argv[i], "--pipe-timeout") && !lastarg) {
             config.pipe_timeout = atoi(argv[++i]);
-        } else if (!strcmp(argv[i], "--bigkeys")) {
-            config.bigkeys = 1;
-        } else if (!strcmp(argv[i], "--memkeys")) {
-            config.memkeys = 1;
-            config.memkeys_samples = 0; /* use the server default */
-        } else if (!strcmp(argv[i], "--memkeys-samples") && !lastarg) {
-            config.memkeys = 1;
-            config.memkeys_samples = atoi(argv[++i]);
-        } else if (!strcmp(argv[i], "--hotkeys")) {
-            config.hotkeys = 1;
-            config.hotkeys_count = HOTKEYS_COUNT;
-        } else if (!strcmp(argv[i], "--hotkeys-count") && !lastarg) {
-            config.hotkeys = 1;
-            int count = atoi(argv[++i]);
-            if (count <= 0) {
-                fprintf(stderr, "Invalid hotkeys count. Must be a positive integer.\n");
-                exit(1);
-            }
-            config.hotkeys_count = count;
         } else if (!strcmp(argv[i], "-d") && !lastarg) {
             sdsfree(config.mb_delim);
             config.mb_delim = sdsnew(argv[++i]);
@@ -2363,7 +2336,6 @@ static void usage(int err) {
             "  -i <interval>      When -r is used, waits <interval> seconds per command.\n"
             "                     It is possible to specify sub-second times like -i 0.1.\n"
             "                     This interval is also used in --scan and --stat per cycle.\n"
-            "                     and in --bigkeys, --memkeys, and --hotkeys per 100 cycles.\n"
             "  -n <db>            Database number.\n"
             "  -2                 Start session in RESP2 protocol mode.\n"
             "  -3                 Start session in RESP3 protocol mode.\n"
@@ -2406,19 +2378,10 @@ static void usage(int err) {
             "                     Default timeout: %d. Use 0 to wait forever.\n",
             CLI_DEFAULT_PIPE_TIMEOUT);
     fprintf(target,
-            "  --bigkeys          Sample keys looking for keys with many elements (complexity).\n"
-            "  --memkeys          Sample keys looking for keys consuming a lot of memory.\n"
-            "  --memkeys-samples <n> Sample keys looking for keys consuming a lot of memory.\n"
-            "                     And define number of key elements to sample\n"
-            "  --hotkeys          Sample keys looking for hot keys.\n"
-            "                     Only works when maxmemory-policy is *lfu.\n"
-            "                     This is equivalent to --hotkeys-count 16.\n"
-            "  --hotkeys-count <n> Sample keys looking for the n most hot keys.\n"
-            "                     Only works when maxmemory-policy is *lfu.\n"
             "  --scan             List all keys using the SCAN command.\n"
-            "  --pattern <pat>    Keys pattern when using the --scan, --bigkeys or --hotkeys\n"
+            "  --pattern <pat>    Keys pattern when using the --scan option\n"
             "                     options (default: *).\n"
-            "  --count <count>    Count option when using the --scan, --bigkeys or --hotkeys (default: 10).\n"
+            "  --count <count>    Count option when using the --scan (default: 10).\n"
             "  --quoted-pattern <pat> Same as --pattern, but the specified string can be\n"
             "                         quoted, in order to pass an otherwise non binary-safe string.\n"
             "  --intrinsic-latency <sec> Run a test to measure intrinsic system latency.\n"
@@ -3116,30 +3079,6 @@ static valkeyReply *sendScan(unsigned long long *it) {
     return reply;
 }
 
-static int getDbSize(void) {
-    valkeyReply *reply;
-    int size;
-
-    reply = valkeyCommand(context, "DBSIZE");
-
-    if (reply == NULL) {
-        fprintf(stderr, "\nI/O error\n");
-        exit(1);
-    } else if (reply->type == VALKEY_REPLY_ERROR) {
-        fprintf(stderr, "Couldn't determine DBSIZE: %s\n", reply->str);
-        exit(1);
-    } else if (reply->type != VALKEY_REPLY_INTEGER) {
-        fprintf(stderr, "Non INTEGER response from DBSIZE!\n");
-        exit(1);
-    }
-
-    /* Grab the number of keys and free our reply */
-    size = reply->integer;
-    freeReplyObject(reply);
-
-    return size;
-}
-
 static int getDatabases(valkeyContext *ctx) {
     valkeyReply *reply;
     int dbnum;
@@ -3165,408 +3104,9 @@ static int getDatabases(valkeyContext *ctx) {
     return dbnum;
 }
 
-typedef struct {
-    char *name;
-    char *sizecmd;
-    char *sizeunit;
-    unsigned long long biggest;
-    unsigned long long count;
-    unsigned long long totalsize;
-    sds biggest_key;
-} typeinfo;
-
-typeinfo type_string = {"string", "STRLEN", "bytes"};
-typeinfo type_stream = {"stream", "XLEN", "entries"};
-typeinfo type_other = {"other", NULL, "?"};
-
-static typeinfo *typeinfo_add(dict *types, char *name, typeinfo *type_template) {
-    typeinfo *info = zmalloc(sizeof(typeinfo));
-    *info = *type_template;
-    info->name = sdsnew(name);
-    dictAdd(types, info->name, info);
-    return info;
-}
-
-void type_free(void *val) {
-    typeinfo *info = val;
-    if (info->biggest_key) sdsfree(info->biggest_key);
-    sdsfree(info->name);
-    zfree(info);
-}
-
-static void dictEntryDestructorTypeinfoVal(void *entry) {
-    dictEntry *de = entry;
-    type_free(dictGetVal(de));
-    zfree(de);
-}
-
-static dictType typeinfoDictType = {
-    .entryGetKey = dictEntryGetKey,
-    .hashFunction = dictSdsHash,
-    .keyCompare = dictSdsKeyCompare,
-    .entryDestructor = dictEntryDestructorTypeinfoVal,
-};
-
-static void getKeyTypes(dict *types_dict, valkeyReply *keys, typeinfo **types) {
-    valkeyReply *reply;
-    unsigned int i;
-
-    /* Pipeline TYPE commands */
-    for (i = 0; i < keys->elements; i++) {
-        const char *argv[] = {"TYPE", keys->element[i]->str};
-        size_t lens[] = {4, keys->element[i]->len};
-        valkeyAppendCommandArgv(context, 2, argv, lens);
-    }
-
-    /* Retrieve types */
-    for (i = 0; i < keys->elements; i++) {
-        if (valkeyGetReply(context, (void **)&reply) != VALKEY_OK) {
-            fprintf(stderr, "Error getting type for key '%s' (%d: %s)\n", keys->element[i]->str, context->err,
-                    context->errstr);
-            exit(1);
-        } else if (reply->type != VALKEY_REPLY_STATUS) {
-            if (reply->type == VALKEY_REPLY_ERROR) {
-                fprintf(stderr, "TYPE returned an error: %s\n", reply->str);
-            } else {
-                fprintf(stderr, "Invalid reply type (%d) for TYPE on key '%s'!\n", reply->type, keys->element[i]->str);
-            }
-            exit(1);
-        }
-
-        sds typereply = sdsnew(reply->str);
-        dictEntry *de = dictFind(types_dict, typereply);
-        sdsfree(typereply);
-        typeinfo *type = NULL;
-        if (de)
-            type = dictGetVal(de);
-        else if (strcmp(reply->str, "none")) /* create new types for modules, (but not for deleted keys) */
-            type = typeinfo_add(types_dict, reply->str, &type_other);
-        types[i] = type;
-        freeReplyObject(reply);
-    }
-}
-
-static void
-getKeySizes(valkeyReply *keys, typeinfo **types, unsigned long long *sizes, int memkeys, unsigned memkeys_samples) {
-    valkeyReply *reply;
-    unsigned int i;
-
-    /* Pipeline size commands */
-    for (i = 0; i < keys->elements; i++) {
-        /* Skip keys that disappeared between SCAN and TYPE (or unknown types when not in memkeys mode) */
-        if (!types[i] || (!types[i]->sizecmd && !memkeys)) continue;
-
-        if (!memkeys) {
-            const char *argv[] = {types[i]->sizecmd, keys->element[i]->str};
-            size_t lens[] = {strlen(types[i]->sizecmd), keys->element[i]->len};
-            valkeyAppendCommandArgv(context, 2, argv, lens);
-        } else if (memkeys_samples == 0) {
-            const char *argv[] = {"MEMORY", "USAGE", keys->element[i]->str};
-            size_t lens[] = {6, 5, keys->element[i]->len};
-            valkeyAppendCommandArgv(context, 3, argv, lens);
-        } else {
-            sds samplesstr = sdsfromlonglong(memkeys_samples);
-            const char *argv[] = {"MEMORY", "USAGE", keys->element[i]->str, "SAMPLES", samplesstr};
-            size_t lens[] = {6, 5, keys->element[i]->len, 7, sdslen(samplesstr)};
-            valkeyAppendCommandArgv(context, 5, argv, lens);
-            sdsfree(samplesstr);
-        }
-    }
-
-    /* Retrieve sizes */
-    for (i = 0; i < keys->elements; i++) {
-        /* Skip keys that disappeared between SCAN and TYPE (or unknown types when not in memkeys mode) */
-        if (!types[i] || (!types[i]->sizecmd && !memkeys)) {
-            sizes[i] = 0;
-            continue;
-        }
-
-        /* Retrieve size */
-        if (valkeyGetReply(context, (void **)&reply) != VALKEY_OK) {
-            fprintf(stderr, "Error getting size for key '%s' (%d: %s)\n", keys->element[i]->str, context->err,
-                    context->errstr);
-            exit(1);
-        } else if (reply->type != VALKEY_REPLY_INTEGER) {
-            /* Theoretically the key could have been removed and
-             * added as a different type between TYPE and SIZE */
-            fprintf(stderr, "Warning:  %s on '%s' failed (may have changed type)\n",
-                    !memkeys ? types[i]->sizecmd : "MEMORY USAGE", keys->element[i]->str);
-            sizes[i] = 0;
-        } else {
-            sizes[i] = reply->integer;
-        }
-
-        freeReplyObject(reply);
-    }
-}
-
 static void longStatLoopModeStop(int s) {
     UNUSED(s);
     force_cancel_loop = 1;
-}
-
-static void findBigKeys(int memkeys, unsigned memkeys_samples) {
-    unsigned long long sampled = 0, total_keys, totlen = 0, *sizes = NULL, it = 0, scan_loops = 0;
-    valkeyReply *reply, *keys;
-    unsigned int arrsize = 0, i;
-    dictIterator *di;
-    dictEntry *de;
-    typeinfo **types = NULL;
-    double pct;
-
-    dict *types_dict = dictCreate(&typeinfoDictType);
-    typeinfo_add(types_dict, "string", &type_string);
-    typeinfo_add(types_dict, "stream", &type_stream);
-
-    signal(SIGINT, longStatLoopModeStop);
-    /* Total keys pre scanning */
-    total_keys = getDbSize();
-
-    /* Status message */
-    printf("\n# Scanning the entire keyspace to find biggest keys as well as\n");
-    printf("# average sizes per key type.  You can use -i 0.1 to sleep 0.1 sec\n");
-    printf("# per 100 SCAN commands (not usually needed).\n\n");
-
-    /* SCAN loop */
-    do {
-        /* Calculate approximate percentage completion */
-        pct = 100 * (double)sampled / total_keys;
-
-        /* Grab some keys and point to the keys array */
-        reply = sendScan(&it);
-        scan_loops++;
-        keys = reply->element[1];
-
-        /* Reallocate our type and size array if we need to */
-        if (keys->elements > arrsize) {
-            types = zrealloc(types, sizeof(typeinfo *) * keys->elements);
-            sizes = zrealloc(sizes, sizeof(unsigned long long) * keys->elements);
-
-            if (!types || !sizes) {
-                fprintf(stderr, "Failed to allocate storage for keys!\n");
-                exit(1);
-            }
-
-            arrsize = keys->elements;
-        }
-
-        /* Retrieve types and then sizes */
-        getKeyTypes(types_dict, keys, types);
-        getKeySizes(keys, types, sizes, memkeys, memkeys_samples);
-
-        /* Now update our stats */
-        for (i = 0; i < keys->elements; i++) {
-            typeinfo *type = types[i];
-            /* Skip keys that disappeared between SCAN and TYPE */
-            if (!type) continue;
-
-            type->totalsize += sizes[i];
-            type->count++;
-            totlen += keys->element[i]->len;
-            sampled++;
-
-            if (type->biggest < sizes[i]) {
-                /* Keep track of biggest key name for this type */
-                if (type->biggest_key) sdsfree(type->biggest_key);
-                type->biggest_key = sdscatrepr(sdsempty(), keys->element[i]->str, keys->element[i]->len);
-                if (!type->biggest_key) {
-                    fprintf(stderr, "Failed to allocate memory for key!\n");
-                    exit(1);
-                }
-
-                printf("[%05.2f%%] Biggest %-6s found so far '%s' with %llu %s\n", pct, type->name, type->biggest_key,
-                       sizes[i], !memkeys ? type->sizeunit : "bytes");
-
-                /* Keep track of the biggest size for this type */
-                type->biggest = sizes[i];
-            }
-
-            /* Update overall progress */
-            if (sampled % 1000000 == 0) {
-                printf("[%05.2f%%] Sampled %llu keys so far\n", pct, sampled);
-            }
-        }
-
-        /* Sleep if we've been directed to do so */
-        if (config.interval && (scan_loops % 100) == 0) {
-            usleep(config.interval);
-        }
-
-        freeReplyObject(reply);
-    } while (force_cancel_loop == 0 && it != 0);
-
-    if (types) zfree(types);
-    if (sizes) zfree(sizes);
-
-    /* We're done */
-    printf("\n-------- Summary --------\n\n");
-    if (force_cancel_loop) printf("[%05.2f%%] ", pct);
-    printf("Sampled %llu keys in the keyspace!\n", sampled);
-    printf("Total key length in bytes is %llu (avg len %.2f)\n\n", totlen, totlen ? (double)totlen / sampled : 0);
-
-    /* Output the biggest keys we found, for types we did find */
-    di = dictGetIterator(types_dict);
-    while ((de = dictNext(di))) {
-        typeinfo *type = dictGetVal(de);
-        if (type->biggest_key) {
-            printf("Biggest %6s found '%s' has %llu %s\n", type->name, type->biggest_key, type->biggest,
-                   !memkeys ? type->sizeunit : "bytes");
-        }
-    }
-    dictReleaseIterator(di);
-
-    printf("\n");
-
-    di = dictGetIterator(types_dict);
-    while ((de = dictNext(di))) {
-        typeinfo *type = dictGetVal(de);
-        printf("%llu %ss with %llu %s (%05.2f%% of keys, avg size %.2f)\n", type->count, type->name, type->totalsize,
-               !memkeys ? type->sizeunit : "bytes", sampled ? 100 * (double)type->count / sampled : 0,
-               type->count ? (double)type->totalsize / type->count : 0);
-    }
-    dictReleaseIterator(di);
-
-    dictRelease(types_dict);
-
-    /* Success! */
-    exit(0);
-}
-
-static void getKeyFreqs(valkeyReply *keys, unsigned long long *freqs) {
-    valkeyReply *reply;
-    unsigned int i;
-
-    /* Pipeline OBJECT freq commands */
-    for (i = 0; i < keys->elements; i++) {
-        const char *argv[] = {"OBJECT", "FREQ", keys->element[i]->str};
-        size_t lens[] = {6, 4, keys->element[i]->len};
-        valkeyAppendCommandArgv(context, 3, argv, lens);
-    }
-
-    /* Retrieve freqs */
-    for (i = 0; i < keys->elements; i++) {
-        if (valkeyGetReply(context, (void **)&reply) != VALKEY_OK) {
-            sds keyname = sdscatrepr(sdsempty(), keys->element[i]->str, keys->element[i]->len);
-            fprintf(stderr, "Error getting freq for key '%s' (%d: %s)\n", keyname, context->err, context->errstr);
-            sdsfree(keyname);
-            exit(1);
-        } else if (reply->type != VALKEY_REPLY_INTEGER) {
-            if (reply->type == VALKEY_REPLY_ERROR) {
-                fprintf(stderr, "Error: %s\n", reply->str);
-                exit(1);
-            } else {
-                sds keyname = sdscatrepr(sdsempty(), keys->element[i]->str, keys->element[i]->len);
-                fprintf(stderr, "Warning: OBJECT freq on '%s' failed (may have been deleted)\n", keyname);
-                sdsfree(keyname);
-                freqs[i] = 0;
-            }
-        } else {
-            freqs[i] = reply->integer;
-        }
-        freeReplyObject(reply);
-    }
-}
-
-static void findHotKeys(void) {
-    valkeyReply *keys, *reply;
-    unsigned long long *counters = NULL;
-    sds *hotkeys = NULL;
-    unsigned long long sampled = 0, total_keys, *freqs = NULL, it = 0, scan_loops = 0;
-    unsigned int arrsize = 0, i, k;
-    double pct;
-
-    counters = zrealloc(counters, sizeof(unsigned long long) * config.hotkeys_count);
-    hotkeys = zrealloc(hotkeys, sizeof(sds) * config.hotkeys_count);
-    unsigned long long nums;
-    for (nums = 0; nums < config.hotkeys_count; nums++) {
-        counters[nums] = 0;
-        hotkeys[nums] = NULL;
-    }
-
-    signal(SIGINT, longStatLoopModeStop);
-    /* Total keys pre scanning */
-    total_keys = getDbSize();
-
-    /* Status message */
-    printf("\n# Scanning the entire keyspace to find hot keys as well as\n");
-    printf("# average sizes per key type.  You can use -i 0.1 to sleep 0.1 sec\n");
-    printf("# per 100 SCAN commands (not usually needed).\n\n");
-
-    /* SCAN loop */
-    do {
-        /* Calculate approximate percentage completion */
-        pct = 100 * (double)sampled / total_keys;
-
-        /* Grab some keys and point to the keys array */
-        reply = sendScan(&it);
-        scan_loops++;
-        keys = reply->element[1];
-
-        /* Reallocate our freqs array if we need to */
-        if (keys->elements > arrsize) {
-            freqs = zrealloc(freqs, sizeof(unsigned long long) * keys->elements);
-
-            if (!freqs) {
-                fprintf(stderr, "Failed to allocate storage for keys!\n");
-                exit(1);
-            }
-
-            arrsize = keys->elements;
-        }
-
-        getKeyFreqs(keys, freqs);
-
-        /* Now update our stats */
-        for (i = 0; i < keys->elements; i++) {
-            sampled++;
-            /* Update overall progress */
-            if (sampled % 1000000 == 0) {
-                printf("[%05.2f%%] Sampled %llu keys so far\n", pct, sampled);
-            }
-
-            /* Use eviction pool here */
-            k = 0;
-            while (k < config.hotkeys_count && freqs[i] > counters[k]) k++;
-            if (k == 0) continue;
-            k--;
-            if (k == 0 || counters[k] == 0) {
-                sdsfree(hotkeys[k]);
-            } else {
-                sdsfree(hotkeys[0]);
-                memmove(counters, counters + 1, sizeof(counters[0]) * k);
-                memmove(hotkeys, hotkeys + 1, sizeof(hotkeys[0]) * k);
-            }
-            counters[k] = freqs[i];
-            hotkeys[k] = sdscatrepr(sdsempty(), keys->element[i]->str, keys->element[i]->len);
-            printf("[%05.2f%%] Hot key '%s' found so far with counter %llu\n", pct, hotkeys[k], freqs[i]);
-        }
-
-        /* Sleep if we've been directed to do so */
-        if (config.interval && (scan_loops % 100) == 0) {
-            usleep(config.interval);
-        }
-
-        freeReplyObject(reply);
-    } while (force_cancel_loop == 0 && it != 0);
-
-    if (freqs) zfree(freqs);
-
-    /* We're done */
-    printf("\n-------- Summary --------\n\n");
-    if (force_cancel_loop) printf("[%05.2f%%] ", pct);
-    printf("Sampled %llu keys in the keyspace!\n", sampled);
-
-    for (i = 1; i <= config.hotkeys_count; i++) {
-        k = config.hotkeys_count - i;
-        if (counters[k] > 0) {
-            printf("hot key found with counter: %llu\tkeyname: %s\n", counters[k], hotkeys[k]);
-            sdsfree(hotkeys[k]);
-        }
-    }
-    if (counters) zfree(counters);
-    if (hotkeys) zfree(hotkeys);
-
-    exit(0);
 }
 
 /*------------------------------------------------------------------------------
@@ -4012,9 +3552,6 @@ int main(int argc, char **argv) {
     config.pattern = NULL;
     config.pipe_mode = 0;
     config.pipe_timeout = CLI_DEFAULT_PIPE_TIMEOUT;
-    config.bigkeys = 0;
-    config.memkeys = 0;
-    config.hotkeys = 0;
     config.stdin_lastarg = 0;
     config.stdin_tag_arg = 0;
     config.stdin_tag_name = NULL;
@@ -4080,24 +3617,6 @@ int main(int argc, char **argv) {
     if (config.pipe_mode) {
         if (cliConnect(0) == VALKEY_ERR) exit(1);
         pipeMode();
-    }
-
-    /* Find big keys */
-    if (config.bigkeys) {
-        if (cliConnect(0) == VALKEY_ERR) exit(1);
-        findBigKeys(0, 0);
-    }
-
-    /* Find large keys */
-    if (config.memkeys) {
-        if (cliConnect(0) == VALKEY_ERR) exit(1);
-        findBigKeys(1, config.memkeys_samples);
-    }
-
-    /* Find hot keys */
-    if (config.hotkeys) {
-        if (cliConnect(0) == VALKEY_ERR) exit(1);
-        findHotKeys();
     }
 
     /* Stat mode */

@@ -337,30 +337,14 @@ start_server {tags {"info" "external:skip" "debug_defrag:skip"}} {
 }
 
 start_server {tags {"info" "external:skip"}} {
-    test {memory: database overhead and rehashing dict count} {
+    test {memory: database overhead of a rehashing dict} {
         r flushall
         set info_mem [r info memory]
-        set mem_stats [r memory stats]
         assert_equal [getInfoProperty $info_mem mem_overhead_db_hashtable_rehashing] {0}
-        assert_equal [dict get $mem_stats overhead.db.hashtable.lut] {0}
-        assert_equal [dict get $mem_stats overhead.db.hashtable.rehashing] {0}
-        assert_equal [dict get $mem_stats db.dict.rehashing.count] {0}
         # Initial dict expand is not rehashing
         r set a b
         set info_mem [r info memory]
-        set mem_stats [r memory stats]
         assert_equal [getInfoProperty $info_mem mem_overhead_db_hashtable_rehashing] {0}
-        # overhead.db.hashtable.lut = memory overhead of hashtable including hashtable struct and tables
-        set hashtable_overhead [dict get $mem_stats overhead.db.hashtable.lut]
-        if {$hashtable_overhead < 140} {
-            # 32-bit version (hashtable struct + 1 bucket of 64 bytes)
-            set bits 32
-        } else {
-            set bits 64
-        }
-        assert_range [dict get $mem_stats overhead.db.hashtable.lut] 1 256
-        assert_equal [dict get $mem_stats overhead.db.hashtable.rehashing] {0}
-        assert_equal [dict get $mem_stats db.dict.rehashing.count] {0}
         # set 7 more keys to trigger rehashing
         # get the info within a transaction to make sure the rehashing is not completed
         r multi
@@ -371,7 +355,7 @@ start_server {tags {"info" "external:skip"}} {
         r set f g
         r set g h
         r set h i
-        if {$bits == 32} {
+        if {[s arch_bits] == 32} {
             # In 32-bit mode, we have 12 elements per bucket. Insert five more
             # to trigger rehashing.
             r set aa aa
@@ -381,14 +365,9 @@ start_server {tags {"info" "external:skip"}} {
             r set ee ee
         }
         r info memory
-        r memory stats
         set res [r exec]
-        set info_mem [lindex $res end-1]
-        set mem_stats [lindex $res end]
+        set info_mem [lindex $res end]
         assert_range [getInfoProperty $info_mem mem_overhead_db_hashtable_rehashing] 1 64
-        assert_range [dict get $mem_stats overhead.db.hashtable.lut] 1 300
-        assert_range [dict get $mem_stats overhead.db.hashtable.rehashing] 1 64
-        assert_equal [dict get $mem_stats db.dict.rehashing.count] {1}
     }
 }
 

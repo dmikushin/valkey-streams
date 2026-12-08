@@ -36,16 +36,6 @@ start_server {tags {"expire"}} {
         r ttl x
     } {1[345]}
 
-    test {PERSIST can undo an EXPIRE} {
-        r set x foo
-        r expire x 50
-        list [r ttl x] [r persist x] [r ttl x] [r get x]
-    } {50 1 -1 foo}
-
-    test {PERSIST returns 0 against nonexistent or non volatile keys} {
-        r set x foo
-        list [r persist foo] [r persist nokeyatall]
-    } {0 0}
 
     test {EXPIRE precision is now the millisecond} {
         # This test is very likely to do a false positive if the
@@ -334,11 +324,6 @@ start_server {tags {"expire"}} {
             r pexpireat foo10 [expr [clock seconds]*1000+100000]
             r set foo11 bar
             r expireat foo11 [expr [clock seconds]-100]
-            # RESTORE commands
-            r set foo16 bar
-            set encoded [r dump foo16]
-            r restore foo17 100000 $encoded
-            r restore foo18 [expr [clock milliseconds]+100000] $encoded absttl
 
             # Assert that each TTL-related command are persisted with absolute timestamps in AOF
             assert_aof_content $aof {
@@ -357,9 +342,6 @@ start_server {tags {"expire"}} {
                 {pexpireat foo10 *}
                 {set foo11 bar}
                 {unlink foo11}
-                {set foo16 bar}
-                {restore foo17 * * ABSTTL}
-                {restore foo18 * * absttl}
             }
 
             # Remember the absolute TTLs of all the keys
@@ -372,9 +354,6 @@ start_server {tags {"expire"}} {
             set ttl9 [r pexpiretime foo9]
             set ttl10 [r pexpiretime foo10]
             assert_equal "-2" [r pexpiretime foo11] ; # foo11 is gone
-            assert_equal "-1" [r pexpiretime foo16] ; # foo16 has no TTL
-            set ttl17 [r pexpiretime foo17]
-            set ttl18 [r pexpiretime foo18]
 
             # Let some time pass and reload data from AOF
             after 2000
@@ -390,9 +369,6 @@ start_server {tags {"expire"}} {
             assert_range [r ttl foo9] 90 98
             assert_range [r ttl foo10] 90 98
             assert_equal [r ttl foo11] "-2" ; # foo11 is gone
-            assert_equal [r ttl foo16] "-1" ; # foo16 has no TTL
-            assert_range [r ttl foo17] 90 98
-            assert_range [r ttl foo18] 90 98
 
             # Assert that all keys have restored the same absolute TTLs from AOF
             assert_equal [r pexpiretime foo1] $ttl1
@@ -404,9 +380,6 @@ start_server {tags {"expire"}} {
             assert_equal [r pexpiretime foo9] $ttl9
             assert_equal [r pexpiretime foo10] $ttl10
             assert_equal [r pexpiretime foo11] "-2" ; # foo11 is gone
-            assert_equal [r pexpiretime foo16] "-1" ; # foo16 has no TTL
-            assert_equal [r pexpiretime foo17] $ttl17
-            assert_equal [r pexpiretime foo18] $ttl18
         } {} {needs:debug}
     }
 
@@ -434,11 +407,6 @@ start_server {tags {"expire"}} {
         r expireat foo3 [expr [clock seconds]+100]
         r pexpireat foo3 [expr [clock seconds]*1000+100000]
         r expireat foo3 [expr [clock seconds]-100]
-        # RESTORE commands
-        r set foo5 bar
-        set encoded [r dump foo5]
-        r restore foo6 100000 $encoded
-        r restore foo7 [expr [clock milliseconds]+100000] $encoded absttl
 
         assert_propagation_stream $repl {
             {select *}
@@ -453,9 +421,6 @@ start_server {tags {"expire"}} {
             {pexpireat foo3 *}
             {pexpireat foo3 *}
             {unlink foo3}
-            {set foo5 bar}
-            {restore foo6 * * ABSTTL}
-            {restore foo7 * * absttl}
         }
         close_propagation_stream $repl
     } {} {needs:repl}
@@ -638,27 +603,6 @@ start_server {tags {"expire"}} {
         set repl [attach_to_propagation_stream]
 
         r scan 0
-
-        assert_propagation_stream $repl {
-            {select *}
-            {unlink foo*}
-            {unlink foo*}
-        }
-        close_propagation_stream $repl
-        assert_equal [r debug set-active-expire 1] {OK}
-    } {} {needs:debug}
-
-    test {RANDOMKEY: Lazy-expire should not be wrapped in MULTI/EXEC} {
-        r debug set-active-expire 0
-        r flushall
-
-        r set foo1 bar PX 1
-        r set foo2 bar PX 1
-        after 2
-
-        set repl [attach_to_propagation_stream]
-
-        r randomkey
 
         assert_propagation_stream $repl {
             {select *}

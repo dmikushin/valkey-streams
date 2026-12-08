@@ -2,17 +2,6 @@ proc cmdstat {cmd} {
     return [cmdrstat $cmd r]
 }
 
-proc getlru {key} {
-    set objinfo [r debug object $key]
-    foreach info $objinfo {
-        set kvinfo [split $info ":"]
-        if {[string compare [lindex $kvinfo 0] "lru"] == 0} {
-            return [lindex $kvinfo 1]
-        }
-    }
-    fail "Can't get LRU info with DEBUG OBJECT"
-}
-
 start_server {tags {"introspection"}} {
 
     test {TTL, TYPE and EXISTS do not alter the last access time of a key} {
@@ -21,35 +10,8 @@ start_server {tags {"introspection"}} {
         r ttl foo
         r type foo
         r exists foo
-        assert {[r object idletime foo] >= 2}
-    }
-
-    test {OBJECT introspection commands return null for missing keys} {
-        set rd [valkey_client]
-        test_defer [list $rd close]
-        $rd readraw 1
-        set null_reply [expr {$::force_resp3 ? {_} : {$-1}}]
-        assert_equal $null_reply [$rd object idletime missing]
-        assert_equal $null_reply [$rd object refcount missing]
-    }
-
-    proc test_touch_alters_access_time {} {
-        r set foo bar
-        after 3000
-        r touch foo
-        assert {[r object idletime foo] < 2}
-    }
-
-    test {TOUCH alters the last access time of a key} {
-        test_touch_alters_access_time
-    }
-
-    test {TOUCH returns the number of existing keys specified} {
-        r flushdb
-        r set key1{t} 1
-        r set key2{t} 2
-        r touch key0{t} key1{t} key2{t} key3{t}
-    } 2
+        assert {[debug_object_field foo lru_seconds_idle] >= 2}
+    } {} {needs:debug}
 
     test {command stats for EXPIRE} {
         r config resetstat
@@ -120,23 +82,6 @@ start_server {tags {"introspection"}} {
         assert_equal {key} [r command getkeys get key]
     }
 
-    test {COMMAND DOCS marks RESTORE eviction metadata as mutually exclusive} {
-        foreach command {restore} {
-            set docs [dict get [r command docs $command] $command]
-            set eviction [lindex [dict get $docs arguments] 5]
-            assert_equal oneof [dict get $eviction type]
-            assert_equal {optional} [dict get $eviction flags]
-
-            set options [dict get $eviction arguments]
-            foreach {index token} {0 IDLETIME 1 FREQ} {
-                set option [lindex $options $index]
-                assert_equal integer [dict get $option type]
-                assert_equal $token [dict get $option token]
-                assert {![dict exists $option flags]}
-            }
-        }
-    }
-
     test {COMMAND GETKEYS EXEC} {
         assert_equal {} [r command getkeys exec]
         assert_equal {key} [r command getkeys exec ifeq key value]
@@ -152,10 +97,6 @@ start_server {tags {"introspection"}} {
     test {COMMAND GETKEYSANDFLAGS EXEC} {
         assert_equal {} [r command getkeysandflags exec]
         assert_equal {{key {RO access}}} [r command getkeysandflags exec ifeq key value]
-    }
-
-    test {COMMAND GETKEYS MEMORY USAGE} {
-        assert_equal {key} [r command getkeys memory usage key]
     }
 
     test {COMMAND GETKEYS XGROUP} {
@@ -255,7 +196,7 @@ start_server {tags {"introspection"}} {
         assert_equal {*0} $subcommands_hdr
     } {} {resp3}
 
-    foreach cmd {SET GET XADD XLEN PING MEMORY MEMORY|USAGE RENAME} {
+    foreach cmd {SET GET XADD XLEN PING} {
         test "$cmd command will not be marked with movablekeys" {
             set info [lindex [r command info $cmd] 0]
             assert_no_match {*movablekeys*} [lindex $info 2]
@@ -266,47 +207,6 @@ start_server {tags {"introspection"}} {
         test "$cmd command is marked with movablekeys" {
             set info [lindex [r command info $cmd] 0]
             assert_match {*movablekeys*} [lindex $info 2]
-        }
-    }
-
-    test "fuzzy traffic generator covers every data type" {
-        # generate_fuzzy_traffic_on_key picks the commands to send by the type of
-        # the key it is given. A data type with no command list makes the corrupt
-        # dump fuzzer fail as soon as it restores a key of that type, which is
-        # easy to miss because it depends on the payload it happens to corrupt.
-        # Catch it here instead, where it fails on the very first CI run.
-
-        # COMMAND DOCS group -> type name reported by TYPE.
-        set type_groups [dict create string string stream stream]
-        # Groups whose commands operate on the types above rather than adding one
-        # of their own, plus the groups that are not about keys at all.
-        set typeless_groups {connection generic server transactions}
-
-        set supported [fuzzy_traffic_commands_by_type]
-        set uncovered {}
-        foreach {name doc} [r command docs] {
-            # skip anything lacking a group field
-            if {![dict exists $doc group]} continue
-            # skip typeless_groups
-            set group [dict get $doc group]
-            if {[lsearch -exact $typeless_groups $group] != -1} continue
-            if {![dict exists $type_groups $group] || ![dict exists $supported [dict get $type_groups $group]]} {
-                lappend uncovered $group
-            }
-        }
-        if {[llength $uncovered]} {
-            fail "command groups with no fuzzy traffic command list: [lsort -unique $uncovered].\
-                  Add them to fuzzy_traffic_commands_by_type in tests/support/util.tcl, and create a key\
-                  of that type in generate_types in tests/integration/corrupt-dump-fuzzer.tcl."
-        }
-
-        foreach {type cmds} $supported {
-            # SCAN validates the type name against the server's own type table, so
-            # this rejects a type key that was misspelled.
-            r scan 0 type $type
-            foreach cmd $cmds {
-                assert_not_equal {} [lindex [r command info $cmd] 0] "$type command $cmd does not exist"
-            }
         }
     }
 

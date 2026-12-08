@@ -1863,7 +1863,6 @@ void createSharedObjects(void) {
     shared.lastid = createSharedString("LASTID");
     shared.default_username = createSharedString("default");
     shared.setid = createSharedString("SETID");
-    shared.absttl = createSharedString("ABSTTL");
     shared.createconsumer = createSharedString("CREATECONSUMER");
     shared.special_equals = createSharedString("=");
 
