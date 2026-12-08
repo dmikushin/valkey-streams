@@ -564,14 +564,6 @@ void loadServerConfigFromString(sds config) {
                 err = buf;
                 goto loaderr;
             }
-        } else if (!strcasecmp(argv[0], "role") && argc >= 2) {
-            int argc_err;
-            if (ACLAppendRoleForLoading(argv, argc, &argc_err) == C_ERR) {
-                const char *errmsg = ACLSetStringError();
-                snprintf(buf, sizeof(buf), "Error in role declaration '%s': %s", argv[argc_err], errmsg);
-                err = buf;
-                goto loaderr;
-            }
         } else {
             err = "Bad directive or wrong number of arguments";
             goto loaderr;
@@ -1127,8 +1119,7 @@ struct rewriteConfigState *rewriteConfigReadOldFile(char *path) {
             (!lookupConfig(argv[0]) &&
              /* The following is a list of config features that are only supported in
               * config file parsing and are not recognized by lookupConfig */
-             strcasecmp(argv[0], "include") && strcasecmp(argv[0], "rename-command") && strcasecmp(argv[0], "user") &&
-             strcasecmp(argv[0], "role"))) {
+             strcasecmp(argv[0], "include") && strcasecmp(argv[0], "rename-command") && strcasecmp(argv[0], "user"))) {
             /* The line is either unparsable for some reason, for
              * instance it may have unbalanced quotes, or may contain a
              * config that doesn't exist anymore. Load it as a comment. */
@@ -1377,8 +1368,9 @@ void rewriteConfigSaveOption(standardConfig *config, const char *name, struct re
     rewriteConfigMarkAsProcessed(state, name);
 }
 
-/* Rewrite the user or role option. */
-static void rewriteConfigAclOption(struct rewriteConfigState *state, const char *directive, rax *table) {
+/* Rewrite the user option. */
+static void rewriteConfigUserOption(struct rewriteConfigState *state) {
+    const char *directive = "user";
     /* If there is a user file defined we just mark this configuration
      * directive as processed, so that all the lines containing users
      * inside the config file gets discarded. */
@@ -1387,11 +1379,11 @@ static void rewriteConfigAclOption(struct rewriteConfigState *state, const char 
         return;
     }
 
-    /* Otherwise, scan the table and rewrite every line. Note that in case the
-     * table here is empty, the effect will just be to comment all the matching
-     * directives inside the config file. */
+    /* Otherwise, scan the users list and rewrite every line. Note that in case
+     * the list here is empty, the effect will just be to comment all the
+     * matching directives inside the config file. */
     raxIterator ri;
-    raxStart(&ri, table);
+    raxStart(&ri, Users);
     raxSeek(&ri, "^", NULL, 0);
     while (raxNext(&ri)) {
         user *u = ri.data;
@@ -1405,7 +1397,7 @@ static void rewriteConfigAclOption(struct rewriteConfigState *state, const char 
     }
     raxStop(&ri);
 
-    /* Mark the directive as processed in case the table is empty. */
+    /* Mark the directive as processed in case the list is empty. */
     rewriteConfigMarkAsProcessed(state, directive);
 }
 
@@ -1681,8 +1673,7 @@ int rewriteConfig(char *path, int force_write) {
     }
     dictReleaseIterator(di);
 
-    rewriteConfigAclOption(state, "role", Roles);
-    rewriteConfigAclOption(state, "user", Users);
+    rewriteConfigUserOption(state);
 
     /* Step 3: remove all the orphaned lines in the old file, that is, lines
      * that were used by a config option and are no longer used, like in case
