@@ -137,24 +137,6 @@ start_server {tags {"introspection"}} {
         }
     }
 
-    test {COMMAND DOCS marks LCS LEN and IDX as mutually exclusive} {
-        set docs [dict get [r command docs lcs] lcs]
-        set output [lindex [dict get $docs arguments] 2]
-        assert_equal oneof [dict get $output type]
-        assert_equal {optional} [dict get $output flags]
-
-        set options [dict get $output arguments]
-        foreach {index token} {0 LEN 1 IDX} {
-            set option [lindex $options $index]
-            assert_equal pure-token [dict get $option type]
-            assert_equal $token [dict get $option token]
-            assert {![dict exists $option flags]}
-        }
-
-        # MINMATCHLEN follows the output selector directly.
-        assert_equal MINMATCHLEN [dict get [lindex [dict get $docs arguments] 3] token]
-    }
-
     test {COMMAND GETKEYS EXEC} {
         assert_equal {} [r command getkeys exec]
         assert_equal {key} [r command getkeys exec ifeq key value]
@@ -162,7 +144,7 @@ start_server {tags {"introspection"}} {
 
     test {COMMAND GETKEYSANDFLAGS} {
         assert_equal {{k1 {OW update}}} [r command getkeysandflags set k1 v1]
-        assert_equal {{k1 {OW update}} {k2 {OW update}}} [r command getkeysandflags mset k1 v1 k2 v2]
+        assert_equal {{k1 {RM delete}} {k2 {RM delete}}} [r command getkeysandflags del k1 k2]
         assert_equal {{k1 {RW update}}} [r command getkeysandflags xadd k1 * f v]
         assert_equal {{k1 {RO access}} {k2 {RO access}}} [r command getkeysandflags xread streams k1 k2 0 0]
     }
@@ -180,10 +162,6 @@ start_server {tags {"introspection"}} {
         assert_equal {key} [r command getkeys xgroup create key groupname $]
     }
 
-    test {COMMAND GETKEYS LCS} {
-        assert_equal {key1 key2} [r command getkeys lcs key1 key2]
-    }
-
     test {COMMAND GETKEYS MORE THAN 256 KEYS} {
         set all_keys [list]
         set numkeys 260
@@ -192,26 +170,6 @@ start_server {tags {"introspection"}} {
         }
         # More keys than the static key buffer of getKeysResult holds.
         assert_equal $all_keys [r command getkeys XREAD STREAMS {*}$all_keys {*}[lrepeat $numkeys 0]]
-    }
-
-    test {COMMAND GETKEYS MSETEX} {
-        assert_equal {key1{t}} [r command getkeys msetex 1 key1{t} val1]
-        assert_equal {key1{t} key2{t}} [r command getkeys msetex 2 key1{t} val1 key2{t} val2]
-        assert_equal {key1{t} key2{t} key3{t}} [r command getkeys msetex 3 key1{t} val1 key2{t} val2 key3{t} val3]
-
-        assert_equal {key1{t} key2{t}} [r command getkeys msetex 2 key1{t} val1 key2{t} val2 ex 10]
-        assert_equal {key1{t} key2{t}} [r command getkeys msetex 2 key1{t} val1 key2{t} val2 keepttl]
-        assert_equal {key1{t} key2{t}} [r command getkeys msetex 2 key1{t} val1 key2{t} val2 nx]
-    }
-
-    test {COMMAND GETKEYSANDFLAGS MSETEX} {
-        assert_equal {{key1{t} {OW update}}} [r command getkeysandflags msetex 1 key1{t} val1]
-        assert_equal {{key1{t} {OW update}} {key2{t} {OW update}}} [r command getkeysandflags msetex 2 key1{t} val1 key2{t} val2]
-        assert_equal {{key1{t} {OW update}} {key2{t} {OW update}} {key3{t} {OW update}}} [r command getkeysandflags msetex 3 key1{t} val1 key2{t} val2 key3{t} val2]
-
-        assert_equal {{key1{t} {OW update}} {key2{t} {OW update}}} [r command getkeysandflags msetex 2 key1{t} val1 key2{t} val2 ex 10]
-        assert_equal {{key1{t} {OW update}} {key2{t} {OW update}}} [r command getkeysandflags msetex 2 key1{t} val1 key2{t} val2 keepttl]
-        assert_equal {{key1{t} {OW update}} {key2{t} {OW update}}} [r command getkeysandflags msetex 2 key1{t} val1 key2{t} val2 nx]
     }
 
     test "COMMAND LIST syntax error" {
@@ -297,14 +255,14 @@ start_server {tags {"introspection"}} {
         assert_equal {*0} $subcommands_hdr
     } {} {resp3}
 
-    foreach cmd {SET GET MSET XADD XLEN PING MEMORY MEMORY|USAGE RENAME} {
+    foreach cmd {SET GET XADD XLEN PING MEMORY MEMORY|USAGE RENAME} {
         test "$cmd command will not be marked with movablekeys" {
             set info [lindex [r command info $cmd] 0]
             assert_no_match {*movablekeys*} [lindex $info 2]
         }
     }
 
-    foreach cmd {XREAD XREADGROUP EXEC MSETEX} {
+    foreach cmd {XREAD XREADGROUP EXEC} {
         test "$cmd command is marked with movablekeys" {
             set info [lindex [r command info $cmd] 0]
             assert_match {*movablekeys*} [lindex $info 2]

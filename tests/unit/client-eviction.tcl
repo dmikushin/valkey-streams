@@ -73,10 +73,10 @@ start_server {} {
         r flushdb
         lassign [gen_client] rr cname
         # Attempt a large multi-bulk command under eviction limit
-        $rr mset k v k2 [string repeat v 1000000]
-        assert_equal [$rr get k] v
+        $rr set k [string repeat v 1000000]
+        assert_equal [$rr exists k] 1
         # Attempt another command, now causing client eviction
-        catch { $rr mset k v k2 [string repeat v $maxmemory_clients] } e
+        catch { $rr set k [string repeat v $maxmemory_clients] } e
         assert {![client_exists $cname]}
         $rr close
     }
@@ -185,13 +185,13 @@ start_server {} {
 
     test "client evicted due to output buf" {
         r flushdb
-        r setrange k 200000 v
+        r debug populate 1 k 200001
         set rr [valkey_deferring_client]
         $rr client setname test_client
         $rr flush
         assert {[$rr read] == "OK"}
         # Attempt a large response under eviction limit
-        $rr get k
+        $rr get k:0
         $rr flush
         assert {[string length [$rr read]] == 200001}
         set mem [client_field test_client tot-mem]
@@ -203,7 +203,7 @@ start_server {} {
             if { [catch {
                 set mem [client_field test_client tot-mem]
                 assert {$mem < $maxmemory_clients}
-                $rr get k
+                $rr get k:0
                 $rr flush
                } e]} {
                 assert {![client_exists test_client]}
@@ -251,7 +251,7 @@ start_server {} {
     test "avoid client eviction when client is freed by output buffer limit" {
         r flushdb
         set obuf_size [expr {$obuf_limit + [mb 1]}]
-        r setrange k $obuf_size v
+        r debug populate 1 k [expr {$obuf_size + 1}]
         set rr1 [valkey_client]
         $rr1 client setname "qbuf-client"
         set rr2 [valkey_deferring_client]
@@ -273,9 +273,9 @@ start_server {} {
         # between two command processing (with no sleep) we don't perform any client eviction
         # because the obuf limit is enforced with precedence.
         pause_process $server_pid
-        $rr2 get k
+        $rr2 get k:0
         $rr2 flush
-        $rr3 get k
+        $rr3 get k:0
         $rr3 flush
         resume_process $server_pid
         r ping ;# make sure a full event loop cycle is processed before issuing CLIENT LIST
@@ -492,7 +492,7 @@ start_server {} {
         r config set maxmemory-clients 0
 
         test "client total memory grows during $type" {
-            r setrange k [mb 1] v
+            r debug populate 1 k [expr {[mb 1] + 1}]
             set rr [valkey_client]
             $rr client setname test_client
             if {$type eq "client no-evict"} {
@@ -505,7 +505,7 @@ start_server {} {
             # the tot-mem of client has increased (OS buffers didn't swallow it)
             # and eviction not occurring.
             while {true} {
-                $rr get k
+                $rr get k:0
                 $rr flush
                 after 10
                 if {[client_field test_client tot-mem] > [mb 10]} {
@@ -545,7 +545,7 @@ start_server {} {
         r config set min-string-size-avoid-copy-reply 0
         r config set min-string-size-avoid-copy-reply-threaded 0
 
-        r setrange fat 300000 x
+        r debug populate 1 fat 300001
 
         # First waiter (served first). Must not be the eviction victim.
         set rdA [valkey_deferring_client]
@@ -564,7 +564,7 @@ start_server {} {
         $rdB flush
         assert_equal OK [$rdB read]
         while {[client_field xread_b tot-mem] < 2000000} {
-            $rdB get fat
+            $rdB get fat:0
             $rdB flush
         }
         # Leave GET replies unread so tot-mem stays large while blocked.
@@ -609,7 +609,7 @@ start_server {} {
         r config set min-string-size-avoid-copy-reply 0
         r config set min-string-size-avoid-copy-reply-threaded 0
 
-        r setrange fat 300000 x
+        r debug populate 1 fat 300001
         # Many small entries: an XREAD of half of them is a ~2MB reply that is copied into the
         # output buffer of the client that gets it.
         set count 20000
@@ -649,7 +649,7 @@ start_server {} {
         assert_equal OK [$rdX read]
         set gets 0
         while {[client_field executing tot-mem] < [mb 3]} {
-            $rdX get fat
+            $rdX get fat:0
             $rdX flush
             incr gets
             wait_for_condition 100 10 {

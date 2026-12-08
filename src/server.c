@@ -1799,15 +1799,11 @@ void createSharedObjects(void) {
 
     /* Shared command responses */
     shared.ok = createSharedString("+OK\r\n");
-    shared.emptybulk = createSharedString("$0\r\n\r\n");
     shared.czero = createSharedString(":0\r\n");
     shared.cone = createSharedString(":1\r\n");
     shared.emptyarray = createSharedString("*0\r\n");
     shared.pong = createSharedString("+PONG\r\n");
     shared.queued = createSharedString("+QUEUED\r\n");
-    shared.emptyscan = createSharedString("*2\r\n$1\r\n0\r\n*0\r\n");
-    shared.space = createSharedString(" ");
-    shared.plus = createSharedString("+");
 
     /* Shared command error responses */
     shared.wrongtypeerr = createSharedString("-WRONGTYPE Operation against a key holding the wrong kind of value\r\n");
@@ -1815,7 +1811,6 @@ void createSharedObjects(void) {
     shared.nokeyerr = createSharedString("-ERR no such key\r\n");
     shared.syntaxerr = createSharedString("-ERR syntax error\r\n");
     shared.sameobjecterr = createSharedString("-ERR source and destination objects are the same\r\n");
-    shared.outofrangeerr = createSharedString("-ERR index out of range\r\n");
     createSharedObjectsForCompat(0);
     createSharedObjectsForCompat(1);
     updateSharedObjectsWithCompat();
@@ -1845,22 +1840,6 @@ void createSharedObjects(void) {
     shared.emptyset[2] = createSharedString("*0\r\n");
     shared.emptyset[3] = createSharedString("~0\r\n");
 
-    for (j = 0; j < PROTO_SHARED_SELECT_CMDS; j++) {
-        char dictid_str[64];
-        int dictid_len;
-
-        dictid_len = ll2string(dictid_str, sizeof(dictid_str), j);
-        shared.select[j] = createSharedStringFromSds(sdscatprintf(sdsempty(), "*2\r\n$6\r\nSELECT\r\n$%d\r\n%s\r\n", dictid_len, dictid_str));
-    }
-    shared.messagebulk = createSharedString("$7\r\nmessage\r\n");
-    shared.pmessagebulk = createSharedString("$8\r\npmessage\r\n");
-    shared.subscribebulk = createSharedString("$9\r\nsubscribe\r\n");
-    shared.unsubscribebulk = createSharedString("$11\r\nunsubscribe\r\n");
-    shared.ssubscribebulk = createSharedString("$10\r\nssubscribe\r\n");
-    shared.sunsubscribebulk = createSharedString("$12\r\nsunsubscribe\r\n");
-    shared.smessagebulk = createSharedString("$8\r\nsmessage\r\n");
-    shared.psubscribebulk = createSharedString("$10\r\npsubscribe\r\n");
-    shared.punsubscribebulk = createSharedString("$12\r\npunsubscribe\r\n");
 
     /* Shared command names */
     shared.del = createSharedString("DEL");
@@ -1872,8 +1851,6 @@ void createSharedObjects(void) {
     shared.xdel = createSharedString("XDEL");
     shared.xack = createSharedString("XACK");
     shared.pexpireat = createSharedString("PEXPIREAT");
-    shared.pexpire = createSharedString("PEXPIRE");
-    shared.persist = createSharedString("PERSIST");
     shared.set = createSharedString("SET");
 
     /* Shared command argument */
@@ -1885,20 +1862,10 @@ void createSharedObjects(void) {
     shared.entriesread = createSharedString("ENTRIESREAD");
     shared.lastid = createSharedString("LASTID");
     shared.default_username = createSharedString("default");
-    shared.ping = createSharedString("ping");
     shared.setid = createSharedString("SETID");
-    shared.keepttl = createSharedString("KEEPTTL");
     shared.absttl = createSharedString("ABSTTL");
-    shared.load = createSharedString("LOAD");
     shared.createconsumer = createSharedString("CREATECONSUMER");
-    shared.special_asterisk = createSharedString("*");
     shared.special_equals = createSharedString("=");
-    shared.finish = createSharedString("FINISH");
-    shared.state = createSharedString("STATE");
-    shared.success = createSharedString("SUCCESS");
-    shared.failed = createSharedString("FAILED");
-    shared.name = createSharedString("NAME");
-    shared.message = createSharedString("MESSAGE");
 
     for (j = 0; j < OBJ_SHARED_INTEGERS; j++) {
         shared.integers[j] = makeObjectShared(createObject(OBJ_STRING, (void *)(long)j));
@@ -6111,209 +6078,6 @@ __attribute__((weak)) int main(int argc, char **argv) {
     aeMain(server.el);
     aeDeleteEventLoop(server.el);
     return 0;
-}
-
-/*
- * The parseExtendedCommandArgumentsOrReply() function performs the common validation for extended
- * command arguments used in STRING and HASH commands.
- *
- * GET specific command extended options - PERSIST
- * SET specific command extended options - XX/NX/GET/IFEQ
- * MSET specific command extended options - XX/NX
- * HGET specific command extended options - PERSIST
- * HSET specific command extended options - NX/XX/FXX/FNX
- * INCREX specific command extended options - BYINT/BYFLOAT/LBOUND/UBOUND/SATURATE/ENX/PERSIST
- * DELEX specific command extended options - IFEQ/IFNE
- * Common command extended options - EX/EXAT/PX/PXAT/KEEPTTL
- *
- * Function takes pointers to client, flags, unit, expire_idx, pointer to pointer of expire obj,
- * pointer to pointer of compare obj, pointer to pointer of incrby obj, pointer to pointer of
- * lbound obj, pointer to pointer of ubound obj, and command_type which can be COMMAND_*.
- *
- * If there are any syntax violations C_ERR is returned else C_OK is returned.
- *
- * Input flags are updated upon parsing the arguments. Unit, expire_idx and expire are updated if there are any
- * EX/EXAT/PX/PXAT arguments. Unit is updated to millisecond if PX/PXAT is set.
- *
- * start_idx provides a way to start scanning from a specific index.
- * max_args provides a way to limit the scan to a specific range of arguments.
- */
-int parseExtendedCommandArgumentsOrReply(client *c, int command_type, int start_idx, int max_args, int *flags, int *unit, int *expire_idx, robj **expire, robj **compare_val, robj **incrby_val, robj **lbound_val, robj **ubound_val) {
-    int j = start_idx;
-    if (expire_idx) *expire_idx = -1;
-    for (; j < max_args; j++) {
-        char *opt = objectGetVal(c->argv[j]);
-        robj *next = (j == max_args - 1) ? NULL : c->argv[j + 1];
-
-        /* clang-format off */
-        if ((opt[0] == 'n' || opt[0] == 'N') &&
-            (opt[1] == 'x' || opt[1] == 'X') && opt[2] == '\0' &&
-            !(*flags & (ARGS_SET_CONDITIONAL & ~ARGS_SET_NX)) && /* Repeated NX allowed */
-            !(command_type == COMMAND_INCREX && (*flags & ARGS_SET_NX)) && /* except for INCREX */
-            (command_type == COMMAND_SET || command_type == COMMAND_HSET || command_type == COMMAND_MSET || command_type == COMMAND_INCREX))
-        {
-            *flags |= ARGS_SET_NX;
-        } else if ((opt[0] == 'x' || opt[0] == 'X') &&
-                   (opt[1] == 'x' || opt[1] == 'X') && opt[2] == '\0' &&
-                   !(*flags & (ARGS_SET_CONDITIONAL & ~ARGS_SET_XX)) && /* Repeated XX allowed */
-                   !(command_type == COMMAND_INCREX && (*flags & ARGS_SET_XX)) && /* except for INCREX */
-                   (command_type == COMMAND_SET || command_type == COMMAND_HSET || command_type == COMMAND_MSET || command_type == COMMAND_INCREX))
-        {
-            *flags |= ARGS_SET_XX;
-        } else if ((opt[0] == 'f' || opt[0] == 'F') &&
-                   (opt[1] == 'n' || opt[1] == 'N') &&
-                   (opt[2] == 'x' || opt[2] == 'X') && opt[3] == '\0' &&
-                   !(*flags & ARGS_SET_FXX || *flags & ARGS_SET_IFEQ) && (command_type == COMMAND_HSET))
-        {
-            *flags |= ARGS_SET_FNX;
-        } else if ((opt[0] == 'f' || opt[0] == 'F') &&
-                   (opt[1] == 'x' || opt[1] == 'X') &&
-                   (opt[2] == 'x' || opt[2] == 'X') && opt[3] == '\0' &&
-                   !(*flags & ARGS_SET_FNX || *flags & ARGS_SET_IFEQ) && (command_type == COMMAND_HSET))
-        {
-            *flags |= ARGS_SET_FXX;
-        } else if ((opt[0] == 'i' || opt[0] == 'I') &&
-                   (opt[1] == 'f' || opt[1] == 'F') &&
-                   (opt[2] == 'e' || opt[2] == 'E') &&
-                   (opt[3] == 'q' || opt[3] == 'Q') && opt[4] == '\0' &&
-                   next &&
-                   !(*flags & ARGS_SET_CONDITIONAL) && (command_type == COMMAND_SET || command_type == COMMAND_DELEX))
-        {
-            *flags |= ARGS_SET_IFEQ;
-            *compare_val = next;
-            j++;
-        } else if ((opt[0] == 'i' || opt[0] == 'I') &&
-                   (opt[1] == 'f' || opt[1] == 'F') &&
-                   (opt[2] == 'n' || opt[2] == 'N') &&
-                   (opt[3] == 'e' || opt[3] == 'E') && opt[4] == '\0' &&
-                   next &&
-                   !(*flags & ARGS_SET_CONDITIONAL) && (command_type == COMMAND_SET || command_type == COMMAND_DELEX))
-        {
-            *flags |= ARGS_SET_IFNE;
-            *compare_val = next;
-            j++;
-        } else if ((opt[0] == 'g' || opt[0] == 'G') &&
-                   (opt[1] == 'e' || opt[1] == 'E') &&
-                   (opt[2] == 't' || opt[2] == 'T') && opt[3] == '\0' &&
-                   (command_type == COMMAND_SET))
-        {
-            *flags |= ARGS_SET_GET;
-        } else if (!strcasecmp(opt, "KEEPTTL") && !(*flags & ARGS_PERSIST) &&
-                   !(*flags & ARGS_EX) && !(*flags & ARGS_EXAT) &&
-                   !(*flags & ARGS_PX) && !(*flags & ARGS_PXAT) &&
-                   (command_type == COMMAND_SET || command_type == COMMAND_HSET || command_type == COMMAND_MSET))
-        {
-            *flags |= ARGS_KEEPTTL;
-        } else if (!strcasecmp(opt,"PERSIST") &&
-                   (command_type == COMMAND_GET || command_type == COMMAND_HGET || command_type == COMMAND_INCREX) &&
-                   !(*flags & ARGS_EX) && !(*flags & ARGS_EXAT) &&
-                   !(*flags & ARGS_PX) && !(*flags & ARGS_PXAT) &&
-                   !(*flags & ARGS_KEEPTTL) &&
-                   !(*flags & ARGS_ENX) &&
-                   !(command_type == COMMAND_INCREX && (*flags & ARGS_PERSIST)))
-        {
-            *flags |= ARGS_PERSIST;
-        } else if ((opt[0] == 'e' || opt[0] == 'E') &&
-                   (opt[1] == 'x' || opt[1] == 'X') && opt[2] == '\0' &&
-                   !(*flags & ARGS_KEEPTTL) && !(*flags & ARGS_PERSIST) &&
-                   !(*flags & ARGS_EXAT) && !(*flags & ARGS_PX) &&
-                   !(*flags & ARGS_PXAT) && command_type != COMMAND_DELEX && next &&
-                   !(command_type == COMMAND_INCREX && (*flags & ARGS_EX)))
-        {
-            *flags |= ARGS_EX;
-            *expire = next;
-            if (expire_idx) *expire_idx = j;
-            j++;
-        } else if ((opt[0] == 'p' || opt[0] == 'P') &&
-                   (opt[1] == 'x' || opt[1] == 'X') && opt[2] == '\0' &&
-                   !(*flags & ARGS_KEEPTTL) && !(*flags & ARGS_PERSIST) &&
-                   !(*flags & ARGS_EX) && !(*flags & ARGS_EXAT) &&
-                   !(*flags & ARGS_PXAT) && command_type != COMMAND_DELEX && next &&
-                   !(command_type == COMMAND_INCREX && (*flags & ARGS_PX)))
-        {
-            *flags |= ARGS_PX;
-            *unit = UNIT_MILLISECONDS;
-            *expire = next;
-            if (expire_idx) *expire_idx = j;
-            j++;
-        } else if ((opt[0] == 'e' || opt[0] == 'E') &&
-                   (opt[1] == 'x' || opt[1] == 'X') &&
-                   (opt[2] == 'a' || opt[2] == 'A') &&
-                   (opt[3] == 't' || opt[3] == 'T') && opt[4] == '\0' &&
-                   !(*flags & ARGS_KEEPTTL) && !(*flags & ARGS_PERSIST) &&
-                   !(*flags & ARGS_EX) && !(*flags & ARGS_PX) &&
-                   !(*flags & ARGS_PXAT) && command_type != COMMAND_DELEX && next &&
-                   !(command_type == COMMAND_INCREX && (*flags & ARGS_EXAT)))
-        {
-            *flags |= ARGS_EXAT;
-            *expire = next;
-            if (expire_idx) *expire_idx = j;
-            j++;
-        } else if ((opt[0] == 'p' || opt[0] == 'P') &&
-                   (opt[1] == 'x' || opt[1] == 'X') &&
-                   (opt[2] == 'a' || opt[2] == 'A') &&
-                   (opt[3] == 't' || opt[3] == 'T') && opt[4] == '\0' &&
-                   !(*flags & ARGS_KEEPTTL) && !(*flags & ARGS_PERSIST) &&
-                   !(*flags & ARGS_EX) && !(*flags & ARGS_EXAT) &&
-                   !(*flags & ARGS_PX) && command_type != COMMAND_DELEX && next &&
-                   !(command_type == COMMAND_INCREX && (*flags & ARGS_PXAT)))
-        {
-            *flags |= ARGS_PXAT;
-            *unit = UNIT_MILLISECONDS;
-            *expire = next;
-            if (expire_idx) *expire_idx = j;
-            j++;
-        } else if ((opt[0] == 'b' || opt[0] == 'B') &&
-                   (opt[1] == 'y' || opt[1] == 'Y') &&
-                   (opt[2] == 'i' || opt[2] == 'I') &&
-                   (opt[3] == 'n' || opt[3] == 'N') &&
-                   (opt[4] == 't' || opt[4] == 'T') && opt[5] == '\0' &&
-                   command_type == COMMAND_INCREX &&
-                   !(*flags & ARGS_BYINT) && !(*flags & ARGS_BYFLOAT) && next)
-        {
-            *flags |= ARGS_BYINT;
-            if (incrby_val) *incrby_val = next;
-            j++;
-        } else if ((opt[0] == 'b' || opt[0] == 'B') &&
-                   (opt[1] == 'y' || opt[1] == 'Y') &&
-                   (opt[2] == 'f' || opt[2] == 'F') &&
-                   (opt[3] == 'l' || opt[3] == 'L') &&
-                   (opt[4] == 'o' || opt[4] == 'O') &&
-                   (opt[5] == 'a' || opt[5] == 'A') &&
-                   (opt[6] == 't' || opt[6] == 'T') && opt[7] == '\0' &&
-                   command_type == COMMAND_INCREX &&
-                   !(*flags & ARGS_BYINT) && !(*flags & ARGS_BYFLOAT) && next)
-        {
-            *flags |= ARGS_BYFLOAT;
-            if (incrby_val) *incrby_val = next;
-            j++;
-        } else if (!strcasecmp(opt, "LBOUND") && command_type == COMMAND_INCREX &&
-                   !(*flags & ARGS_LBOUND) && next)
-        {
-            *flags |= ARGS_LBOUND;
-            if (lbound_val) *lbound_val = next;
-            j++;
-        } else if (!strcasecmp(opt, "UBOUND") && command_type == COMMAND_INCREX &&
-                   !(*flags & ARGS_UBOUND) && next)
-        {
-            *flags |= ARGS_UBOUND;
-            if (ubound_val) *ubound_val = next;
-            j++;
-        } else if (!strcasecmp(opt, "SATURATE") && command_type == COMMAND_INCREX &&
-                   !(*flags & ARGS_SATURATE))
-        {
-            *flags |= ARGS_SATURATE;
-        } else if (!strcasecmp(opt, "ENX") && command_type == COMMAND_INCREX &&
-                   !(*flags & ARGS_PERSIST) && !(*flags & ARGS_ENX))
-        {
-            *flags |= ARGS_ENX;
-        } else {
-            addReplyErrorObject(c, shared.syntaxerr);
-            return C_ERR;
-        }
-        /* clang-format on */
-    }
-    return C_OK;
 }
 
 /* The End */

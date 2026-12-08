@@ -5,13 +5,10 @@
 "GET " "key"
 "GET abc " ""
 
-# Command with two args: DECRBY key decrement
-"DECRBY xyz 2 " ""
-"DECRBY xyz " "decrement"
-"DECRBY " "key decrement"
-
-# Command with optional arg: INCREX
-"INCREX xyz " "[NX|XX] [EX ex|PX px|EXAT unix-time-seconds|PXAT unix-time-milliseconds|PERSIST] [ENX] [BYINT integer|BYFLOAT float] [LBOUND lowerbound] [UBOUND upperbound] [SATURATE]"
+# Command with two args: DELIFEQ key value
+"DELIFEQ xyz 2 " ""
+"DELIFEQ xyz " "value"
+"DELIFEQ " "key value"
 
 # Command with optional token arg: XRANGE key start end [COUNT count]
 "XRANGE " "key start end [COUNT count]"
@@ -67,10 +64,10 @@
 # Once the next optional argument is started, the [LIMIT count] hint completing the MAXLEN argument disappears.
 "XADD k MAXLEN ~ 10 NOMKSTREAM " "*|id field value [field value ...]"
 
-# Command ends with repeated arg: MGET key [key ...]
-"MGET " "key [key ...]"
-"MGET k " "[key ...]"
-"MGET k k " "[key ...]"
+# Command ends with repeated arg: DEL key [key ...]
+"DEL " "key [key ...]"
+"DEL k " "[key ...]"
+"DEL k k " "[key ...]"
 
 # Optional args can be in any order: SCAN cursor [MATCH pattern] [COUNT count] [TYPE type]
 "SCAN 2 MATCH " "pattern [COUNT count] [TYPE type]"
@@ -78,10 +75,6 @@
 
 # Mutually exclusive arguments: RESTORE key ttl serialized-value [REPLACE] [ABSTTL] [IDLETIME seconds|FREQ frequency]
 "RESTORE key 0 serialized-value " "[REPLACE] [ABSTTL] [IDLETIME seconds|FREQ frequency]"
-
-# Mutually exclusive arguments: LCS key1 key2 [LEN|IDX] [MINMATCHLEN min-match-len] [WITHMATCHLEN]
-"LCS key1 key2 " "[LEN|IDX] [MINMATCHLEN min-match-len] [WITHMATCHLEN]"
-"LCS key1 key2 LEN " "[MINMATCHLEN min-match-len] [WITHMATCHLEN]"
 
 # Optional one-of args with parameters: SET key value [NX|XX] [GET] [EX seconds|PX milliseconds|EXAT unix-time-seconds|PXAT unix-time-milliseconds|KEEPTTL]
 "SET key value " "[NX|XX|IFEQ comparison-value|IFNE comparison-not-equal] [GET] [EX seconds|PX milliseconds|EXAT unix-time-seconds|PXAT unix-time-milliseconds|KEEPTTL]"

@@ -30,14 +30,14 @@ proc activate_io_threads_and_wait {} {
     for {set i 0} {$i < $client_count} {incr i} {
         set rd($i) [valkey_deferring_client]
     }
-    r set a 0
+    r del a
     # Create a batch of commands by suspending the server for a while
     # before responding to the first command
     pause_process $server_pid
-    # Send a pipeline of INCR commands for all clients except the first.
+    # Send a pipeline of XADD commands for all clients except the first.
     for {set i 1} {$i < $client_count} {incr i} {
         for {set j 0} {$j < $requests_per_client} {incr j} {
-            $rd($i) incr a
+            $rd($i) xadd a * f v
         }
         $rd($i) flush
     }
@@ -46,9 +46,9 @@ proc activate_io_threads_and_wait {} {
 
     # Wait until all the client commands have executed
     wait_for_condition 1000 50 {
-        [r get a] eq [expr {($client_count - 1) * $requests_per_client}]
+        [r xlen a] eq [expr {($client_count - 1) * $requests_per_client}]
     } else {
-        fail "Failed to apply the incr command for all clients"
+        fail "Failed to apply the xadd command for all clients"
     }
 
     for {set i 0} {$i < $client_count} {incr i} {

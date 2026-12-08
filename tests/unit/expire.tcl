@@ -36,32 +36,6 @@ start_server {tags {"expire"}} {
         r ttl x
     } {1[345]}
 
-    test {SETEX - Set + Expire combo operation. Check for TTL} {
-        r setex x 12 test
-        r ttl x
-    } {1[012]}
-
-    test {SETEX - Check value} {
-        r get x
-    } {test}
-
-    test {SETEX - Overwrite old key} {
-        r setex y 1 foo
-        r get y
-    } {foo}
-
-    tags {"slow"} {
-        test {SETEX - Wait for the key to expire} {
-            after 1100
-            r get y
-        } {}
-    }
-
-    test {SETEX - Wrong time parameter} {
-        catch {r setex z -10 foo} e
-        set _ $e
-    } {*invalid expire*}
-
     test {PERSIST can undo an EXPIRE} {
         r set x foo
         r expire x 50
@@ -79,7 +53,7 @@ start_server {tags {"expire"}} {
         # chances.
         for {set j 0} {$j < 30} {incr j} {
             r del x
-            r setex x 1 somevalue
+            r set x somevalue ex 1
             after 800
             set a [r get x]
             if {$a ne {somevalue}} continue
@@ -94,19 +68,19 @@ start_server {tags {"expire"}} {
         assert_equal $b {}
     }
 
-    test "PSETEX can set sub-second expires" {
+    test "SET PX can set sub-second expires" {
         # This test is very likely to do a false positive if the server is
         # under pressure, so if it does not work give it a few more chances.
         for {set j 0} {$j < 50} {incr j} {
             r del x
-            r psetex x 100 somevalue
+            r set x somevalue px 100
             set a [r get x]
             after 101
             set b [r get x]
 
             if {$a eq {somevalue} && $b eq {}} break
         }
-        if {$::verbose} { puts "PSETEX sub-second expire test attempts: $j" }
+        if {$::verbose} { puts "SET PX sub-second expire test attempts: $j" }
         list $a $b
     } {somevalue {}}
 
@@ -169,14 +143,14 @@ start_server {tags {"expire"}} {
 
     test {TTL returns time to live in seconds} {
         r del x
-        r setex x 10 somevalue
+        r set x somevalue ex 10
         set ttl [r ttl x]
         assert {$ttl > 8 && $ttl <= 10}
     }
 
     test {PTTL returns time to live in milliseconds} {
         r del x
-        r setex x 1 somevalue
+        r set x somevalue ex 1
         set ttl [r pttl x]
         assert {$ttl > 500 && $ttl <= 1000}
     }
@@ -208,9 +182,9 @@ start_server {tags {"expire"}} {
 
     test {Server should actively expire keys incrementally} {
         r flushdb
-        r psetex key1 500 a
-        r psetex key2 500 a
-        r psetex key3 500 a
+        r set key1 a px 500
+        r set key2 a px 500
+        r set key3 a px 500
         assert_equal 3 [r dbsize]
         # The server expires random keys ten times every second so we are
         # fairly sure that all the three keys should be evicted after
@@ -225,16 +199,18 @@ start_server {tags {"expire"}} {
     test {Server should lazy expire keys} {
         r flushdb
         r debug set-active-expire 0
-        r psetex key1{t} 500 a
-        r psetex key2{t} 500 a
-        r psetex key3{t} 500 a
+        r set key1{t} a px 500
+        r set key2{t} a px 500
+        r set key3{t} a px 500
         set size1 [r dbsize]
         # The server expires random keys ten times every second so we are
         # fairly sure that all the three keys should be evicted after
         # one second.
         after 1000
         set size2 [r dbsize]
-        r mget key1{t} key2{t} key3{t}
+        r get key1{t}
+        r get key2{t}
+        r get key3{t}
         set size3 [r dbsize]
         r debug set-active-expire 1
         list $size1 $size2 $size3
@@ -278,45 +254,16 @@ start_server {tags {"expire"}} {
         set e
     } {ERR invalid expire time in 'set' command}
 
-    test {GETEX with big integer should report an error} {
-        r set foo bar
-        catch {r GETEX foo EX 10000000000000000} e
-        set e
-    } {ERR invalid expire time in 'getex' command}
-
-    test {GETEX with smallest integer should report an error} {
-        r set foo bar
-        catch {r GETEX foo EX -9999999999999999} e
-        set e
-    } {ERR invalid expire time in 'getex' command}
-
-    test {GETEX and SET with relative expire overflow when basetime is added} {
+    test {SET with relative expire overflow when basetime is added} {
         r set foo bar
 
         # The value fits in a long long, but adding the current time overflows.
-        assert_error "ERR invalid expire time in 'getex' command" {r GETEX foo PX 9223372036854775807}
-        assert_error "ERR invalid expire time in 'getex' command" {r GETEX foo PX 9223372036854770000}
-        # EX value passes the LLONG_MAX/1000 check but overflows once basetime is added.
-        assert_error "ERR invalid expire time in 'getex' command" {r GETEX foo EX 9223372036854775}
-
-        # SET shares the same expire parsing path.
         assert_error "ERR invalid expire time in 'set' command" {r SET foo bar PX 9223372036854775807}
         assert_error "ERR invalid expire time in 'set' command" {r SET foo bar EX 9223372036854775}
 
         # The key must be untouched: still present, no TTL.
         assert_equal {bar} [r get foo]
         assert_equal {-1} [r ttl foo]
-    }
-
-    test {GETEX with error expiration time} {
-        r del foo
-        assert_error {ERR value is not an integer or out of range} {r getex foo ex abcd}
-        r set foo bar
-        assert_error {ERR value is not an integer or out of range} {r getex foo px -abcd}
-        r del foo
-        r xadd foo * f v
-        assert_error {ERR value is not an integer or out of range} {r getex foo exat -abcd}
-        r del foo
     }
 
     test {EXPIRE with big integer overflows when converted to milliseconds} {
@@ -376,8 +323,6 @@ start_server {tags {"expire"}} {
             r set foo2 bar px 100000
             r set foo3 bar exat [expr [clock seconds]+100]
             r set foo4 bar PXAT [expr [clock milliseconds]+100000]
-            r setex foo5 100 bar
-            r psetex foo6 100000 bar
             # EXPIRE-family commands
             r set foo7 bar
             r expire foo7 100
@@ -389,15 +334,6 @@ start_server {tags {"expire"}} {
             r pexpireat foo10 [expr [clock seconds]*1000+100000]
             r set foo11 bar
             r expireat foo11 [expr [clock seconds]-100]
-            # GETEX commands
-            r set foo12 bar
-            r getex foo12 ex 100
-            r set foo13 bar
-            r getex foo13 px 100000
-            r set foo14 bar
-            r getex foo14 exat [expr [clock seconds]+100]
-            r set foo15 bar
-            r getex foo15 pxat [expr [clock milliseconds]+100000]
             # RESTORE commands
             r set foo16 bar
             set encoded [r dump foo16]
@@ -411,8 +347,6 @@ start_server {tags {"expire"}} {
                 {set foo2 bar PXAT *}
                 {set foo3 bar PXAT *}
                 {set foo4 bar PXAT *}
-                {set foo5 bar PXAT *}
-                {set foo6 bar PXAT *}
                 {set foo7 bar}
                 {pexpireat foo7 *}
                 {set foo8 bar}
@@ -423,14 +357,6 @@ start_server {tags {"expire"}} {
                 {pexpireat foo10 *}
                 {set foo11 bar}
                 {unlink foo11}
-                {set foo12 bar}
-                {pexpireat foo12 *}
-                {set foo13 bar}
-                {pexpireat foo13 *}
-                {set foo14 bar}
-                {pexpireat foo14 *}
-                {set foo15 bar}
-                {pexpireat foo15 *}
                 {set foo16 bar}
                 {restore foo17 * * ABSTTL}
                 {restore foo18 * * absttl}
@@ -441,17 +367,11 @@ start_server {tags {"expire"}} {
             set ttl2 [r pexpiretime foo2]
             set ttl3 [r pexpiretime foo3]
             set ttl4 [r pexpiretime foo4]
-            set ttl5 [r pexpiretime foo5]
-            set ttl6 [r pexpiretime foo6]
             set ttl7 [r pexpiretime foo7]
             set ttl8 [r pexpiretime foo8]
             set ttl9 [r pexpiretime foo9]
             set ttl10 [r pexpiretime foo10]
             assert_equal "-2" [r pexpiretime foo11] ; # foo11 is gone
-            set ttl12 [r pexpiretime foo12]
-            set ttl13 [r pexpiretime foo13]
-            set ttl14 [r pexpiretime foo14]
-            set ttl15 [r pexpiretime foo15]
             assert_equal "-1" [r pexpiretime foo16] ; # foo16 has no TTL
             set ttl17 [r pexpiretime foo17]
             set ttl18 [r pexpiretime foo18]
@@ -465,17 +385,11 @@ start_server {tags {"expire"}} {
             assert_range [r ttl foo2] 90 98
             assert_range [r ttl foo3] 90 98
             assert_range [r ttl foo4] 90 98
-            assert_range [r ttl foo5] 90 98
-            assert_range [r ttl foo6] 90 98
             assert_range [r ttl foo7] 90 98
             assert_range [r ttl foo8] 90 98
             assert_range [r ttl foo9] 90 98
             assert_range [r ttl foo10] 90 98
             assert_equal [r ttl foo11] "-2" ; # foo11 is gone
-            assert_range [r ttl foo12] 90 98
-            assert_range [r ttl foo13] 90 98
-            assert_range [r ttl foo14] 90 98
-            assert_range [r ttl foo15] 90 98
             assert_equal [r ttl foo16] "-1" ; # foo16 has no TTL
             assert_range [r ttl foo17] 90 98
             assert_range [r ttl foo18] 90 98
@@ -485,17 +399,11 @@ start_server {tags {"expire"}} {
             assert_equal [r pexpiretime foo2] $ttl2
             assert_equal [r pexpiretime foo3] $ttl3
             assert_equal [r pexpiretime foo4] $ttl4
-            assert_equal [r pexpiretime foo5] $ttl5
-            assert_equal [r pexpiretime foo6] $ttl6
             assert_equal [r pexpiretime foo7] $ttl7
             assert_equal [r pexpiretime foo8] $ttl8
             assert_equal [r pexpiretime foo9] $ttl9
             assert_equal [r pexpiretime foo10] $ttl10
             assert_equal [r pexpiretime foo11] "-2" ; # foo11 is gone
-            assert_equal [r pexpiretime foo12] $ttl12
-            assert_equal [r pexpiretime foo13] $ttl13
-            assert_equal [r pexpiretime foo14] $ttl14
-            assert_equal [r pexpiretime foo15] $ttl15
             assert_equal [r pexpiretime foo16] "-1" ; # foo16 has no TTL
             assert_equal [r pexpiretime foo17] $ttl17
             assert_equal [r pexpiretime foo18] $ttl18
@@ -518,8 +426,6 @@ start_server {tags {"expire"}} {
         r set foo1 bar px 100000
         r set foo1 bar exat [expr [clock seconds]+100]
         r set foo1 bar pxat [expr [clock milliseconds]+100000]
-        r setex foo1 100 bar
-        r psetex foo1 100000 bar
         r set foo2 bar
         # EXPIRE-family commands
         r expire foo2 100
@@ -528,19 +434,11 @@ start_server {tags {"expire"}} {
         r expireat foo3 [expr [clock seconds]+100]
         r pexpireat foo3 [expr [clock seconds]*1000+100000]
         r expireat foo3 [expr [clock seconds]-100]
-        # GETEX-family commands
-        r set foo4 bar
-        r getex foo4 ex 200
-        r getex foo4 px 200000
-        r getex foo4 exat [expr [clock seconds]+100]
-        r getex foo4 pxat [expr [clock milliseconds]+100000]
         # RESTORE commands
         r set foo5 bar
         set encoded [r dump foo5]
         r restore foo6 100000 $encoded
         r restore foo7 [expr [clock milliseconds]+100000] $encoded absttl
-        # MSETEX with a repeated expire option
-        r msetex 1 foo8 bar ex 100 ex 200
 
         assert_propagation_stream $repl {
             {select *}
@@ -548,8 +446,6 @@ start_server {tags {"expire"}} {
             {set foo1 bar PXAT *}
             {set foo1 bar PXAT *}
             {set foo1 bar pxat *}
-            {set foo1 bar PXAT *}
-            {set foo1 bar PXAT *}
             {set foo2 bar}
             {pexpireat foo2 *}
             {pexpireat foo2 *}
@@ -557,15 +453,9 @@ start_server {tags {"expire"}} {
             {pexpireat foo3 *}
             {pexpireat foo3 *}
             {unlink foo3}
-            {set foo4 bar}
-            {pexpireat foo4 *}
-            {pexpireat foo4 *}
-            {pexpireat foo4 *}
-            {pexpireat foo4 *}
             {set foo5 bar}
             {restore foo6 * * ABSTTL}
             {restore foo7 * * absttl}
-            {msetex 1 foo8 bar PXAT *}
         }
         close_propagation_stream $repl
     } {} {needs:repl}
@@ -592,38 +482,6 @@ start_server {tags {"expire"}} {
         set ttl [r ttl foo]
         assert {$ttl <= 98 && $ttl > 90}
     } {} {needs:debug}
-
-    test {GETEX use of PERSIST option should remove TTL} {
-       r set foo bar EX 100
-       r getex foo PERSIST
-       r ttl foo
-    } {-1}
-
-    test {GETEX use of PERSIST option should remove TTL after loadaof} {
-       r config set appendonly yes
-       r set foo bar EX 100
-       r getex foo PERSIST
-       r debug loadaof
-       r ttl foo
-    } {-1} {needs:debug}
-
-    test {GETEX propagate as to replica as PERSIST, UNLINK, or nothing} {
-        # In the above tests, many keys with random expiration times are set, flush
-        # the DBs to avoid active expiry kicking in and messing the replication streams.
-        r flushall
-       set repl [attach_to_propagation_stream]
-       r set foo bar EX 100
-       r getex foo PERSIST
-       r getex foo
-       r getex foo exat [expr [clock seconds]-100]
-       assert_propagation_stream $repl {
-           {select *}
-           {set foo bar PXAT *}
-           {persist foo}
-           {unlink foo}
-        }
-        close_propagation_stream $repl
-    } {} {needs:repl}
 
     test {EXPIRE with NX option on a key with ttl} {
         r SET foo bar EX 100
@@ -824,7 +682,7 @@ start_server {tags {expire} overrides {hz 100}} {
             r set "key_$i" "value_$i"
         }
         for {set i 0} {$i < $volatile_keys} {incr i} {
-            r psetex "expire_key_${i}" 100 "expire_value_${i}"
+            r set "expire_key_${i}" "expire_value_${i}" px 100
         }
         set table_size_before_expire [main_hash_table_size]
 

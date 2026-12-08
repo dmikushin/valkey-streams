@@ -135,7 +135,6 @@ typedef struct serverObject dbEntry; // Explicitly a key/value pair
 #define CRON_DICTS_PER_DB 16
 #define NET_MAX_WRITES_PER_EVENT (1024 * 64)
 #define VALKEY_THREAD_STACK_SIZE (1024 * 1024 * 4)
-#define PROTO_SHARED_SELECT_CMDS 10
 #define OBJ_SHARED_INTEGERS 10000
 #define OBJ_SHARED_BULKHDR_LEN 32
 #define OBJ_SHARED_HDR_STRLEN(_len_) (((_len_) < 10) ? 4 : 5) /* see shared.mbulkhdr etc. */
@@ -497,19 +496,8 @@ typedef enum {
 #define ARGS_SET_GET (1 << 5)   /* Set if want to get key before set */
 #define ARGS_EXAT (1 << 6)      /* Set if timestamp in second is given */
 #define ARGS_PXAT (1 << 7)      /* Set if timestamp in ms is given */
-#define ARGS_PERSIST (1 << 8)   /* Set if we need to remove the ttl */
-#define ARGS_SET_IFEQ (1 << 9)  /* Set if we need compare and set */
-#define ARGS_ARGV3 (1 << 10)    /* Set if the value is at argv[3]; otherwise it's \
-                                 * at argv[2]. */
-#define ARGS_SET_FNX (1 << 11)  /* Set if key item not exists. */
-#define ARGS_SET_FXX (1 << 12)  /* Set if key item exists. */
-#define ARGS_SET_IFNE (1 << 13) /* Set only if values are not equal */
-#define ARGS_BYINT (1 << 14)    /* Set if the value needs to be incremented by an integer. */
-#define ARGS_BYFLOAT (1 << 15)  /* Set if the value needs to be incremented by a float. */
-#define ARGS_LBOUND (1 << 16)   /* Set if lower bound is specified. */
-#define ARGS_UBOUND (1 << 17)   /* Set if upper bound is specified. */
-#define ARGS_SATURATE (1 << 18) /* Set if saturation is enabled. */
-#define ARGS_ENX (1 << 19)      /* Set if expire only when no ttl exists. */
+#define ARGS_SET_IFEQ (1 << 8)  /* Set if we need compare and set */
+#define ARGS_SET_IFNE (1 << 9)  /* Set only if values are not equal */
 
 #define ARGS_SET_CONDITIONAL \
     (ARGS_SET_NX | ARGS_SET_XX | ARGS_SET_IFEQ | ARGS_SET_IFNE)
@@ -969,18 +957,17 @@ struct saveparam {
 };
 
 struct sharedObjectsStruct {
-    robj *ok, *err, *emptybulk, *czero, *cone, *pong, *space, *queued, *null[4], *nullarray[4], *emptymap[4],
-        *emptyset[4], *emptyarray, *wrongtypeerr, *nokeyerr, *syntaxerr, *sameobjecterr, *outofrangeerr,
+    robj *ok, *err, *czero, *cone, *pong, *queued, *null[4], *nullarray[4], *emptymap[4],
+        *emptyset[4], *emptyarray, *wrongtypeerr, *nokeyerr, *syntaxerr, *sameobjecterr,
         *loadingerr, *bgsaveerr,
         *loadingerr_variants[2], *bgsaveerr_variants[2],
-        *execaborterr, *noautherr, *busykeyerr, *oomerr, *plus, *messagebulk, *pmessagebulk,
-        *subscribebulk, *unsubscribebulk, *psubscribebulk, *punsubscribebulk, *del, *unlink,
-        *emptyscan, *multi, *exec,
-        *xgroup, *xclaim, *xdel, *xack, *persist, *set, *pexpireat, *pexpire, *time, *pxat, *absttl,
-        *retrycount, *force, *justid, *entriesread, *lastid, *ping, *setid, *keepttl, *load, *createconsumer,
-        *special_asterisk, *special_equals, *default_username, *ssubscribebulk, *sunsubscribebulk,
-        *finish, *state, *success, *failed, *name, *message,
-        *smessagebulk, *select[PROTO_SHARED_SELECT_CMDS], *integers[OBJ_SHARED_INTEGERS],
+        *execaborterr, *noautherr, *busykeyerr, *oomerr,
+        *del, *unlink,
+        *multi, *exec,
+        *xgroup, *xclaim, *xdel, *xack, *set, *pexpireat, *time, *pxat, *absttl,
+        *retrycount, *force, *justid, *entriesread, *lastid, *setid, *createconsumer,
+        *special_equals, *default_username,
+        *integers[OBJ_SHARED_INTEGERS],
         *mbulkhdr[OBJ_SHARED_BULKHDR_LEN], /* "*<value>\r\n" */
         *bulkhdr[OBJ_SHARED_BULKHDR_LEN],  /* "$<value>\r\n" */
         *maphdr[OBJ_SHARED_BULKHDR_LEN],   /* "%<value>\r\n" */
@@ -2048,8 +2035,6 @@ void releaseReplyReferences(client *c);
 void resetLastWrittenBuf(client *c);
 int clientConnPostponeMask(client *c);
 
-int parseExtendedCommandArgumentsOrReply(client *c, int command_type, int start_idx, int max_args, int *flags, int *unit, int *expire_idx, robj **expire, robj **compare_val, robj **incrby_val, robj **lbound_val, robj **ubound_val);
-
 /* logreqres.c - logging of requests and responses */
 void reqresReset(client *c, int free_buf);
 void reqresSaveClientReplyOffset(client *c);
@@ -2583,27 +2568,11 @@ void commandGetKeysAndFlagsCommand(client *c);
 void commandHelpCommand(client *c);
 void commandDocsCommand(client *c);
 void setCommand(client *c);
-void setnxCommand(client *c);
-void setexCommand(client *c);
-void psetexCommand(client *c);
-
-void delexGenericCommand(client *c, int flag, robj *compare_value);
-void delexCommand(client *c);
 void delifeqCommand(client *c);
 void getCommand(client *c);
-void getexCommand(client *c);
-void getdelCommand(client *c);
 void delCommand(client *c);
 void unlinkCommand(client *c);
 void existsCommand(client *c);
-void setrangeCommand(client *c);
-void getrangeCommand(client *c);
-void incrCommand(client *c);
-void decrCommand(client *c);
-void incrbyCommand(client *c);
-void decrbyCommand(client *c);
-void incrbyfloatCommand(client *c);
-void increxCommand(client *c);
 void selectCommand(client *c);
 void swapdbCommand(client *c);
 void randomkeyCommand(client *c);
@@ -2623,12 +2592,10 @@ void typeCommand(client *c);
 void flushdbCommand(client *c);
 void flushallCommand(client *c);
 void infoCommand(client *c);
-void mgetCommand(client *c);
 void expireCommand(client *c);
 void expireatCommand(client *c);
 void pexpireCommand(client *c);
 void pexpireatCommand(client *c);
-void getsetCommand(client *c);
 void ttlCommand(client *c);
 void touchCommand(client *c);
 void pttlCommand(client *c);
@@ -2636,14 +2603,9 @@ void expiretimeCommand(client *c);
 void pexpiretimeCommand(client *c);
 void persistCommand(client *c);
 void debugCommand(client *c);
-void msetCommand(client *c);
-void msetnxCommand(client *c);
-void msetexCommand(client *c);
 void multiCommand(client *c);
 void execCommand(client *c);
 void discardCommand(client *c);
-void appendCommand(client *c);
-void strlenCommand(client *c);
 void configSetCommand(client *c);
 void configGetCommand(client *c);
 void configResetStatCommand(client *c);
@@ -2686,7 +2648,6 @@ void xackdelCommand(client *c);
 void xdelexCommand(client *c);
 void xtrimCommand(client *c);
 void aclCommand(client *c);
-void lcsCommand(client *c);
 void quitCommand(client *c);
 void resetCommand(client *c);
 

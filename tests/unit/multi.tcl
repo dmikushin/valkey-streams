@@ -73,7 +73,7 @@ start_server {tags {"multi"}} {
     test {EXEC NX lazy-deletes expired condition key on primary} {
         r flushdb
         r debug set-active-expire 0
-        r psetex expired_cond{t} 10 old_val
+        r set expired_cond{t} old_val px 10
         after 50
         # The expired condition key remains in the dictionary while active expiration is off.
         assert_equal 1 [r dbsize]
@@ -226,7 +226,7 @@ start_server {tags {"multi"}} {
             r watch key
             after 101
             r multi
-            r incr key
+            r set key 2
 
             set res [r exec]
             if {$res eq {}} break
@@ -467,7 +467,7 @@ start_server {tags {"multi"}} {
         r watch x x x
         assert_equal 1 [get_field_in_client_info [r client info] "watch"]
         r multi
-        r incr x
+        r set x 11
         r exec
         assert_equal {11} [r get x]
         assert_equal 0 [get_field_in_client_info [r client info] "watch"]
@@ -526,9 +526,9 @@ start_server {tags {"multi"}} {
         r multi
         r discard
         r multi
-        r incr x
+        r set x 11
         r exec
-    } {11}
+    } {OK}
 
     test {DISCARD should UNWATCH all the keys} {
         r watch x
@@ -537,9 +537,9 @@ start_server {tags {"multi"}} {
         r discard
         r set x 10
         r multi
-        r incr x
+        r set x 11
         r exec
-    } {11}
+    } {OK}
 
     test {MULTI / EXEC is not propagated (single write command)} {
         set repl [attach_to_propagation_stream]
@@ -640,11 +640,11 @@ start_server {tags {"multi"}} {
 
         # add another command so that when we see it we know multi-exec wasn't
         # propagated
-        r incr foo
+        r set foo 1
 
         assert_propagation_stream $repl {
             {select *}
-            {incr foo}
+            {set foo 1}
         }
         close_propagation_stream $repl
     } {} {needs:repl}
@@ -809,7 +809,8 @@ start_server {tags {"multi"}} {
     
     test "Flushall while watching several keys by one client" {
         r flushall
-        r mset a{t} a b{t} b
+        r set a{t} a
+        r set b{t} b
         r watch b{t} a{t}
         r flushall
         r ping

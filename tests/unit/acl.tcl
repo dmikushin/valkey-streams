@@ -116,7 +116,7 @@ start_server {tags {"acl external:skip"}} {
 
     test {ACLs can exclude single commands} {
         r ACL setuser newuser -ping
-        r INCR mycounter ; # Should not raise an error
+        r SET mycounter 1 ; # Should not raise an error
         catch {r PING} e
         set e
     } {*NOPERM*ping*}
@@ -203,11 +203,11 @@ start_server {tags {"acl external:skip"}} {
     } {*NOPERM*select*} {singledb:skip}
 
     test {ACLs can block all DEBUG subcommands except one} {
-        r ACL setuser newuser -@all +acl +del +incr +debug|object
+        r ACL setuser newuser -@all +acl +del +set +debug|object
         r DEL key
         set cmdstr [dict get [r ACL getuser newuser] commands]
         assert_match {*+debug|object*} $cmdstr
-        r INCR key
+        r SET key 1
         r DEBUG OBJECT key
         catch {r DEBUG SEGFAULT} e
         set e
@@ -299,19 +299,19 @@ start_server {tags {"acl external:skip"}} {
     # so we need to match the different parts and not as a whole string.
     test {ACL GETUSER is able to translate back command permissions} {
         # Subtractive
-        r ACL setuser newuser reset +@all ~* -@string +incr -debug +debug|digest
+        r ACL setuser newuser reset +@all ~* -@string +delifeq -debug +debug|digest
         set cmdstr [dict get [r ACL getuser newuser] commands]
         assert_match {*+@all*} $cmdstr
         assert_match {*-@string*} $cmdstr
-        assert_match {*+incr*} $cmdstr
+        assert_match {*+delifeq*} $cmdstr
         assert_match {*-debug +debug|digest**} $cmdstr
 
         # Additive
-        r ACL setuser newuser reset +@string -incr +acl +debug|digest +debug|segfault
+        r ACL setuser newuser reset +@string -delifeq +acl +debug|digest +debug|segfault
         set cmdstr [dict get [r ACL getuser newuser] commands]
         assert_match {*-@all*} $cmdstr
         assert_match {*+@string*} $cmdstr
-        assert_match {*-incr*} $cmdstr
+        assert_match {*-delifeq*} $cmdstr
         assert_match {*+debug|digest*} $cmdstr
         assert_match {*+debug|segfault*} $cmdstr
         assert_match {*+acl*} $cmdstr
@@ -518,39 +518,39 @@ start_server {tags {"acl external:skip"}} {
     test {ACL LOG can distinguish the transaction context (1)} {
         r AUTH antirez foo
         r MULTI
-        catch {r INCR foo}
+        catch {r DELIFEQ foo x}
         catch {r EXEC}
         r AUTH default ""
         set entry [lindex [r ACL LOG] 0]
         assert {[dict get $entry context] eq {multi}}
-        assert {[dict get $entry object] eq {incr}}
+        assert {[dict get $entry object] eq {delifeq}}
     }
 
     test {ACL LOG can distinguish the transaction context (2)} {
         set rd1 [valkey_deferring_client]
-        r ACL SETUSER antirez +incr
+        r ACL SETUSER antirez +delifeq
 
         r AUTH antirez foo
         r MULTI
-        r INCR object:1234
-        $rd1 ACL SETUSER antirez -incr
+        r DELIFEQ object:1234 x
+        $rd1 ACL SETUSER antirez -delifeq
         $rd1 read
         catch {r EXEC}
         $rd1 close
         r AUTH default ""
         set entry [lindex [r ACL LOG] 0]
         assert {[dict get $entry context] eq {multi}}
-        assert {[dict get $entry object] eq {incr}}
+        assert {[dict get $entry object] eq {delifeq}}
         assert_match {*cmd=exec*} [dict get $entry client-info]
-        r ACL SETUSER antirez -incr
+        r ACL SETUSER antirez -delifeq
     }
 
     test {ACL LOG can accept a numerical argument to show less entries} {
         r AUTH antirez foo
-        catch {r INCR foo}
-        catch {r INCR foo}
-        catch {r INCR foo}
-        catch {r INCR foo}
+        catch {r DELIFEQ foo x}
+        catch {r DELIFEQ foo x}
+        catch {r DELIFEQ foo x}
+        catch {r DELIFEQ foo x}
         r AUTH default ""
         assert {[llength [r ACL LOG]] > 1}
         assert {[llength [r ACL LOG 2]] == 2}
@@ -1149,7 +1149,7 @@ start_server {overrides {user "default on nopass ~* +@all -flushdb"} tags {acl e
 tags {acl external:skip} {
     set renames [list rename-command "PING RainWasHere" \
                       rename-command "RainWasHere VPING" \
-                      rename-command "INCR VINCR" \
+                      rename-command "DELIFEQ VDELIFEQ" \
                       rename-command "SET VSET" \
                       rename-command "XADD VXADD" \
                       rename-command "XLEN VXLEN" \
@@ -1157,9 +1157,9 @@ tags {acl external:skip} {
                       rename-command "CONFIG VCONFIG" ]
     start_server [list config_lines $renames ] {
         test {ACL still denies individual renamed commands} {
-            r ACL setuser newuser on nopass ~* +acl -ping +incr
+            r ACL setuser newuser on nopass ~* +acl -ping +delifeq
             r AUTH newuser anypass
-            r VINCR mycounter ; # Should not raise an error
+            r VDELIFEQ mycounter x ; # Should not raise an error
             assert_error {*NOPERM*ping*} {r vping}
         }
 

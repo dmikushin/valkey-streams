@@ -27,8 +27,8 @@ start_server {tags {"auth external:skip"} overrides {requirepass foobar}} {
 
     test {Once AUTH succeeded we can actually send commands to the server} {
         r set foo 100
-        r incr foo
-    } {101}
+        r get foo
+    } {100}
 
     test {For unauthenticated clients multibulk and bulk length are limited} {
         set rr [valkey [srv "host"] [srv "port"] 0 $::tls]
@@ -112,11 +112,11 @@ start_server {tags {"auth external:skip"} overrides {requirepass foobar}} {
         # SET A X
         set set_proto "*3\r\n\$3\r\nSET\r\n\$1\r\nA\r\n\$1\r\nX\r\n"
 
-        # MGET A A A A A A A A A A (too many args for unauthenticated user)
+        # DEL A A A A A A A A A A (too many args for unauthenticated user)
         set A "\$1\r\nA\r\n"
-        set mget_proto "*11\r\n\$4\r\nMGET\r\n$A$A$A$A$A$A$A$A$A$A"
+        set del_proto "*11\r\n\$3\r\nDEL\r\n$A$A$A$A$A$A$A$A$A$A"
 
-        set proto "$auth_proto$set_proto$mget_proto"
+        set proto "$auth_proto$set_proto$del_proto"
         set rd [valkey [srv "host"] [srv "port"] 1 $::tls]
         set fd [$rd channel]
         puts -nonewline $fd $proto
@@ -124,7 +124,7 @@ start_server {tags {"auth external:skip"} overrides {requirepass foobar}} {
 
         assert_equal OK [$rd read]
         assert_equal OK [$rd read]
-        assert_equal {X X X X X X X X X X} [$rd read]
+        assert_equal 1 [$rd read]
         $rd close
     }
 }

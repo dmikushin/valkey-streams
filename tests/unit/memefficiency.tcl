@@ -216,7 +216,7 @@ run_solo {defrag} {
                 # add a mass of string keys
                 set rd [valkey_deferring_client]
                 for {set j 0} {$j < $n} {incr j} {
-                    $rd setrange $j 250 a
+                    $rd set $j [string repeat a 251]
                     if {$j % 3 == 0} {
                         $rd expire $j 1000 ;# put expiration on some
                     }

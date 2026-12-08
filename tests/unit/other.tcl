@@ -300,14 +300,14 @@ start_server {tags {"other"}} {
         r config set aof-use-rdb-preamble no
         r set x somevalue
         r expire x 1000
-        r setex y 2000 somevalue
+        r set y somevalue ex 2000
         r set z somevalue
         r expireat z [expr {[clock seconds]+3000}]
 
         # Milliseconds variants
         r set px somevalue
         r pexpire px 1000000
-        r psetex py 2000000 somevalue
+        r set py somevalue px 2000000
         r set pz somevalue
         r pexpireat pz [expr {([clock seconds]+3000)*1000}]
 
@@ -370,41 +370,6 @@ start_server {tags {"other"}} {
             set _ 1
         } {1}
     }
-
-    test {APPEND basics} {
-        r del foo
-        list [r append foo bar] [r get foo] \
-             [r append foo 100] [r get foo]
-    } {3 bar 6 bar100}
-
-    test {APPEND basics, integer encoded values} {
-        set res {}
-        r del foo
-        r append foo 1
-        r append foo 2
-        lappend res [r get foo]
-        r set foo 1
-        r append foo 2
-        lappend res [r get foo]
-    } {12 12}
-
-    test {APPEND fuzzing} {
-        set err {}
-        foreach type {binary alpha compr} {
-            set buf {}
-            r del x
-            for {set i 0} {$i < 1000} {incr i} {
-                set bin [randstring 0 10 $type]
-                append buf $bin
-                r append x $bin
-            }
-            if {$buf != [r get x]} {
-                set err "Expected '$buf' found '[r get x]'"
-                break
-            }
-        }
-        set _ $err
-    } {}
 
     # Leave the user with a clean DB before to exit
     test {FLUSHDB} {
@@ -528,7 +493,8 @@ start_server {tags {"other external:skip"}} {
             fail "bgsave did not start in time"
         }
 
-        r mset k1 v1 k2 v2
+        r set k1 v1
+        r set k2 v2
         # Hash table should not rehash
         assert_equal $table_size [main_hash_table_size]
         assert_no_match "*Hash table 1 stats*" [r debug htstats 9]

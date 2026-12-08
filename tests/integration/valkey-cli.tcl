@@ -161,7 +161,8 @@ start_server {tags {"cli logreqres:skip"}} {
     }
 
     test_interactive_cli "Integer reply" {
-        assert_equal "(integer) 1" [run_command $fd "incr counter"]
+        r del counter
+        assert_equal "(integer) 0" [run_command $fd "exists counter"]
     }
 
     test_interactive_cli "Bulk reply" {
@@ -170,8 +171,8 @@ start_server {tags {"cli logreqres:skip"}} {
     }
 
     test_interactive_cli "Multi-bulk reply" {
-        r mset list:1 foo list:2 bar
-        assert_equal "1) \"foo\"\n2) \"bar\"" [run_command $fd "mget list:1 list:2"]
+        r config set lfu-log-factor 10
+        assert_equal "1) \"lfu-log-factor\"\n2) \"10\"" [run_command $fd "config get lfu-log-factor"]
     }
 
     test_interactive_cli "Parsing quotes" {
@@ -195,7 +196,7 @@ start_server {tags {"cli logreqres:skip"}} {
 
     test_tty_cli "Integer reply" {
         r del counter
-        assert_equal "(integer) 1" [run_cli incr counter]
+        assert_equal "(integer) 0" [run_cli exists counter]
     }
 
     test_tty_cli "Bulk reply" {
@@ -204,8 +205,8 @@ start_server {tags {"cli logreqres:skip"}} {
     }
 
     test_tty_cli "Multi-bulk reply" {
-        r mset list:1 foo list:2 bar
-        assert_equal "1) \"foo\"\n2) \"bar\"" [run_cli mget list:1 list:2]
+        r config set lfu-log-factor 10
+        assert_equal "1) \"lfu-log-factor\"\n2) \"10\"" [run_cli config get lfu-log-factor]
     }
 
     test_tty_cli "Read last argument from pipe" {
@@ -253,7 +254,7 @@ start_server {tags {"cli logreqres:skip"}} {
 
     test_nontty_cli "Integer reply" {
         r del counter
-        assert_equal "1" [run_cli incr counter]
+        assert_equal "0" [run_cli exists counter]
     }
 
     test_nontty_cli "Bulk reply" {
@@ -262,8 +263,8 @@ start_server {tags {"cli logreqres:skip"}} {
     }
 
     test_nontty_cli "Multi-bulk reply" {
-        r mset list:1 foo list:2 bar
-        assert_equal "foo\nbar" [run_cli mget list:1 list:2]
+        r config set lfu-log-factor 10
+        assert_equal "lfu-log-factor\n10" [run_cli config get lfu-log-factor]
     }
 
     test "Non-interactive non-TTY CLI: RESP3 attribute is skipped" {
@@ -397,7 +398,7 @@ start_server {tags {"cli logreqres:skip"}} {
         puts $cmds_fd [formatCommand del test-counter]
 
         for {set i 0} {$i < 1000} {incr i} {
-            puts $cmds_fd [formatCommand incr test-counter]
+            puts $cmds_fd [formatCommand set test-counter [expr {$i + 1}]]
             puts $cmds_fd [formatCommand set large-key [string repeat "x" 20000]]
         }
 

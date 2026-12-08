@@ -59,12 +59,12 @@ tags {"aof external:skip logreqres:skip"} {
 
     ## Should also start with truncated AOF without incomplete MULTI block.
     create_aof $aof_dirpath $aof_file {
-        append_to_aof [formatCommand incr foo]
-        append_to_aof [formatCommand incr foo]
-        append_to_aof [formatCommand incr foo]
-        append_to_aof [formatCommand incr foo]
-        append_to_aof [formatCommand incr foo]
-        append_to_aof [string range [formatCommand incr foo] 0 end-1]
+        append_to_aof [formatCommand set foo 1]
+        append_to_aof [formatCommand set foo 2]
+        append_to_aof [formatCommand set foo 3]
+        append_to_aof [formatCommand set foo 4]
+        append_to_aof [formatCommand set foo 5]
+        append_to_aof [string range [formatCommand set foo 6] 0 end-1]
     }
 
     start_server_aof [list dir $server_path aof-load-truncated yes] {
@@ -79,7 +79,7 @@ tags {"aof external:skip logreqres:skip"} {
         }
 
         test "Append a new command after loading an incomplete AOF" {
-            $client incr foo
+            $client set foo 6
         }
     }
 
@@ -252,41 +252,30 @@ tags {"aof external:skip logreqres:skip"} {
         test {AOF fsync always barrier issue} {
             set rd [valkey_deferring_client]
             # Set a sleep when aof is flushed, so that we have a chance to look
-            # at the aof size and detect if the response of an incr command
+            # at the aof size and detect if the response of a set command
             # arrives before the data was written (and hopefully fsynced)
             # We create a big reply, which will hopefully not have room in the
             # socket buffers, and will install a write handler, then we sleep
-            # a big and issue the incr command, hoping that the last portion of
-            # the output buffer write, and the processing of the incr will happen
+            # a big and issue the set command, hoping that the last portion of
+            # the output buffer write, and the processing of the set will happen
             # in the same event loop cycle.
             # Since the socket buffers and timing are unpredictable, we fuzz this
             # test with slightly different sizes and sleeps a few times.
             for {set i 0} {$i < 10} {incr i} {
                 r debug aof-flush-sleep 0
                 r del x
-                r setrange x [expr {int(rand()*5000000)+10000000}] x
+                r set x [string repeat x [expr {int(rand()*5000000)+10000001}]]
                 r debug aof-flush-sleep 500000
                 set aof [get_last_incr_aof_path r]
                 set size1 [file size $aof]
                 $rd get x
                 after [expr {int(rand()*30)}]
-                $rd incr new_value
+                $rd set new_value 1
                 $rd read
                 $rd read
                 set size2 [file size $aof]
                 assert {$size1 != $size2}
             }
-        }
-    }
-
-    start_server {overrides {appendonly {yes}}} {
-        test {GETEX should not append to AOF} {
-            set aof [get_last_incr_aof_path r]
-            r set foo bar
-            set before [file size $aof]
-            r getex foo
-            set after [file size $aof]
-            assert_equal $before $after
         }
     }
 

@@ -125,7 +125,7 @@ start_server {tags {"protocol network"}} {
         r write "set foo \"bar\\x00baz\"\r\n"
         r flush
         assert_equal "OK" [r read]
-        assert_equal 7 [r strlen foo]
+        assert_equal "bar\x00baz" [r get foo]
     }
 
     test "Check CRLF when parsing the querybuf" {
@@ -329,25 +329,24 @@ start_server {tags {"protocol network"}} {
         r flushdb
         set args [split [string trim [string repeat "k v " 10000]]]
         lappend args "{k}2" v2
-        r mset {*}$args
-        assert_equal [r get "{k}2"] v2
+        assert_equal 0 [r exists {*}$args]
     }
     
     test "test argument rewriting - issue 9598" {
-        # INCRBYFLOAT uses argument rewriting for correct float value propagation.
-        # We use it to make sure argument rewriting works properly. It's important 
-        # this test is run under valgrind to verify there are no memory leaks in 
+        # SET with EX uses argument rewriting to propagate an absolute PXAT.
+        # We use it to make sure argument rewriting works properly. It's important
+        # this test is run under valgrind to verify there are no memory leaks in
         # arg buffer handling.
         r flushdb
 
         # Test normal argument handling
-        r set k 0
-        assert_equal [r incrbyfloat k 1.0] 1
-        
+        assert_equal [r set k v ex 100] OK
+
         # Test argument handing in multi-state buffers
         r multi
-        r incrbyfloat k 1.0
-        assert_equal [r exec] 2
+        r set k v2 ex 100
+        assert_equal [r exec] OK
+        assert_equal [r get k] v2
     }
 
     test "Partial command after blocking command is completed on unblock" {

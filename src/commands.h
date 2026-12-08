@@ -19,13 +19,6 @@ typedef enum {
 #define CMD_ARG_MULTIPLE (1 << 1)
 #define CMD_ARG_MULTIPLE_TOKEN (1 << 2)
 
-#define COMMAND_GET 0
-#define COMMAND_SET 1
-#define COMMAND_HGET 2
-#define COMMAND_HSET 3
-#define COMMAND_MSET 4
-#define COMMAND_INCREX 5
-#define COMMAND_DELEX 6
 
 /* Command flags. Please check the definition of struct serverCommand in this file
  * for more information about the meaning of every flag. */

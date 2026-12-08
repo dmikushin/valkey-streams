@@ -262,7 +262,7 @@ start_server {tags {"acl external:skip"}} {
 
     test {Test ACL log correctly identifies the relevant item when selectors are used} {
         r ACL SETUSER acl-log-test-selector on nopass
-        r ACL SETUSER acl-log-test-selector +mget ~key (+mget ~key ~otherkey)
+        r ACL SETUSER acl-log-test-selector +exists ~key (+exists ~key ~otherkey)
         $r2 auth acl-log-test-selector password
 
         # Test that command is shown only if none of the selectors match
@@ -278,7 +278,7 @@ start_server {tags {"acl external:skip"}} {
         # Test two cases where the first selector matches less than the
         # second selector. We should still show the logically first unmatched key.
         r ACL LOG RESET
-        catch {$r2 MGET otherkey someotherkey} err
+        catch {$r2 EXISTS otherkey someotherkey} err
         assert_match "*NOPERM*key*" $err
         set entry [lindex [r ACL LOG] 0]
         assert_equal [dict get $entry username] "acl-log-test-selector"
@@ -287,7 +287,7 @@ start_server {tags {"acl external:skip"}} {
         assert_equal [dict get $entry object] "someotherkey"
 
         r ACL LOG RESET
-        catch {$r2 MGET key otherkey someotherkey} err
+        catch {$r2 EXISTS key otherkey someotherkey} err
         assert_match "*NOPERM*key*" $err
         set entry [lindex [r ACL LOG] 0]
         assert_equal [dict get $entry username] "acl-log-test-selector"
@@ -447,7 +447,7 @@ start_server {tags {"acl external:skip"}} {
     }
 
     test {Cardinality commands require some type of permission to execute} {
-        set commands {STRLEN XLEN}
+        set commands {XLEN}
         foreach command $commands {
             assert_equal "OK" [r ACL DRYRUN command-test $command read]
             assert_equal "OK" [r ACL DRYRUN command-test $command write]
@@ -951,9 +951,6 @@ start_server {tags {"acl external:skip"}} {
         assert_match "*NOPERM*database*" $err
         
         catch {$r2 get key} err
-        assert_match "*NOPERM*database*" $err
-        
-        catch {$r2 getdel key} err
         assert_match "*NOPERM*database*" $err
         
         catch {$r2 set key value} err

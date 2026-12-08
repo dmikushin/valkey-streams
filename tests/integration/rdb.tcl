@@ -548,8 +548,8 @@ start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
         for {set db 0} {$db < 5} {incr db} {
             r select $db
             for {set i 0} {$i < 20} {incr i} {
-                r append db${db}_before_$i "value_after_$i"
-                r incr db${db}_int_$i
+                r set db${db}_before_$i "value_before_${i}value_after_$i"
+                r set db${db}_int_$i [expr {43 + $i}]
                 r set db${db}_after_$i "VALUE_AFTER_$i"
                 r xadd db${db}_stream_$i "*" "D1" "V2"
                 r xreadgroup GROUP db${db}_group_$i consumer_after_$i COUNT 1 STREAMS db${db}_stream_$i >
@@ -1098,8 +1098,8 @@ start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
         set outstanding 0
         set saw_save_in_progress 0
         for {set i 0} {$i < 1000} {incr i} {
-            $rd append before_$i "value_after_$i"
-            $rd incr int_$i
+            $rd set before_$i "value_before_${i}value_after_$i"
+            $rd set int_$i [expr {43 + $i}]
             $rd set after_$i "VALUE_AFTER_$i"
             $rd xadd stream_$i "*" D1 V2
             $rd xreadgroup GROUP group_$i consumer_after_$i COUNT 1 STREAMS stream_$i >
@@ -1153,7 +1153,7 @@ start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
         $rd0 select 0
         $rd0 multi
         $rd0 set int_1 bad
-        $rd0 incrby int_2 2
+        $rd0 set int_2 bad
         
         $rd1 select 1
         $rd1 multi
@@ -1196,7 +1196,7 @@ start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
         $rd4 exec
         
         # Read all responses: select, multi, queued commands, exec
-        # rd0: select(OK) multi(OK) set(QUEUED) incrby(QUEUED) exec(result)
+        # rd0: select(OK) multi(OK) set(QUEUED) set(QUEUED) exec(result)
         for {set i 0} {$i < 5} {incr i} { $rd0 read }
         # rd1: select(OK) multi(OK) set(QUEUED) set(QUEUED) xadd(QUEUED) set(QUEUED) exec(result)
         for {set i 0} {$i < 7} {incr i} { $rd1 read }
@@ -1416,7 +1416,7 @@ start_server {overrides {save ""}} {
             set modified_keys 16
             set BBB [string repeat B $size]
             for {set k 0} {$k < $modified_keys} {incr k} {
-                r setrange key$key_idx 0 $BBB
+                r set key$key_idx $BBB
                 incr key_idx 1
             }
 

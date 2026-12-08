@@ -360,7 +360,7 @@ proc createComplexDataset {r ops {opt {}}} {
 
         switch $t {
             {string} {
-                randpath {{*}$r append $k $v} \
+                randpath {{*}$r set $k $v} \
                         {{*}$r set $k2 $v}
             }
             {stream} {
@@ -696,7 +696,7 @@ proc errorrstat {cmd r} {
 proc fuzzy_traffic_commands_by_type {} {
     # Commands per type, blocking commands removed
     # TODO: extract these from COMMAND DOCS, and improve to include other types
-    set string_commands {APPEND DECR DECRBY GET GETRANGE GETSET INCR INCRBY INCRBYFLOAT MGET MSET MSETNX PSETEX SET SETEX SETNX SETRANGE LCS STRLEN}
+    set string_commands {DELIFEQ GET SET}
     set stream_commands {XACK XADD XCLAIM XDEL XGROUP XINFO XLEN XPENDING XRANGE XREAD XREADGROUP XREVRANGE XTRIM}
     return [dict create string $string_commands stream $stream_commands]
 }
@@ -1282,28 +1282,3 @@ proc file_has_pattern {path pattern} {
     return [regexp $pattern [read_file $path]]
 }
 
-# Return a finite operand `x` such that `x + x` overflows the server's `long double`.
-#
-# The width of `long double` is platform dependent, so no single constant works
-# everywhere:
-#
-#   x86-64 / aarch64 Linux   80-bit or 128-bit, LDBL_MAX ~1.19e4932
-#   Apple Silicon            long double == double, LDBL_MAX ~1.80e308
-#
-# Rather than branch on the build, ask the server: a value it cannot represent is
-# rejected when parsed as a long double, so the first candidate it accepts is the
-# right magnitude for this build.
-#
-# `level` selects the server instance, matching the convention of `r` (0 is the
-# current server, -1 the previous one, and so on).
-proc ldbl_overflow_operand {{level 0}} {
-    foreach candidate {1e4932 1e308} {
-        r $level set __ldbl_probe $candidate
-        if {![catch {r $level increx __ldbl_probe byfloat 0}]} {
-            r $level del __ldbl_probe
-            return $candidate
-        }
-    }
-    r $level del __ldbl_probe
-    error "no long double operand large enough to overflow on this platform"
-}

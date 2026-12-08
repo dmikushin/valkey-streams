@@ -10,12 +10,14 @@ start_server {tags {"keyspace"}} {
         r set foo1{t} a
         r set foo2{t} b
         r set foo3{t} c
-        list [r del foo1{t} foo2{t} foo3{t} foo4{t}] [r mget foo1{t} foo2{t} foo3{t}]
-    } {3 {{} {} {}}}
+        list [r del foo1{t} foo2{t} foo3{t} foo4{t}] [r exists foo1{t} foo2{t} foo3{t}]
+    } {3 0}
 
     test {Untagged multi-key commands} {
-        r mset foo1 a foo2 b foo3 c
-        assert_equal {a b c {}} [r mget foo1 foo2 foo3 foo4]
+        r set foo1 a
+        r set foo2 b
+        r set foo3 c
+        assert_equal 3 [r exists foo1 foo2 foo3 foo4]
         r del foo1 foo2 foo3 foo4
     } {3} {}
 
@@ -66,7 +68,7 @@ start_server {tags {"keyspace"}} {
 
     test "DEL against expired key" {
         r debug set-active-expire 0
-        r setex keyExpire 1 valExpire
+        r set keyExpire valExpire ex 1
         after 1100
         assert_equal 0 [r del keyExpire]
         r debug set-active-expire 1

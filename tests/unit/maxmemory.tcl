@@ -21,7 +21,7 @@ start_server {tags {"maxmemory external:skip"}} {
         r config resetstat
         # fill 5mb using 50 keys of 100kb
         for {set j 0} {$j < 50} {incr j} {
-            r setrange $j 100000 x
+            r set $j [string repeat x 100001]
         }
         assert_equal [r dbsize] 50
     }
@@ -56,7 +56,7 @@ start_server {tags {"maxmemory external:skip"}} {
 
     foreach {client_eviction} {false true} {
         set clients {}
-        test "eviction due to output buffers of many MGET clients, client eviction: $client_eviction" {
+        test "eviction due to output buffers of many GET clients, client eviction: $client_eviction" {
             init_test $client_eviction
 
             for {set j 0} {$j < 20} {incr j} {
@@ -64,13 +64,13 @@ start_server {tags {"maxmemory external:skip"}} {
                 lappend clients $rr
             }
             
-            # Generate client output buffers via MGET until we can observe some effect on 
+            # Generate client output buffers via GET until we can observe some effect on 
             # keys / client eviction, or we time out.
             set t [clock seconds]
             while {![check_eviction_test $client_eviction] && [expr [clock seconds] - $t] < 20} {
                 foreach rr $clients {
                     if {[catch {
-                        $rr mget 1
+                        $rr get 1
                         $rr flush
                     } err]} {
                         lremove clients $rr
@@ -139,7 +139,7 @@ start_server {tags {"maxmemory external:skip"}} {
             # Now add keys until the limit is almost reached.
             set numkeys 0
             while 1 {
-                r setex [randomKey] 10000 x
+                r set [randomKey] x ex 10000
                 incr numkeys
                 if {[s used_memory]+4096 > $limit} {
                     assert {$numkeys > 10}
@@ -149,7 +149,7 @@ start_server {tags {"maxmemory external:skip"}} {
             # If we add the same number of keys already added again, we
             # should still be under the limit.
             for {set j 0} {$j < $numkeys} {incr j} {
-                r setex [randomKey] 10000 x
+                r set [randomKey] x ex 10000
             }
             assert {[s used_memory] < ($limit+16384)}
         }
@@ -216,7 +216,7 @@ start_server {tags {"maxmemory external:skip"}} {
                 # Odd keys are volatile
                 # Even keys are non volatile
                 if {$numkeys % 2} {
-                    r setex "key:$numkeys" 10000 x
+                    r set "key:$numkeys" x ex 10000
                 } else {
                     r set "key:$numkeys" x
                 }
@@ -231,7 +231,7 @@ start_server {tags {"maxmemory external:skip"}} {
             # space.
             set err 0
             for {set j 0} {$j < $numkeys} {incr j} {
-                catch {r setex "foo:$j" 10000 x}
+                catch {r set "foo:$j" x ex 10000}
             }
             # We should still be under the limit.
             assert {[s used_memory] < ($limit+16384)}
@@ -326,10 +326,10 @@ start_server {tags {"maxmemory" "external:skip"}} {
         r config set maxmemory-policy allkeys-lru
 
         r multi
-        r incr x
+        r set x 1
         r config set maxmemory 1
-        r incr x
-        assert_equal [r exec] {1 OK 2}
+        r set x 2
+        assert_equal [r exec] {OK OK OK}
 
         wait_for_condition 5000 10 {
             [r dbsize] eq 0
@@ -340,8 +340,8 @@ start_server {tags {"maxmemory" "external:skip"}} {
         assert_propagation_stream $repl {
             {multi}
             {select *}
-            {incr x}
-            {incr x}
+            {set x 1}
+            {set x 2}
             {exec}
             {unlink x}
         }

@@ -8,10 +8,10 @@ tags {"aof external:skip"} {
     # was subsequently appended to the new AOF, resulting in duplicate commands.
     start_server_aof [list dir $server_path] {
         set client [valkey [srv host] [srv port] 0 $::tls]
-        set bench [open "|$::VALKEY_BENCHMARK_BIN -q -s [srv unixsocket] -c 20 -n 20000 incr foo" "r+"]
+        set bench [open "|$::VALKEY_BENCHMARK_BIN -q -s [srv unixsocket] -c 20 -n 20000 xadd foo * f v" "r+"]
 
         wait_for_condition 100 1 {
-            [$client get foo] > 0
+            [$client xlen foo] > 0
         } else {
             # Don't care if it fails.
         }
@@ -25,13 +25,13 @@ tags {"aof external:skip"} {
         waitForBgrewriteaof $client
 
         # Check contents of foo
-        assert_equal 20000 [$client get foo]
+        assert_equal 20000 [$client xlen foo]
     }
 
     # Restart server to replay AOF
     start_server_aof [list dir $server_path] {
         set client [valkey [srv host] [srv port] 0 $::tls]
         wait_done_loading $client
-        assert_equal 20000 [$client get foo]
+        assert_equal 20000 [$client xlen foo]
     }
 }
