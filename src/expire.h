@@ -13,8 +13,7 @@
 #define EXPIRY_NONE -1
 
 /* Flags for expireIfNeeded */
-#define EXPIRE_FORCE_DELETE_EXPIRED 1
-#define EXPIRE_AVOID_DELETE_EXPIRED 2
+#define EXPIRE_AVOID_DELETE_EXPIRED 1
 
 #define ACTIVE_EXPIRE_CYCLE_SLOW 0
 #define ACTIVE_EXPIRE_CYCLE_FAST 1
@@ -45,9 +44,8 @@ typedef struct serverObject robj;
 typedef struct serverDb serverDb;
 
 /* return the relevant expiration policy based on the current server state and the provided flags.
- * FLAGS can indicate either:
- * EXPIRE_AVOID_DELETE_EXPIRED - which indicate the command is explicitly executed with the NO_EXPIRE flag.
- * EXPIRE_FORCE_DELETE_EXPIRED - which indicate to delete expired keys even in the import mode */
+ * FLAGS can indicate:
+ * EXPIRE_AVOID_DELETE_EXPIRED - which indicate the command is explicitly executed with the NO_EXPIRE flag. */
 expirationPolicy getExpirationPolicyWithFlags(int flags);
 int parseExtendedExpireArgumentsOrReply(client *c, int *flags, int max_args);
 

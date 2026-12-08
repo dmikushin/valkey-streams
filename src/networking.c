@@ -123,7 +123,6 @@ typedef struct __attribute__((__packed__)) bulkStrRef {
 } bulkStrRef;
 
 static void setProtocolError(const char *errstr, client *c);
-static void pauseClientsByClient(mstime_t end, int isPauseClientAll);
 static void trackBufReferences(char *buf, size_t bufpos, client *c);
 static void releaseBufReferences(char *buf, size_t bufpos, client *c);
 int postponeClientRead(client *c);
@@ -424,9 +423,6 @@ void putClientInPendingWriteQueue(client *c) {
 int prepareClientToWrite(client *c) {
     /* If CLIENT_CLOSE_ASAP flag is set, we need not write anything. */
     if (c->flag.close_asap) return C_ERR;
-
-    /* CLIENT REPLY OFF / SKIP handling: don't send replies. */
-    if (c->flag.reply_off || c->flag.reply_skip) return C_ERR;
 
     /* Skip the fake client, such as the fake client for AOF loading.
      * But CLIENT_ID_CACHED_RESPONSE is allowed since it is a fake client
@@ -1745,12 +1741,7 @@ void clearClientConnectionState(client *c) {
     /* Note: lib_name and lib_ver are not reset since they still
      * represent the client library behind the connection. */
 
-    /* Selectively clear state flags not covered above */
-    c->flag.reply_off = 0;
-    c->flag.reply_skip_next = 0;
-    c->flag.no_touch = 0;
     c->flag.no_evict = 0;
-    c->flag.import_source = 0;
 }
 
 /* Free the client structure and all the data associated with it.
@@ -2752,15 +2743,6 @@ void resetClient(client *c) {
     reqresReset(c, 1);
 #endif
 
-    /* Remove the CLIENT_REPLY_SKIP flag if any so that the reply
-     * to the next command will be sent, but set the flag if the command
-     * we just processed was "CLIENT REPLY SKIP". */
-    c->flag.reply_skip = 0;
-    if (c->flag.reply_skip_next) {
-        c->flag.reply_skip = 1;
-        c->flag.reply_skip_next = 0;
-    }
-
     /* Clear the borrowed-argv flag: the argv array was only borrowed for the
      * duration of a single VM_CallArgv dispatch; after execution it no longer
      * points to the caller's array. */
@@ -3210,8 +3192,8 @@ int processCommandAndResetClient(client *c) {
 int processPendingCommandAndInputBuffer(client *c) {
     /* Blocked and unblocked clients are resumed via processUnblockedClients(); skip
      * them here to avoid re-entering processCommand() while pending_command is intentionally left
-     * set. An unblocked client is still queued in server.unblocked_clients, for example a postponed
-     * client released by CLIENT UNPAUSE earlier in the same IO read batch. */
+     * set. An unblocked client is still queued in server.unblocked_clients, for example a client
+     * unblocked earlier in the same IO read batch. */
     if (c->flag.blocked || c->flag.unblocked) return C_OK;
 
     /* Notice, this code is also called from 'processUnblockedClients'. */
@@ -3529,7 +3511,7 @@ static bool readToQueryBuf(client *c) {
         big_arg = 1;
 
         /* Note that the 'remaining' variable may be zero in some edge case,
-         * for example once we resume a blocked client after CLIENT PAUSE. */
+         * for example once we resume a blocked client. */
         if (remaining > 0) readlen = remaining;
     }
 
@@ -3671,8 +3653,6 @@ sds catClientInfoString(sds s, client *client, int hide_user_data) {
     if (client->flag.close_asap) *p++ = 'A';
     if (client->flag.unix_socket) *p++ = 'U';
     if (client->flag.no_evict) *p++ = 'e';
-    if (client->flag.no_touch) *p++ = 'T';
-    if (client->flag.import_source) *p++ = 'I';
     if (connIsPriority(client->conn)) *p++ = 'H';
     if (p == flags) *p++ = 'N';
     *p++ = '\0';
@@ -4222,12 +4202,6 @@ static int clientMatchesFlagFilter(client *c, sds flag_filter) {
         case 'e': /* client is excluded from the client eviction mechanism */
             if (!c->flag.no_evict) return 0;
             break;
-        case 'T': /* client will not touch the LRU/LFU of the keys it accesses */
-            if (!c->flag.no_touch) return 0;
-            break;
-        case 'I': /* Import source flag */
-            if (!c->flag.import_source) return 0;
-            break;
         case 'H': /* High priority connection */
             if (!connIsPriority(c->conn)) return 0;
             break;
@@ -4235,9 +4209,7 @@ static int clientMatchesFlagFilter(client *c, sds flag_filter) {
             if (c->flag.multi || c->flag.blocked ||
                 c->flag.dirty_cas || c->flag.close_after_reply ||
                 c->flag.unblocked || c->flag.close_asap ||
-                c->flag.unix_socket ||
-                c->flag.no_evict || c->flag.no_touch ||
-                c->flag.import_source ||
+                c->flag.unix_socket || c->flag.no_evict ||
                 connIsPriority(c->conn)) {
                 return 0;
             }
@@ -4318,28 +4290,14 @@ void clientHelpCommand(client *c) {
         "      Return clients currently operating on the specified database ID.",
         "    * IP <ip>",
         "      Return connections made from the specified ip.",
-        "UNPAUSE",
-        "    Stop the current client pause, resuming traffic.",
-        "PAUSE <timeout> [WRITE|ALL]",
-        "    Suspend all, or just write, clients for <timeout> milliseconds.",
-        "REPLY (ON|OFF|SKIP)",
-        "    Control the replies sent to the current connection.",
         "SETNAME <name>",
         "    Assign the name <name> to the current connection.",
+        "NO-EVICT (ON|OFF)",
+        "    Protect current client connection from eviction.",
         "SETINFO <option> <value>",
         "    Set client meta attr. Options are:",
         "    * LIB-NAME: the client lib name.",
         "    * LIB-VER: the client lib version.",
-        "UNBLOCK <clientid> [TIMEOUT|ERROR]",
-        "    Unblock the specified blocked client.",
-        "NO-EVICT (ON|OFF)",
-        "    Protect current client connection from eviction.",
-        "NO-TOUCH (ON|OFF)",
-        "    Will not touch LRU/LFU stats when this mode is on.",
-        "IMPORT-SOURCE (ON|OFF)",
-        "    Mark this connection as an import source if import-mode is enabled.",
-        "    Sync tools can set their connections into 'import-source' state to visit",
-        "    expired keys.",
         NULL};
     addReplyHelp(c, help);
 }
@@ -4379,22 +4337,6 @@ void clientListCommand(client *c) {
     if (!response) response = getAllClientsInfoString(0);
     addReplyVerbatim(c, response, sdslen(response), "txt");
     sdsfree(response);
-}
-
-void clientReplyCommand(client *c) {
-    /* CLIENT REPLY ON|OFF|SKIP */
-    if (!strcasecmp(objectGetVal(c->argv[2]), "on")) {
-        c->flag.reply_skip = 0;
-        c->flag.reply_off = 0;
-        addReply(c, shared.ok);
-    } else if (!strcasecmp(objectGetVal(c->argv[2]), "off")) {
-        c->flag.reply_off = 1;
-    } else if (!strcasecmp(objectGetVal(c->argv[2]), "skip")) {
-        if (!c->flag.reply_off) c->flag.reply_skip_next = 1;
-    } else {
-        addReplyErrorObject(c, shared.syntaxerr);
-        return;
-    }
 }
 
 void clientNoEvictCommand(client *c) {
@@ -4522,39 +4464,6 @@ static void freeClientFilter(clientFilter *filter) {
 }
 
 
-void clientUnblockCommand(client *c) {
-    /* CLIENT UNBLOCK <id> [timeout|error] */
-    long long id;
-    int unblock_error = 0;
-
-    if (c->argc == 4) {
-        if (!strcasecmp(objectGetVal(c->argv[3]), "timeout")) {
-            unblock_error = 0;
-        } else if (!strcasecmp(objectGetVal(c->argv[3]), "error")) {
-            unblock_error = 1;
-        } else {
-            addReplyError(c, "CLIENT UNBLOCK reason should be TIMEOUT or ERROR");
-            return;
-        }
-    }
-    if (getLongLongFromObjectOrReply(c, c->argv[2], &id, NULL) != C_OK) return;
-    struct client *target = lookupClientByID(id);
-    /* Note that we never try to unblock a client blocked by CLIENT PAUSE or some other blocking type which
-     * doesn't have a timeout callback (even in the case of UNBLOCK ERROR).
-     * The reason is that we assume that if a command doesn't expect to be timed out,
-     * it also doesn't expect to be unblocked by CLIENT UNBLOCK */
-    if (target && target->flag.blocked && blockedClientMayTimeout(target)) {
-        if (unblock_error)
-            unblockClientOnError(target, "-UNBLOCKED client unblocked via CLIENT UNBLOCK");
-        else
-            unblockClientOnTimeout(target);
-
-        addReply(c, shared.cone);
-    } else {
-        addReply(c, shared.czero);
-    }
-}
-
 void clientSetNameCommand(client *c) {
     /* CLIENT SETNAME */
     if (clientSetNameOrReply(c, c->argv[2]) == C_OK)
@@ -4567,61 +4476,6 @@ void clientGetNameCommand(client *c) {
         addReplyBulk(c, c->name);
     else
         addReplyNull(c);
-}
-
-void clientUnpauseCommand(client *c) {
-    /* CLIENT UNPAUSE */
-    unpauseActions(PAUSE_BY_CLIENT_COMMAND);
-    addReply(c, shared.ok);
-}
-
-void clientPauseCommand(client *c) {
-    /* CLIENT PAUSE TIMEOUT [WRITE|ALL] */
-    mstime_t end;
-    int isPauseClientAll = 1;
-    if (c->argc == 4) {
-        if (!strcasecmp(objectGetVal(c->argv[3]), "write")) {
-            isPauseClientAll = 0;
-        } else if (strcasecmp(objectGetVal(c->argv[3]), "all")) {
-            addReplyError(c, "CLIENT PAUSE mode must be WRITE or ALL");
-            return;
-        }
-    }
-
-    if (getTimeoutFromObjectOrReply(c, c->argv[2], &end, UNIT_MILLISECONDS) != C_OK) return;
-    pauseClientsByClient(end, isPauseClientAll);
-    addReply(c, shared.ok);
-}
-
-void clientNoTouchCommand(client *c) {
-    /* CLIENT NO-TOUCH ON|OFF */
-    if (!strcasecmp(objectGetVal(c->argv[2]), "on")) {
-        c->flag.no_touch = 1;
-        addReply(c, shared.ok);
-    } else if (!strcasecmp(objectGetVal(c->argv[2]), "off")) {
-        c->flag.no_touch = 0;
-        addReply(c, shared.ok);
-    } else {
-        addReplyErrorObject(c, shared.syntaxerr);
-    }
-}
-
-void clientImportSourceCommand(client *c) {
-    /* CLIENT IMPORT-SOURCE ON|OFF */
-    if (!server.import_mode && strcasecmp(objectGetVal(c->argv[2]), "off")) {
-        addReplyError(c, "Server is not in import mode");
-        return;
-    }
-    if (!strcasecmp(objectGetVal(c->argv[2]), "on")) {
-        c->flag.import_source = 1;
-        addReply(c, shared.ok);
-    } else if (!strcasecmp(objectGetVal(c->argv[2]), "off")) {
-        c->flag.import_source = 0;
-        addReply(c, shared.ok);
-    } else {
-        addReplyErrorObject(c, shared.syntaxerr);
-        return;
-    }
 }
 
 void clientCommand(client *c) {
@@ -4974,123 +4828,6 @@ int closeClientOnOutputBufferLimitReached(client *c, int async) {
         return 1;
     }
     return 0;
-}
-
-char *getPausedReason(pause_purpose purpose) {
-    switch (purpose) {
-    case PAUSE_BY_CLIENT_COMMAND:
-        return "client_pause";
-    case NUM_PAUSE_PURPOSES:
-        return "none";
-    default:
-        return "Unknown pause reason";
-    }
-}
-
-mstime_t getPausedActionTimeout(uint32_t action, pause_purpose *purpose) {
-    mstime_t timeout = 0;
-    *purpose = NUM_PAUSE_PURPOSES;
-    for (int i = 0; i < NUM_PAUSE_PURPOSES; i++) {
-        pause_event *p = &(server.client_pause_per_purpose[i]);
-        if (p->paused_actions & action && (p->end - server.mstime) > timeout) {
-            timeout = p->end - server.mstime;
-            *purpose = i;
-        }
-    }
-    return timeout;
-}
-
-/* Compute current paused actions and its end time, aggregated for
- * all pause purposes. */
-void updatePausedActions(void) {
-    uint32_t prev_paused_actions = server.paused_actions;
-    server.paused_actions = 0;
-
-    for (int i = 0; i < NUM_PAUSE_PURPOSES; i++) {
-        pause_event *p = &(server.client_pause_per_purpose[i]);
-        if (p->end > server.mstime)
-            server.paused_actions |= p->paused_actions;
-        else {
-            p->paused_actions = 0;
-            p->end = 0;
-        }
-    }
-
-    /* If the pause type is less restrictive than before, we unblock all clients
-     * so they are reprocessed (may get re-paused). */
-    uint32_t mask_cli = (PAUSE_ACTION_CLIENT_WRITE | PAUSE_ACTION_CLIENT_ALL);
-    if ((server.paused_actions & mask_cli) < (prev_paused_actions & mask_cli)) {
-        unblockPostponedClients();
-    }
-}
-
-/* Unblock all paused clients (ones that where blocked by BLOCKED_POSTPONE (possibly in processCommand).
- * This means they'll get re-processed in beforeSleep, and may get paused again if needed. */
-void unblockPostponedClients(void) {
-    listNode *ln;
-    listIter li;
-    listRewind(server.postponed_clients, &li);
-    while ((ln = listNext(&li)) != NULL) {
-        client *c = listNodeValue(ln);
-        unblockClient(c, 1);
-    }
-}
-
-/* Set pause-client end-time and restricted action. If already paused, then:
- * 1. Keep higher end-time value between configured and the new one
- * 2. Keep most restrictive action between configured and the new one */
-static void pauseClientsByClient(mstime_t endTime, int isPauseClientAll) {
-    uint32_t actions;
-    pause_event *p = &server.client_pause_per_purpose[PAUSE_BY_CLIENT_COMMAND];
-
-    if (isPauseClientAll)
-        actions = PAUSE_ACTIONS_CLIENT_ALL_SET;
-    else {
-        actions = PAUSE_ACTIONS_CLIENT_WRITE_SET;
-        /* If currently configured most restrictive client pause, then keep it */
-        if (p->paused_actions & PAUSE_ACTION_CLIENT_ALL) actions = PAUSE_ACTIONS_CLIENT_ALL_SET;
-    }
-
-    pauseActions(PAUSE_BY_CLIENT_COMMAND, endTime, actions);
-}
-
-/* Pause actions up to the specified unixtime (in ms) for a given type of
- * purpose.
- *
- * The function always succeed, even if there is already a pause in progress.
- * The new paused_actions of a given 'purpose' will override the old ones and
- * end time will be updated if new end time is bigger than currently configured */
-void pauseActions(pause_purpose purpose, mstime_t end, uint32_t actions) {
-    /* Manage pause type and end time per pause purpose. */
-    server.client_pause_per_purpose[purpose].paused_actions = actions;
-
-    /* If currently configured end time bigger than new one, then keep it */
-    if (server.client_pause_per_purpose[purpose].end < end) server.client_pause_per_purpose[purpose].end = end;
-
-    updatePausedActions();
-}
-
-/* Unpause actions and queue them for reprocessing. */
-void unpauseActions(pause_purpose purpose) {
-    server.client_pause_per_purpose[purpose].end = 0;
-    server.client_pause_per_purpose[purpose].paused_actions = 0;
-    updatePausedActions();
-}
-
-/* Returns bitmask of paused actions */
-uint32_t isPausedActions(uint32_t actions_bitmask) {
-    return (server.paused_actions & actions_bitmask);
-}
-
-/* Returns bitmask of paused actions */
-uint32_t isPausedActionsWithUpdate(uint32_t actions_bitmask) {
-    if (!(server.paused_actions & actions_bitmask)) return 0;
-    updatePausedActions();
-    return (server.paused_actions & actions_bitmask);
-}
-
-uint32_t getPausedActionsWithPurpose(pause_purpose purpose) {
-    return server.client_pause_per_purpose[purpose].paused_actions;
 }
 
 /* This function is called by the server in order to process a few events from

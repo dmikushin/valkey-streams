@@ -313,9 +313,6 @@ static int isSafeToPerformEvictions(void) {
     /* We must not be loading data right now.  */
     if (server.loading) return 0;
 
-    /* If 'evict' action is paused, for whatever reason, then return false */
-    if (isPausedActionsWithUpdate(PAUSE_ACTION_EVICT)) return 0;
-
     return 1;
 }
 
@@ -410,8 +407,8 @@ int performEvictions(void) {
         goto update_metrics;
     }
 
-    if (server.maxmemory_policy == MAXMEMORY_NO_EVICTION || server.import_mode) {
-        result = EVICT_FAIL; /* We need to free memory, but policy forbids or we are in import mode. */
+    if (server.maxmemory_policy == MAXMEMORY_NO_EVICTION) {
+        result = EVICT_FAIL; /* We need to free memory, but policy forbids. */
         goto update_metrics;
     }
 

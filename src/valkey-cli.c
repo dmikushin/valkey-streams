@@ -1921,7 +1921,7 @@ static int cliSendCommand(int argc, char **argv, long repeat) {
     if (context == NULL) return VALKEY_ERR;
 
     output_raw = 0;
-    if (!strcasecmp(command, "info") || !strcasecmp(command, "lolwut") ||
+    if (!strcasecmp(command, "info") ||
         (argc >= 2 && !strcasecmp(command, "debug") && !strcasecmp(argv[1], "htstats")) ||
         (argc >= 2 && !strcasecmp(command, "debug") && !strcasecmp(argv[1], "htstats-key")) ||
         (argc >= 2 && !strcasecmp(command, "debug") && !strcasecmp(argv[1], "client-eviction")) ||

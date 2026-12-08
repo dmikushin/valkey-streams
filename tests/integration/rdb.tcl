@@ -1332,7 +1332,7 @@ start_server {} {
     test {Test RDB load info} {
         r debug populate 1000
         r save
-        assert {[r lastsave] <= [lindex [r time] 0]}
+        assert {[r lastsave] <= [clock seconds]}
         restart_server 0 true false
         wait_done_loading r
         assert {[s rdb_last_load_keys_expired] == 0}
@@ -1377,15 +1377,15 @@ start_server {overrides {save ""}} {
         # changing some keys and read the reported COW size, we are using small key size to prevent from
         # the "dismiss mechanism" free memory and reduce the COW size)
         set rd [valkey_deferring_client 0]
-        $rd client reply off
         set size 500 ;# aim for the 512 bin (sds overhead)
         set cmd_count 10000
         set AAA [string repeat A $size]
         for {set k 0} {$k < $cmd_count} {incr k} {
             $rd set key$k $AAA
         }
-        $rd client reply on
-        assert_equal OK [$rd read]
+        for {set k 0} {$k < $cmd_count} {incr k} {
+            assert_equal OK [$rd read]
+        }
         $rd close
 
         # start background rdb save

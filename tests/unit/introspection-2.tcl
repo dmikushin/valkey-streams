@@ -14,12 +14,6 @@ proc getlru {key} {
 }
 
 start_server {tags {"introspection"}} {
-    test {The microsecond part of the TIME command will not overflow} {
-        set now [r time]
-        set microseconds [lindex $now 1]
-        assert_morethan_equal $microseconds 0
-        assert_lessthan $microseconds 1000000
-    }
 
     test {TTL, TYPE and EXISTS do not alter the last access time of a key} {
         r set foo bar
@@ -49,26 +43,6 @@ start_server {tags {"introspection"}} {
     test {TOUCH alters the last access time of a key} {
         test_touch_alters_access_time
     }
-
-    test {TOUCH alters the last access time of a key in no-touch mode} {
-        r client no-touch on
-        test_touch_alters_access_time
-        r client no-touch off
-    }
-
-    test {Operations in no-touch mode do not alter the last access time of a key} {
-        r set foo bar
-        r client no-touch on
-        set oldlru [getlru foo]
-        after 1100
-        r get foo
-        set newlru [getlru foo]
-        assert_equal $newlru $oldlru
-        r client no-touch off
-        r get foo
-        set newlru [getlru foo]
-        assert_morethan $newlru $oldlru
-    } {} {needs:debug}
 
     test {TOUCH returns the number of existing keys specified} {
         r flushdb

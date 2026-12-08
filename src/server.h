@@ -317,7 +317,6 @@ extern int configOOMScoreAdjValuesDefaults[CONFIG_OOM_COUNT];
 typedef enum blocking_type {
     BLOCKED_NONE,     /* Not blocked, no CLIENT_BLOCKED flag set. */
     BLOCKED_STREAM,   /* XREAD. */
-    BLOCKED_POSTPONE, /* Blocked by processCommand, re-try processing later. */
     BLOCKED_INUSE,    /* Key in use by background thread. */
     BLOCKED_NUM,      /* Number of blocked states. */
     BLOCKED_END       /* End of enumeration */
@@ -408,12 +407,6 @@ typedef enum blocking_type {
 #define CMD_CALL_PROPAGATE (1 << 0)
 #define CMD_CALL_FULL (CMD_CALL_PROPAGATE)
 
-/* Actions pause types */
-#define PAUSE_ACTION_CLIENT_WRITE (1 << 0)
-#define PAUSE_ACTION_CLIENT_ALL (1 << 1) /* must be bigger than PAUSE_ACTION_CLIENT_WRITE */
-#define PAUSE_ACTION_EXPIRE (1 << 2)
-#define PAUSE_ACTION_EVICT (1 << 3)
-
 /* Sets log format */
 typedef enum {
     LOG_FORMAT_LEGACY = 0,
@@ -448,23 +441,6 @@ typedef struct stringRef {
     const char *buf; /* Pointer to the externalized buffer */
     size_t len;      /* Length of the buffer */
 } stringRef;
-
-/* common sets of actions to pause/unpause */
-#define PAUSE_ACTIONS_CLIENT_WRITE_SET \
-    (PAUSE_ACTION_CLIENT_WRITE | PAUSE_ACTION_EXPIRE | PAUSE_ACTION_EVICT)
-#define PAUSE_ACTIONS_CLIENT_ALL_SET \
-    (PAUSE_ACTION_CLIENT_ALL | PAUSE_ACTION_EXPIRE | PAUSE_ACTION_EVICT)
-
-/* Client pause purposes. Each purpose has its own end time and pause type. */
-typedef enum {
-    PAUSE_BY_CLIENT_COMMAND = 0,
-    NUM_PAUSE_PURPOSES /* This value is the number of purposes above. */
-} pause_purpose;
-
-typedef struct {
-    uint32_t paused_actions; /* Bitmask of actions */
-    mstime_t end;
-} pause_event;
 
 /* RDB bgsave type. */
 typedef enum {
@@ -708,7 +684,6 @@ typedef struct blockingState {
     int unblock_on_nokey; /* Whether to unblock the client when at least one of the keys
                              is deleted or does not exist anymore */
     union {
-        listNode *postponed_list_node;           /* list node in server.postponed_clients */
         listNode *generic_blocked_list_node;     /* generic placeholder for blocked clients utility lists.
                                                     Since a client cannot be blocked multiple times, we can assume
                                                     it will be held in only one extra utility list, so it is ok to maintain
@@ -836,9 +811,6 @@ typedef struct ClientFlags {
     uint64_t pending_write : 1;            /* Client has output to send but a write handler is yet not installed. */
     uint64_t pending_read : 1;             /* Client has output to send but a write handler is yet not installed. */
     uint64_t buf_encoded : 1;              /* True if c->buf content is encoded (e.g. for copy avoidance) */
-    uint64_t reply_off : 1;                /* Don't send replies to client. */
-    uint64_t reply_skip_next : 1;          /* Set CLIENT_REPLY_SKIP for next cmd */
-    uint64_t reply_skip : 1;               /* Don't send just this reply. */
     uint64_t protected : 1;                /* Client should not be freed for now. */
     uint64_t executing_command : 1;        /* Indicates that the client is currently in the process of handling a command. */
     uint64_t pending_command : 1;          /* Indicates the client has a fully parsed command ready for execution. */
@@ -847,13 +819,11 @@ typedef struct ClientFlags {
     uint64_t close_after_command : 1;      /* Close after executing commands and writing entire reply. */
     uint64_t deny_blocking : 1;            /* Indicate that the client should not be blocked. */
     uint64_t no_evict : 1;                 /* This client is protected against client memory eviction. */
-    uint64_t no_touch : 1;                 /* This client will not touch LFU/LRU stats. */
     uint64_t reexecuting_command : 1;      /* The client is re-executing the command. */
     uint64_t processing_command : 1;       /* The client is inside processCommandAndResetClient(). */
     uint64_t authenticated : 1;            /* Indicate a client has successfully authenticated */
     uint64_t ever_authenticated : 1;       /* Indicate a client was ever successfully authenticated during it's lifetime */
     uint64_t fake : 1;                     /* This is a fake client without a real connection. */
-    uint64_t import_source : 1;            /* This client is importing data to server and can visit expired key. */
     uint64_t priority_source : 1;          /* Client connection originated from priority-subnets */
 } ClientFlags;
 /* Ensure ClientFlags never silently grows beyond two uint64_t words.
@@ -1270,9 +1240,6 @@ struct valkeyServer {
                                  * e.g. call(),
                                  * cron stuff (active expire, eviction) */
     rax *clients_index;         /* Active clients dictionary by client ID. */
-    uint32_t paused_actions;    /* Bitmask of actions that are currently paused */
-    list *postponed_clients;    /* List of postponed clients */
-    pause_event client_pause_per_purpose[NUM_PAUSE_PURPOSES];
     char neterr[ANET_ERR_LEN];                /* Error buffer for anet.c */
     _Atomic(uint64_t) next_client_id;         /* Next client unique ID. Incremental. */
     int protected_mode;                       /* Don't accept external connections. */
@@ -1513,8 +1480,6 @@ struct valkeyServer {
     rio *loading_rio;               /* Pointer to the rio object currently used for loading data. */
     int propagation_error_behavior; /* Configures the behavior when a command
                                      * replayed from the AOF returns an error. */
-    /* Import Mode */
-    int import_mode; /* If true, server is in import mode and forbid expiration and eviction. */
     /* Limits */
     unsigned int maxclients;                    /* Max number of simultaneous clients */
     unsigned int maxclients_reserved;           /* Client connection slots reserved for priority subnets */
@@ -2049,15 +2014,6 @@ int getClientTypeByName(char *name);
 char *getClientTypeName(int client_class);
 void evictClients(void);
 int listenToPort(connListener *fds);
-void pauseActions(pause_purpose purpose, mstime_t end, uint32_t actions);
-void unpauseActions(pause_purpose purpose);
-uint32_t isPausedActions(uint32_t action_bitmask);
-uint32_t isPausedActionsWithUpdate(uint32_t action_bitmask);
-char *getPausedReason(pause_purpose purpose);
-uint32_t getPausedActionsWithPurpose(pause_purpose purpose);
-mstime_t getPausedActionTimeout(uint32_t action, pause_purpose *purpose);
-void updatePausedActions(void);
-void unblockPostponedClients(void);
 void processEventsWhileBlocked(void);
 void whileBlockedCron(void);
 void blockingOperationStarts(void);
@@ -2555,15 +2511,12 @@ void resetBlockedClientPendingReply(client *c);
 void blockClient(client *c, int btype);
 void unblockClient(client *c, int queue_for_reprocessing);
 void unblockClientOnTimeout(client *c);
-void unblockClientOnError(client *c, const char *err_str);
 void queueClientForReprocessing(client *c);
-int blockedClientMayTimeout(client *c);
 void replyToBlockedClientTimedOut(client *c);
 int getTimeoutFromObjectOrReply(client *c, robj *object, mstime_t *timeout, int unit);
 void handleClientsBlockedOnKeys(void);
 void signalKeyAsReady(serverDb *db, robj *key, int type);
 void blockForKeys(client *c, int btype, robj **keys, int numkeys, mstime_t timeout, int unblock_on_nokey);
-void blockPostponeClient(client *c);
 void blockClientInUseOnKeys(client *c, int num_keys, robj *keys[]);
 void unblockClientsInUseOnKey(robj *key);
 void unblockClientsInUseOnAllKeys(void);
@@ -2709,19 +2662,12 @@ void clientHelpCommand(client *c);
 void clientIDCommand(client *c);
 void clientInfoCommand(client *c);
 void clientListCommand(client *c);
-void clientReplyCommand(client *c);
-void clientNoEvictCommand(client *c);
 void clientKillCommand(client *c);
-void clientUnblockCommand(client *c);
+void clientNoEvictCommand(client *c);
 void clientSetNameCommand(client *c);
 void clientGetNameCommand(client *c);
-void clientUnpauseCommand(client *c);
-void clientPauseCommand(client *c);
-void clientNoTouchCommand(client *c);
-void clientImportSourceCommand(client *c);
 void helloCommand(client *c);
 void clientSetinfoCommand(client *c);
-void timeCommand(client *c);
 void securityWarningCommand(client *c);
 void xaddCommand(client *c);
 void xrangeCommand(client *c);
@@ -2739,7 +2685,6 @@ void xdelCommand(client *c);
 void xackdelCommand(client *c);
 void xdelexCommand(client *c);
 void xtrimCommand(client *c);
-void lolwutCommand(client *c);
 void aclCommand(client *c);
 void lcsCommand(client *c);
 void quitCommand(client *c);

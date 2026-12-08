@@ -139,16 +139,16 @@ start_server {tags {"info" "external:skip" "debug_defrag:skip"}} {
         test {errorstats: blocking commands} {
             r config resetstat
             set rd [valkey_deferring_client]
-            $rd client id
-            set rd_id [$rd read]
             r del list1{t}
 
-            $rd xread block 0 streams list1{t} $
+            r xadd list1{t} 1-1 f v
+            r xgroup create list1{t} g $
+            $rd xreadgroup group g c block 0 streams list1{t} >
             wait_for_blocked_client
-            r client unblock $rd_id error
-            assert_error {UNBLOCKED*} {$rd read}
-            assert_match {*count=1*} [errorstat UNBLOCKED]
-            assert_match {*calls=1,*,rejected_calls=1,failed_calls=0} [cmdstat xread]
+            r xgroup destroy list1{t} g
+            assert_error {NOGROUP*} {$rd read}
+            assert_match {*count=1*} [errorstat NOGROUP]
+            assert_match {*calls=1,*,rejected_calls=0,failed_calls=1} [cmdstat xreadgroup]
             assert_equal [s total_error_replies] 1
             $rd close
         }

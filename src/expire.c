@@ -371,11 +371,6 @@ static ustime_t activeExpireCycleJob(int cycleType, ustime_t timelimit_us) {
  *
  * Returns the time spend on active expiration in microseconds. */
 ustime_t activeExpireCycle(int type) {
-    /* If 'expire' action is paused, for whatever reason, then don't expire any key.
-     * Typically, at the end of the pause we will properly expire the key OR we
-     * will have failed over and the new primary will send us the expire. */
-    if (isPausedActionsWithUpdate(PAUSE_ACTION_EXPIRE)) return 0;
-
     /* Adjust the running parameters according to the configured expire
      * effort. The default effort is 1, and the maximum configurable effort
      * is 10. Also make sure not to run fast cycles back to back. */
@@ -410,11 +405,8 @@ ustime_t activeExpireCycle(int type) {
 
 int checkAlreadyExpired(mstime_t when) {
     /* EXPIRE with negative TTL, or EXPIREAT with a timestamp into the past
-     * should never be executed as a DEL when loading the AOF.
-     *
-     * In the import mode, we add the already expired key and wait for an
-     * explicit DEL from the import source. */
-    return (when <= commandTimeSnapshot() && !server.loading && !server.import_mode);
+     * should never be executed as a DEL when loading the AOF. */
+    return (when <= commandTimeSnapshot() && !server.loading);
 }
 
 /* Parse additional flags of expire commands up to the specify max_index.
@@ -505,9 +497,8 @@ void expireGenericCommand(client *c, mstime_t basetime, int unit) {
     }
     when += basetime;
     /* A negative expiration time should cause a key to expire and be deleted immediately.
-     * However, in some cases (such as import-mode), we might need to pause expiration,
-     * and we don't want keys with negative expiration times (could cause a crash during active expiration).
-     * Therefore, we simply change the expiration time to 0 to mark the key as expired. */
+     * We don't want keys with negative expiration times (could cause a crash during active expiration),
+     * so we simply change the expiration time to 0 to mark the key as expired. */
     if (when < 0) {
         when = 0;
     }
@@ -694,34 +685,9 @@ bool timestampIsExpired(mstime_t when) {
 expirationPolicy getExpirationPolicyWithFlags(int flags) {
     if (server.loading) return POLICY_IGNORE_EXPIRE;
 
-    if (server.import_mode) {
-        /* If we are running in the import mode on a primary, instead of
-         * evicting the expired key from the database, we return ASAP:
-         * the key expiration is controlled by the import source that will
-         * send us synthesized DEL operations for expired keys. The
-         * exception is when write operations are performed on this server
-         * because it's a primary.
-         *
-         * Notice: other clients, apart from the import source, should not access
-         * the data imported by import source.
-         *
-         * Still we try to reflect the correct state to the caller,
-         * that is, POLICY_KEEP_EXPIRED so that the key will be ignored, but not deleted.
-         *
-         * When receiving commands from the import source, keys are never considered
-         * expired, so we return POLICY_IGNORE_EXPIRE */
-        if (server.current_client && (server.current_client->flag.import_source)) return POLICY_IGNORE_EXPIRE;
-        if (!(flags & EXPIRE_FORCE_DELETE_EXPIRED)) return POLICY_KEEP_EXPIRED;
-    }
-
     /* In some cases we're explicitly instructed to return an indication of a
      * missing key without actually deleting it, even on primaries. */
     if (flags & EXPIRE_AVOID_DELETE_EXPIRED) return POLICY_KEEP_EXPIRED;
-
-    /* If 'expire' action is paused, for whatever reason, then don't expire any key.
-     * Typically, at the end of the pause we will properly expire the key OR we
-     * will have failed over and the new primary will send us the expire. */
-    if (isPausedActionsWithUpdate(PAUSE_ACTION_EXPIRE)) return POLICY_KEEP_EXPIRED;
 
     return POLICY_DELETE_EXPIRED;
 }

@@ -1149,7 +1149,7 @@ long long clientsTimeProc(struct aeEventLoop *eventLoop, long long id, void *cli
  * rehashing. */
 void databasesCron(void) {
     /* Expire keys by random sampling. */
-    if (server.active_expire_enabled && !server.import_mode) {
+    if (server.active_expire_enabled) {
         activeExpireCycle(ACTIVE_EXPIRE_CYCLE_SLOW);
     }
 
@@ -1486,9 +1486,6 @@ long long serverCron(struct aeEventLoop *eventLoop, long long id, void *clientDa
         }
     }
 
-    /* Clear the paused actions state if needed. */
-    updatePausedActions();
-
     /* Start a scheduled BGSAVE if the corresponding flag is set. This is
      * useful when we are forced to postpone a BGSAVE because an AOF
      * rewrite is in progress. */
@@ -1643,7 +1640,7 @@ void beforeSleep(struct aeEventLoop *eventLoop) {
     /* Run a fast expire cycle (the called function will return
      * ASAP if a fast cycle is not needed). */
     ustime_t expire_cycle_time = 0;
-    if (server.active_expire_enabled && !server.import_mode) {
+    if (server.active_expire_enabled) {
         expire_cycle_time = activeExpireCycle(ACTIVE_EXPIRE_CYCLE_FAST);
     }
 
@@ -1988,7 +1985,6 @@ void initServerConfig(void) {
     server.pause_cron = 0;
     server.debug_force_tls_write_error = 0;
     server.dict_resizing = 1;
-    server.import_mode = 0;
 
     server.tls_server_cert_expire_time = 0;
     server.tls_server_alt_cert_expire_time = 0;
@@ -2525,9 +2521,6 @@ void initServer(void) {
     server.clients_timeout_table = raxNew();
     server.unblocked_clients = listCreate();
     server.ready_keys = listCreate();
-    server.paused_actions = 0;
-    memset(server.client_pause_per_purpose, 0, sizeof(server.client_pause_per_purpose));
-    server.postponed_clients = listCreate();
     server.events_processed_while_blocked = 0;
     server.system_memory_size = zmalloc_get_memory_size();
     server.blocked_last_cron = 0;
@@ -3682,12 +3675,6 @@ int processCommand(client *c) {
         return C_OK;
     }
 
-    /* If the server is paused, block the client until the pause has ended. */
-    if (((isPausedActions(PAUSE_ACTION_CLIENT_ALL)) || ((isPausedActions(PAUSE_ACTION_CLIENT_WRITE)) && is_write_command))) {
-        blockPostponeClient(c);
-        return C_OK;
-    }
-
     /* Exec the command */
     if (c->flag.multi && c->cmd->proc != execCommand && c->cmd->proc != discardCommand &&
         c->cmd->proc != quitCommand &&
@@ -3930,12 +3917,6 @@ void pingCommand(client *c) {
 
 void echoCommand(client *c) {
     addReplyBulk(c, c->argv[1]);
-}
-
-void timeCommand(client *c) {
-    addReplyArrayLen(c, 2);
-    addReplyBulkLongLong(c, server.unixtime);
-    addReplyBulkLongLong(c, server.ustime - ((long long)server.unixtime) * 1000000);
 }
 
 typedef struct replyFlagNames {
@@ -4951,20 +4932,6 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
         getExpensiveClientsInfo(&maxin, &maxout);
         totalNumberOfStatefulKeys(&blocking_keys, &blocking_keys_on_nokey, &watched_keys);
 
-        pause_purpose purpose;
-        char *paused_reason = "none";
-        char *paused_actions = "none";
-        mstime_t paused_timeout = 0;
-        if (server.paused_actions & PAUSE_ACTION_CLIENT_ALL) {
-            paused_actions = "all";
-            paused_timeout = getPausedActionTimeout(PAUSE_ACTION_CLIENT_ALL, &purpose);
-            paused_reason = getPausedReason(purpose);
-        } else if (server.paused_actions & PAUSE_ACTION_CLIENT_WRITE) {
-            paused_actions = "write";
-            paused_timeout = getPausedActionTimeout(PAUSE_ACTION_CLIENT_WRITE, &purpose);
-            paused_reason = getPausedReason(purpose);
-        }
-
         if (sections++) info = sdscat(info, "\r\n");
         info = sdscatprintf(
             info,
@@ -4979,10 +4946,7 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                 "clients_in_timeout_table:%llu\r\n", (unsigned long long)raxSize(server.clients_timeout_table),
                 "total_watched_keys:%lu\r\n", watched_keys,
                 "total_blocking_keys:%lu\r\n", blocking_keys,
-                "total_blocking_keys_on_nokey:%lu\r\n", blocking_keys_on_nokey,
-                "paused_reason:%s\r\n", paused_reason,
-                "paused_actions:%s\r\n", paused_actions,
-                "paused_timeout_milliseconds:%lld\r\n", paused_timeout));
+                "total_blocking_keys_on_nokey:%lu\r\n", blocking_keys_on_nokey));
     }
 
     /* Memory */

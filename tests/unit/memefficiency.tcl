@@ -1,8 +1,13 @@
+# Read and discard the replies of the commands sent so far on a deferring
+# client, by sending a PING and reading until its PONG.
+proc drain_replies {rd} {
+    $rd ping
+    while {[$rd read] ne "PONG"} {}
+}
+
 proc test_memory_efficiency {range} {
     r flushall
     set rd [valkey_deferring_client]
-    $rd client reply off
-    $rd flush
     set base_mem [s used_memory]
     set written 0
     for {set j 0} {$j < 10000} {incr j} {
@@ -13,9 +18,7 @@ proc test_memory_efficiency {range} {
         incr written [string length $val]
         incr written 2 ;# A separator is the minimum to store key-value data.
     }
-    $rd client reply on
-    $rd flush
-    $rd read ;# read the +OK from CLIENT REPLY ON
+    drain_replies $rd
 
     set current_mem [s used_memory]
     set used [expr {$current_mem-$base_mem}]
@@ -59,15 +62,6 @@ run_solo {defrag} {
             set field 0
         }
         return [list $key $field]
-    }
-
-    # Make a deferring client with CLIENT REPLY OFF sync with the server by
-    # temporarily setting CLIENT REPLY ON and waiting for the reply, then
-    # switching back to CLIENT REPLY OFF.
-    proc client_reply_off_wait_for_server {rd} {
-        $rd client reply on
-        assert_equal OK [$rd read]
-        $rd client reply off
     }
 
     # Logs defragging state if ::verbose is true
@@ -221,20 +215,19 @@ run_solo {defrag} {
             perform_defrag_test $title populate {
                 # add a mass of string keys
                 set rd [valkey_deferring_client]
-                $rd client reply off
                 for {set j 0} {$j < $n} {incr j} {
                     $rd setrange $j 250 a
                     if {$j % 3 == 0} {
                         $rd expire $j 1000 ;# put expiration on some
                     }
-                    if {$j % 1000 == 999} {client_reply_off_wait_for_server $rd}
+                    if {$j % 1000 == 999} {drain_replies $rd}
                 }
                 assert {[scan [regexp -inline {expires\=([\d]*)} [r info keyspace]] expires=%d] > 0}
             } fragment {
                 # delete half of the keys
                 for {set j 0} {$j < $n} {incr j 2} {
                     $rd del $j
-                    if {$j % 1000 == 998} {client_reply_off_wait_for_server $rd}
+                    if {$j % 1000 == 998} {drain_replies $rd}
                 }
                 $rd close
 
@@ -295,16 +288,15 @@ run_solo {defrag} {
 
             perform_defrag_test $title populate {
                 set rd [valkey_deferring_client]
-                $rd client reply off
                 set val [string repeat A 50]
                 for {set j 0} {$j < $n} {incr j} {
                     $rd xadd k$j * field1 $val field2 $val
-                    if {$j % 1000 == 999} {client_reply_off_wait_for_server $rd}
+                    if {$j % 1000 == 999} {drain_replies $rd}
                 }
             } fragment {
                 for {set j 0} {$j < $n} {incr j 2} {
                     $rd del k$j
-                    if {$j % 1000 == 998} {client_reply_off_wait_for_server $rd}
+                    if {$j % 1000 == 998} {drain_replies $rd}
                 }
                 $rd close
             }

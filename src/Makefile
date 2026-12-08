@@ -476,10 +476,6 @@ ENGINE_SERVER_OBJ = \
     listpack.o \
     localtime.o \
     logreqres.o \
-    lolwut.o \
-    lolwut5.o \
-    lolwut6.o \
-    lolwut9.o \
     lrulfu.o \
     lzf_c.o \
     lzf_d.o \

@@ -174,8 +174,8 @@ void processUnblockedClients(void) {
 
 /* This function will schedule the client for reprocessing at a safe time.
  *
- * This is useful when a client was blocked for some reason (blocking operation,
- * CLIENT PAUSE, or whatever), because it may end with some accumulated query
+ * This is useful when a client was blocked for some reason (blocking operation
+ * or whatever), because it may end with some accumulated query
  * buffer that needs to be processed ASAP:
  *
  * 1. When a client is blocked, its readable handler is still active.
@@ -204,11 +204,6 @@ void unblockClient(client *c, int queue_for_reprocessing) {
     case BLOCKED_STREAM:
         unblockClientWaitingData(c);
         break;
-    case BLOCKED_POSTPONE:
-        serverAssert(c->bstate->postponed_list_node);
-        listDelNode(server.postponed_clients, c->bstate->postponed_list_node);
-        c->bstate->postponed_list_node = NULL;
-        break;
     case BLOCKED_INUSE:
         unlinkBlockInUseClient(c);
         break;
@@ -235,12 +230,6 @@ void unblockClient(client *c, int queue_for_reprocessing) {
     c->bstate->unblock_on_nokey = 0;
     removeClientFromTimeoutTable(c);
     if (queue_for_reprocessing) queueClientForReprocessing(c);
-}
-
-/* Check if the specified client can be safely timed out using
- * unblockClientOnTimeout(). */
-int blockedClientMayTimeout(client *c) {
-    return c->bstate->btype == BLOCKED_STREAM;
 }
 
 /* This function gets called when a blocked client timed out in order to
@@ -540,19 +529,6 @@ static void handleClientsBlockedOnKey(readyList *rl) {
     }
 }
 
-/* Postpone client from executing a command. For example the server might be busy
- * requesting to avoid processing clients commands which will be processed later
- * when the it is ready to accept them. */
-void blockPostponeClient(client *c) {
-    initClientBlockingState(c);
-    c->bstate->timeout = 0;
-    blockClient(c, BLOCKED_POSTPONE);
-    listAddNodeTail(server.postponed_clients, c);
-    serverAssert(c->bstate->postponed_list_node == NULL);
-    c->bstate->postponed_list_node = listLast(server.postponed_clients);
-    serverAssert(c->flag.pending_command == 1);
-}
-
 /* Unblock a client once a specific key became available for it.
  * This function will remove the client from the list of clients blocked on this key
  * and also remove the key from the dictionary of keys this client is blocked on.
@@ -607,15 +583,6 @@ static void unblockClientOnKey(client *c, robj *key) {
  * command with timeout reply. */
 void unblockClientOnTimeout(client *c) {
     replyToBlockedClientTimedOut(c);
-    if (c->flag.pending_command) c->flag.pending_command = 0;
-    unblockClient(c, 1);
-}
-
-/* Unblock a client which is currently Blocked with error.
- * If err_str is provided it will be used to reply to the blocked client */
-void unblockClientOnError(client *c, const char *err_str) {
-    if (err_str) addReplyError(c, err_str);
-    updateStatsOnUnblock(c, 0, 0, ERROR_COMMAND_REJECTED);
     if (c->flag.pending_command) c->flag.pending_command = 0;
     unblockClient(c, 1);
 }

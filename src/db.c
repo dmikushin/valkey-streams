@@ -73,7 +73,6 @@ robj *lookupKey(serverDb *db, robj *key, int flags) {
     robj *val = dbFindWithDictIndex(db, objectGetVal(key), dict_index);
     if (val) {
         int expire_flags = 0;
-        if (flags & LOOKUP_WRITE) expire_flags |= EXPIRE_FORCE_DELETE_EXPIRED;
         if (flags & LOOKUP_NOEXPIRE) expire_flags |= EXPIRE_AVOID_DELETE_EXPIRED;
         if (expireIfNeededWithDictIndex(db, key, val, expire_flags, dict_index) != KEY_VALID) {
             /* The key is no longer valid. */
@@ -85,10 +84,6 @@ robj *lookupKey(serverDb *db, robj *key, int flags) {
         /* Update the access time for the ageing algorithm.
          * Don't do it if we have a saving child, as this will trigger
          * a copy on write madness. */
-        if ((flags & LOOKUP_NOTOUCH) == 0 &&
-            server.current_client && server.current_client->flag.no_touch &&
-            server.executing_client && server.executing_client->cmd->proc != touchCommand)
-            flags |= LOOKUP_NOTOUCH;
         if (!hasActiveChildProcess() && !(flags & LOOKUP_NOTOUCH)) {
             /* Shared objects can't be stored in the database. */
             serverAssert(val->refcount != OBJ_SHARED_REFCOUNT);
@@ -344,9 +339,6 @@ void setKey(serverDb *db, robj *key, robj **valref, int flags) {
  *
  * The function makes sure to return keys not already expired. */
 robj *dbRandomKey(serverDb *db) {
-    int maxtries = 100;
-    int allvolatile = kvstoreSize(db->keys) == kvstoreSize(db->expires);
-
     while (1) {
         void *entry;
         int randomDictIndex = kvstoreGetFairRandomHashtableIndex(db->keys);
@@ -356,17 +348,6 @@ robj *dbRandomKey(serverDb *db) {
         sds key = objectGetKey(valkey);
         robj *keyobj = createStringObject(key, sdslen(key));
         if (objectIsExpired(valkey)) {
-            if (allvolatile && (server.import_mode || isPausedActions(PAUSE_ACTION_EXPIRE)) && --maxtries == 0) {
-                /* If the DB is composed only of keys with an expire set,
-                 * it could happen that all the keys are already logically
-                 * expired but not deleted, so the function cannot stop because
-                 * expireIfNeeded() is false, nor it can stop because
-                 * dictGetFairRandomKey() returns NULL (there are keys to return).
-                 * To prevent the infinite loop we do some tries, but if there
-                 * are the conditions for an infinite loop, eventually we
-                 * return a key name that may be already expired. */
-                return keyobj;
-            }
             if (expireIfNeededWithDictIndex(db, keyobj, valkey, 0, randomDictIndex) != KEY_VALID) {
                 decrRefCount(keyobj);
                 continue; /* search for another key. This expired. */
@@ -1433,29 +1414,15 @@ void propagateDeletion(serverDb *db, robj *key, int lazy) {
 static int objectIsExpired(robj *val) {
     /* Don't expire anything while loading. It will be done later. */
     if (server.loading) return 0;
-    if (!timestampIsExpired(objectGetExpire(val))) return 0;
-    if (server.import_mode) {
-        if (server.current_client && server.current_client->flag.import_source) return 0;
-    }
-    return 1;
-}
-
-static int keyIsExpiredWithDictIndexImpl(serverDb *db, robj *key, int dict_index) {
-    /* Don't expire anything while loading. It will be done later. */
-    if (server.loading) return 0;
-    mstime_t when = getExpireWithDictIndex(db, key, dict_index);
-    return timestampIsExpired(when) ? 1 : 0;
+    return timestampIsExpired(objectGetExpire(val)) ? 1 : 0;
 }
 
 /* Check if the key is expired. */
 static int keyIsExpiredWithDictIndex(serverDb *db, robj *key, int dict_index) {
-    if (!keyIsExpiredWithDictIndexImpl(db, key, dict_index)) return 0;
-
-    /* See expireIfNeededWithDictIndex for more details. */
-    if (server.import_mode) {
-        if (server.current_client && server.current_client->flag.import_source) return 0;
-    }
-    return 1;
+    /* Don't expire anything while loading. It will be done later. */
+    if (server.loading) return 0;
+    mstime_t when = getExpireWithDictIndex(db, key, dict_index);
+    return timestampIsExpired(when) ? 1 : 0;
 }
 
 /* Check if the key is expired. */
@@ -1470,7 +1437,7 @@ static keyStatus expireIfNeededWithDictIndex(serverDb *db, robj *key, robj *val,
     if (val != NULL) {
         if (!objectIsExpired(val)) return KEY_VALID;
     } else {
-        if (!keyIsExpiredWithDictIndexImpl(db, key, dict_index)) return KEY_VALID;
+        if (!keyIsExpiredWithDictIndex(db, key, dict_index)) return KEY_VALID;
     }
     expirationPolicy policy = getExpirationPolicyWithFlags(flags);
     if (policy == POLICY_IGNORE_EXPIRE) /* Ignore keys expiration. treat all keys as valid. */
