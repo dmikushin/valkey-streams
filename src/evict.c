@@ -367,7 +367,7 @@ static long long evictSingleKey(serverDb *db, robj *keyobj) {
     latencyTraceIfNeeded(db, eviction_del, eviction_latency);
     delta -= (long long)zmalloc_used_memory();
     server.stat_evictedkeys++;
-    signalModifiedKey(NULL, db, keyobj);
+    signalModifiedKey(db, keyobj);
     notifyKeyspaceEvent(NOTIFY_EVICTED, "evicted", keyobj, db->id);
     propagateDeletion(db, keyobj, server.lazyfree_lazy_eviction);
     exitExecutionUnit();

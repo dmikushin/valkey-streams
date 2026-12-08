@@ -881,13 +881,6 @@ typedef struct ClientFlags {
     uint64_t protected : 1;                /* Client should not be freed for now. */
     uint64_t executing_command : 1;        /* Indicates that the client is currently in the process of handling a command. */
     uint64_t pending_command : 1;          /* Indicates the client has a fully parsed command ready for execution. */
-    uint64_t tracking : 1;                 /* Client enabled keys tracking in order to perform client side caching. */
-    uint64_t tracking_broken_redir : 1;    /* Target client is invalid. */
-    uint64_t tracking_bcast : 1;           /* Tracking in BCAST mode. */
-    uint64_t tracking_optin : 1;           /* Tracking in opt-in mode. */
-    uint64_t tracking_optout : 1;          /* Tracking in opt-out mode. */
-    uint64_t tracking_caching : 1;         /* CACHING yes/no was given, depending on optin/optout mode. */
-    uint64_t tracking_noloop : 1;          /* Don't send invalidation messages about writes performed by myself. */
     uint64_t in_to_table : 1;              /* This client is in the timeout table. */
     uint64_t protocol_error : 1;           /* Protocol error chatting with it. */
     uint64_t close_after_command : 1;      /* Close after executing commands and writing entire reply. */
@@ -913,13 +906,6 @@ typedef struct ClientPubSubData {
     hashtable *pubsub_patterns;      /* patterns a client is interested in (PSUBSCRIBE) */
     hashtable *pubsubshard_channels; /* shard level channels a client is interested in (SSUBSCRIBE) */
     size_t pubsub_object_mem;        /* Memory used by channel/pattern name robj objects. */
-    /* If this client is in tracking mode and this field is non zero,
-     * invalidation messages for keys fetched by this client will be sent to
-     * the specified client ID. */
-    uint64_t client_tracking_redirection;
-    rax *client_tracking_prefixes; /* A dictionary of prefixes we are already
-                                      subscribed to in BCAST mode, in the
-                                      context of client side caching. */
 } ClientPubSubData;
 
 /* Parser state and parse result of a command from a client's input buffer. */
@@ -972,7 +958,7 @@ typedef struct client {
     time_t last_interaction;          /* Time of the last interaction, used for timeout */
     serverDb *db;                     /* Pointer to currently SELECTed DB. */
     /* Client state structs. */
-    ClientPubSubData *pubsub_data;    /* Required for: pubsub commands and tracking. lazily initialized when first needed */
+    ClientPubSubData *pubsub_data;    /* Required for: pubsub commands. lazily initialized when first needed */
     multiState *mstate;               /* MULTI/EXEC state, lazily initialized when first needed */
     blockingState *bstate;            /* Blocking state, lazily initialized when first needed */
     /* Output buffer and reply handling */
@@ -1623,9 +1609,6 @@ struct valkeyServer {
     list *unblocked_clients; /* list of clients to unblock before next loop */
     list *ready_keys;        /* List of readyList structures for XREAD & co */
     /* Client side caching. */
-    unsigned int tracking_clients;  /* # of clients with tracking enabled.*/
-    size_t tracking_table_max_keys; /* Max number of keys in tracking table. */
-    list *tracking_pending_keys;    /* tracking invalidation keys pending to flush */
     list *pending_push_messages;    /* pending publish or other push messages to flush */
     /* Stream node config, see valkey.conf for more information */
     size_t stream_node_max_bytes;
@@ -2241,26 +2224,7 @@ void addReplyErrorFormat(client *c, const char *fmt, ...);
 void addReplyStatusFormat(client *c, const char *fmt, ...);
 #endif
 
-/* Client side caching (tracking mode) */
-void enableTracking(client *c, uint64_t redirect_to, struct ClientFlags options, robj **prefix, size_t numprefix);
-void disableTracking(client *c);
-void trackingRememberKeys(client *tracking, client *executing);
-void trackingInvalidateKey(client *c, robj *keyobj, int bcast);
-void trackingScheduleKeyInvalidation(uint64_t client_id, robj *keyobj);
-void trackingHandlePendingKeyInvalidations(void);
-bool trackingHasPendingKeyInvalidations(void);
-void trackingInvalidateKeysOnFlush(int async);
-void freeTrackingRadixTree(rax *rt);
-void freeTrackingRadixTreeAsync(rax *rt);
 void freeErrorsRadixTreeAsync(rax *errors);
-void trackingLimitUsedSlots(void);
-void trackingSweepDeadClients(void);
-void trackingSweepFull(void);
-int defragTrackingTable(monotime endtime);
-uint64_t trackingGetTotalItems(void);
-uint64_t trackingGetTotalKeys(void);
-uint64_t trackingGetTotalPrefixes(void);
-void trackingBroadcastInvalidationMessages(void);
 int checkPrefixCollisionsOrReply(client *c, robj **prefix, size_t numprefix);
 
 /* MULTI/EXEC/WATCH... */
@@ -2669,7 +2633,7 @@ void dbReplaceValue(serverDb *db, robj *key, robj **valref);
 #define SETKEY_ALREADY_EXIST 4
 #define SETKEY_DOESNT_EXIST 8
 #define SETKEY_ADD_OR_UPDATE 16 /* Key most likely doesn't exists */
-void setKey(client *c, serverDb *db, robj *key, robj **valref, int flags);
+void setKey(serverDb *db, robj *key, robj **valref, int flags);
 robj *dbRandomKey(serverDb *db);
 int dbGenericDelete(serverDb *db, robj *key, int async, int flags);
 int dbSyncDelete(serverDb *db, robj *key);
@@ -2688,8 +2652,8 @@ void flushAllDataAndResetRDB(int flags);
 long long dbTotalServerKeyCount(void);
 serverDb *initTempDb(int id);
 int selectDb(client *c, int id);
-void signalModifiedKey(client *c, serverDb *db, robj *key);
-void signalFlushedDb(int dbid, int async);
+void signalModifiedKey(serverDb *db, robj *key);
+void signalFlushedDb(int dbid);
 int dbAsyncDelete(serverDb *db, robj *key);
 void emptyDbAsync(serverDb *db);
 size_t lazyfreeGetPendingObjectsCount(void);
@@ -2905,10 +2869,6 @@ void clientSetNameCommand(client *c);
 void clientGetNameCommand(client *c);
 void clientUnpauseCommand(client *c);
 void clientPauseCommand(client *c);
-void clientTrackingCommand(client *c);
-void clientCachingCommand(client *c);
-void clientGetredirCommand(client *c);
-void clientTrackingInfoCommand(client *c);
 void clientNoTouchCommand(client *c);
 void clientImportSourceCommand(client *c);
 void helloCommand(client *c);

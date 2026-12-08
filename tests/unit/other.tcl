@@ -432,7 +432,6 @@ start_server {tags {"other"}} {
 
     test {RESET clears client state} {
         r client setname test-client
-        r client tracking on
 
         assert_equal [r reset] "RESET"
         set client [r client list]

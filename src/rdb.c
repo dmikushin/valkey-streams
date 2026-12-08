@@ -2628,7 +2628,7 @@ void restoreCommand(client *c) {
              * strictly speaking, the `delete` is triggered by the `replace`. */
             robj *aux = server.lazyfree_lazy_server_del ? shared.unlink : shared.del;
             rewriteClientCommandVector(c, 2, aux, key);
-            signalModifiedKey(c, c->db, key);
+            signalModifiedKey(c->db, key);
             notifyKeyspaceEvent(NOTIFY_GENERIC, "del", key, c->db->id);
             server.dirty++;
         }
@@ -2650,7 +2650,7 @@ void restoreCommand(client *c) {
         }
     }
     objectSetLRUOrLFU(obj, lfu_freq, lru_idle);
-    signalModifiedKey(c, c->db, key);
+    signalModifiedKey(c->db, key);
     notifyKeyspaceEvent(NOTIFY_GENERIC, "restore", key, c->db->id);
     addReply(c, shared.ok);
     server.dirty++;

@@ -1552,19 +1552,6 @@ long long serverCron(struct aeEventLoop *eventLoop, long long id, void *clientDa
     /* Clear the paused actions state if needed. */
     updatePausedActions();
 
-    /* Resize tracking keys table if needed. This is also done at every
-     * command execution, but we want to be sure that if the last command
-     * executed changes the value via CONFIG SET, the server will perform
-     * the operation even if completely idle. */
-    if (server.tracking_clients) trackingLimitUsedSlots();
-
-    /* Reclaim dead client IDs from the tracking table. NOT gated on
-     * server.tracking_clients: dead IDs can linger in inner RAXes after every
-     * tracking client has disconnected, so tracking_clients may be zero while
-     * stale items remain. The sweep schedules itself on an adaptive period
-     * and time-budgets each step, so calling it every tick is cheap. */
-    trackingSweepDeadClients();
-
     /* Start a scheduled BGSAVE if the corresponding flag is set. This is
      * useful when we are forced to postpone a BGSAVE because an AOF
      * rewrite is in progress. */
@@ -1731,15 +1718,9 @@ void beforeSleep(struct aeEventLoop *eventLoop) {
         expire_cycle_time = activeExpireCycle(ACTIVE_EXPIRE_CYCLE_FAST);
     }
 
-    /* Since we rely on current_client to send scheduled invalidation messages
-     * we have to flush them after each command, so when we get here, the list
-     * must be empty. */
-    serverAssert(listLength(server.tracking_pending_keys) == 0);
+    /* Pending push messages are flushed after each command, so when we get
+     * here, the list must be empty. */
     serverAssert(listLength(server.pending_push_messages) == 0);
-
-    /* Send the invalidation messages to clients participating to the
-     * client side caching protocol in broadcasting (BCAST) mode. */
-    trackingBroadcastInvalidationMessages();
 
     /* Record time consumption of AOF writing. */
     monotime aof_start_time = getMonotonicUs();
@@ -2631,7 +2612,6 @@ void initServer(void) {
     server.clients_timeout_table = raxNew();
     server.unblocked_clients = listCreate();
     server.ready_keys = listCreate();
-    server.tracking_pending_keys = listCreate();
     server.pending_push_messages = listCreate();
     server.paused_actions = 0;
     memset(server.client_pause_per_purpose, 0, sizeof(server.client_pause_per_purpose));
@@ -3580,18 +3560,6 @@ void call(client *c, int flags) {
     c->flag.force_aof = client_old_flags.force_aof;
     c->flag.prevent_prop = client_old_flags.prevent_prop;
 
-    /* If the client has keys tracking enabled for client side caching,
-     * make sure to remember the keys it fetched via this command. */
-    if (c->cmd->flags & CMD_READONLY) {
-        /* We use the tracking flag of the original external client that
-         * triggered the command, but we take the keys from the actual command
-         * being executed. */
-        if (server.current_client && (server.current_client->flag.tracking) &&
-            !(server.current_client->flag.tracking_bcast)) {
-            trackingRememberKeys(server.current_client, c);
-        }
-    }
-
     if (!c->flag.blocked) {
         if (server.current_client) {
             server.current_client->commands_processed++;
@@ -3668,16 +3636,10 @@ void afterCommand(client *c) {
      * from a plain top-level command, where "nothing pending" genuinely
      * dominates. */
     if (server.execution_nesting == 0 &&
-        unlikely(hasPostExecutionUnitPendingWork() || trackingHasPendingKeyInvalidations() ||
-                 listLength(server.pending_push_messages))) {
-        /* Should be done before trackingHandlePendingKeyInvalidations so that we
-         * reply to client before invalidating cache (makes more sense) */
+        unlikely(hasPostExecutionUnitPendingWork() || listLength(server.pending_push_messages))) {
         postExecutionUnitOperations();
 
-        /* Flush pending tracking invalidations. */
-        trackingHandlePendingKeyInvalidations();
-
-        /* Flush other pending push messages. Not interleaved with
+        /* Flush pending push messages. Not interleaved with
          * transaction response since we're already outside nesting here. */
         listJoin(c->reply, server.pending_push_messages);
     }
@@ -3880,21 +3842,11 @@ int processCommand(client *c) {
     if (server.maxmemory) {
         int out_of_memory = (performEvictions() == EVICT_FAIL);
 
-        /* performEvictions may evict keys, so we need flush pending tracking
-         * invalidation keys. If we don't do this, we may get an invalidation
-         * message after we perform operation on the key, where in fact this
-         * message belongs to the old value of the key before it gets evicted.*/
-        trackingHandlePendingKeyInvalidations();
-
         if (out_of_memory && is_denyoom_command) {
             rejectCommand(c, shared.oomerr);
             return C_OK;
         }
     }
-
-    /* Make sure to use a reasonable amount of memory for client side
-     * caching metadata. */
-    if (server.tracking_clients) trackingLimitUsedSlots();
 
     /* Don't accept write commands if there are problems persisting on disk. */
     int deny_write_type = writeCommandsDeniedByDiskError();
@@ -5283,7 +5235,6 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                 "client_recent_max_input_buffer:%zu\r\n", maxin,
                 "client_recent_max_output_buffer:%zu\r\n", maxout,
                 "blocked_clients:%d\r\n", server.blocked_clients,
-                "tracking_clients:%d\r\n", server.tracking_clients,
                 "pubsub_clients:%d\r\n", server.pubsub_clients,
                 "watching_clients:%d\r\n", server.watching_clients,
                 "clients_in_timeout_table:%llu\r\n", (unsigned long long)raxSize(server.clients_timeout_table),
@@ -5516,9 +5467,6 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                 "active_defrag_key_misses:%lld\r\n", server.stat_active_defrag_key_misses,
                 "total_active_defrag_time:%lld\r\n", (server.stat_total_active_defrag_time + current_active_defrag_time) / 1000,
                 "current_active_defrag_time:%lld\r\n", current_active_defrag_time / 1000,
-                "tracking_total_keys:%lld\r\n", (unsigned long long)trackingGetTotalKeys(),
-                "tracking_total_items:%lld\r\n", (unsigned long long)trackingGetTotalItems(),
-                "tracking_total_prefixes:%lld\r\n", (unsigned long long)trackingGetTotalPrefixes(),
                 "unexpected_error_replies:%lld\r\n", server.stat_unexpected_error_replies,
                 "total_error_replies:%lld\r\n", server.stat_total_error_replies,
                 "dump_payload_sanitizations:%lld\r\n", server.stat_dump_payload_sanitizations,

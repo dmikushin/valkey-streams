@@ -326,10 +326,8 @@ void dbReplaceValue(serverDb *db, robj *key, robj **valref) {
  * 4) The key lookup can take place outside this interface outcome will be
  *    delivered with 'SETKEY_ALREADY_EXIST' or 'SETKEY_DOESNT_EXIST'
  *
- * All the new keys in the database should be created via this interface.
- * The client 'c' argument may be set to NULL if the operation is performed
- * in a context where there is no clear client performing the operation. */
-void setKey(client *c, serverDb *db, robj *key, robj **valref, int flags) {
+ * All the new keys in the database should be created via this interface. */
+void setKey(serverDb *db, robj *key, robj **valref, int flags) {
     int keyfound = 0;
 
     if (flags & SETKEY_ALREADY_EXIST)
@@ -348,7 +346,7 @@ void setKey(client *c, serverDb *db, robj *key, robj **valref, int flags) {
     }
     bgIteration_dbEntryModified(*valref);
     if (!(flags & SETKEY_KEEPTTL)) removeExpire(db, key);
-    if (!(flags & SETKEY_NO_SIGNAL)) signalModifiedKey(c, db, key);
+    if (!(flags & SETKEY_NO_SIGNAL)) signalModifiedKey(db, key);
 }
 
 /* Return a random key, in form of an Object.
@@ -555,7 +553,7 @@ long long emptyData(int dbnum, int flags) {
     /* Make sure the WATCHed keys are affected by the FLUSH* commands.
      * Note that we need to call the function while the keys are still
      * there. */
-    signalFlushedDb(dbnum, async);
+    signalFlushedDb(dbnum);
 
     /* Empty the database structure. */
     removed = emptyDbStructure(dbnum, async);
@@ -595,15 +593,12 @@ long long dbTotalServerKeyCount(void) {
  * Every time a DB is flushed the function signalFlushDb() is called.
  *----------------------------------------------------------------------------*/
 
-/* Note that the 'c' argument may be NULL if the key was modified out of
- * a context of a client. */
-void signalModifiedKey(client *c, serverDb *db, robj *key) {
+void signalModifiedKey(serverDb *db, robj *key) {
     touchWatchedKey(db, key);
-    trackingInvalidateKey(c, key, 1);
     bgIteration_keyModified(db->id, objectGetVal(key));
 }
 
-void signalFlushedDb(int dbid, int async) {
+void signalFlushedDb(int dbid) {
     int startdb, enddb;
     if (dbid == -1) {
         startdb = 0;
@@ -617,8 +612,6 @@ void signalFlushedDb(int dbid, int async) {
         scanDatabaseForDeletedKeys(server.db[j], NULL);
         touchAllWatchedKeysInDb(server.db[j], NULL);
     }
-
-    trackingInvalidateKeysOnFlush(async);
 }
 
 /*-----------------------------------------------------------------------------
@@ -719,7 +712,7 @@ void delGenericCommand(client *c, int lazy) {
         if (expireIfNeeded(c->db, c->argv[j], NULL, 0) == KEY_DELETED) continue;
         int deleted = lazy ? dbAsyncDelete(c->db, c->argv[j]) : dbSyncDelete(c->db, c->argv[j]);
         if (deleted) {
-            signalModifiedKey(c, c->db, c->argv[j]);
+            signalModifiedKey(c->db, c->argv[j]);
             notifyKeyspaceEvent(NOTIFY_GENERIC, "del", c->argv[j], c->db->id);
             server.dirty++;
             numdel++;
@@ -1041,8 +1034,8 @@ void renameGenericCommand(client *c, int nx) {
     dbDelete(c->db, c->argv[1]);
     dbAdd(c->db, c->argv[2], &o);
     if (expire != -1) o = setExpire(c->db, c->argv[2], expire);
-    signalModifiedKey(c, c->db, c->argv[1]);
-    signalModifiedKey(c, c->db, c->argv[2]);
+    signalModifiedKey(c->db, c->argv[1]);
+    signalModifiedKey(c->db, c->argv[2]);
     notifyKeyspaceEvent(NOTIFY_GENERIC, "rename_from", c->argv[1], c->db->id);
     notifyKeyspaceEvent(NOTIFY_GENERIC, "rename_to", c->argv[2], c->db->id);
     server.dirty++;
@@ -1117,12 +1110,12 @@ void moveCommand(client *c) {
     incrRefCount(o);           /* ref counter = 2 */
     dbDelete(src, c->argv[1]); /* ref counter = 1 */
 
-    setKey(c, dst, c->argv[1], &o, set_key_flags);
+    setKey(dst, c->argv[1], &o, set_key_flags);
     if (expire != -1) o = setExpire(dst, c->argv[1], expire);
 
     /* OK! key moved */
-    signalModifiedKey(c, src, c->argv[1]);
-    signalModifiedKey(c, dst, c->argv[1]);
+    signalModifiedKey(src, c->argv[1]);
+    signalModifiedKey(dst, c->argv[1]);
     notifyKeyspaceEvent(NOTIFY_GENERIC, "move_from", c->argv[1], src->id);
     notifyKeyspaceEvent(NOTIFY_GENERIC, "move_to", c->argv[1], dst->id);
 
@@ -1209,7 +1202,7 @@ void copyCommand(client *c) {
     if (expire != -1) newobj = setExpire(dst, newkey, expire);
 
     /* OK! key copied */
-    signalModifiedKey(c, dst, c->argv[2]);
+    signalModifiedKey(dst, c->argv[2]);
     notifyKeyspaceEvent(NOTIFY_GENERIC, "copy_to", c->argv[2], dst->id);
 
     server.dirty++;
@@ -1419,7 +1412,7 @@ void deleteExpiredKeyAndPropagateWithDictIndex(serverDb *db, robj *keyobj, int d
     latencyAddSampleIfNeeded("expire-del", expire_latency);
     latencyTraceIfNeeded(db, expire_del, expire_latency);
     notifyKeyspaceEvent(NOTIFY_EXPIRED, "expired", keyobj, db->id);
-    signalModifiedKey(NULL, db, keyobj);
+    signalModifiedKey(db, keyobj);
     propagateDeletion(db, keyobj, server.lazyfree_lazy_expire);
     server.stat_expiredkeys++;
 }
@@ -1434,7 +1427,7 @@ void deleteExpiredKeyFromOverwriteAndPropagate(client *c, robj *keyobj) {
     /* Replicate/AOF this as an explicit DEL or UNLINK. */
     robj *aux = server.lazyfree_lazy_expire ? shared.unlink : shared.del;
     rewriteClientCommandVector(c, 2, aux, keyobj);
-    signalModifiedKey(c, c->db, keyobj);
+    signalModifiedKey(c->db, keyobj);
     notifyKeyspaceEvent(NOTIFY_EXPIRED, "expired", keyobj, c->db->id);
     server.stat_expiredkeys++;
 }

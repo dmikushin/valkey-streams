@@ -149,7 +149,7 @@ void setGenericCommand(client *c,
     setkey_flags |= ((flags & ARGS_KEEPTTL) || expire) ? SETKEY_KEEPTTL : 0;
     setkey_flags |= found ? SETKEY_ALREADY_EXIST : SETKEY_DOESNT_EXIST;
 
-    setKey(c, c->db, key, &val, setkey_flags);
+    setKey(c->db, key, &val, setkey_flags);
     if (expire) val = setExpire(c->db, key, milliseconds);
 
     /* By setting the reallocated value back into argv, we can avoid duplicating
@@ -315,7 +315,7 @@ void delexGenericCommand(client *c, int flag, robj *compare_value) {
 
     /* Propagate as DEL command */
     rewriteClientCommandVector(c, 2, shared.del, c->argv[1]);
-    signalModifiedKey(c, c->db, c->argv[1]);
+    signalModifiedKey(c->db, c->argv[1]);
     notifyKeyspaceEvent(NOTIFY_GENERIC, "del", c->argv[1], c->db->id);
     server.dirty++;
     addReply(c, shared.cone);
@@ -399,12 +399,12 @@ void getexCommand(client *c) {
         robj *milliseconds_obj = createStringObjectFromLongLong(milliseconds);
         rewriteClientCommandVector(c, 3, shared.pexpireat, c->argv[1], milliseconds_obj);
         decrRefCount(milliseconds_obj);
-        signalModifiedKey(c, c->db, c->argv[1]);
+        signalModifiedKey(c->db, c->argv[1]);
         notifyKeyspaceEvent(NOTIFY_GENERIC, "expire", c->argv[1], c->db->id);
         server.dirty++;
     } else if (flags & ARGS_PERSIST) {
         if (removeExpire(c->db, c->argv[1])) {
-            signalModifiedKey(c, c->db, c->argv[1]);
+            signalModifiedKey(c->db, c->argv[1]);
             rewriteClientCommandVector(c, 2, shared.persist, c->argv[1]);
             notifyKeyspaceEvent(NOTIFY_GENERIC, "persist", c->argv[1], c->db->id);
             server.dirty++;
@@ -417,7 +417,7 @@ void getdelCommand(client *c) {
     if (dbSyncDelete(c->db, c->argv[1])) {
         /* Propagate as DEL command */
         rewriteClientCommandVector(c, 2, shared.del, c->argv[1]);
-        signalModifiedKey(c, c->db, c->argv[1]);
+        signalModifiedKey(c->db, c->argv[1]);
         notifyKeyspaceEvent(NOTIFY_GENERIC, "del", c->argv[1], c->db->id);
         server.dirty++;
     }
@@ -427,7 +427,7 @@ void getsetCommand(client *c) {
     if (getGenericCommand(c) == C_ERR) return;
     robj *val = c->argv[2];
     val = tryObjectEncoding(val);
-    setKey(c, c->db, c->argv[1], &val, 0);
+    setKey(c->db, c->argv[1], &val, 0);
     incrRefCount(val);
     c->argv[2] = val;
     notifyKeyspaceEvent(NOTIFY_STRING, "set", c->argv[1], c->db->id);
@@ -488,7 +488,7 @@ void setrangeCommand(client *c) {
 
     objectSetVal(o, sdsgrowzero(objectGetVal(o), offset + sdslen(value)));
     memcpy((char *)objectGetVal(o) + offset, value, sdslen(value));
-    signalModifiedKey(c, c->db, c->argv[1]);
+    signalModifiedKey(c->db, c->argv[1]);
     notifyKeyspaceEvent(NOTIFY_STRING, "setrange", c->argv[1], c->db->id);
     server.dirty++;
     addReplyLongLong(c, sdslen(objectGetVal(o)));
@@ -576,7 +576,7 @@ void msetGenericCommand(client *c, int nx) {
     for (j = 1; j < c->argc; j += 2) {
         robj *val = c->argv[j + 1];
         val = tryObjectEncoding(val);
-        setKey(c, c->db, c->argv[j], &val, setkey_flags);
+        setKey(c->db, c->argv[j], &val, setkey_flags);
         incrRefCount(val);
         c->argv[j + 1] = val;
         notifyKeyspaceEvent(NOTIFY_STRING, "set", c->argv[j], c->db->id);
@@ -663,7 +663,7 @@ void msetexCommand(client *c) {
         robj *key = c->argv[j];
         robj *val = c->argv[j + 1];
         val = tryObjectEncoding(val);
-        setKey(c, c->db, key, &val, setkey_flags);
+        setKey(c->db, key, &val, setkey_flags);
         if (expire) val = setExpire(c->db, key, milliseconds);
         incrRefCount(val);
         c->argv[j + 1] = val;
@@ -728,7 +728,7 @@ void incrDecrCommand(client *c, long long incr) {
             dbAdd(c->db, c->argv[1], &new);
         }
     }
-    signalModifiedKey(c, c->db, c->argv[1]);
+    signalModifiedKey(c->db, c->argv[1]);
     notifyKeyspaceEvent(NOTIFY_STRING, "incrby", c->argv[1], c->db->id);
     server.dirty++;
     addReplyLongLong(c, value);
@@ -781,7 +781,7 @@ void incrbyfloatCommand(client *c) {
         dbReplaceValue(c->db, c->argv[1], &new);
     else
         dbAdd(c->db, c->argv[1], &new);
-    signalModifiedKey(c, c->db, c->argv[1]);
+    signalModifiedKey(c->db, c->argv[1]);
     notifyKeyspaceEvent(NOTIFY_STRING, "incrbyfloat", c->argv[1], c->db->id);
     server.dirty++;
     addReplyBulk(c, new);
@@ -1030,7 +1030,7 @@ void increxCommand(client *c) {
         }
     }
 
-    signalModifiedKey(c, c->db, c->argv[1]);
+    signalModifiedKey(c->db, c->argv[1]);
     notifyKeyspaceEvent(NOTIFY_STRING, use_float ? "incrbyfloat" : "incrby", c->argv[1], c->db->id);
     server.dirty++;
 
@@ -1087,7 +1087,7 @@ void appendCommand(client *c) {
         objectSetVal(o, sdscatlen(objectGetVal(o), objectGetVal(append), sdslen(objectGetVal(append))));
         totlen = sdslen(objectGetVal(o));
     }
-    signalModifiedKey(c, c->db, c->argv[1]);
+    signalModifiedKey(c->db, c->argv[1]);
     notifyKeyspaceEvent(NOTIFY_STRING, "append", c->argv[1], c->db->id);
     server.dirty++;
     addReplyLongLong(c, totlen);

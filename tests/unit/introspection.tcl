@@ -7,7 +7,7 @@ start_server {tags {"introspection"}} {
 
     test {CLIENT LIST} {
         r client list
-    } {id=* addr=*:* laddr=*:* fd=* name=* age=* idle=* flags=N db=* sub=0 psub=0 ssub=0 multi=-1 watch=0 qbuf=0 qbuf-free=* argv-mem=* multi-mem=0 rbs=* rbp=* obl=0 oll=0 omem=0 tot-mem=* events=r cmd=client|list user=* redir=-1 resp=* lib-name=* lib-ver=* tot-net-in=* tot-net-out=* tot-cmds=*}
+    } {id=* addr=*:* laddr=*:* fd=* name=* age=* idle=* flags=N db=* sub=0 psub=0 ssub=0 multi=-1 watch=0 qbuf=0 qbuf-free=* argv-mem=* multi-mem=0 rbs=* rbp=* obl=0 oll=0 omem=0 tot-mem=* events=r cmd=client|list user=* resp=* lib-name=* lib-ver=* tot-net-in=* tot-net-out=* tot-cmds=*}
 
     test {CLIENT LIST with IDs} {
         set myid [r client id]
@@ -17,7 +17,7 @@ start_server {tags {"introspection"}} {
 
     test {CLIENT INFO} {
         r client info
-    } {id=* addr=*:* laddr=*:* fd=* name=* age=* idle=* flags=N db=* sub=0 psub=0 ssub=0 multi=-1 watch=0 qbuf=0 qbuf-free=* argv-mem=* multi-mem=0 rbs=* rbp=* obl=0 oll=0 omem=0 tot-mem=* events=r cmd=client|info user=* redir=-1 resp=* lib-name=* lib-ver=* tot-net-in=* tot-net-out=* tot-cmds=*}
+    } {id=* addr=*:* laddr=*:* fd=* name=* age=* idle=* flags=N db=* sub=0 psub=0 ssub=0 multi=-1 watch=0 qbuf=0 qbuf-free=* argv-mem=* multi-mem=0 rbs=* rbp=* obl=0 oll=0 omem=0 tot-mem=* events=r cmd=client|info user=* resp=* lib-name=* lib-ver=* tot-net-in=* tot-net-out=* tot-cmds=*}
 
     test {Multiple clients WATCH same key} {
         set rd1 [valkey_client]
@@ -914,20 +914,8 @@ start_server {tags {"introspection"}} {
     }
 
     test {CLIENT command unhappy path coverage} {
-        assert_error "ERR*wrong number of arguments*" {r client caching}
-        assert_error "ERR*when the client is in tracking mode*" {r client caching maybe}
         assert_error "ERR*syntax*" {r client no-evict wrongInput}
         assert_error "ERR*syntax*" {r client reply wrongInput}
-        assert_error "ERR*syntax*" {r client tracking wrongInput}
-        assert_error "ERR*syntax*" {r client tracking on wrongInput}
-        assert_error "ERR*when the client is in tracking mode*" {r client caching off}
-        assert_error "ERR*when the client is in tracking mode*" {r client caching on}
-
-        r CLIENT TRACKING ON optout
-        assert_error "ERR*syntax*" {r client caching on}
-
-        r CLIENT TRACKING off optout
-        assert_error "ERR*when the client is in tracking mode*" {r client caching on}
 
         assert_error "ERR*No such*" {r client kill 000.123.321.567:0000}
         assert_error "ERR*No such*" {r client kill 127.0.0.1:}

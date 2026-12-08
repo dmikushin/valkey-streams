@@ -530,7 +530,6 @@ ENGINE_SERVER_OBJ = \
     threads_mngr.o \
     timeout.o \
     tls.o \
-    tracking.o \
     unix.o \
     util.o \
     valkey-check-aof.o \

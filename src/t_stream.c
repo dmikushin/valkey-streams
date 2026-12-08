@@ -2172,7 +2172,7 @@ void xaddCommand(client *c) {
         }
     }
 
-    signalModifiedKey(c, c->db, c->argv[1]);
+    signalModifiedKey(c->db, c->argv[1]);
 
     /* Let's rewrite the ID argument with the one actually generated for
      * AOF/replication propagation. */
@@ -2504,7 +2504,7 @@ void xreadCommand(client *c) {
             }
         }
 
-        if (modified_stream) signalModifiedKey(c, c->db, c->argv[streams_arg + i]);
+        if (modified_stream) signalModifiedKey(c->db, c->argv[streams_arg + i]);
     }
 
     /* We replied synchronously! Set the top array len and return to caller. */
@@ -2808,7 +2808,7 @@ void xgroupCommand(client *c) {
 
         streamCG *cg = streamCreateCG(s, grpname, sdslen(grpname), &id, entries_read);
         if (cg) {
-            signalModifiedKey(c, c->db, c->argv[2]);
+            signalModifiedKey(c->db, c->argv[2]);
             server.dirty++;
             notifyKeyspaceEvent(NOTIFY_STREAM, "xgroup-create", c->argv[2], c->db->id);
             addReply(c, shared.ok);
@@ -2824,7 +2824,7 @@ void xgroupCommand(client *c) {
         }
         cg->last_id = id;
         cg->entries_read = entries_read;
-        signalModifiedKey(c, c->db, c->argv[2]);
+        signalModifiedKey(c->db, c->argv[2]);
         server.dirty++;
         notifyKeyspaceEvent(NOTIFY_STREAM, "xgroup-setid", c->argv[2], c->db->id);
         addReply(c, shared.ok);
@@ -2832,7 +2832,7 @@ void xgroupCommand(client *c) {
         if (cg) {
             raxRemove(s->cgroups, (unsigned char *)grpname, sdslen(grpname), NULL);
             streamFreeCG(cg);
-            signalModifiedKey(c, c->db, c->argv[2]);
+            signalModifiedKey(c->db, c->argv[2]);
             server.dirty++;
             notifyKeyspaceEvent(NOTIFY_STREAM, "xgroup-destroy", c->argv[2], c->db->id);
             addReply(c, shared.cone);
@@ -2843,7 +2843,7 @@ void xgroupCommand(client *c) {
         }
     } else if (!strcasecmp(opt, "CREATECONSUMER") && c->argc == 5) {
         streamConsumer *created = streamCreateConsumer(cg, objectGetVal(c->argv[4]), c->argv[2], c->db->id, SCC_DEFAULT);
-        if (created) signalModifiedKey(c, c->db, c->argv[2]);
+        if (created) signalModifiedKey(c->db, c->argv[2]);
         addReplyLongLong(c, created ? 1 : 0);
     } else if (!strcasecmp(opt, "DELCONSUMER") && c->argc == 5) {
         long long pending = 0;
@@ -2853,7 +2853,7 @@ void xgroupCommand(client *c) {
              * that were yet associated with such a consumer. */
             pending = raxSize(consumer->pel);
             streamDelConsumer(cg, consumer);
-            signalModifiedKey(c, c->db, c->argv[2]);
+            signalModifiedKey(c->db, c->argv[2]);
             server.dirty++;
             notifyKeyspaceEvent(NOTIFY_STREAM, "xgroup-delconsumer", c->argv[2], c->db->id);
         }
@@ -2930,7 +2930,7 @@ void xsetidCommand(client *c) {
     s->last_id = id;
     if (entries_added != -1) s->entries_added = entries_added;
     if (!streamIDEqZero(&max_xdel_id)) s->max_deleted_entry_id = max_xdel_id;
-    signalModifiedKey(c, c->db, c->argv[1]);
+    signalModifiedKey(c->db, c->argv[1]);
     server.dirty++;
     notifyKeyspaceEvent(NOTIFY_STREAM, "xsetid", c->argv[1], c->db->id);
     addReply(c, shared.ok);
@@ -2983,7 +2983,7 @@ void xackCommand(client *c) {
             server.dirty++;
         }
     }
-    if (acknowledged) signalModifiedKey(c, c->db, c->argv[1]);
+    if (acknowledged) signalModifiedKey(c->db, c->argv[1]);
     addReplyLongLong(c, acknowledged);
 cleanup:
     if (ids != static_ids) zfree(ids);
@@ -3436,7 +3436,7 @@ void xclaimCommand(client *c) {
         server.dirty++;
         modified = 1;
     }
-    if (modified) signalModifiedKey(c, c->db, c->argv[1]);
+    if (modified) signalModifiedKey(c->db, c->argv[1]);
     setDeferredArrayLen(c, arraylenptr, arraylen);
     preventCommandPropagation(c);
 cleanup:
@@ -3608,7 +3608,7 @@ void xautoclaimCommand(client *c) {
         modified = 1;
     }
 
-    if (modified) signalModifiedKey(c, c->db, c->argv[1]);
+    if (modified) signalModifiedKey(c->db, c->argv[1]);
 
     /* We need to return the next entry as a cursor for the next XAUTOCLAIM call */
     raxNext(&ri);
@@ -3931,7 +3931,7 @@ sync:
         }
     }
     if (deleted || acked) {
-        signalModifiedKey(c, c->db, c->argv[1]);
+        signalModifiedKey(c->db, c->argv[1]);
         server.dirty += deleted + acked;
     }
     if (deleted) notifyKeyspaceEvent(NOTIFY_STREAM, "xdel", c->argv[1], c->db->id);
@@ -4042,7 +4042,7 @@ void xtrimCommand(client *c) {
         }
 
         /* Propagate the write. */
-        signalModifiedKey(c, c->db, c->argv[1]);
+        signalModifiedKey(c->db, c->argv[1]);
         server.dirty += deleted;
     }
     addReplyLongLong(c, deleted);

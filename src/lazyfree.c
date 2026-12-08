@@ -29,15 +29,6 @@ void lazyfreeFreeDatabase(void *args[]) {
     atomic_fetch_add_explicit(&lazyfreed_objects, numkeys, memory_order_relaxed);
 }
 
-/* Release the key tracking table. */
-void lazyFreeTrackingTable(void *args[]) {
-    rax *rt = args[0];
-    size_t len = rt->numele;
-    freeTrackingRadixTree(rt);
-    atomic_fetch_sub_explicit(&lazyfree_objects, len, memory_order_relaxed);
-    atomic_fetch_add_explicit(&lazyfreed_objects, len, memory_order_relaxed);
-}
-
 /* Release the error stats rax tree. */
 void lazyFreeErrors(void *args[]) {
     rax *errors = args[0];
@@ -133,18 +124,6 @@ void emptyDbAsync(serverDb *db) {
     db->expires = kvstoreCreate(&kvstoreExpiresHashtableType, 0, flags);
     atomic_fetch_add_explicit(&lazyfree_objects, kvstoreSize(oldkeys), memory_order_relaxed);
     bioCreateLazyFreeJob(lazyfreeFreeDatabase, 2, oldkeys, oldexpires);
-}
-
-/* Free the key tracking table.
- * If the table is huge enough, free it in async way. */
-void freeTrackingRadixTreeAsync(rax *tracking) {
-    /* Because this rax has only keys and no values so we use numnodes. */
-    if (tracking->numnodes > LAZYFREE_THRESHOLD) {
-        atomic_fetch_add_explicit(&lazyfree_objects, tracking->numele, memory_order_relaxed);
-        bioCreateLazyFreeJob(lazyFreeTrackingTable, 1, tracking);
-    } else {
-        freeTrackingRadixTree(tracking);
-    }
 }
 
 /* Free the error stats rax tree.

@@ -260,8 +260,6 @@ void initClientPubSubData(client *c) {
     c->pubsub_data->pubsub_patterns = hashtableCreate(&objectHashtableType);
     c->pubsub_data->pubsubshard_channels = hashtableCreate(&objectHashtableType);
     c->pubsub_data->pubsub_object_mem = 0;
-    c->pubsub_data->client_tracking_redirection = 0;
-    c->pubsub_data->client_tracking_prefixes = NULL;
 }
 
 void freeClientPubSubData(client *c) {
@@ -277,9 +275,6 @@ void freeClientPubSubData(client *c) {
     c->pubsub_data->pubsub_patterns = NULL;
     hashtableRelease(c->pubsub_data->pubsubshard_channels);
     c->pubsub_data->pubsubshard_channels = NULL;
-    if (c->pubsub_data->client_tracking_prefixes) {
-        disableTracking(c);
-    }
     zfree(c->pubsub_data);
     c->pubsub_data = NULL;
 }

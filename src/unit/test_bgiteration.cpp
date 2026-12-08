@@ -875,7 +875,7 @@ class BgIterationTest : public ::testing::Test {
         // Fake execution of the command - touch the iterator_epoch counter and swap the value
         // We need to duplicate the value because setKey() can reallocate it.
         robj *value = dupStringObject(c->argv[2]);
-        setKey(c, c->db, c->argv[1], &value, SETKEY_ADD_OR_UPDATE);
+        setKey(c->db, c->argv[1], &value, SETKEY_ADD_OR_UPDATE);
 
         // Let's make sure that setKey updated the iteration epoch (as it should have)
         dbEntry *de = dbFind(c->db, static_cast<sds>(objectGetVal(c->argv[1])));
@@ -1960,7 +1960,7 @@ TEST_F(BgIterationTest, expireKeys_eventual_FutureKeyCreatedThenExpiredDuringSet
     // Now the SET will run, re-creating the item (which is still a future item)
     // We need to duplicate the value because setKey() can reallocate it.
     robj *value = dupStringObject(c->argv[2]);
-    setKey(c, c->db, c->argv[1], &(value), SETKEY_ADD_OR_UPDATE);
+    setKey(c->db, c->argv[1], &(value), SETKEY_ADD_OR_UPDATE);
 
     // Finally, replication will be sent because this is creating a new key
     bgIteration_handleCommandReplication(getDbFromItemNum(8), c->cmd, c->argc, c->argv);
@@ -2140,7 +2140,7 @@ TEST_F(BgIterationTest, writeWith2Keys_eventual_keyDeletedDuringSetReplace) {
     // Now the write will run, re-creating the item (which is still a future item)
     const char *const newValueStr = "new value";
     robj *newValueRobj = createStringObjectFromCString(newValueStr);
-    setKey(c, c->db, c->argv[1], &newValueRobj, SETKEY_ADD_OR_UPDATE);
+    setKey(c->db, c->argv[1], &newValueRobj, SETKEY_ADD_OR_UPDATE);
 
     // Finally, we are letting bgIteration know that the write command was executed
     bgIteration_handleCommandReplication(getDbFromItemNum(12), c->cmd, c->argc, c->argv);
@@ -2931,7 +2931,7 @@ TEST_F(BgIterationTest, multiCreatesNewKey_eventual) {
     EXPECT_FALSE(blocked);
     server.in_call++;
     robj *value = dupStringObject(c->argv[2]);
-    setKey(c, c->db, c->argv[1], &value, SETKEY_ADD_OR_UPDATE);
+    setKey(c->db, c->argv[1], &value, SETKEY_ADD_OR_UPDATE);
 
     // alsoPropagate() for the SET: propagateToBgIteration() sends MULTI first, then the SET
     struct serverCommand *cmd_multi = lookupCommandByCString("multi");
@@ -2978,7 +2978,7 @@ TEST_F(BgIterationTest, multiCreatesNewKeyThenReadExpiresKey_eventual) {
     EXPECT_FALSE(blocked);
     server.in_call++;
     robj *value = dupStringObject(c->argv[2]);
-    setKey(c, c->db, c->argv[1], &value, SETKEY_ADD_OR_UPDATE);
+    setKey(c->db, c->argv[1], &value, SETKEY_ADD_OR_UPDATE);
     struct serverCommand *cmd_multi = lookupCommandByCString("multi");
     bgIteration_handleCommandReplication(dbid, cmd_multi, 1, &shared.multi);
     bgIteration_handleCommandReplication(dbid, c->cmd, c->argc, c->argv);

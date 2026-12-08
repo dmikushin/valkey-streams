@@ -367,9 +367,6 @@ void debugCommand(client *c) {
             "    Setting it to 0 disables expiring keys in background when they are not",
             "    accessed (otherwise the behavior). Setting it to 1 reenables back the",
             "    default.",
-            "SWEEP-TRACKING-TABLE",
-            "    Synchronously sweep the whole tracking table until every ID left in it",
-            "    references a connected client.",
             "SET-SKIP-CHECKSUM-VALIDATION <0|1>",
             "    Enables or disables checksum checks for RDB files and RESTORE's payload.",
             "SLEEP <seconds>",
@@ -588,7 +585,7 @@ void debugCommand(client *c) {
                 memcpy(objectGetVal(val), buf, valsize <= buflen ? valsize : buflen);
             }
             dbAdd(c->db, key, &val);
-            signalModifiedKey(c, c->db, key);
+            signalModifiedKey(c->db, key);
             decrRefCount(key);
         }
         addReply(c, shared.ok);
@@ -691,9 +688,6 @@ void debugCommand(client *c) {
         addReply(c, shared.ok);
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "set-active-expire") && c->argc == 3) {
         server.active_expire_enabled = atoi(objectGetVal(c->argv[2]));
-        addReply(c, shared.ok);
-    } else if (!strcasecmp(objectGetVal(c->argv[1]), "sweep-tracking-table") && c->argc == 2) {
-        trackingSweepFull();
         addReply(c, shared.ok);
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "set-skip-checksum-validation") && c->argc == 3) {
         server.skip_checksum_validation = atoi(objectGetVal(c->argv[2]));

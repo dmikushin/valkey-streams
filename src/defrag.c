@@ -657,14 +657,6 @@ static doneStatus defragStagePubsubKvstore(monotime endtime, void *target, void 
 }
 
 
-/* The tracking table's structure is private to tracking.c, which provides
- * the actual incremental defrag walker; this stage just drives it. */
-static doneStatus defragStageTrackingTable(monotime endtime, void *target, void *privdata) {
-    UNUSED(target);
-    UNUSED(privdata);
-    return defragTrackingTable(endtime) ? DEFRAG_DONE : DEFRAG_NOT_DONE;
-}
-
 
 static bool defragIsRunning(void) {
     return (defrag.timeproc_id > 0);
@@ -911,8 +903,6 @@ static void beginDefragCycle(void) {
     static getClientChannelsFnWrapper getClientPubSubShardChannelsFn = {getClientPubSubShardChannels};
     addDefragStage(defragStagePubsubKvstore, server.pubsub_channels, &getClientPubSubChannelsFn);
     addDefragStage(defragStagePubsubKvstore, server.pubsubshard_channels, &getClientPubSubShardChannelsFn);
-
-    addDefragStage(defragStageTrackingTable, NULL, NULL);
 
     defrag.current_stage = NULL;
     defrag.start_cycle = getMonotonicUs();

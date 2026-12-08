@@ -246,18 +246,11 @@ start_server {tags {"cli logreqres:skip"}} {
         assert_equal $sub1\n$sub2 \
             [run_command $fd "subscribe ch1 ch2"]
 
-        assert_equal OK [run_command $fd "client tracking on"]
-        assert_equal OK [run_command $fd "set k 42"]
-        assert_equal 42 [run_command $fd "get k"]
-
-        # Interleaving invalidate and pubsub messages.
         r publish ch1 hello
-        r del k
         r publish ch2 world
         set message1 "message\nch1\nhello"
-        set invalidate "invalidate\nk"
         set message2 "message\nch2\nworld"
-        assert_equal $message1\n$invalidate\n$message2\n [read_cli $fd]
+        assert_equal $message1\n$message2\n [read_cli $fd]
 
         # Unsubscribe all.
         set unsub1 "unsubscribe\nch1\n1"

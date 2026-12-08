@@ -154,7 +154,6 @@ static struct config {
     _Atomic int is_fetching_slots;
     _Atomic int is_updating_slots;
     _Atomic int slots_last_update;
-    int enable_tracking;
     pthread_mutex_t liveclients_mutex;
     pthread_mutex_t is_updating_slots_mutex;
     int resp3; /* use RESP3 */
@@ -1124,14 +1123,6 @@ static client createClient(char *cmd, int len, int seqlen, client from, int thre
         c->prefix_pending++;
     }
 
-    if (config.enable_tracking) {
-        char *buf = NULL;
-        int len = valkeyFormatCommand(&buf, "CLIENT TRACKING on");
-        c->obuf = sdscatlen(c->obuf, buf, len);
-        free(buf);
-        c->prefix_pending++;
-    }
-
     /* If a DB number different than zero is selected, prefix our request
      * buffer with the SELECT command, that will be discarded the first
      * time the replies are received, so if the client is reused the
@@ -1959,8 +1950,6 @@ int parseOptions(int argc, char **argv) {
                 }
             } else
                 goto invalid;
-        } else if (!strcmp(argv[i], "--enable-tracking")) {
-            config.enable_tracking = 1;
         } else if (!strcmp(argv[i], "--dataset")) {
             if (lastarg) goto invalid;
             config.dataset_file = sdsnew(argv[++i]);
@@ -2144,7 +2133,6 @@ usage:
         "                    Since write commands will not be accepted by replicas,\n"
         "                    it is recommended to enable read from replicas only for read\n"
         "                    command tests.\n"
-        " --enable-tracking  Send CLIENT TRACKING on before starting benchmark.\n"
         " -k <boolean>       1=keep alive 0=reconnect (default 1)\n"
         " -r <keyspacelen>   Use random keys for SET/GET/INCR, random values for SADD,\n"
         "                    random members and scores for ZADD.\n"
@@ -2392,7 +2380,6 @@ int main(int argc, char **argv) {
     config.is_fetching_slots = 0;
     config.is_updating_slots = 0;
     config.slots_last_update = 0;
-    config.enable_tracking = 0;
     config.resp3 = 0;
     config.dataset_file = NULL;
     config.max_documents = -1; /* -1 = unlimited */

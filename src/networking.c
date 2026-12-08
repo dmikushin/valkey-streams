@@ -1809,9 +1809,6 @@ void unlinkClient(client *c) {
         c->flag.unblocked = 0;
     }
 
-    /* Clear the tracking status. */
-    if (c->flag.tracking) disableTracking(c);
-
     /* Client must not be in blocked or unblocked state at this point.
      * Guaranteed by freeClient ordering: unblockClient -> freeClientBlockingState -> unlinkClient. */
     serverAssert(!c->flag.blocked && !c->flag.unblocked);
@@ -1829,7 +1826,6 @@ void clearClientConnectionState(client *c) {
         c->flag.monitor = 0;
     }
 
-    if (c->flag.tracking) disableTracking(c);
     selectDb(c, 0);
 #ifdef LOG_REQ_RES
     c->resp = server.client_default_resp;
@@ -2855,8 +2851,6 @@ int handleClientsWithPendingWrites(void) {
 
 /* resetClient prepare the client to process the next command */
 void resetClient(client *c) {
-    serverCommandProc *prevParentCmd = c->cmd && c->cmd->parent ? c->cmd->parent->proc : NULL;
-
     freeClientArgv(c);
     freeClientOriginalArgv(c);
     c->redact_arg_bitmap = 0;
@@ -2869,11 +2863,6 @@ void resetClient(client *c) {
 #ifdef LOG_REQ_RES
     reqresReset(c, 1);
 #endif
-
-    /* We clear the CACHING flag if we are not inside a MULTI, and if what we
-     * just executed is not the CLIENT CACHING command itself: it only affects
-     * the next command or transaction executed. */
-    if (!c->flag.multi && prevParentCmd != clientCommand) c->flag.tracking_caching = 0;
 
     /* Remove the CLIENT_REPLY_SKIP flag if any so that the reply
      * to the next command will be sent, but set the flag if the command
@@ -3841,9 +3830,6 @@ sds catClientInfoString(sds s, client *client, int hide_user_data) {
     if (client->flag.pubsub) *p++ = 'P';
     if (client->flag.multi) *p++ = 'x';
     if (client->flag.blocked) *p++ = 'b';
-    if (client->flag.tracking) *p++ = 't';
-    if (client->flag.tracking_broken_redir) *p++ = 'R';
-    if (client->flag.tracking_bcast) *p++ = 'B';
     if (client->flag.dirty_cas) *p++ = 'd';
     if (client->flag.close_after_reply) *p++ = 'c';
     if (client->flag.unblocked) *p++ = 'u';
@@ -3896,7 +3882,6 @@ sds catClientInfoString(sds s, client *client, int hide_user_data) {
             " events=%s", events,
             " cmd=%s", client->lastcmd ? client->lastcmd->fullname : "NULL",
             " user=%s", hide_user_data ? "*redacted*" : (client->user ? client->user->name : "(superuser)"),
-            " redir=%I", (client->flag.tracking) ? (long long)client->pubsub_data->client_tracking_redirection : -1,
             " resp=%i", client->resp,
             " lib-name=%s", client->lib_name ? (char *)objectGetVal(client->lib_name) : "",
             " lib-ver=%s", client->lib_ver ? (char *)objectGetVal(client->lib_ver) : "",
@@ -4410,15 +4395,6 @@ static int clientMatchesFlagFilter(client *c, sds flag_filter) {
         case 'b': /* client is waiting in a blocking operation */
             if (!c->flag.blocked) return 0;
             break;
-        case 't': /* client enabled keys tracking in order to perform client side caching */
-            if (!c->flag.tracking) return 0;
-            break;
-        case 'R': /* Client tracking target client is invalid */
-            if (!c->flag.tracking_broken_redir) return 0;
-            break;
-        case 'B': /* client enabled broadcast tracking mode */
-            if (!c->flag.tracking_bcast) return 0;
-            break;
         case 'd': /* Dirty CAS */
             if (!c->flag.dirty_cas) return 0;
             break;
@@ -4448,8 +4424,7 @@ static int clientMatchesFlagFilter(client *c, sds flag_filter) {
             break;
         case 'N': /* Check for no flags */
             if (c->flag.monitor || c->flag.pubsub ||
-                c->flag.multi || c->flag.blocked || c->flag.tracking ||
-                c->flag.tracking_broken_redir || c->flag.tracking_bcast ||
+                c->flag.multi || c->flag.blocked ||
                 c->flag.dirty_cas || c->flag.close_after_reply ||
                 c->flag.unblocked || c->flag.close_asap ||
                 c->flag.unix_socket ||
@@ -4471,10 +4446,6 @@ static int clientMatchesFlagFilter(client *c, sds flag_filter) {
 
 void clientHelpCommand(client *c) {
     const char *help[] = {
-        "CACHING (YES|NO)",
-        "    Enable/disable tracking of the keys for next command in OPTIN/OPTOUT modes.",
-        "GETREDIR",
-        "    Return the client ID we are redirecting to when tracking is enabled.",
         "GETNAME",
         "    Return the name of the current connection.",
         "ID",
@@ -4557,11 +4528,6 @@ void clientHelpCommand(client *c) {
         "    * LIB-VER: the client lib version.",
         "UNBLOCK <clientid> [TIMEOUT|ERROR]",
         "    Unblock the specified blocked client.",
-        "TRACKING (ON|OFF) [REDIRECT <id>] [BCAST] [PREFIX <prefix> [...]]",
-        "         [OPTIN] [OPTOUT] [NOLOOP]",
-        "    Control server assisted client side caching.",
-        "TRACKINGINFO",
-        "    Report tracking status for the current connection.",
         "NO-EVICT (ON|OFF)",
         "    Protect current client connection from eviction.",
         "NO-TOUCH (ON|OFF)",
@@ -4826,226 +4792,6 @@ void clientPauseCommand(client *c) {
     if (getTimeoutFromObjectOrReply(c, c->argv[2], &end, UNIT_MILLISECONDS) != C_OK) return;
     pauseClientsByClient(end, isPauseClientAll);
     addReply(c, shared.ok);
-}
-
-void clientTrackingCommand(client *c) {
-    /* CLIENT TRACKING (on|off) [REDIRECT <id>] [BCAST] [PREFIX first]
-     *                          [PREFIX second] [OPTIN] [OPTOUT] [NOLOOP]... */
-    long long redir = 0;
-    struct ClientFlags options = {0};
-    robj **prefix = NULL;
-    size_t numprefix = 0;
-    initClientPubSubData(c);
-
-    /* Parse the options. */
-    for (int j = 3; j < c->argc; j++) {
-        int moreargs = (c->argc - 1) - j;
-
-        if (!strcasecmp(objectGetVal(c->argv[j]), "redirect") && moreargs) {
-            j++;
-            if (redir != 0) {
-                addReplyError(c, "A client can only redirect to a single "
-                                 "other client");
-                zfree(prefix);
-                return;
-            }
-
-            if (getLongLongFromObjectOrReply(c, c->argv[j], &redir, NULL) != C_OK) {
-                zfree(prefix);
-                return;
-            }
-            /* We will require the client with the specified ID to exist
-             * right now, even if it is possible that it gets disconnected
-             * later. Still a valid sanity check. */
-            if (lookupClientByID(redir) == NULL) {
-                addReplyError(c, "The client ID you want redirect to "
-                                 "does not exist");
-                zfree(prefix);
-                return;
-            }
-        } else if (!strcasecmp(objectGetVal(c->argv[j]), "bcast")) {
-            options.tracking_bcast = 1;
-        } else if (!strcasecmp(objectGetVal(c->argv[j]), "optin")) {
-            options.tracking_optin = 1;
-        } else if (!strcasecmp(objectGetVal(c->argv[j]), "optout")) {
-            options.tracking_optout = 1;
-        } else if (!strcasecmp(objectGetVal(c->argv[j]), "noloop")) {
-            options.tracking_noloop = 1;
-        } else if (!strcasecmp(objectGetVal(c->argv[j]), "prefix") && moreargs) {
-            j++;
-            prefix = zrealloc(prefix, sizeof(robj *) * (numprefix + 1));
-            prefix[numprefix++] = c->argv[j];
-        } else {
-            zfree(prefix);
-            addReplyErrorObject(c, shared.syntaxerr);
-            return;
-        }
-    }
-
-    /* Options are ok: enable or disable the tracking for this client. */
-    if (!strcasecmp(objectGetVal(c->argv[2]), "on")) {
-        /* Before enabling tracking, make sure options are compatible
-         * among each other and with the current state of the client. */
-        if (!(options.tracking_bcast) && numprefix) {
-            addReplyError(c, "PREFIX option requires BCAST mode to be enabled");
-            zfree(prefix);
-            return;
-        }
-
-        if (c->flag.tracking) {
-            int oldbcast = !!c->flag.tracking_bcast;
-            int newbcast = !!(options.tracking_bcast);
-            if (oldbcast != newbcast) {
-                addReplyError(c, "You can't switch BCAST mode on/off before disabling "
-                                 "tracking for this client, and then re-enabling it with "
-                                 "a different mode.");
-                zfree(prefix);
-                return;
-            }
-        }
-
-        if (options.tracking_bcast && (options.tracking_optin || options.tracking_optout)) {
-            addReplyError(c, "OPTIN and OPTOUT are not compatible with BCAST");
-            zfree(prefix);
-            return;
-        }
-
-        if (options.tracking_optin && options.tracking_optout) {
-            addReplyError(c, "You can't specify both OPTIN mode and OPTOUT mode");
-            zfree(prefix);
-            return;
-        }
-
-        if ((options.tracking_optin && c->flag.tracking_optout) ||
-            (options.tracking_optout && c->flag.tracking_optin)) {
-            addReplyError(c, "You can't switch OPTIN/OPTOUT mode before disabling "
-                             "tracking for this client, and then re-enabling it with "
-                             "a different mode.");
-            zfree(prefix);
-            return;
-        }
-
-        if (options.tracking_bcast) {
-            if (!checkPrefixCollisionsOrReply(c, prefix, numprefix)) {
-                zfree(prefix);
-                return;
-            }
-        }
-
-        enableTracking(c, redir, options, prefix, numprefix);
-    } else if (!strcasecmp(objectGetVal(c->argv[2]), "off")) {
-        disableTracking(c);
-    } else {
-        zfree(prefix);
-        addReplyErrorObject(c, shared.syntaxerr);
-        return;
-    }
-    zfree(prefix);
-    addReply(c, shared.ok);
-}
-
-void clientCachingCommand(client *c) {
-    if (!c->flag.tracking) {
-        addReplyError(c, "CLIENT CACHING can be called only when the "
-                         "client is in tracking mode with OPTIN or "
-                         "OPTOUT mode enabled");
-        return;
-    }
-
-    char *opt = objectGetVal(c->argv[2]);
-    if (!strcasecmp(opt, "yes")) {
-        if (c->flag.tracking_optin) {
-            c->flag.tracking_caching = 1;
-        } else {
-            addReplyError(c, "CLIENT CACHING YES is only valid when tracking is enabled in OPTIN mode.");
-            return;
-        }
-    } else if (!strcasecmp(opt, "no")) {
-        if (c->flag.tracking_optout) {
-            c->flag.tracking_caching = 1;
-        } else {
-            addReplyError(c, "CLIENT CACHING NO is only valid when tracking is enabled in OPTOUT mode.");
-            return;
-        }
-    } else {
-        addReplyErrorObject(c, shared.syntaxerr);
-        return;
-    }
-
-    /* Common reply for when we succeeded. */
-    addReply(c, shared.ok);
-}
-
-void clientGetredirCommand(client *c) {
-    /* CLIENT GETREDIR */
-    if (c->flag.tracking) {
-        addReplyLongLong(c, c->pubsub_data->client_tracking_redirection);
-    } else {
-        addReplyLongLong(c, -1);
-    }
-}
-
-void clientTrackingInfoCommand(client *c) {
-    addReplyMapLen(c, 3);
-
-    /* Flags */
-    addReplyBulkCString(c, "flags");
-    void *arraylen_ptr = addReplyDeferredLen(c);
-    int numflags = 0;
-    addReplyBulkCString(c, c->flag.tracking ? "on" : "off");
-    numflags++;
-    if (c->flag.tracking_bcast) {
-        addReplyBulkCString(c, "bcast");
-        numflags++;
-    }
-    if (c->flag.tracking_optin) {
-        addReplyBulkCString(c, "optin");
-        numflags++;
-        if (c->flag.tracking_caching) {
-            addReplyBulkCString(c, "caching-yes");
-            numflags++;
-        }
-    }
-    if (c->flag.tracking_optout) {
-        addReplyBulkCString(c, "optout");
-        numflags++;
-        if (c->flag.tracking_caching) {
-            addReplyBulkCString(c, "caching-no");
-            numflags++;
-        }
-    }
-    if (c->flag.tracking_noloop) {
-        addReplyBulkCString(c, "noloop");
-        numflags++;
-    }
-    if (c->flag.tracking_broken_redir) {
-        addReplyBulkCString(c, "broken_redirect");
-        numflags++;
-    }
-    setDeferredSetLen(c, arraylen_ptr, numflags);
-
-    /* Redirect */
-    addReplyBulkCString(c, "redirect");
-    if (c->flag.tracking) {
-        addReplyLongLong(c, c->pubsub_data->client_tracking_redirection);
-    } else {
-        addReplyLongLong(c, -1);
-    }
-
-    /* Prefixes */
-    addReplyBulkCString(c, "prefixes");
-    if (c->flag.tracking && c->pubsub_data->client_tracking_prefixes) {
-        addReplyArrayLen(c, raxSize(c->pubsub_data->client_tracking_prefixes));
-        raxIterator ri;
-        raxStart(&ri, c->pubsub_data->client_tracking_prefixes);
-        raxSeek(&ri, "^", NULL, 0);
-        while (raxNext(&ri)) {
-            addReplyBulkCBuffer(c, ri.key, ri.key_len);
-        }
-        raxStop(&ri);
-    } else {
-        addReplyArrayLen(c, 0);
-    }
 }
 
 void clientNoTouchCommand(client *c) {
@@ -5384,11 +5130,6 @@ size_t getClientMemoryUsage(client *c, size_t *output_buffer_mem_usage) {
 
     /* Add memory overhead of pubsub channels and patterns. */
     mem += pubsubMemOverhead(c);
-
-    /* Add memory overhead of the tracking prefixes, this is an underestimation so we don't need to traverse the entire
-     * rax */
-    if (c->pubsub_data && c->pubsub_data->client_tracking_prefixes)
-        mem += c->pubsub_data->client_tracking_prefixes->numnodes * (sizeof(raxNode) + sizeof(raxNode *));
 
     return mem;
 }
