@@ -87,16 +87,6 @@ LTTNG_UST_TRACEPOINT_EVENT_INSTANCE(
 
 LTTNG_UST_TRACEPOINT_EVENT_INSTANCE(
     /* Name of the tracepoint class provider */
-    valkey_server, valkey_server_class, valkey_server, module_acquire_gil,
-
-    /* List of tracepoint arguments (input) */
-    LTTNG_UST_TP_ARGS(
-      uint64_t, duration
-    )
-)
-
-LTTNG_UST_TRACEPOINT_EVENT_INSTANCE(
-    /* Name of the tracepoint class provider */
     valkey_server, valkey_server_class, valkey_server, command,
 
     /* List of tracepoint arguments (input) */

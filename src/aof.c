@@ -35,8 +35,6 @@
 #include "ordered_index.h"
 #include "bio.h"
 #include "rio.h"
-#include "functions.h"
-#include "module.h"
 #include "util.h"
 
 #include <signal.h>
@@ -1205,10 +1203,8 @@ void flushAppendOnlyFile(int force) {
             goto try_fsync;
         } else {
             /* All data is fsync'd already: Update fsynced_reploff_pending just in case.
-             * This is needed to avoid a WAITAOF hang in case a module used RM_Call with the NO_AOF flag,
-             * in which case primary_repl_offset will increase but fsynced_reploff_pending won't be updated
-             * (because there's no reason, from the AOF POV, to call fsync) and then WAITAOF may wait on
-             * the higher offset (which contains data that was only propagated to replicas, and not to AOF) */
+             * primary_repl_offset may have increased without anything to fsync (data that was only
+             * propagated to replicas, and not to AOF), and WAITAOF must not wait on that offset. */
             if (!sync_in_progress && server.aof_fsync != AOF_FSYNC_NO)
                 atomic_store_explicit(&server.fsynced_reploff_pending, server.primary_repl_offset,
                                       memory_order_relaxed);
@@ -1505,7 +1501,7 @@ void feedAppendOnlyFile(int dictid, robj **argv, int argc) {
 struct client *createAOFClient(void) {
     struct client *c = createClient(NULL);
 
-    c->id = CLIENT_ID_AOF; /* So modules can identify it's the AOF client. */
+    c->id = CLIENT_ID_AOF;
 
     /* The AOF client is not subject to ACL checks because all commands present
      * in the AOF file must be replayed. */
@@ -1803,7 +1799,6 @@ int loadSingleAppendOnlyFile(char *filename) {
             loadingIncrProgress(progress_delta);
             last_progress_report_size += progress_delta;
             processEventsWhileBlocked();
-            processModuleLoadingProgressEvent(1);
         }
         int ch = getc(fp);
         if (ch == EOF) {
@@ -1966,7 +1961,7 @@ int loadAppendOnlyFiles(aofManifest *am) {
         return AOF_EMPTY;
     }
 
-    startLoading(total_size, RDBFLAGS_AOF_PREAMBLE, 0);
+    startLoading(total_size, 0);
 
     /* Load BASE AOF if needed. */
     if (am->base_aof_info) {
@@ -2041,7 +2036,7 @@ int loadAppendOnlyFiles(aofManifest *am) {
     server.aof_rewrite_base_size = base_size;
 
 cleanup:
-    stopLoading(ret == AOF_OK || ret == AOF_TRUNCATED);
+    stopLoading();
     return ret;
 }
 
@@ -2477,41 +2472,6 @@ int rewriteStreamObject(rio *r, robj *key, robj *o) {
     return 1;
 }
 
-/* Call the module type callback in order to rewrite a data type
- * that is exported by a module and is not handled by the server itself.
- * The function returns 0 on error, 1 on success. */
-int rewriteModuleObject(rio *r, robj *key, robj *o, int dbid) {
-    ValkeyModuleIO io;
-    moduleValue *mv = objectGetVal(o);
-    moduleType *mt = mv->type;
-    moduleInitIOContext(&io, mt, r, key, dbid);
-    mt->aof_rewrite(&io, key, mv->value);
-    if (io.ctx) {
-        moduleFreeContext(io.ctx);
-        zfree(io.ctx);
-    }
-    return io.error ? 0 : 1;
-}
-
-static int rewriteFunctions(rio *aof) {
-    dict *functions = functionsLibGet();
-    dictIterator *iter = dictGetIterator(functions);
-    dictEntry *entry = NULL;
-    while ((entry = dictNext(iter))) {
-        functionLibInfo *li = dictGetVal(entry);
-        if (rioWrite(aof, "*3\r\n", 4) == 0) goto werr;
-        char function_load[] = "$8\r\nFUNCTION\r\n$4\r\nLOAD\r\n";
-        if (rioWrite(aof, function_load, sizeof(function_load) - 1) == 0) goto werr;
-        if (rioWriteBulkString(aof, li->code, sdslen(li->code)) == 0) goto werr;
-    }
-    dictReleaseIterator(iter);
-    return 1;
-
-werr:
-    dictReleaseIterator(iter);
-    return 0;
-}
-
 int rewriteSelectDbRio(rio *aof, int db_num) {
     char selectcmd[] = "*2\r\n$6\r\nSELECT\r\n";
     if (rioWrite(aof, selectcmd, sizeof(selectcmd) - 1) == 0) return C_ERR;
@@ -2519,7 +2479,7 @@ int rewriteSelectDbRio(rio *aof, int db_num) {
     return C_OK;
 }
 
-int rewriteObjectRio(rio *aof, robj *o, int db_num) {
+int rewriteObjectRio(rio *aof, robj *o) {
     size_t aof_bytes_before_key = aof->processed_bytes;
     sds keystr;
     robj key;
@@ -2550,8 +2510,6 @@ int rewriteObjectRio(rio *aof, robj *o, int db_num) {
         if (rewriteStreamObject(aof, &key, o) == 0) return C_ERR;
     } else if (objectGetType(o) == OBJ_PATH_HASH) {
         if (rewritePathHashObject(aof, &key, o) == 0) return C_ERR;
-    } else if (objectGetType(o) == OBJ_MODULE) {
-        if (rewriteModuleObject(aof, &key, o, db_num) == 0) return C_ERR;
     } else {
         serverPanic("Unknown object type");
     }
@@ -2605,7 +2563,7 @@ int rewriteSlotToAppendOnlyFileRio(rio *aof, int db_num, int hashslot, size_t *k
             }
         }
 
-        if (rewriteObjectRio(aof, o, db_num) == C_ERR) return C_ERR;
+        if (rewriteObjectRio(aof, o) == C_ERR) return C_ERR;
     }
 
     kvstoreReleaseHashtableIterator(iter);
@@ -2627,8 +2585,6 @@ int rewriteAppendOnlyFileRio(rio *aof) {
         }
         sdsfree(ts);
     }
-
-    if (rewriteFunctions(aof) == C_ERR) goto werr;
 
     for (j = 0; j < server.dbnum; j++) {
         if (dbHasNoKeys(j)) continue;
@@ -2654,7 +2610,7 @@ int rewriteAppendOnlyFileRio(rio *aof) {
                 }
             }
 
-            if (rewriteObjectRio(aof, o, j) == C_ERR) goto werr;
+            if (rewriteObjectRio(aof, o) == C_ERR) goto werr;
         }
         kvstoreIteratorRelease(kvs_it);
     }
@@ -2693,8 +2649,6 @@ int rewriteAppendOnlyFile(char *filename) {
         rioSetReclaimCache(&aof, 1);
     }
 
-    startSaving(RDBFLAGS_AOF_PREAMBLE);
-
     if (server.aof_use_rdb_preamble) {
         int error;
         compressionAlgo compression_algo = rdbCompressionAlgorithm(server.rdb_compression);
@@ -2725,10 +2679,8 @@ int rewriteAppendOnlyFile(char *filename) {
     if (rename(tmpfile, filename) == -1) {
         serverLog(LL_WARNING, "Error moving temp append only file on the final destination: %s", strerror(errno));
         unlink(tmpfile);
-        stopSaving(0);
         return C_ERR;
     }
-    stopSaving(1);
 
     return C_OK;
 
@@ -2736,7 +2688,6 @@ werr:
     serverLog(LL_WARNING, "Write error writing append only file on disk: %s", strerror(errno));
     if (fp) fclose(fp);
     unlink(tmpfile);
-    stopSaving(0);
     return C_ERR;
 }
 /* ----------------------------------------------------------------------------

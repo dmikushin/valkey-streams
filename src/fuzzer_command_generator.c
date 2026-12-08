@@ -24,13 +24,11 @@
 #include <pthread.h>
 
 #define MAX_DEFAULT_NUMKEYS 5
-#define MAX_NUM_PER_LUA 5 /* Maximum number of commands per Lua script */
 #define DEFAULT_INTEGER_MAX 50
 #define DEFAULT_DOUBLE_MIN 1.0
 #define DEFAULT_DOUBLE_MAX 50.0
 #define RANDOM_TIME_VARIANCE 60
 #define OPTIONAL_ARG_PROBABILITY 2       /* 1/2 probability */
-#define LUA_SCRIPT_PROBABILITY 100       /* 1/100 (1%) probability of generating a Lua script */
 #define MULTIEXEC_PROBABILITY 50         /* 1/50 (2%) probability of generating a MULTI/EXEC block */
 #define MULTIEXEC_END_PROBABILITY 5      /* 1/5 (20%) probability of ending a MULTI/EXEC block */
 #define MALFORMED_COMMAND_PROBABILITY 20 /* 1/20 (5%) probability of generating a malformed command */
@@ -113,7 +111,6 @@ typedef struct FuzzerClientCtx {
     int in_multiexec;
     int in_subscribe_mode;
     int subscribe_type;   /* 0 = SUBSCRIBE, 1 = PSUBSCRIBE, 2 = SSUBSCRIBE */
-    int in_lua_script;    /* Flag to indicate if we're generating commands for a Lua script */
     sds current_slot_tag; /* Current slot tag for cluster mode to ensure all keys map to same slot */
     int numkeys;          /* Number of keys for current command generation */
     int fuzz_flags;       /* Fuzzing mode bit flags */
@@ -133,10 +130,8 @@ static int mapFlagType(const sds flagStr) {
         {CMD_WRITE, "write"},
         {CMD_READONLY, "readonly"},
         {CMD_DENYOOM, "denyoom"},
-        {CMD_MODULE, "module"},
         {CMD_ADMIN, "admin"},
         {CMD_PUBSUB, "pubsub"},
-        {CMD_NOSCRIPT, "noscript"},
         {CMD_BLOCKING, "blocking"},
         {CMD_LOADING, "loading"},
         {CMD_STALE, "stale"},
@@ -147,19 +142,16 @@ static int mapFlagType(const sds flagStr) {
         {CMD_MAY_REPLICATE, "may_replicate"},
         {CMD_NO_MANDATORY_KEYS, "no_mandatory_keys"},
         {CMD_PROTECTED, "protected"},
-        {CMD_MODULE_GETKEYS, "module_getkeys"},
         {CMD_NO_ASYNC_LOADING, "no_async_loading"},
         {CMD_NO_MULTI, "no_multi"},
         {CMD_MOVABLE_KEYS, "movablekeys"},
-        {CMD_ALLOW_BUSY, "allow_busy"},
-        {CMD_MODULE_GETCHANNELS, "module_getchannels"},
         {CMD_TOUCHES_ARBITRARY_KEYS, "touches_arbitrary_keys"},
         {0, NULL}};
 
     /* Compile-time check: Ensure we have entries for all flags up to bit 28
-     * (bits 7, 13, 17, 18 and 22 are unused). If this fails, new CMD_* flags
-     * were added to server.h - update flagNames array above. */
-    _Static_assert(sizeof(flagNames) / sizeof(flagNames[0]) > 24,
+     * (bits 3, 6, 7, 13, 17, 18, 21, 22, 26 and 27 are unused). If this fails, new CMD_* flags
+     * were added to commands.h - update flagNames array above. */
+    _Static_assert(sizeof(flagNames) / sizeof(flagNames[0]) > 19,
                    "flagNames array missing entries - update mapFlagType when CMD_* flags are added to server.h");
 
     if (!flagStr) return 0;
@@ -974,7 +966,6 @@ static int shouldFilterCommand(const sds cmdName, int fuzz_flags) {
         "SLAVEOF",
         "FAILOVER",
         "CLUSTER REPLICATE",
-        "SCRIPT DEBUG",
         "CLIENT PAUSE",
         "SAVE",
         "BGSAVE",
@@ -983,7 +974,6 @@ static int shouldFilterCommand(const sds cmdName, int fuzz_flags) {
         "PSYNC",
         "MULTI",
         "EXEC",
-        "EVAL",
         "CLIENT REPLY",
         "MONITOR",
         "DEBUG",
@@ -1210,7 +1200,6 @@ static void addKeysToCommand(FuzzerCommand *cmd, int numkeys, CommandArgument *a
 }
 
 void generateSingleCmd(FuzzerCommand *cmd);
-void generateCommandsWithLua(FuzzerCommand *cmd);
 
 /* Check if the current command is a lexicographical range command */
 static int isLexicographicalCommand(CommandArgument *arg) {
@@ -1315,7 +1304,7 @@ static void generateAclRule(FuzzerCommand *cmd) {
     case 6: /* Specific command deny rules */
     {
         static const char *commands[] = {"flushdb", "flushall", "shutdown", "debug",
-                                         "config", "eval", "script", "client"};
+                                         "config", "client"};
         int cmd_idx = rand() % (sizeof(commands) / sizeof(commands[0]));
         appendArg(cmd, sdscatprintf(sdsempty(), "-%s", commands[cmd_idx]));
     } break;
@@ -1376,9 +1365,7 @@ static void generateStringArgValue(FuzzerCommand *cmd, const char *argName, Comm
         "stats",
         "replication",
         "cpu",
-        "modules",
         "debug",
-        "module_list",
         "errorstats",
         "cluster",
         "keyspace",
@@ -1478,18 +1465,7 @@ static void generateStringArgValue(FuzzerCommand *cmd, const char *argName, Comm
         appendArg(cmd, sdscatprintf(sdsempty(), "/path/to/file%d", rand() % 10));
     } else if (strcmp(argName, "prefix") == 0) {
         appendArg(cmd, sdscatprintf(sdsempty(), "prefix:%d:", rand() % 5));
-    } else if (strcmp(argName, "script") == 0) {
-        FuzzerCommand *luaCmd = allocCommand();
-        generateCommandsWithLua(luaCmd);
-        /* Extract just the script part (second argument of EVAL command) */
-        appendArg(cmd, sdsdup(luaCmd->argv[1]));
-        freeCommand(luaCmd);
-    } else if (strcmp(argName, "function") == 0) {
-        appendArg(cmd, sdscatprintf(sdsempty(), "myfunc%d", rand() % 5));
-    } else if (strcmp(argName, "function-code") == 0) {
-        appendArg(cmd, sdscatprintf(sdsempty(), "\"#!lua name=myfunc%d \nserver.register_function('test', function(keys, args) return args[1] end) \"", rand() % 5));
-    } else if (strcmp(argName, "library-name") == 0 || strcmp(argName, "library-name-pattern") == 0 ||
-               strcmp(argName, "lib-name") == 0 || strcmp(argName, "libname") == 0) {
+    } else if (strcmp(argName, "lib-name") == 0 || strcmp(argName, "libname") == 0) {
         appendArg(cmd, sdscatprintf(sdsempty(), "lib%d", rand() % 5));
     } else if (strcmp(argName, "libver") == 0 || strcmp(argName, "lib-ver") == 0) {
         appendArg(cmd, sdscatprintf(sdsempty(), "%d.%d.%d", rand() % 10, rand() % 10, rand() % 10));
@@ -1522,7 +1498,7 @@ static void generateStringArgValue(FuzzerCommand *cmd, const char *argName, Comm
         appendArg(cmd, sdscatprintf(sdsempty(), "primary-%d", rand() % 5));
     } else if (strcmp(argName, "category") == 0) {
         static const char *categories[] = {"connection", "generic", "string", "list", "set",
-                                           "sorted_set", "hash", "pubsub", "transactions", "scripting"};
+                                           "sorted_set", "hash", "pubsub", "transactions"};
         appendArg(cmd, sdsnew(categories[rand() % (sizeof(categories) / sizeof(categories[0]))]));
     } else if (strcmp(argName, "flags") == 0) {
         static const char *client_flags[] = {"A", "b", "c", "d", "e", "i", "M", "N",
@@ -1718,12 +1694,7 @@ void generateSingleCmd(FuzzerCommand *cmd) {
     /* Ensure we have a slot tag for cluster mode to keep all keys in the same slot */
     ensureSlotTag();
 
-    CommandEntry *selectedCommand;
-
-    do {
-        int randomIndex = rand() % fuzz_ctx->commandRegistrySize;
-        selectedCommand = &fuzz_ctx->commandRegistry[randomIndex];
-    } while (client_ctx->in_lua_script && (selectedCommand->info.flags & CMD_NOSCRIPT));
+    CommandEntry *selectedCommand = &fuzz_ctx->commandRegistry[rand() % fuzz_ctx->commandRegistrySize];
 
     if (client_ctx->in_subscribe_mode) {
         selectedCommand = handlePubSubCommandSelection();
@@ -1757,45 +1728,6 @@ void generateSingleCmd(FuzzerCommand *cmd) {
 
     /* Check and update subscribe mode based on command name */
     checkAndUpdateSubscribeMode(selectedCommand->fullname);
-}
-
-/* Generates multiple commands and wraps them in a Lua script.*/
-void generateCommandsWithLua(FuzzerCommand *cmd) {
-    /* Determine how many commands to include (between 1 and MAX_NUM_PER_LUA) */
-    int numCommands = 1 + (rand() % MAX_NUM_PER_LUA);
-
-    /* Start building the Lua script */
-    appendArg(cmd, sdsnew("EVAL"));
-    sds script = sdsnew("local result = {} ");
-
-    /* Set flag to indicate we're generating commands for a Lua script */
-    client_ctx->in_lua_script = 1;
-
-    /* Generate and add commands to the Lua script */
-    for (int i = 0; i < numCommands; i++) {
-        FuzzerCommand *subCommand = allocCommand();
-        generateSingleCmd(subCommand);
-        script = sdscatprintf(script, "result[%d] = redis.call(", i + 1);
-        /* concatenate the command to the buffer */
-        for (int j = 0; j < subCommand->argc; j++) {
-            script = sdscatprintf(script, "\"%s\",", subCommand->argv[j]);
-        }
-        /* Override the last comma */
-        script[sdslen(script) - 1] = ')';
-        script = sdscat(script, " ");
-        /* Free the subcommand arguments */
-        freeCommand(subCommand);
-    }
-
-    /* Reset the Lua script flag */
-    client_ctx->in_lua_script = 0;
-
-    /* Complete the Lua script (for simplicity we don't supply the keys and args) */
-    script = sdscat(script, "return result");
-    /* Add the script to the command arguments */
-    appendArg(cmd, script);
-    /* Add the number of keys and arguments to the command */
-    appendArg(cmd, sdsnew("0"));
 }
 
 /* Shuffle arguments (excluding command name) */
@@ -1941,7 +1873,6 @@ void initThreadClientCtx(int fuzz_flags) {
     client_ctx->in_multiexec = 0;
     client_ctx->in_subscribe_mode = 0;
     client_ctx->subscribe_type = 0;
-    client_ctx->in_lua_script = 0;
     client_ctx->current_slot_tag = NULL;
     client_ctx->numkeys = 1;
     client_ctx->fuzz_flags = fuzz_flags;
@@ -1954,7 +1885,6 @@ void resetClientFuzzCtx(void) {
     client_ctx->in_multiexec = 0;
     client_ctx->in_subscribe_mode = 0;
     client_ctx->subscribe_type = 0;
-    client_ctx->in_lua_script = 0;
     if (client_ctx->current_slot_tag) {
         sdsfree(client_ctx->current_slot_tag);
         client_ctx->current_slot_tag = NULL;
@@ -1971,7 +1901,7 @@ void freeClientCtx(void) {
     client_ctx = NULL;
 }
 
-/* Generates a random command or a Lua script with commands */
+/* Generates a random command */
 FuzzerCommand *generateCmd(void) {
     FuzzerCommand *cmd = allocCommand();
 
@@ -1989,9 +1919,7 @@ FuzzerCommand *generateCmd(void) {
         }
     }
 
-    if (rand() % LUA_SCRIPT_PROBABILITY == 0 && !client_ctx->in_subscribe_mode) {
-        generateCommandsWithLua(cmd);
-    } else if (rand() % MULTIEXEC_PROBABILITY == 0 && !client_ctx->in_subscribe_mode) {
+    if (rand() % MULTIEXEC_PROBABILITY == 0 && !client_ctx->in_subscribe_mode) {
         client_ctx->in_multiexec = 1;
         appendArg(cmd, sdsnew("MULTI"));
     } else {

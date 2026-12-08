@@ -23,7 +23,6 @@
  */
 
 #include "commandlog.h"
-#include "script.h"
 
 /* Create a new commandlog entry.
  * Incrementing the ref count of all the objects retained is up to
@@ -69,11 +68,8 @@ static commandlogEntry *commandlogCreateEntry(client *c, robj **argv, int argc, 
     ce->time = time(NULL);
     ce->value = value;
     ce->id = server.commandlog[type].entry_id++;
-    /* For commands executed from a script, the executing client is a fake
-     * client with no connection, so attribute the entry to the calling client. */
-    client *caller = scriptIsRunning() ? scriptGetCaller() : c;
-    ce->peerid = sdsnew(getClientPeerId(caller));
-    ce->cname = caller->name ? sdsnew(objectGetVal(caller->name)) : sdsempty();
+    ce->peerid = sdsnew(getClientPeerId(c));
+    ce->cname = c->name ? sdsnew(objectGetVal(c->name)) : sdsempty();
     return ce;
 }
 

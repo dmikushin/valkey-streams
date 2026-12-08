@@ -32,13 +32,11 @@
 #include "server.h"
 #include "ordered_index.h"
 #include "serverassert.h"
-#include "functions.h"
 #include "intset.h" /* Compact integer set structure */
 #include "util.h"
 #include "vset.h"
 #include "zmalloc.h"
 #include "sds.h"
-#include "module.h"
 #include "bgiteration.h"
 #include <math.h>
 #include <ctype.h>
@@ -690,13 +688,6 @@ robj *createStreamObject(void) {
     return o;
 }
 
-robj *createModuleObject(moduleType *mt, void *value) {
-    moduleValue *mv = zmalloc(sizeof(*mv));
-    mv->type = mt;
-    mv->value = value;
-    return createObject(OBJ_MODULE, mv);
-}
-
 void freeStringObject(robj *o) {
     if (objectGetEncoding(o) == OBJ_ENCODING_RAW) {
         sdsfree(objectGetVal(o));
@@ -747,12 +738,6 @@ void freeHashObject(robj *o) {
     }
 }
 
-void freeModuleObject(robj *o) {
-    moduleValue *mv = objectGetVal(o);
-    mv->type->free(mv->value);
-    zfree(mv);
-}
-
 void freeStreamObject(robj *o) {
     freeStream(objectGetVal(o));
 }
@@ -778,7 +763,6 @@ void decrRefCount(robj *o) {
             case OBJ_SET: freeSetObject(o); break;
             case OBJ_ZSET: freeZsetObject(o); break;
             case OBJ_HASH: freeHashObject(o); break;
-            case OBJ_MODULE: freeModuleObject(o); break;
             case OBJ_STREAM: freeStreamObject(o); break;
             case OBJ_PATH_HASH: freePathHashObject(o); break;
             default: serverPanic("Unknown object type"); break;
@@ -987,15 +971,12 @@ int isObjectRepresentableAsLongLong(robj *o, long long *llval) {
 
 /* Optimize the SDS string inside the string object to require little space,
  * in case there is more than 10% of free space at the end of the SDS. */
-void trimStringObjectIfNeeded(robj *o, int trim_small_values) {
+void trimStringObjectIfNeeded(robj *o) {
     if (objectGetEncoding(o) != OBJ_ENCODING_RAW) return;
     /* A string may have free space in the following cases:
-     * 1. When an arg len is greater than PROTO_MBULK_BIG_ARG the query buffer may be used directly as the SDS string.
-     * 2. When utilizing the argument caching mechanism in Lua.
-     * 3. When calling from RM_TrimStringAllocation (trim_small_values is true). */
+     * When an arg len is greater than PROTO_MBULK_BIG_ARG the query buffer may be used directly as the SDS string. */
     size_t len = sdslen(o->val_ptr);
-    if (len >= PROTO_MBULK_BIG_ARG || trim_small_values ||
-        (server.executing_client && server.executing_client->flag.script && len < LUA_CMD_OBJCACHE_MAX_LEN)) {
+    if (len >= PROTO_MBULK_BIG_ARG) {
         if (sdsavail(o->val_ptr) > len / 10) {
             o->val_ptr = sdsRemoveFreeSpace(o->val_ptr, 0);
         }
@@ -1054,7 +1035,7 @@ robj *tryObjectEncodingEx(robj *o, int try_trim) {
 
     /* We can't encode the object...
      * Do the last try, and at least optimize the SDS string inside */
-    if (try_trim) trimStringObjectIfNeeded(o, 0);
+    if (try_trim) trimStringObjectIfNeeded(o);
 
     /* Return the original object. */
     return o;
@@ -1333,7 +1314,7 @@ char *strEncoding(int encoding) {
  * case of aggregated data types where only "sample_size" elements
  * are checked and averaged to estimate the total size. */
 #define OBJ_COMPUTE_SIZE_DEF_SAMPLES 5 /* Default sample size. */
-size_t objectComputeSize(robj *key, robj *o, size_t sample_size, int dbid) {
+size_t objectComputeSize(robj *o, size_t sample_size) {
     size_t elesize = 0, samples = 0;
     size_t asize = zmalloc_size((void *)o);
 
@@ -1501,8 +1482,6 @@ size_t objectComputeSize(robj *key, robj *o, size_t sample_size, int dbid) {
         }
     } else if (objectGetType(o) == OBJ_PATH_HASH) {
         asize += pathHashTypeMemUsage(o, sample_size);
-    } else if (objectGetType(o) == OBJ_MODULE) {
-        asize += moduleGetMemUsage(key, o, sample_size, dbid);
     } else {
         serverPanic("Unknown object type");
     }
@@ -1577,11 +1556,6 @@ struct serverMemOverhead *getMemoryOverheadData(void) {
     mh->aof_buffer = mem;
     mem_total += mem;
 
-    mem = scriptsMemoryOverhead();
-    mh->lua_caches = mem;
-    mem_total += mem;
-    mh->functions_caches = functionsMemoryOverhead();
-    mem_total += mh->functions_caches;
 
     for (j = 0; j < server.dbnum; j++) {
         serverDb *db = server.db[j];
@@ -1644,7 +1618,6 @@ sds getMemoryDoctorReport(void) {
     int high_alloc_rss = 0;  /* High rss overhead. */
     int big_replica_buf = 0; /* Replica buffers are too big. */
     int big_client_buf = 0;  /* Client buffers are too big. */
-    int many_scripts = 0;    /* Script cache has too many scripts. */
     int num_reports = 0;
     struct serverMemOverhead *mh = getMemoryOverheadData();
 
@@ -1693,12 +1666,6 @@ sds getMemoryDoctorReport(void) {
         /* Replicas using more than 10 MB each? */
         if (num_replicas > 0 && mh->clients_replicas > (1024 * 1024 * 10)) {
             big_replica_buf = 1;
-            num_reports++;
-        }
-
-        /* Too many scripts are cached? */
-        if (dictSize(evalCtxScriptsDict()) > 1000) {
-            many_scripts = 1;
             num_reports++;
         }
     }
@@ -1755,7 +1722,7 @@ sds getMemoryDoctorReport(void) {
             s = sdscatprintf(
                 s, " * High process RSS overhead: This instance has non-allocator RSS memory overhead is greater than "
                    "1.1 (this means that the Resident Set Size of the Valkey process is much larger than the RSS the "
-                   "allocator holds). This problem may be due to Lua scripts, Modules, or, on glibc systems, memory "
+                   "allocator holds). This problem may be due, on glibc systems, to memory "
                    "retained in the libc main arena (the [heap] segment) by libc-internal allocations such as "
                    "getaddrinfo(3), pthread internals or NSS. Try the MEMORY PURGE command to reclaim it.\n\n");
         }
@@ -1776,12 +1743,6 @@ sds getMemoryDoctorReport(void) {
                           "sequences of commands in the same pipeline. Please use the CLIENT LIST command in order to "
                           "investigate the issue if it causes problems in your instance, or to understand better why "
                           "certain clients are using a big amount of memory.\n\n");
-        }
-        if (many_scripts) {
-            s = sdscat(s, " * Many scripts: There seem to be many cached scripts in this instance (more than 1000). "
-                          "This may be because scripts are generated and `EVAL`ed, instead of being parameterized "
-                          "(with KEYS and ARGV), `SCRIPT LOAD`ed and `EVALSHA`ed. Unless `SCRIPT FLUSH` is called "
-                          "periodically, the scripts' caches may end up consuming most of your memory.\n\n");
         }
         s = sdscat(s, "I'm here to keep you safe, Sam. I want to help you.\n");
     }
@@ -1945,12 +1906,12 @@ void memoryCommand(client *c) {
             addReplyNull(c);
             return;
         }
-        size_t usage = objectComputeSize(c->argv[2], obj, samples, c->db->id);
+        size_t usage = objectComputeSize(obj, samples);
         addReplyLongLong(c, usage);
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "stats") && c->argc == 2) {
         struct serverMemOverhead *mh = getMemoryOverheadData();
 
-        addReplyMapLen(c, 31 + mh->num_dbs);
+        addReplyMapLen(c, 29 + mh->num_dbs);
 
         addReplyBulkCString(c, "peak.allocated");
         addReplyLongLong(c, mh->peak_allocated);
@@ -1975,12 +1936,6 @@ void memoryCommand(client *c) {
 
         addReplyBulkCString(c, "aof.buffer");
         addReplyLongLong(c, mh->aof_buffer);
-
-        addReplyBulkCString(c, "lua.caches");
-        addReplyLongLong(c, mh->lua_caches);
-
-        addReplyBulkCString(c, "functions.caches");
-        addReplyLongLong(c, mh->functions_caches);
 
         for (size_t j = 0; j < mh->num_dbs; j++) {
             char dbname[32];

@@ -8,7 +8,6 @@
         "function": "failoverCommand",
         "command_flags": [
             "ADMIN",
-            "NOSCRIPT",
             "STALE"
         ],
         "reply_schema": {

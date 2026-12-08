@@ -461,7 +461,6 @@ static client *createTestClient(void) {
     listSetDupMethod(c->reply, dupClientReplyValue);
     /* dummy connection to bypass assert in closeClientOnOutputBufferLimitReached */
     c->conn = (connection *)c;
-    c->deferred_reply_bytes = ULLONG_MAX;
 
     return c;
 }

@@ -31,20 +31,12 @@ To build TLS support as Valkey built-in:
 
     % make BUILD_TLS=yes
 
-To build TLS as Valkey module:
-
-    % make BUILD_TLS=module
-
 To build with experimental RDMA support you'll need RDMA development libraries
 (e.g. librdmacm-dev and libibverbs-dev on Debian/Ubuntu).
 
 To build RDMA support as Valkey built-in:
 
     % make BUILD_RDMA=yes
-
-To build RDMA as Valkey module:
-
-    % make BUILD_RDMA=module
 
 To build with systemd support, you'll need systemd development libraries (such
 as libsystemd-dev on Debian/Ubuntu or systemd-devel on CentOS) and run:
@@ -62,10 +54,6 @@ static-linking-only custom allocator APIs to include codec allocations in
 memory accounting. Use `make BUILD_ZSTD=yes` to enable Zstandard support, and
 optionally set `ZSTD_PREFIX` for a custom installation.
 
-To build Valkey without the Lua engine:
-
-    % make BUILD_LUA=no
-
 To append a suffix to Valkey program names, use:
 
     % make PROG_SUFFIX="-alt"
@@ -81,7 +69,6 @@ After building Valkey, it is a good idea to test it using:
 The above runs the main integration tests. Additional tests are started using:
 
     % make test-unit     # Unit tests
-    % make test-modules  # Tests of the module API
 
 More about running the integration tests can be found in
 [tests/README.md](tests/README.md) and for unit tests, see
@@ -106,7 +93,7 @@ command in order to really clean everything and rebuild from scratch:
 
     % make distclean
 
-This will clean: jemalloc, lua, libvalkey, linenoise and other dependencies.
+This will clean: jemalloc, libvalkey, linenoise and other dependencies.
 
 Also if you force certain build options like 32bit target, no C compiler
 optimizations (for debugging purposes), and other similar build time options,
@@ -201,15 +188,6 @@ was invoked so sample certificates/keys are available):
         --tls-ca-cert-file ./tests/tls/ca.crt
     ```
 
-* TLS module mode:
-    ```
-    ./src/valkey-server --tls-port 6379 --port 0 \
-        --tls-cert-file ./tests/tls/valkey.crt \
-        --tls-key-file ./tests/tls/valkey.key \
-        --tls-ca-cert-file ./tests/tls/ca.crt \
-        --loadmodule src/valkey-tls.so
-    ```
-
 Note that you can disable TCP by specifying `--port 0` explicitly.
 It's also possible to have both TCP and TLS available at the same time,
 but you'll have to assign different ports.
@@ -236,12 +214,6 @@ Currently, it is only supported on Linux.
          --rdma-bind 192.168.122.100 --rdma-port 6379
     ```
 
-* RDMA module mode:
-    ```
-    ./src/valkey-server --protected-mode no \
-         --loadmodule src/valkey-rdma.so --rdma-bind 192.168.122.100 --rdma-port 6379
-    ```
-
 It's possible to change bind address/port of RDMA by runtime command:
 
     192.168.122.100:6379> CONFIG SET rdma-port 6380
@@ -250,7 +222,7 @@ It's also possible to have both RDMA and TCP available, and there is no
 conflict of TCP(6379) and RDMA(6379), Ex:
 
     % ./src/valkey-server --protected-mode no \
-         --loadmodule src/valkey-rdma.so --rdma-bind 192.168.122.100 --rdma-port 6379 \
+         --rdma-bind 192.168.122.100 --rdma-port 6379 \
          --port 6379
 
 Note that the network card (192.168.122.100 of this example) should support

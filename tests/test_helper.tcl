@@ -14,7 +14,6 @@ source tests/support/set_executable_path.tcl
 
 set dir [pwd]
 set ::all_tests []
-set ::module_api_all_tests []
 
 set test_dirs {
     unit
@@ -30,11 +29,6 @@ foreach test_dir $test_dirs {
     }
 }
 
-set moduleapi_test_dir unit/moduleapi
-foreach file [glob -nocomplain $dir/tests/$moduleapi_test_dir/*.tcl] {
-    lappend ::module_api_all_tests $moduleapi_test_dir/[file root [file tail $file]]
-}
-
 # Index to the next test to run in the ::all_tests list.
 set ::next_test 0
 
@@ -47,7 +41,6 @@ set ::valgrind 0
 set ::durable 0
 set ::tls 0
 set ::io_threads 0
-set ::tls_module 0
 set ::leaks 1
 set ::stack_logging 0
 set ::verbose 0
@@ -721,8 +714,6 @@ proc send_data_packet {fd status data {elapsed 0}} {
 proc print_help_screen {} {
     #   |-- This is for terminal output, so assume default term width of 80 columns. ---|
     puts [join {
-        "--moduleapi        Run the module API tests, this option should only be used in"
-        "                   runtest-moduleapi which will build the test module."
         "--skip-leaks       Disable macOS leaks verification."
         "--valgrind         Run the test over valgrind."
         "--durable          suppress test crashes and keep running"
@@ -764,7 +755,6 @@ proc print_help_screen {} {
         "--dump-logs        Dump server log on test failure."
         "--io-threads       Run tests with IO threads."
         "--tls              Run tests in TLS mode."
-        "--tls-module       Run tests in TLS mode with Valkey module."
         "--host <addr>      Run tests against an external host."
         "--port <port>      TCP port to use against external host."
         "--other-server-path <path>"
@@ -801,8 +791,6 @@ for {set j 0} {$j < [llength $argv]} {incr j} {
             }
         }
         incr j
-    } elseif {$opt eq {--moduleapi}} {
-        set ::all_tests $::module_api_all_tests
     } elseif {$opt eq {--config}} {
         set arg2 [lindex $argv [expr $j+2]]
         lappend ::global_overrides $arg
@@ -838,16 +826,13 @@ for {set j 0} {$j < [llength $argv]} {incr j} {
         set ::quiet 1
     } elseif {$opt eq {--io-threads}} {
         set ::io_threads 1
-    } elseif {$opt eq {--tls} || $opt eq {--tls-module}} {
+    } elseif {$opt eq {--tls}} {
         package require tls
         set ::tls 1
         ::tls::init \
             -cafile "$::tlsdir/ca.crt" \
             -certfile "$::tlsdir/client.crt" \
             -keyfile "$::tlsdir/client.key"
-        if {$opt eq {--tls-module}} {
-            set ::tls_module 1
-        }
     } elseif {$opt eq {--host}} {
         set ::external 1
         set ::host $arg

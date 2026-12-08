@@ -32,10 +32,8 @@ typedef enum {
 #define CMD_WRITE (1ULL << 0)
 #define CMD_READONLY (1ULL << 1)
 #define CMD_DENYOOM (1ULL << 2)
-#define CMD_MODULE (1ULL << 3) /* Command exported by module. */
 #define CMD_ADMIN (1ULL << 4)
 #define CMD_PUBSUB (1ULL << 5)
-#define CMD_NOSCRIPT (1ULL << 6)
 #define CMD_BLOCKING (1ULL << 8) /* Has potential to block. */
 #define CMD_LOADING (1ULL << 9)
 #define CMD_STALE (1ULL << 10)
@@ -46,20 +44,16 @@ typedef enum {
 #define CMD_MAY_REPLICATE (1ULL << 16)
 #define CMD_NO_MANDATORY_KEYS (1ULL << 19)
 #define CMD_PROTECTED (1ULL << 20)
-#define CMD_MODULE_GETKEYS (1ULL << 21)    /* Use the modules getkeys interface. */
 #define CMD_NO_ASYNC_LOADING (1ULL << 23)
 #define CMD_NO_MULTI (1ULL << 24)
 #define CMD_MOVABLE_KEYS (1ULL << 25) /* The legacy range spec doesn't cover all keys. \
                                        * Populated by populateCommandLegacyRangeSpec. */
-#define CMD_ALLOW_BUSY ((1ULL << 26))
-#define CMD_MODULE_GETCHANNELS (1ULL << 27) /* Use the modules getchannels interface. */
 #define CMD_TOUCHES_ARBITRARY_KEYS (1ULL << 28)
 #define CMD_ALL_DBS (1ULL << 29)
 #define CMD_WRITE_FIRSTKEY_ONLY (1ULL << 30)
 /* Command flags. Please don't forget to add command flag documentation in struct
  * serverCommand in server.h file. */
 
-/* Must be compatible with RedisModuleCommandArg. See moduleCopyCommandArgs. */
 typedef struct serverCommandArg {
     const char *name;
     serverCommandArgType type;

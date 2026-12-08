@@ -1,7 +1,3 @@
-proc get_function_code {args} {
-    return [format "#!%s name=%s\nserver.register_function('%s', function(KEYS, ARGV)\n %s \nend)" [lindex $args 0] [lindex $args 1] [lindex $args 2] [lindex $args 3]]
-}
-
 tags {"check-rdb external:skip logreqres:skip"} {
     # Legacy snapshot: "emptied" has no paths; "kept" contains p -> f = v.
     test {RDB loading skips a legacy empty Path Hash} {
@@ -273,20 +269,6 @@ tags {"check-rdb network external:skip logreqres:skip"} {
             assert_match "*db.0.type.zset.keys.total:0*" $result
             assert_match "*db.0.type.hash.keys.total:0*" $result
             assert_match "*db.0.type.stream.keys.total:0*" $result
-        }
-
-        test "test valkey-check-rdb stats function" {
-            set function_num 11
-            for {set i 0} {$i < $function_num} {incr i} {
-                r function load [get_function_code LUA "test_$i" "test_$i" {return '$i'}]
-            }
-            r save
-            
-            set dump_rdb [file join [lindex [r config get dir] 1] dump.rdb]
-            catch {
-                exec $::VALKEY_CHECK_RDB_BIN $dump_rdb
-            } result
-            assert_match "*$function_num functions*" $result
         }
 
         test "test valkey-check-rdb stats key space" {

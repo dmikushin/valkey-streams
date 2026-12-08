@@ -634,18 +634,11 @@ start_server {tags {"acl external:skip"}} {
 
     test "ACL CAT category - list all commands/subcommands that belong to category" {
         assert_not_equal [lsearch [r acl cat transaction] "multi"] -1
-        assert_not_equal [lsearch [r acl cat scripting] "function|list"] -1
+        assert_not_equal [lsearch [r acl cat stream] "xgroup|create"] -1
 
         # Negative check to make sure it doesn't actually return all commands.
         assert_equal [lsearch [r acl cat keyspace] "set"] -1
         assert_equal [lsearch [r acl cat stream] "get"] -1
-    }
-
-    test "ACL requires explicit permission for scripting for EVAL_RO, EVALSHA_RO and FCALL_RO" {
-        r ACL SETUSER scripter on nopass +ping
-        assert_match {*has no permissions to run the 'eval_ro' command*} [r ACL DRYRUN scripter EVAL_RO "" 0]
-        assert_match {*has no permissions to run the 'evalsha_ro' command*} [r ACL DRYRUN scripter EVALSHA_RO "" 0]
-        assert_match {*has no permissions to run the 'fcall_ro' command*} [r ACL DRYRUN scripter FCALL_RO "" 0]
     }
 
     test {ACL #5998 regression: memory leaks adding / removing subcommands} {
@@ -681,7 +674,7 @@ start_server {tags {"acl external:skip"}} {
     test {ACL LOG shows failed command executions at toplevel} {
         r ACL LOG RESET
         r ACL setuser antirez >foo on +set ~object:1234
-        r ACL setuser antirez +eval +multi +exec
+        r ACL setuser antirez +multi +exec
         r ACL setuser antirez resetchannels +publish
         r AUTH antirez foo
         assert_error "*NOPERM*get*" {r GET foo}
@@ -699,13 +692,13 @@ start_server {tags {"acl external:skip"}} {
         r ACL DELUSER demo
         r ACL SETUSER demo on nopass
         r AUTH demo ""
-        assert_error "*NOPERM*script|help*" {r SCRIPT HELP}
+        assert_error "*NOPERM*config|help*" {r CONFIG HELP}
         r AUTH default ""
         set entry [lindex [r ACL LOG] 0]
         assert_equal [dict get $entry username] {demo}
         assert_equal [dict get $entry context] {toplevel}
         assert_equal [dict get $entry reason] {command}
-        assert_equal [dict get $entry object] {script|help}
+        assert_equal [dict get $entry object] {config|help}
     }
 
     test {ACL LOG is able to test similar events} {
@@ -793,16 +786,6 @@ start_server {tags {"acl external:skip"}} {
         r ACL SETUSER antirez -incr
     }
 
-    test {ACL can log errors in the context of Lua scripting} {
-        r AUTH antirez foo
-        catch {r EVAL {redis.call('incr','foo')} 0}
-        r AUTH default ""
-        set entry [lindex [r ACL LOG] 0]
-        assert {[dict get $entry context] eq {lua}}
-        assert {[dict get $entry object] eq {incr}}
-        assert_match {*cmd=eval*} [dict get $entry client-info]
-    }
-
     test {ACL LOG can accept a numerical argument to show less entries} {
         r AUTH antirez foo
         catch {r INCR foo}
@@ -831,15 +814,6 @@ start_server {tags {"acl external:skip"}} {
         }
         r AUTH default ""
         assert {[llength [r ACL LOG]] == 0}
-    }
-
-    test {ACLLOG - zero max length does not leak refused script keys} {
-        test_config_set r acllog-max-len 0
-        set before [s used_memory]
-        r AUTH antirez foo
-        r EVAL {for i = 1, 200 do server.pcall('set', ARGV[1], '1') end} 0 [string repeat x 100000]
-        r AUTH default ""
-        assert_lessthan [expr {[s used_memory] - $before}] 5000000
     }
 
     test {ACL LOG entries are limited to a maximum amount} {

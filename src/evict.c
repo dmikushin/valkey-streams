@@ -32,7 +32,6 @@
 
 #include "server.h"
 #include "bio.h"
-#include "script.h"
 #include "forkless.h"
 #include "bgiteration.h"
 #include <math.h>
@@ -346,9 +345,8 @@ void startEvictionTimeProc(void) {
  *   Returns 0 if eviction processing should be skipped
  */
 static int isSafeToPerformEvictions(void) {
-    /* - There must be no script in timeout condition.
-     * - Nor we are loading data right now.  */
-    if (isInsideYieldingLongCommand() || server.loading) return 0;
+    /* We must not be loading data right now.  */
+    if (server.loading) return 0;
 
     /* By default replicas should ignore maxmemory
      * and just be primaries exact copies. */

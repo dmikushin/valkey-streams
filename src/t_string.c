@@ -92,8 +92,7 @@ void setGenericCommand(client *c,
     }
 
     if (flags & ARGS_SET_GET) {
-        initDeferredReplyBuffer(c);
-        if (getGenericCommand(c) == C_ERR) goto cleanup;
+        if (getGenericCommand(c) == C_ERR) return;
     }
 
     robj *existing_value = lookupKeyWrite(c->db, key);
@@ -102,30 +101,30 @@ void setGenericCommand(client *c,
     /* Handle the IFEQ or IFNE conditional check */
     if (flags & ARGS_SET_IFEQ && found) {
         if (!(flags & ARGS_SET_GET) && checkType(c, existing_value, OBJ_STRING)) {
-            goto cleanup;
+            return;
         }
 
         if (compareStringObjects(existing_value, comparison) != 0) {
             if (!(flags & ARGS_SET_GET)) {
                 addReply(c, abort_reply ? abort_reply : shared.null[c->resp]);
             }
-            goto cleanup;
+            return;
         }
     } else if (flags & ARGS_SET_IFEQ && !found) {
         if (!(flags & ARGS_SET_GET)) {
             addReply(c, abort_reply ? abort_reply : shared.null[c->resp]);
         }
-        goto cleanup;
+        return;
     } else if (flags & ARGS_SET_IFNE && found) {
         if (!(flags & ARGS_SET_GET) && checkType(c, existing_value, OBJ_STRING)) {
-            goto cleanup;
+            return;
         }
 
         if (compareStringObjects(existing_value, comparison) == 0) {
             if (!(flags & ARGS_SET_GET)) {
                 addReply(c, abort_reply ? abort_reply : shared.null[c->resp]);
             }
-            goto cleanup;
+            return;
         }
     }
 
@@ -133,7 +132,7 @@ void setGenericCommand(client *c,
         if (!(flags & ARGS_SET_GET)) {
             addReply(c, abort_reply ? abort_reply : shared.null[c->resp]);
         }
-        goto cleanup;
+        return;
     }
 
     /* If the `milliseconds` have expired, then we don't need to set it into the
@@ -142,7 +141,7 @@ void setGenericCommand(client *c,
     if (expire && checkAlreadyExpired(milliseconds)) {
         if (found) deleteExpiredKeyFromOverwriteAndPropagate(c, key);
         if (!(flags & ARGS_SET_GET)) addReply(c, shared.ok);
-        goto cleanup;
+        return;
     }
 
     /* When expire is not NULL, we avoid deleting the TTL so it can be updated later instead of being deleted and then
@@ -150,25 +149,13 @@ void setGenericCommand(client *c,
     setkey_flags |= ((flags & ARGS_KEEPTTL) || expire) ? SETKEY_KEEPTTL : 0;
     setkey_flags |= found ? SETKEY_ALREADY_EXIST : SETKEY_DOESNT_EXIST;
 
-    if (c->flag.argv_borrowed) {
-        /* If the client does not own the argv, we need to ensure that the value
-         * object is not released when adding it to the database. */
-        incrRefCount(val);
-    }
     setKey(c, c->db, key, &val, setkey_flags);
     if (expire) val = setExpire(c, c->db, key, milliseconds);
 
     /* By setting the reallocated value back into argv, we can avoid duplicating
-     * a large string value when adding it to the db.
-     * When the client does not own the argv array (VM_CallArgv borrowed it),
-     * we must go through rewriteClientCommandArgument to get a new owned copy
-     * instead of assigning directly into the borrowed array. */
-    if (c->flag.argv_borrowed) {
-        rewriteClientCommandArgument(c, (flags & ARGS_ARGV3) ? 3 : 2, val);
-    } else {
-        c->argv[(flags & ARGS_ARGV3) ? 3 : 2] = val;
-        incrRefCount(val);
-    }
+     * a large string value when adding it to the db. */
+    c->argv[(flags & ARGS_ARGV3) ? 3 : 2] = val;
+    incrRefCount(val);
 
     server.dirty++;
     notifyKeyspaceEvent(NOTIFY_STRING, "set", key, c->db->id);
@@ -213,9 +200,6 @@ void setGenericCommand(client *c,
         }
         replaceClientCommandVector(c, argc, argv);
     }
-
-cleanup:
-    commitDeferredReplyBuffer(c, 1);
 }
 
 /*
@@ -272,24 +256,22 @@ void setCommand(client *c) {
         return;
     }
 
-    if (!c->flag.argv_borrowed) {
-        c->argv[2] = tryObjectEncoding(c->argv[2]);
-    }
+    c->argv[2] = tryObjectEncoding(c->argv[2]);
     setGenericCommand(c, flags, c->argv[1], c->argv[2], expire, unit, NULL, NULL, comparison);
 }
 
 void setnxCommand(client *c) {
-    if (!c->flag.argv_borrowed) c->argv[2] = tryObjectEncoding(c->argv[2]);
+    c->argv[2] = tryObjectEncoding(c->argv[2]);
     setGenericCommand(c, ARGS_SET_NX, c->argv[1], c->argv[2], NULL, 0, shared.cone, shared.czero, NULL);
 }
 
 void setexCommand(client *c) {
-    if (!c->flag.argv_borrowed) c->argv[3] = tryObjectEncoding(c->argv[3]);
+    c->argv[3] = tryObjectEncoding(c->argv[3]);
     setGenericCommand(c, ARGS_EX | ARGS_ARGV3, c->argv[1], c->argv[3], c->argv[2], UNIT_SECONDS, NULL, NULL, NULL);
 }
 
 void psetexCommand(client *c) {
-    if (!c->flag.argv_borrowed) c->argv[3] = tryObjectEncoding(c->argv[3]);
+    c->argv[3] = tryObjectEncoding(c->argv[3]);
     setGenericCommand(c, ARGS_PX | ARGS_ARGV3, c->argv[1], c->argv[3], c->argv[2], UNIT_MILLISECONDS, NULL, NULL, NULL);
 }
 
@@ -401,7 +383,6 @@ void getexCommand(client *c) {
         return;
     }
 
-    initDeferredReplyBuffer(c);
     /* We need to do this before we expire the key or delete it */
     addReplyBulk(c, o);
 
@@ -429,11 +410,9 @@ void getexCommand(client *c) {
             server.dirty++;
         }
     }
-    commitDeferredReplyBuffer(c, 1);
 }
 
 void getdelCommand(client *c) {
-    initDeferredReplyBuffer(c);
     if (getGenericCommand(c) == C_ERR) return;
     if (dbSyncDelete(c->db, c->argv[1])) {
         /* Propagate as DEL command */
@@ -442,29 +421,18 @@ void getdelCommand(client *c) {
         notifyKeyspaceEvent(NOTIFY_GENERIC, "del", c->argv[1], c->db->id);
         server.dirty++;
     }
-    commitDeferredReplyBuffer(c, 1);
 }
 
 void getsetCommand(client *c) {
-    initDeferredReplyBuffer(c);
     if (getGenericCommand(c) == C_ERR) return;
     robj *val = c->argv[2];
-    if (c->flag.argv_borrowed) {
-        /* If the client does not own the argv, we need to ensure that the value
-         * object is not released when adding it to the database. */
-        incrRefCount(val);
-        setKey(c, c->db, c->argv[1], &val, 0);
-        rewriteClientCommandArgument(c, 2, val);
-    } else {
-        val = tryObjectEncoding(val);
-        setKey(c, c->db, c->argv[1], &val, 0);
-        incrRefCount(val);
-        c->argv[2] = val;
-    }
+    val = tryObjectEncoding(val);
+    setKey(c, c->db, c->argv[1], &val, 0);
+    incrRefCount(val);
+    c->argv[2] = val;
     notifyKeyspaceEvent(NOTIFY_STRING, "set", c->argv[1], c->db->id);
     server.dirty++;
 
-    commitDeferredReplyBuffer(c, 1);
     /* Propagate as SET command */
     rewriteClientCommandArgument(c, 0, shared.set);
 }
@@ -607,18 +575,10 @@ void msetGenericCommand(client *c, int nx) {
     int setkey_flags = nx ? SETKEY_DOESNT_EXIST : 0;
     for (j = 1; j < c->argc; j += 2) {
         robj *val = c->argv[j + 1];
-        if (c->flag.argv_borrowed) {
-            /* If the client does not own the argv, we need to ensure that the value
-             * object is not released when adding it to the database. */
-            incrRefCount(val);
-            setKey(c, c->db, c->argv[j], &val, setkey_flags);
-            rewriteClientCommandArgument(c, j + 1, val);
-        } else {
-            val = tryObjectEncoding(val);
-            setKey(c, c->db, c->argv[j], &val, setkey_flags);
-            incrRefCount(val);
-            c->argv[j + 1] = val;
-        }
+        val = tryObjectEncoding(val);
+        setKey(c, c->db, c->argv[j], &val, setkey_flags);
+        incrRefCount(val);
+        c->argv[j + 1] = val;
         notifyKeyspaceEvent(NOTIFY_STRING, "set", c->argv[j], c->db->id);
         /* In MSETNX, It could be that we're overriding the same key, we can't be sure it doesn't exist. */
         if (nx)
@@ -702,20 +662,11 @@ void msetexCommand(client *c) {
     for (int j = 2; j < 2 + numkeys * 2; j += 2) {
         robj *key = c->argv[j];
         robj *val = c->argv[j + 1];
-        if (c->flag.argv_borrowed) {
-            /* If the client does not own the argv, we need to ensure that the value
-             * object is not released when adding it to the database. */
-            incrRefCount(val);
-            setKey(c, c->db, key, &val, setkey_flags);
-            if (expire) val = setExpire(c, c->db, key, milliseconds);
-            rewriteClientCommandArgument(c, j + 1, val);
-        } else {
-            val = tryObjectEncoding(val);
-            setKey(c, c->db, key, &val, setkey_flags);
-            if (expire) val = setExpire(c, c->db, key, milliseconds);
-            incrRefCount(val);
-            c->argv[j + 1] = val;
-        }
+        val = tryObjectEncoding(val);
+        setKey(c, c->db, key, &val, setkey_flags);
+        if (expire) val = setExpire(c, c->db, key, milliseconds);
+        incrRefCount(val);
+        c->argv[j + 1] = val;
         server.dirty++;
         notifyKeyspaceEvent(NOTIFY_STRING, "set", key, c->db->id);
         if (expire) notifyKeyspaceEvent(NOTIFY_GENERIC, "expire", key, c->db->id);
@@ -1116,20 +1067,11 @@ void appendCommand(client *c) {
     if (o == NULL) {
         /* Create the key */
         robj *val = c->argv[2];
-        if (c->flag.argv_borrowed) {
-            /* If the client does not own the argv, we need to ensure that the value
-             * object is not released when adding it to the database. */
-            incrRefCount(val);
-            dbAdd(c->db, c->argv[1], &val);
-            rewriteClientCommandArgument(c, 2, val);
-            totlen = stringObjectLen(val);
-        } else {
-            val = tryObjectEncoding(val);
-            dbAdd(c->db, c->argv[1], &val);
-            incrRefCount(val);
-            c->argv[2] = val;
-            totlen = stringObjectLen(val);
-        }
+        val = tryObjectEncoding(val);
+        dbAdd(c->db, c->argv[1], &val);
+        incrRefCount(val);
+        c->argv[2] = val;
+        totlen = stringObjectLen(val);
     } else {
         /* Key exists, check type */
         if (checkType(c, o, OBJ_STRING))

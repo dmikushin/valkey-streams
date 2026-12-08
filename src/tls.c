@@ -27,18 +27,13 @@
  * POSSIBILITY OF SUCH DAMAGE.
  */
 
-#define VALKEYMODULE_CORE_MODULE /* A module that's part of the server core, uses server.h too. */
-
 #include "server.h"
 #include "connhelpers.h"
 #include "adlist.h"
 #include "io_threads.h"
 #include "bio.h"
 
-#if defined(USE_OPENSSL) &&                    \
-    ((USE_OPENSSL == 1 /* BUILD_YES */) ||     \
-     ((USE_OPENSSL == 2 /* BUILD_MODULE */) && \
-      (defined(BUILD_TLS_MODULE) && BUILD_TLS_MODULE == 2)))
+#ifdef USE_OPENSSL
 
 #include <openssl/x509_vfy.h>
 #include <openssl/conf.h>
@@ -2097,39 +2092,3 @@ static void tlsClearAllCertInfo(void) {
     tlsClearCertInfo(&server.tls_client_cert_expire_time, &server.tls_client_cert_serial);
     tlsClearCACertInfo();
 }
-
-#if defined(BUILD_TLS_MODULE) && BUILD_TLS_MODULE == 2 /* BUILD_MODULE */
-
-#include "release.h"
-
-int ValkeyModule_OnLoad(void *ctx, ValkeyModuleString **argv, int argc) {
-    UNUSED(argv);
-    UNUSED(argc);
-
-    /* Connection modules must be part of the same build as the server. */
-    if (strcmp(REDIS_BUILD_ID_RAW, serverBuildIdRaw())) {
-        serverLog(LL_NOTICE, "Connection type %s was not built together with the valkey-server used.", getConnectionTypeName(CONN_TYPE_TLS));
-        return VALKEYMODULE_ERR;
-    }
-
-    if (ValkeyModule_Init(ctx, "tls", 1, VALKEYMODULE_APIVER_1) == VALKEYMODULE_ERR) return VALKEYMODULE_ERR;
-
-    /* Connection modules is available only bootup. */
-    if ((ValkeyModule_GetContextFlags(ctx) & VALKEYMODULE_CTX_FLAGS_SERVER_STARTUP) == 0) {
-        serverLog(LL_NOTICE, "Connection type %s can be loaded only during bootup", getConnectionTypeName(CONN_TYPE_TLS));
-        return VALKEYMODULE_ERR;
-    }
-
-    ValkeyModule_SetModuleOptions(ctx, VALKEYMODULE_OPTIONS_HANDLE_REPL_ASYNC_LOAD | VALKEYMODULE_OPTIONS_HANDLE_ATOMIC_SLOT_MIGRATION | VALKEYMODULE_OPTIONS_HANDLE_FORKLESS);
-
-    if (connTypeRegister(&CT_TLS) != C_OK) return VALKEYMODULE_ERR;
-
-    return VALKEYMODULE_OK;
-}
-
-int ValkeyModule_OnUnload(void *arg) {
-    UNUSED(arg);
-    serverLog(LL_NOTICE, "Connection type %s can not be unloaded", getConnectionTypeName(CONN_TYPE_TLS));
-    return VALKEYMODULE_ERR;
-}
-#endif

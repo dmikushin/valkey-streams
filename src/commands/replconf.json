@@ -11,10 +11,8 @@
         ],
         "command_flags": [
             "ADMIN",
-            "NOSCRIPT",
             "LOADING",
-            "STALE",
-            "ALLOW_BUSY"
+            "STALE"
         ],
         "reply_schema": {
             "const": "OK"

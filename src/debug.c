@@ -38,7 +38,6 @@
 #include "threads_mngr.h"
 #include "io_threads.h"
 #include "sds.h"
-#include "module.h"
 
 #include "tls.h"
 
@@ -154,7 +153,7 @@ void mixStringObjectDigest(unsigned char *digest, robj *o) {
  * Note that this function does not reset the initial 'digest' passed, it
  * will continue mixing this object digest to anything that was already
  * present. */
-void xorObjectDigest(serverDb *db, robj *keyobj, unsigned char *digest, robj *o) {
+void xorObjectDigest(unsigned char *digest, robj *o) {
     uint32_t aux = htonl(objectGetType(o));
     mixDigest(digest, &aux, sizeof(aux));
     long long expiretime = objectGetExpire(o);
@@ -274,15 +273,6 @@ void xorObjectDigest(serverDb *db, robj *keyobj, unsigned char *digest, robj *o)
         streamIteratorStop(&si);
     } else if (objectGetType(o) == OBJ_PATH_HASH) {
         pathHashTypeDigest(digest, o);
-    } else if (objectGetType(o) == OBJ_MODULE) {
-        ValkeyModuleDigest md = {{0}, {0}, keyobj, db->id};
-        moduleValue *mv = objectGetVal(o);
-        moduleType *mt = mv->type;
-        moduleInitDigestContext(&md);
-        if (mt->digest) {
-            mt->digest(&md, mv->value);
-            xorDigest(digest, md.x, sizeof(md.x));
-        }
     } else {
         serverPanic("Unknown object type");
     }
@@ -316,19 +306,16 @@ void computeDatasetDigest(unsigned char *final) {
         while (kvstoreIteratorNext(kvs_it, &next)) {
             robj *o = next;
             sds key;
-            robj *keyobj;
 
             memset(digest, 0, 20); /* This key-val digest */
             key = objectGetKey(o);
-            keyobj = createStringObject(key, sdslen(key));
 
             mixDigest(digest, key, sdslen(key));
 
-            xorObjectDigest(db, keyobj, digest, o);
+            xorObjectDigest(digest, o);
 
             /* We can finally xor the key-val digest to the final digest */
             xorDigest(final, digest, 20);
-            decrRefCount(keyobj);
         }
         kvstoreIteratorRelease(kvs_it);
     }
@@ -485,10 +472,6 @@ void debugCommand(client *c) {
             "SWEEP-TRACKING-TABLE",
             "    Synchronously sweep the whole tracking table until every ID left in it",
             "    references a connected client.",
-            "SET-DISABLE-DENY-SCRIPTS <0|1>",
-            "    Setting it to 1 allows scripts to run commands marked with the NOSCRIPT",
-            "    flag, which are normally not allowed from scripts. Setting it to 0",
-            "    restores the default behavior.",
             "QUICKLIST-PACKED-THRESHOLD <size>",
             "    Sets the threshold for elements to be inserted as plain vs packed nodes",
             "    Default value is 1GB, allows values up to 4GB. Setting to 0 restores to default.",
@@ -696,7 +679,7 @@ void debugCommand(client *c) {
 
         sds s = sdsempty();
         s = sdscatprintf(s, "Value at:%p refcount:%d encoding:%s", (void *)val, val->refcount, strenc);
-        if (!fast) s = sdscatprintf(s, " serializedlength:%zu", rdbSavedObjectLen(val, c->argv[2], c->db->id));
+        if (!fast) s = sdscatprintf(s, " serializedlength:%zu", rdbSavedObjectLen(val));
         /* Either lru or lfu field could work correctly which depends on server.maxmemory_policy. */
         if (lrulfu_isUsingLFU()) {
             s = sdscatprintf(s, " lfu_freq:%u lfu_access_time_minutes:%u", objectGetLFUFrequency(val), val->lru >> 8);
@@ -812,7 +795,7 @@ void debugCommand(client *c) {
             /* We don't use lookupKey because a debug command should
              * work on logically expired keys */
             robj *o = dbFind(c->db, objectGetVal(c->argv[j]));
-            if (o) xorObjectDigest(c->db, c->argv[j], digest, o);
+            if (o) xorObjectDigest(digest, o);
 
             sds d = sdsempty();
             for (int i = 0; i < 20; i++) d = sdscatprintf(d, "%02x", digest[i]);
@@ -997,9 +980,6 @@ void debugCommand(client *c) {
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "stringmatch-test") && c->argc == 2) {
         stringmatchlen_fuzz_test();
         addReplyStatus(c, "Apparently the server did not crash: test passed");
-    } else if (!strcasecmp(objectGetVal(c->argv[1]), "set-disable-deny-scripts") && c->argc == 3) {
-        server.script_disable_deny_script = atoi(objectGetVal(c->argv[2]));
-        addReply(c, shared.ok);
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "config-rewrite-force-all") && c->argc == 2) {
         if (rewriteConfig(server.configfile, 1) == -1)
             addReplyErrorFormat(c, "CONFIG-REWRITE-FORCE-ALL failed: %s", strerror(errno));
@@ -2121,14 +2101,6 @@ void logConfigDebugInfo(void) {
     sdsfree(configstring);
 }
 
-/* Log modules info. Something we wanna do last since we fear it may crash. */
-void logModulesInfo(void) {
-    serverLogRaw(LL_WARNING | LL_RAW, "\n------ MODULES INFO OUTPUT ------\n");
-    sds infostring = modulesCollectInfo(sdsempty(), NULL, 1, 0);
-    serverLogRaw(LL_WARNING | LL_RAW, infostring);
-    sdsfree(infostring);
-}
-
 /* Log information about the "current" client, that is, the client that is
  * currently being served by the server. May be NULL if the server is not serving a
  * client right now. */
@@ -2467,9 +2439,6 @@ void printCrashReport(void) {
     logCurrentClient(server.current_client, "CURRENT");
     logCurrentClient(server.executing_client, "EXECUTING");
 
-    /* Log modules info. Something we wanna do last since we fear it may crash. */
-    logModulesInfo();
-
     /* Log debug config information, which are some values
      * which may be useful for debugging crashes. */
     logConfigDebugInfo();
@@ -2485,7 +2454,6 @@ void bugReportEnd(int killViaSignal, int sig) {
                          "\n=== %s BUG REPORT END. Make sure to include from START to END. ===\n\n"
                          "       Please report the crash by opening an issue on github:\n\n"
                          "           https://github.com/valkey-io/valkey/issues\n\n"
-                         "  If a module was involved, please open in the module's repo instead.\n\n"
                          "  Suspect RAM error? Use valkey-server --test-memory to verify it.\n\n"
                          "  Some other issues could be detected by valkey-server --check-system\n",
                          server.extended_redis_compat ? "REDIS" : "VALKEY");

@@ -7,7 +7,6 @@
         "arity": 1,
         "function": "roleCommand",
         "command_flags": [
-            "NOSCRIPT",
             "LOADING",
             "STALE",
             "FAST"

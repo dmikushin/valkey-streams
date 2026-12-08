@@ -8,7 +8,6 @@
         "container": "ACL",
         "function": "aclCommand",
         "command_flags": [
-            "NOSCRIPT",
             "LOADING",
             "STALE"
         ],

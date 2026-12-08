@@ -136,36 +136,6 @@ start_server {tags {"info" "external:skip" "debug_defrag:skip"}} {
             assert_equal [s total_error_replies] 2
         }
 
-        test {errorstats: failed call within LUA} {
-            r config resetstat
-            assert_match {} [errorstat ERR]
-            assert_equal [s total_error_replies] 0
-            catch {r eval {redis.pcall('XGROUP', 'CREATECONSUMER', 's1', 'mygroup', 'consumer') return } 0} e
-            assert_match {*count=1*} [errorstat ERR]
-            assert_match {*calls=1,*,rejected_calls=0,failed_calls=1} [cmdstat xgroup\\|createconsumer]
-            assert_match {*calls=1,*,rejected_calls=0,failed_calls=0} [cmdstat eval]
-
-            # EVAL command errors should still be pinpointed to him
-            catch {r eval a} e
-            assert_match {ERR wrong*} $e
-            assert_match {*calls=1,*,rejected_calls=1,failed_calls=0} [cmdstat eval]
-            assert_match {*count=2*} [errorstat ERR]
-            assert_equal [s total_error_replies] 2
-        }
-
-        test {errorstats: failed call NOSCRIPT error} {
-            r config resetstat
-            assert_equal [s total_error_replies] 0
-            assert_match {} [errorstat NOSCRIPT]
-            catch {r evalsha NotValidShaSUM 0} e
-            assert_match {NOSCRIPT*} $e
-            assert_match {*count=1*} [errorstat NOSCRIPT]
-            assert_match {*calls=1,*,rejected_calls=0,failed_calls=1} [cmdstat evalsha]
-            assert_equal [s total_error_replies] 1
-            r config resetstat
-            assert_match {} [errorstat NOSCRIPT]
-        }
-
         test {errorstats: failed call NOGROUP error} {
             r config resetstat
             assert_match {} [errorstat NOGROUP]
@@ -272,40 +242,6 @@ start_server {tags {"info" "external:skip" "debug_defrag:skip"}} {
             assert_match {*calls=1,*,rejected_calls=1,failed_calls=0} [cmdstat blpop]
             assert_equal [s total_error_replies] 1
             $rd close
-        }
-
-        test {errorstats: limit errors will not increase indefinitely} {
-            r config resetstat
-            for {set j 1} {$j <= 1100} {incr j} {
-                assert_error "$j my error message" {
-                    r eval {return server.error_reply(string.format('%s my error message', ARGV[1]))} 0 $j
-                }
-            }
-            # Validate that custom LUA errors are tracked in `ERRORSTATS_OVERFLOW` when errors
-            # has 128 entries.
-            assert_equal "count=972" [errorstat ERRORSTATS_OVERFLOW]
-            # Validate that non LUA errors continue to be tracked even when we have >=128 entries.
-            assert_error {ERR syntax error} {r set a b c d e f g}
-            assert_equal "count=1" [errorstat ERR]
-            # Validate that custom errors that were already tracked continue to increment when past 128 entries.
-            assert_equal "count=1" [errorstat 1]
-            assert_error "1 my error message" {
-                r eval {return server.error_reply(string.format('1 my error message', ARGV[1]))} 0
-            }
-            assert_equal "count=2" [errorstat 1]
-            # Test LUA error variants.
-            assert_error "My error message" {r eval {return server.error_reply('My error message')} 0}
-            assert_error "My error message" {r eval {return {err = 'My error message'}} 0}
-            assert_equal "count=974" [errorstat ERRORSTATS_OVERFLOW]
-            # Function calls that contain custom error messages should call be included in overflow counter
-            r FUNCTION LOAD replace [format "#!lua name=mylib\nserver.register_function('customerrorfn', function() return server.error_reply('My error message') end)"]
-            assert_error "My error message" {r fcall customerrorfn 0}
-            assert_equal "count=975" [errorstat ERRORSTATS_OVERFLOW]
-            # Function calls that contain non lua errors should continue to be tracked normally (in a separate counter).
-            r FUNCTION LOAD replace [format "#!lua name=mylib\nserver.register_function('invalidgetcmd', function() return server.call('get', 'x', 'x', 'x') end)"]
-            assert_error "ERR Wrong number of args*" {r fcall invalidgetcmd 0}
-            assert_equal "count=975" [errorstat ERRORSTATS_OVERFLOW]
-            assert_equal "count=2" [errorstat ERR]
         }
 
         test {stats: eventloop metrics} {

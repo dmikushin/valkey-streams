@@ -32,7 +32,7 @@
                             "type": "string"
                         },
                         "since": {
-                            "description": "The server version that added the command (or for module commands, the module version).",
+                            "description": "The server version that added the command.",
                             "type": "string"
                         },
                         "group": {
@@ -40,9 +40,6 @@
                             "oneOf": [
                                 {
                                     "const": "bitmap"
-                                },
-                                {
-                                    "const": "cluster"
                                 },
                                 {
                                     "const": "connection"
@@ -63,19 +60,10 @@
                                     "const": "list"
                                 },
                                 {
-                                    "const": "module"
-                                },
-                                {
                                     "const": "pathhash"
                                 },
                                 {
                                     "const": "pubsub"
-                                },
-                                {
-                                    "const": "scripting"
-                                },
-                                {
-                                    "const": "sentinel"
                                 },
                                 {
                                     "const": "server"
@@ -101,9 +89,6 @@
                             "description": "A short explanation about the command's time complexity.",
                             "type": "string"
                         },
-                        "module": {
-                            "type": "string"
-                        },
                         "doc_flags": {
                             "description": "An array of documentation flags.",
                             "type": "array",
@@ -121,7 +106,7 @@
                             }
                         },
                         "deprecated_since": {
-                            "description": "The server version that deprecated the command (or for module commands, the module version).",
+                            "description": "The server version that deprecated the command.",
                             "type": "string"
                         },
                         "replaced_by": {

@@ -41,9 +41,6 @@
 #include "server.h"
 #include "ordered_index.h"
 #include "hashtable.h"
-#include "eval.h"
-#include "script.h"
-#include "module.h"
 #include "bgiteration.h"
 #include <stdbool.h>
 #include <stddef.h>
@@ -247,59 +244,6 @@ static void defragZsetItemCallback(OrderedIndexItem *old_item, OrderedIndexItem 
     bool replaced = hashtableReplaceReallocatedEntry(ht, old_item, new_item);
     serverAssert(replaced);
     server.stat_active_defrag_scanned++;
-}
-
-#define DEFRAG_SDS_DICT_NO_VAL 0
-#define DEFRAG_SDS_DICT_VAL_IS_SDS 1
-#define DEFRAG_SDS_DICT_VAL_IS_STROB 2
-#define DEFRAG_SDS_DICT_VAL_VOID_PTR 3
-#define DEFRAG_SDS_DICT_VAL_LUA_SCRIPT 4
-
-typedef void *(dictDefragAllocFunction)(void *ptr);
-typedef struct {
-    dictDefragAllocFunction *defragKey;
-    dictDefragAllocFunction *defragVal;
-} dictDefragFunctions;
-
-static void activeDefragDictCallback(void *privdata, void *entry_ref) {
-    dictDefragFunctions *defragfns = privdata;
-    dictEntry **de_ref = (dictEntry **)entry_ref;
-    dictEntry *de = *de_ref;
-
-    /* Defrag the entry itself */
-    dictEntry *newentry = activeDefragAlloc(de);
-    if (newentry) {
-        de = newentry;
-        *de_ref = newentry;
-    }
-
-    /* Defrag the key */
-    if (defragfns->defragKey) {
-        void *newkey = defragfns->defragKey(de->key);
-        if (newkey) de->key = newkey;
-    }
-
-    /* Defrag the value */
-    if (defragfns->defragVal) {
-        void *newval = defragfns->defragVal(de->v.val);
-        if (newval) de->v.val = newval;
-    }
-}
-
-/* Defrag a dict with sds key and optional value (either ptr, sds or robj string) */
-static void activeDefragSdsDict(dict *d, int val_type) {
-    unsigned long cursor = 0;
-    dictDefragFunctions defragfns = {
-        .defragKey = (dictDefragAllocFunction *)activeDefragSds,
-        .defragVal = (val_type == DEFRAG_SDS_DICT_VAL_IS_SDS       ? (dictDefragAllocFunction *)activeDefragSds
-                      : val_type == DEFRAG_SDS_DICT_VAL_IS_STROB   ? (dictDefragAllocFunction *)activeDefragStringOb
-                      : val_type == DEFRAG_SDS_DICT_VAL_VOID_PTR   ? (dictDefragAllocFunction *)activeDefragAlloc
-                      : val_type == DEFRAG_SDS_DICT_VAL_LUA_SCRIPT ? (dictDefragAllocFunction *)evalActiveDefragScript
-                                                                   : NULL)};
-    do {
-        cursor = hashtableScanDefrag(d, cursor, activeDefragDictCallback,
-                                     &defragfns, activeDefragAlloc, HASHTABLE_SCAN_EMIT_REF);
-    } while (cursor != 0);
 }
 
 static void activeDefragSdsHashtableCallback(void *privdata, void *entry_ref) {
@@ -636,20 +580,6 @@ static void defragStream(robj *ob) {
     if (s->cgroups) defragRadixTree(&s->cgroups, 1, defragStreamConsumerGroup, NULL);
 }
 
-/* Defrag a module key. This is either done immediately or scheduled
- * for later. Returns then number of pointers defragged.
- */
-static void defragModule(serverDb *db, robj *obj) {
-    serverAssert(obj->type == OBJ_MODULE);
-    /* Fun fact (and a bug since forever): The key is passed to
-     * moduleDefragValue as an sds string, but the parameter is declared to be
-     * an robj and it's passed as such to the module type defrag callbacks.
-     * Nobody can ever have used this, i.e. accessed the key name in the defrag
-     * or free_effort module type callbacks. */
-    void *sds_key_passed_as_robj = objectGetKey(obj);
-    if (!moduleDefragValue(sds_key_passed_as_robj, obj, db->id)) defragLater(obj);
-}
-
 /* for each key we scan in the main dict, this function will attempt to defrag
  * all the various pointers it has. */
 static void defragKey(defragKeysCtx *ctx, robj **elemref) {
@@ -715,8 +645,6 @@ static void defragKey(defragKeysCtx *ctx, robj **elemref) {
         defragStream(ob);
     } else if (ob->type == OBJ_PATH_HASH) {
         /* Path hash payload defragmentation is intentionally deferred. */
-    } else if (ob->type == OBJ_MODULE) {
-        defragModule(db, ob);
     } else {
         serverPanic("Unknown object type");
     }
@@ -769,7 +697,7 @@ static void defragPubsubScanCallback(void *privdata, void *elemref) {
 
 /* returns 0 more work may or may not be needed (see non-zero cursor),
  * and 1 if time is up and more work is needed. */
-static int defragLaterItem(robj *ob, unsigned long *cursor, monotime endtime, int dbid) {
+static int defragLaterItem(robj *ob, unsigned long *cursor, monotime endtime) {
     if (ob) {
         if (bgIteration_isEntryInuse(ob)) {
             *cursor = 0;
@@ -786,14 +714,6 @@ static int defragLaterItem(robj *ob, unsigned long *cursor, monotime endtime, in
             scanLaterHash(ob, cursor);
         } else if (ob->type == OBJ_STREAM && ob->encoding == OBJ_ENCODING_STREAM) {
             return scanLaterStreamListpacks(ob, cursor, endtime);
-        } else if (ob->type == OBJ_MODULE) {
-            /* Fun fact (and a bug since forever): The key is passed to
-             * moduleLateDefrag as an sds string, but the parameter is declared
-             * to be an robj and it's passed as such to the module type defrag
-             * callbacks. Nobody can ever have used this, i.e. accessed the key
-             * name in the defrag module type callback. */
-            void *sds_key_passed_as_robj = objectGetKey(ob);
-            return moduleLateDefrag(sds_key_passed_as_robj, ob, cursor, endtime, dbid);
         } else {
             *cursor = 0; /* object type/encoding may have changed since we schedule it for later */
         }
@@ -820,7 +740,7 @@ static doneStatus defragLaterStep(monotime endtime, void *privdata) {
         robj *ob = found;
 
         long long key_defragged = server.stat_active_defrag_hits;
-        bool timeout = (defragLaterItem(ob, &defrag_later_cursor, endtime, ctx->dbid) == 1);
+        bool timeout = (defragLaterItem(ob, &defrag_later_cursor, endtime) == 1);
         if (key_defragged != server.stat_active_defrag_hits) {
             server.stat_active_defrag_key_hits++;
         } else {
@@ -963,25 +883,6 @@ static doneStatus defragStagePubsubKvstore(monotime endtime, void *target, void 
     ctx.getPubSubChannels = fnWrapper->fn;
     return defragStageKvstoreHelper(endtime, (kvstore *)target,
                                     defragPubsubScanCallback, NULL, &ctx);
-}
-
-
-static doneStatus defragLuaScripts(monotime endtime, void *target, void *privdata) {
-    UNUSED(target);
-    UNUSED(privdata);
-    if (endtime == 0) return DEFRAG_NOT_DONE; // required initialization
-    /* In case we are in the process of eval some script we do not want to replace the script being run
-     * so we just bail out without really defragging here. */
-    if (scriptIsRunning()) return DEFRAG_DONE;
-    activeDefragSdsDict(evalCtxScriptsDict(), DEFRAG_SDS_DICT_VAL_LUA_SCRIPT);
-    return DEFRAG_DONE;
-}
-
-
-static doneStatus defragModuleGlobals(monotime endtime, void *target, void *privdata) {
-    UNUSED(target);
-    UNUSED(privdata);
-    return moduleDefragGlobals(endtime) ? DEFRAG_NOT_DONE : DEFRAG_DONE;
 }
 
 
@@ -1241,8 +1142,6 @@ static void beginDefragCycle(void) {
     addDefragStage(defragStagePubsubKvstore, server.pubsub_channels, &getClientPubSubChannelsFn);
     addDefragStage(defragStagePubsubKvstore, server.pubsubshard_channels, &getClientPubSubShardChannelsFn);
 
-    addDefragStage(defragLuaScripts, NULL, NULL);
-    addDefragStage(defragModuleGlobals, NULL, NULL);
     addDefragStage(defragStageTrackingTable, NULL, NULL);
 
     defrag.current_stage = NULL;

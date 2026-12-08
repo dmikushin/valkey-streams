@@ -11,7 +11,6 @@ using namespace ::testing;
 
 extern "C" {
 #include "bgiteration.h"
-#include "module.h"
 #include "server.h"
 #include "stdlib.h"
 extern hashtableType commandSetType;
@@ -22,7 +21,7 @@ void hashtableDump(hashtable *ht);
 void bgIteration_unitTestDisableCloning(void);
 void bgIteration_unitTestEnableCloning(int item_bytes, int pool_bytes);
 static size_t mockHashtableScan(hashtable *ht, size_t cursor, hashtableScanFunction fn, void *privdata);
-size_t objectComputeSize(robj *key, robj *o, size_t sample_size, int dbid);
+size_t objectComputeSize(robj *o, size_t sample_size);
 }
 
 
@@ -216,8 +215,6 @@ class BgIterationTest : public ::testing::Test {
         server.hz = 100;
         server.logfile = const_cast<char *>(logfile);
         createSharedObjects();
-
-        moduleInitModulesSystem();
 
         server.commands = hashtableCreate(&commandSetType);
         server.orig_commands = hashtableCreate(&commandSetType);
@@ -3368,42 +3365,6 @@ static void asyncWait200msAndReadTwoKeys(bgIterator *it) {
     assert(rc == 0);
 }
 
-TEST_F(BgIterationTest, testLuaWithUndeclaredKey) {
-    bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_START, NULL,
-                                                  iteratorCleanupFn, PRIVDATA);
-
-    // Read the 1st key - let's get the party started
-    expectReadKey(it, 0);
-
-    // At this point, key 0 is read.  Keys 1 & 2 are queued (they are all in the same bucket).
-    // If we fake a modification to key 3, we won't know if it's handled out of order.
-    // So we fake a modification to key 4
-    c = getWriteClient(4, "xxx");
-    c->flag.script = 1;
-
-    // Now for a LUA script, we have already blocked (on the eval/evalsha) for any declared keys
-    //  But here, we're about to modify an undeclared key.  We can't actually block in the middle
-    //  of the LUA script.  So this will behave as unblocked, but incur a synchronous wait.
-
-    // Key 4 will get expedited when we simulate the write.  After reading key 4, key 1 will need
-    //  to be read to return key 4 to Valkey, unblocking the synchronous wait.
-    asyncWait200msAndReadTwoKeys(it);
-
-    monotime blockTimer;
-    elapsedStart(&blockTimer);
-    simulateUnblockedWrite_inCall(c); // Not blocked, but delays internally
-    server.in_call--;
-    // Must have delayed at least 150ms (some time may have passed before timer start)
-    EXPECT_GT(elapsedMs(blockTimer), 150u);
-
-    // Continue...
-    expectReadKeySequence(it, 2, 3);
-    // 4 has already been processed
-    expectReadKeySequence(it, 5, LAST_ITEM);
-    expectReadComplete(it);
-}
-
-
 // Make sure that replication received while processing the last key is sent
 TEST_F(BgIterationTest, replicationReceivedWhileProcessingLastKey) {
     bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
@@ -3468,7 +3429,7 @@ TEST_F(BgIterationTest, checkReplicationByteCount) {
     c = getWriteClient(0, "xxx");
     size_t expectedReplicationSize = sizeof(bgIteratorItem);
     for (int i = 0; i < c->argc; i++) {
-        expectedReplicationSize += objectComputeSize(NULL, c->argv[i], 0, 0);
+        expectedReplicationSize += objectComputeSize(c->argv[i], 0);
     }
 
     expectReadKey(it, 0);

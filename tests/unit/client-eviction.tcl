@@ -238,8 +238,6 @@ start_server {} {
         # Use a big key name to fill the redirected tracking client's buffer quickly
         set key_length [expr 1024*200]
         set long_key [string repeat k $key_length]
-        # Use a script so we won't need to pass the long key name when dirtying it in the loop
-        set script_sha [$rr script load "redis.call('incr', '$long_key')"]
 
         # Pause serverCron so it won't update memory usage since we're testing the update logic when
         # writing tracking redirection output
@@ -250,7 +248,7 @@ start_server {} {
             while true {
                 set mem [client_field redirected_client tot-mem]
                 assert {$mem < $maxmemory_clients}
-                $rr evalsha $script_sha 0
+                $rr incr $long_key
             }
         } e
         assert_match {no client named redirected_client found*} $e
@@ -878,109 +876,6 @@ start_server {} {
         catch {$rr_big close}
         foreach rr $small_rrs {$rr close}
     } {} {needs:debug tls:skip}
-}
-
-# The caller of a yielding script is protected, so this was never a use after free: before the
-# processing_command skip, eviction marked it close_asap mid-script and its reply was dropped.
-# Now it is left alone until the script returns and evicted afterwards.
-start_server {} {
-    test {Yielding EVAL caller is not evicted mid-script by another client's command} {
-        r flushdb
-        r client no-evict on
-        r config set maxmemory-clients 100mb
-        r config set client-output-buffer-limit "normal 0 0 0"
-        r config set busy-reply-threshold 10
-        r config set min-io-threads-avoid-copy-reply 0
-        r config set min-string-size-avoid-copy-reply 0
-        r config set min-string-size-avoid-copy-reply-threaded 0
-        r setrange fat 1000000 x
-
-        # The largest client: holds ~30MB of unread GET replies, then runs a long script. It must stay
-        # larger than the pusher below, so it is always the first eviction candidate.
-        set rdX [valkey_deferring_client]
-        $rdX client setname executing
-        $rdX flush
-        assert_equal OK [$rdX read]
-        set gets 0
-        while {[client_field executing tot-mem] < [mb 30]} {
-            $rdX get fat
-            $rdX flush
-            incr gets
-            wait_for_condition 100 10 {
-                [client_field executing tot-cmds] >= $gets + 1
-            } else {
-                fail "executing client did not run its GET"
-            }
-        }
-
-        set rdW [valkey_deferring_client]
-        $rdW client setname pusher
-        $rdW flush
-        assert_equal OK [$rdW read]
-
-        set total [s mem_clients_normal]
-        r config set maxmemory-clients [expr {$total + [mb 1]}]
-        set evicted [s evicted_clients]
-
-        # The script yields past busy-reply-threshold, records evicted_clients at its end, and returns.
-        # It keeps yielding until the pusher's replies have pushed the total 1MB past the limit, so
-        # the post-script eviction does not depend on how many replies the server got through in a
-        # fixed time. INFO is checked only every 10ms, so the loop stays cheap and the server still
-        # reads the pusher's socket often (the Lua hook is the only yield point). A 3 second cap
-        # keeps a stuck pusher from hanging the test.
-        $rdX eval {
-            local limit = tonumber(ARGV[1])
-            local t0 = redis.call('TIME')
-            local start = t0[1] * 1000000 + t0[2]
-            local last = start
-            while true do
-                -- Pure Lua work between redis.call()s, so the 100000-instruction hook fires often.
-                for _ = 1, 1000 do end
-                local t = redis.call('TIME')
-                local now = t[1] * 1000000 + t[2]
-                if now - start > 3000000 then break end
-                if now - last > 10000 then
-                    last = now
-                    local mem = string.match(redis.call('INFO', 'memory'), 'mem_clients_normal:(%d+)')
-                    if tonumber(mem) > limit then break end
-                end
-            end
-            local info = redis.call('INFO', 'stats')
-            redis.call('SET', 'evicted_during_script', string.match(info, 'evicted_clients:(%d+)'))
-            return 'done'
-        } 0 [expr {$total + [mb 2]}]
-        $rdX flush
-        wait_for_condition 100 10 {
-            [catch {r ping} e] && [string match {BUSY*} $e]
-        } else {
-            fail "script did not start"
-        }
-
-        # While the script yields, the pusher's unread -BUSY replies push the total over the limit.
-        # Its commands run evictClients() with the executing client counted as pending, so the
-        # pusher is not evicted, and the script ends once the pusher's memory is over the limit.
-        # The kernel socket buffers may absorb some replies, which is why the script waits on the
-        # memory condition rather than on time.
-        $rdW write [string repeat "PING\r\n" 200000]
-        $rdW flush
-
-        wait_for_condition 100 50 {
-            ![catch {r exists evicted_during_script} e] && $e
-        } else {
-            fail "script did not finish"
-        }
-        # The pusher's commands must have run while the script was still running.
-        catch {$rdW read} e
-        assert_match {BUSY*} $e
-        assert_equal $evicted [r get evicted_during_script]
-        wait_for_condition 100 10 {
-            ![client_exists executing]
-        } else {
-            fail "executing client was not evicted after its script (limit [r config get maxmemory-clients], mem_clients_normal [s mem_clients_normal], evicted_clients [s evicted_clients])"
-        }
-        catch {$rdX close}
-        catch {$rdW close}
-    }
 }
 
 } ;# tags

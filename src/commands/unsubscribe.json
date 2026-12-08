@@ -8,7 +8,6 @@
         "function": "unsubscribeCommand",
         "command_flags": [
             "PUBSUB",
-            "NOSCRIPT",
             "LOADING",
             "STALE"
         ],

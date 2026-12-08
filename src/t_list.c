@@ -239,24 +239,6 @@ listTypeIterator *listTypeInitIterator(robj *subject, long index, unsigned char 
     return li;
 }
 
-/* Sets the direction of an iterator. */
-void listTypeSetIteratorDirection(listTypeIterator *li, listTypeEntry *entry, unsigned char direction) {
-    if (li->direction == direction) return;
-
-    li->direction = direction;
-    if (li->encoding == OBJ_ENCODING_QUICKLIST) {
-        int dir = direction == LIST_HEAD ? AL_START_TAIL : AL_START_HEAD;
-        quicklistSetDirection(li->iter, dir);
-    } else if (li->encoding == OBJ_ENCODING_LISTPACK) {
-        unsigned char *lp = objectGetVal(li->subject);
-        /* Note that the iterator for listpack always points to the next of the current entry,
-         * so we need to update position of the iterator depending on the direction. */
-        li->lpi = (direction == LIST_TAIL) ? lpNext(lp, entry->lpe) : lpPrev(lp, entry->lpe);
-    } else {
-        serverPanic("Unknown list encoding");
-    }
-}
-
 /* Clean up the iterator. */
 void listTypeReleaseIterator(listTypeIterator *li) {
     if (li->encoding == OBJ_ENCODING_QUICKLIST) quicklistReleaseIterator(li->iter);
@@ -340,24 +322,6 @@ void listTypeInsert(listTypeEntry *entry, robj *value, int where) {
     } else {
         serverPanic("Unknown list encoding");
     }
-    decrRefCount(value);
-}
-
-/* Replaces entry at the current position of the iterator. */
-void listTypeReplace(listTypeEntry *entry, robj *value) {
-    robj *subject = entry->li->subject;
-    value = getDecodedObject(value);
-    sds str = objectGetVal(value);
-    size_t len = sdslen(str);
-
-    if (entry->li->encoding == OBJ_ENCODING_QUICKLIST) {
-        quicklistReplaceEntry(entry->li->iter, &entry->entry, str, len);
-    } else if (entry->li->encoding == OBJ_ENCODING_LISTPACK) {
-        objectSetVal(subject, lpReplace(objectGetVal(subject), &entry->lpe, (unsigned char *)str, len));
-    } else {
-        serverPanic("Unknown list encoding");
-    }
-
     decrRefCount(value);
 }
 
@@ -637,7 +601,6 @@ void listPopRangeAndReplyWithKey(client *c, robj *o, robj *key, int where, long 
     long rangeend = (where == LIST_HEAD) ? rangelen - 1 : -1;
     int reverse = (where == LIST_HEAD) ? 0 : 1;
 
-    initDeferredReplyBuffer(c);
     /* We return key-name just once, and an array of elements */
     addReplyArrayLen(c, 2);
     addReplyBulk(c, key);
@@ -647,7 +610,6 @@ void listPopRangeAndReplyWithKey(client *c, robj *o, robj *key, int where, long 
     listTypeDelRange(o, rangestart, rangelen);
     /* Maintain the notifications and dirty. */
     listElementsRemoved(c, key, where, o, rangelen, deleted);
-    commitDeferredReplyBuffer(c, 1);
 }
 
 /* Extracted from `addListRangeReply()` to reply with a quicklist list.
@@ -793,11 +755,9 @@ void popGenericCommand(client *c, int where) {
         long rangeend = (where == LIST_HEAD) ? rangelen - 1 : -1;
         int reverse = (where == LIST_HEAD) ? 0 : 1;
 
-        initDeferredReplyBuffer(c);
         addListRangeReply(c, o, rangestart, rangeend, reverse);
         listTypeDelRange(o, rangestart, rangelen);
         listElementsRemoved(c, c->argv[1], where, o, rangelen, NULL);
-        commitDeferredReplyBuffer(c, 1);
     }
 }
 

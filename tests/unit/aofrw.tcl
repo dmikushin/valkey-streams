@@ -191,19 +191,6 @@ start_server {tags {"aofrw external:skip"} overrides {aof-use-rdb-preamble no}} 
         }
     }
 
-    test "AOF rewrite functions" {
-        r flushall
-        r FUNCTION LOAD {#!lua name=test
-            server.register_function('test', function() return 1 end)
-        }
-        r bgrewriteaof
-        waitForBgrewriteaof r
-        r function flush
-        r debug loadaof
-        assert_equal [r fcall test 0] 1
-        r FUNCTION LIST
-    } {{library_name test engine LUA functions {{name test description {} flags {}}}}}
-
     test {BGREWRITEAOF is delayed if BGSAVE is in progress} {
         r flushall
         r set k v

@@ -376,7 +376,7 @@ static void *forklessSaveProcessor(void *arg) {
               items, message);
 
     /* For socket saves, finish the stream through the connset: write the staged
-     * tail (repl aux + module AFTER_RDB aux), then emit the EOF opcode + checksum
+     * tail (repl aux), then emit the EOF opcode + checksum
      * and the EOF end marker here. */
     if (saveInfo->write_target == RDB_WRITE_TARGET_SOCKET) {
         if (!terminated && err == C_OK) {
@@ -489,9 +489,6 @@ static void cleanupSaveInfoAndEmitEndMetrics(forklessSaveInfo *saveInfo) {
     if (!cancelled && saveInfo->write_target == RDB_WRITE_TARGET_DISK) {
         rdbRecordEndMetrics(RDB_BGSAVE_TYPE_FORKLESS, saveInfo->err_code, time(NULL));
     }
-    /* startSaving() fired the persistence start event in this process, so a
-     * terminal event must be emitted even on cancel to balance it. */
-    stopSaving(success);
     /* Finalize the save state in any case. */
     rdbClearSaveState(time(NULL));
 
@@ -676,7 +673,7 @@ static void forklessSaveComplete(bool terminated, void *privdata) {
     } else {
         /* For file based forkless save, we need to generate the RDB end marker. and complete the save */
         if (!saveInfo->terminated && saveInfo->err_code == C_OK) {
-            saveInfo->err_code = rdbWriteFooter(&saveInfo->save_rio, REPLICA_REQ_NONE) == C_ERR ? C_ERR : C_OK;
+            saveInfo->err_code = rdbWriteEofAndChecksum(&saveInfo->save_rio) == C_ERR ? C_ERR : C_OK;
         }
 
         /* Done writing, capture bytes written (regardless of pass/fail) */
@@ -700,15 +697,14 @@ static int forklessSaveCommonStart(forklessSaveInfo *saveInfo, int req, int rdbv
 
     serverLog(LL_NOTICE, "Using forkless save for next backup");
     rdbRecordStartMetrics(RDB_BGSAVE_TYPE_FORKLESS, saveInfo->write_target);
-    startSaving(RDBFLAGS_FORKLESS_SAVE);
 
     rdbSaveInfo rsi, *rsiptr = NULL;
     /* A socket save's offset is only known at the cut and is emitted in the RDB
      * tail. Don't emit a stale start offset here. */
     if (saveInfo->write_target == RDB_WRITE_TARGET_DISK) rsiptr = rdbPopulateSaveInfo(&rsi);
-    if (rdbWriteHeader(&saveInfo->save_rio, req, rdbver, RDBFLAGS_NONE, rsiptr) == C_ERR) return C_ERR;
+    if (rdbWriteHeader(&saveInfo->save_rio, rdbver, RDBFLAGS_NONE, rsiptr) == C_ERR) return C_ERR;
 
-    /* A data-excluded (functions-only) save has no keyspace, so skip the
+    /* A data-excluded save has no keyspace, so skip the
      * per-db size hints that would otherwise scan it. */
     if (!(req & REPLICA_REQ_RDB_EXCLUDE_DATA) && writeDbSizeHints(saveInfo) == C_ERR) return C_ERR;
 
@@ -736,7 +732,6 @@ static void forklessMarkSaveFailed(forklessSaveInfo *saveInfo) {
         rdbRecordEndMetrics(RDB_BGSAVE_TYPE_FORKLESS, C_ERR, time(NULL));
     }
     rdbClearSaveState(time(NULL));
-    stopSaving(0);
     currentForklessSave = NULL;
     iteratorOwnsIncomingReplication = false;
     serverLog(LL_WARNING, "forkless-save: save failed. %lld seconds.", (long long)server.rdb_save_time_last);
@@ -884,8 +879,7 @@ static int renderForklessRdbTail(forklessSaveInfo *saveInfo) {
     rdbSaveInfo rsi, *rsiptr = rdbPopulateSaveInfo(&rsi);
     serverAssert(rsiptr);
 
-    if (rdbSaveInfoReplAuxFields(&tail, rsiptr) == -1 ||
-        rdbWriteModulesAuxAfter(&tail, saveInfo->u.repl.req) == C_ERR) {
+    if (rdbSaveInfoReplAuxFields(&tail, rsiptr) == -1) {
         sdsfree(tail.io.buffer.ptr);
         return C_ERR;
     }
@@ -927,8 +921,7 @@ static void pinForklessCohortToBacklog(void) {
  * This is the iteration-done cut point. The bg thread has written all key data
  * but not the RDB tail yet. Two independent things happen here:
  *
- *   1. We render the RDB tail (repl aux fields — carrying the offset — plus the
- *      module AFTER_RDB aux) into footer_buf for the bg thread to emit after the
+ *   1. We render the RDB tail (repl aux fields — carrying the offset) into footer_buf for the bg thread to emit after the
  *      keyspace (renderForklessRdbTail).
  *
  *   2. We pick this instant as the offset cut point: from here on, live writes

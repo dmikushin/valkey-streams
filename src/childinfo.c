@@ -35,7 +35,6 @@ typedef struct {
     size_t keys;
     size_t cow;
     monotime cow_updated;
-    double progress;
     size_t repl_output_bytes;
     childInfoType information_type; /* Type of information */
 } child_info_data;
@@ -65,7 +64,7 @@ void closeChildInfoPipe(void) {
 }
 
 /* Send save data to parent. */
-void sendChildInfoGeneric(childInfoType info_type, size_t keys, size_t repl_output_bytes, double progress, char *pname) {
+void sendChildInfoGeneric(childInfoType info_type, size_t keys, size_t repl_output_bytes, char *pname) {
     if (server.child_info_pipe[1] == -1) return;
 
     static monotime cow_updated = 0;
@@ -105,7 +104,6 @@ void sendChildInfoGeneric(childInfoType info_type, size_t keys, size_t repl_outp
     data.repl_output_bytes = repl_output_bytes;
     data.cow = cow;
     data.cow_updated = cow_updated;
-    data.progress = progress;
 
     ssize_t wlen = sizeof(data);
 
@@ -117,20 +115,17 @@ void sendChildInfoGeneric(childInfoType info_type, size_t keys, size_t repl_outp
 }
 
 /* Update Child info. */
-void updateChildInfo(childInfoType information_type, size_t cow, monotime cow_updated, size_t keys, size_t repl_output_bytes, double progress) {
+void updateChildInfo(childInfoType information_type, size_t cow, monotime cow_updated, size_t keys, size_t repl_output_bytes) {
     if (cow > server.stat_current_cow_peak) server.stat_current_cow_peak = cow;
 
     if (information_type == CHILD_INFO_TYPE_CURRENT_INFO) {
         server.stat_current_cow_bytes = cow;
         server.stat_current_cow_updated = cow_updated;
         server.stat_current_save_keys_processed = keys;
-        if (progress != -1) server.stat_module_progress = progress;
     } else if (information_type == CHILD_INFO_TYPE_AOF_COW_SIZE) {
         server.stat_aof_cow_bytes = server.stat_current_cow_peak;
     } else if (information_type == CHILD_INFO_TYPE_RDB_COW_SIZE) {
         server.stat_rdb_cow_bytes = server.stat_current_cow_peak;
-    } else if (information_type == CHILD_INFO_TYPE_MODULE_COW_SIZE) {
-        server.stat_module_cow_bytes = server.stat_current_cow_peak;
     } else if (information_type == CHILD_INFO_TYPE_REPL_OUTPUT_BYTES) {
         server.stat_net_repl_output_bytes += (long long)repl_output_bytes;
     }
@@ -140,7 +135,7 @@ void updateChildInfo(childInfoType information_type, size_t cow, monotime cow_up
  * if complete data read into the buffer,
  * data is stored into *buffer, and returns 1.
  * otherwise, the partial data is left in the buffer, waiting for the next read, and returns 0. */
-int readChildInfo(childInfoType *information_type, size_t *cow, monotime *cow_updated, size_t *keys, size_t *repl_output_bytes, double *progress) {
+int readChildInfo(childInfoType *information_type, size_t *cow, monotime *cow_updated, size_t *keys, size_t *repl_output_bytes) {
     /* We are using here a static buffer in combination with the server.child_info_nread to handle short reads */
     static child_info_data buffer;
     ssize_t wlen = sizeof(buffer);
@@ -161,7 +156,6 @@ int readChildInfo(childInfoType *information_type, size_t *cow, monotime *cow_up
         *cow_updated = buffer.cow_updated;
         *keys = buffer.keys;
         *repl_output_bytes = buffer.repl_output_bytes;
-        *progress = buffer.progress;
         return 1;
     } else {
         return 0;
@@ -176,11 +170,10 @@ void receiveChildInfo(void) {
     monotime cow_updated;
     size_t keys;
     size_t repl_output_bytes;
-    double progress;
     childInfoType information_type;
 
     /* Drain the pipe and update child info so that we get the final message. */
-    while (readChildInfo(&information_type, &cow, &cow_updated, &keys, &repl_output_bytes, &progress)) {
-        updateChildInfo(information_type, cow, cow_updated, keys, repl_output_bytes, progress);
+    while (readChildInfo(&information_type, &cow, &cow_updated, &keys, &repl_output_bytes)) {
+        updateChildInfo(information_type, cow, cow_updated, keys, repl_output_bytes);
     }
 }

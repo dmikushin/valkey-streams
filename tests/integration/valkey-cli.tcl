@@ -361,12 +361,6 @@ start_server {tags {"cli logreqres:skip"}} {
         assert_equal "\"$reply\"" [run_cli -3 --json debug protocol attrib]
     } {} {needs:debug}
 
-    test_nontty_cli "--eval should not crash valkey-cli" {
-        set scriptfile [write_tmpfile "return { 1 }"]
-        assert_equal "1" [run_cli --eval $scriptfile]
-        file delete $scriptfile
-    }
-
     test_nontty_cli "VALKEYCLI_USER environment variable" {
         r ACL setuser clienv on >mypass ~* +@all
         set ::env(VALKEYCLI_USER) clienv
@@ -462,51 +456,34 @@ start_server {tags {"cli logreqres:skip"}} {
         r acl deluser clitest
     }
     
-    proc test_valkey_cli_rdb_dump {functions_only} {
+    proc test_valkey_cli_rdb_dump {} {
         r flushdb
-        r function flush
 
         set dir [lindex [r config get dir] 1]
 
         assert_equal "OK" [r debug populate 100000 key 1000]
-        assert_equal "lib1" [r function load "#!lua name=lib1\nserver.register_function('func1', function() return 123 end)"]
-        if {$functions_only} {
-            set args "--functions-rdb $dir/cli.rdb"
-        } else {
-            set args "--rdb $dir/cli.rdb"
-        }
-        catch {run_cli {*}$args} output
+        catch {run_cli --rdb $dir/cli.rdb} output
         assert_match {*Transfer finished with success*} $output
 
         file delete "$dir/dump.rdb"
         file rename "$dir/cli.rdb" "$dir/dump.rdb"
 
         assert_equal "OK" [r set should-not-exist 1]
-        assert_equal "should_not_exist_func" [r function load "#!lua name=should_not_exist_func\nserver.register_function('should_not_exist_func', function() return 456 end)"]
         assert_equal "OK" [r debug reload nosave]
         assert_equal {} [r get should-not-exist]
-        assert_equal {{library_name lib1 engine LUA functions {{name func1 description {} flags {}}}}} [r function list]
-        if {$functions_only} {
-            assert_equal 0 [r dbsize]
-        } else {
-            assert_equal 100000 [r dbsize]
-        }
+        assert_equal 100000 [r dbsize]
     }
 
-    foreach {functions_only} {no yes} {
-
-    test "Dumping an RDB - functions only: $functions_only" {
+    test "Dumping an RDB" {
         # Disk-based master
         assert_match "OK" [r config set repl-diskless-sync no]
-        test_valkey_cli_rdb_dump $functions_only
+        test_valkey_cli_rdb_dump
 
         # Disk-less master
         assert_match "OK" [r config set repl-diskless-sync yes]
         assert_match "OK" [r config set repl-diskless-sync-delay 0]
-        test_valkey_cli_rdb_dump $functions_only
+        test_valkey_cli_rdb_dump
     } {} {needs:repl needs:debug}
-
-    } ;# foreach functions_only
 
     test "Scan mode" {
         r flushdb

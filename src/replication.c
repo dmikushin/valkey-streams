@@ -36,9 +36,7 @@
 #include "server.h"
 #include "sds.h"
 #include "bio.h"
-#include "functions.h"
 #include "connection.h"
-#include "module.h"
 #include "io_threads.h"
 #include "rdb_transcoder.h"
 #include "bgiteration.h"
@@ -978,9 +976,7 @@ void replicationFeedMonitors(client *c, list *monitors, int dictid, robj **argv,
 
     gettimeofday(&tv, NULL);
     cmdrepr = sdscatprintf(cmdrepr, "%ld.%06ld ", (long)tv.tv_sec, (long)tv.tv_usec);
-    if (c->flag.script) {
-        cmdrepr = sdscatprintf(cmdrepr, "[%d lua] ", dictid);
-    } else if (c->flag.unix_socket) {
+    if (c->flag.unix_socket) {
         cmdrepr = sdscatprintf(cmdrepr, "[%d unix:%s] ", dictid, server.unixsocket);
     } else {
         cmdrepr = sdscatprintf(cmdrepr, "[%d %s] ", dictid, getClientPeerId(c));
@@ -1237,8 +1233,6 @@ int primaryTryPartialResynchronization(client *c, long long psync_offset) {
 
     refreshGoodReplicasCount();
 
-    /* Fire the replica change modules event. */
-    moduleFireServerEvent(VALKEYMODULE_EVENT_REPLICA_CHANGE, VALKEYMODULE_SUBEVENT_REPLICA_CHANGE_ONLINE, NULL);
 
     return C_OK; /* The caller can return, no full resync needed. */
 
@@ -1719,10 +1713,6 @@ void freeClientReplicationData(client *c) {
         if (getClientType(c) == CLIENT_TYPE_REPLICA && listLength(server.replicas) == 0)
             server.repl_no_replicas_since = server.unixtime;
         refreshGoodReplicasCount();
-        /* Fire the replica change modules event. */
-        if (c->repl_data->repl_state == REPLICA_STATE_ONLINE)
-            moduleFireServerEvent(VALKEYMODULE_EVENT_REPLICA_CHANGE, VALKEYMODULE_SUBEVENT_REPLICA_CHANGE_OFFLINE,
-                                  NULL);
     }
     if (c->flag.primary) replicationHandlePrimaryDisconnection();
     sdsfree(c->repl_data->replica_addr);
@@ -1754,8 +1744,7 @@ void freeClientReplicationData(client *c) {
  * lz4: accepts LZ4 streaming-compressed replication payloads.
  * zstd: accepts Zstd streaming-compressed replication payloads.
  * inband-repl: supports RDB_OPCODE_UPDATE for inline replication during forkless sync;
- *              replicas configured for swapdb loading or with a module that does not
- *              handle forkless operations do not advertise it.
+ *              replicas configured for swapdb loading do not advertise it.
  *
  * - ack <offset> [fack <aofofs>]
  * Replica informs the primary the amount of replication stream that it
@@ -1770,9 +1759,8 @@ void freeClientReplicationData(client *c) {
  * Only wants RDB snapshot without replication buffer.
  *
  * - rdb-filter-only <include-filters>
- * Define "include" filters for the RDB snapshot. Currently we only support
- * a single include filter: "functions". Passing an empty string "" will
- * result in an empty RDB.
+ * Define "include" filters for the RDB snapshot. No filters are supported:
+ * passing an empty string "" will result in an empty RDB.
  *
  * - version <major.minor.patch>
  * The replica reports its version.
@@ -1890,12 +1878,9 @@ void replconfCommand(client *c) {
                 c->flag.repl_rdbonly = 0;
         } else if (!strcasecmp(objectGetVal(c->argv[j]), "rdb-filter-only")) {
             /* REPLCONFG RDB-FILTER-ONLY is used to define "include" filters
-             * for the RDB snapshot. Currently we only support a single
-             * include filter: "functions". In the future we may want to add
-             * other filters like key patterns, key types, non-volatile, module
-             * aux fields, ...
-             * We might want to add the complementing "RDB-FILTER-EXCLUDE" to
-             * filter out certain data. */
+             * for the RDB snapshot. No include filters are supported, so the
+             * only valid value is an empty list, which requests an RDB
+             * without data (used by valkey-cli --replica). */
             int filter_count, i;
             sds *filters;
             if (!(filters = sdssplitargs(objectGetVal(c->argv[j + 1]), &filter_count))) {
@@ -1904,15 +1889,10 @@ void replconfCommand(client *c) {
             }
             /* By default filter out all parts of the rdb */
             c->repl_data->replica_req |= REPLICA_REQ_RDB_EXCLUDE_DATA;
-            c->repl_data->replica_req |= REPLICA_REQ_RDB_EXCLUDE_FUNCTIONS;
             for (i = 0; i < filter_count; i++) {
-                if (!strcasecmp(filters[i], "functions"))
-                    c->repl_data->replica_req &= ~REPLICA_REQ_RDB_EXCLUDE_FUNCTIONS;
-                else {
-                    addReplyErrorFormat(c, "Unsupported rdb-filter-only option: %s", (char *)filters[i]);
-                    sdsfreesplitres(filters, filter_count);
-                    return;
-                }
+                addReplyErrorFormat(c, "Unsupported rdb-filter-only option: %s", (char *)filters[i]);
+                sdsfreesplitres(filters, filter_count);
+                return;
             }
             sdsfreesplitres(filters, filter_count);
         } else if (!strcasecmp(objectGetVal(c->argv[j]), "version")) {
@@ -1962,7 +1942,6 @@ void replconfCommand(client *c) {
  * It does a few things:
  * 1) Put the replica in ONLINE state.
  * 2) Update the count of "good replicas".
- * 3) Trigger the module event.
  *
  * the return value indicates that the replica should be disconnected.
  * */
@@ -1984,8 +1963,6 @@ static int replicaPutOnline(client *replica) {
     replica->repl_data->repl_ack_time = server.unixtime; /* Prevent false timeout. */
 
     refreshGoodReplicasCount();
-    /* Fire the replica change modules event. */
-    moduleFireServerEvent(VALKEYMODULE_EVENT_REPLICA_CHANGE, VALKEYMODULE_SUBEVENT_REPLICA_CHANGE_ONLINE, NULL);
     serverLog(LL_NOTICE, "Synchronization with replica %s succeeded", replicationGetReplicaName(replica));
 
     return 1;
@@ -2526,19 +2503,6 @@ static int useDisklessLoad(void) {
                   server.repl_diskless_load == REPL_DISKLESS_LOAD_FLUSH_BEFORE_LOAD ||
                   (server.repl_diskless_load == REPL_DISKLESS_LOAD_WHEN_DB_EMPTY && dbTotalServerKeyCount() == 0);
 
-    if (enabled) {
-        /* Check all modules handle read errors; otherwise, it's not safe to use diskless load. */
-        if (!moduleAllDatatypesHandleErrors()) {
-            serverLog(LL_NOTICE, "Skipping diskless-load because there are modules that don't handle read errors.");
-            enabled = 0;
-        }
-        /* Check all modules handle async replication; otherwise, it's not safe to use diskless load. */
-        else if (server.repl_diskless_load == REPL_DISKLESS_LOAD_SWAPDB && !moduleAllModulesHandleReplAsyncLoad()) {
-            serverLog(LL_NOTICE,
-                      "Skipping diskless-load because there are modules that are not aware of async replication.");
-            enabled = 0;
-        }
-    }
     return enabled;
 }
 
@@ -2559,19 +2523,6 @@ serverDb **disklessLoadInitTempDb(void) {
  * when the loading succeeded or failed. */
 void disklessLoadDiscardTempDb(serverDb **tempDb) {
     discardTempDb(tempDb);
-}
-
-/* Helper function to initialize temp function lib context.
- * The temp ctx may be populated by functionsLibCtxSwapWithCurrent or
- * freed by disklessLoadDiscardFunctionsLibCtx later. */
-functionsLibCtx *disklessLoadFunctionsLibCtxCreate(void) {
-    return functionsLibCtxCreate();
-}
-
-/* Helper function to discard our temp function lib context
- * when the loading succeeded or failed. */
-void disklessLoadDiscardFunctionsLibCtx(functionsLibCtx *temp_functions_lib_ctx) {
-    freeFunctionsAsync(temp_functions_lib_ctx, NULL);
 }
 
 /* If we know we got an entirely different data set from our primary
@@ -2716,8 +2667,6 @@ void replicaAfterLoadPrimaryRDB(connection *conn, rdbSaveInfo *rsi, int disk_bas
         captureReplFullSyncCompleteDuration();
     }
 
-    /* Fire the primary link modules event. */
-    moduleFireServerEvent(VALKEYMODULE_EVENT_PRIMARY_LINK_CHANGE, VALKEYMODULE_SUBEVENT_PRIMARY_LINK_UP, NULL);
     if (server.repl_state == REPL_STATE_CONNECTED) {
         /* After a full resynchronization we use the replication ID and
          * offset of the primary. The secondary ID / offset are cleared since
@@ -2763,18 +2712,14 @@ void replicaAfterLoadPrimaryRDB(connection *conn, rdbSaveInfo *rsi, int disk_bas
 int replicaLoadPrimaryRDBFromSocket(connection *conn, char *buf, char *eofmark, int *usemark, rdbSaveInfo *rsi) {
     rio rdb;
     serverDb **dbarray;
-    functionsLibCtx *functions_lib_ctx;
     serverDb **diskless_load_tempDb = NULL;
-    functionsLibCtx *temp_functions_lib_ctx = NULL;
     int empty_db_flags = server.repl_replica_lazy_flush ? EMPTYDB_ASYNC : EMPTYDB_NO_FLAGS;
     int asyncLoading = 0;
 
     if (server.repl_diskless_load == REPL_DISKLESS_LOAD_SWAPDB) {
         /* Initialize empty tempDb dictionaries. */
         diskless_load_tempDb = disklessLoadInitTempDb();
-        temp_functions_lib_ctx = disklessLoadFunctionsLibCtxCreate();
 
-        moduleFireServerEvent(VALKEYMODULE_EVENT_REPL_ASYNC_LOAD, VALKEYMODULE_SUBEVENT_REPL_ASYNC_LOAD_STARTED, NULL);
         /* Async loading means we continue serving read commands during full resync, and
          * "swap" the new db with the old db only when loading is done.
          * It is enabled only on SWAPDB diskless replication when primary replication ID hasn't changed,
@@ -2784,13 +2729,11 @@ int replicaLoadPrimaryRDBFromSocket(connection *conn, char *buf, char *eofmark, 
             asyncLoading = 1;
         }
         dbarray = diskless_load_tempDb;
-        functions_lib_ctx = temp_functions_lib_ctx;
     } else {
         /* We will soon start loading the RDB from socket, the replication history is changed,
          * we must discard the cached primary structure and force resync of sub-replicas. */
         replicationAttachToNewPrimary();
         dbarray = server.db;
-        functions_lib_ctx = functionsLibCtxGetCurrent();
     }
 
     rioInitWithConn(&rdb, conn, server.repl_transfer_size);
@@ -2801,10 +2744,10 @@ int replicaLoadPrimaryRDBFromSocket(connection *conn, char *buf, char *eofmark, 
     connRecvTimeout(conn, server.repl_timeout * 1000);
 
     serverLog(LL_NOTICE, "PRIMARY <-> REPLICA sync: Loading DB in memory");
-    startLoading(server.repl_transfer_size, RDBFLAGS_REPLICATION, asyncLoading);
+    startLoading(server.repl_transfer_size, asyncLoading);
     if (replicationSupportSkipRDBChecksum(conn, 1, *usemark)) rdb.flags |= RIO_FLAG_SKIP_RDB_CHECKSUM;
     int loadingFailed = 0;
-    rdbLoadingCtx loadingCtx = {.dbarray = dbarray, .functions_lib_ctx = functions_lib_ctx};
+    rdbLoadingCtx loadingCtx = {.dbarray = dbarray};
     int flags = RDBFLAGS_REPLICATION;
     /* If we aren't using the swapdb method, then we want to empty the data before loading the rdb */
     if (server.repl_diskless_load != REPL_DISKLESS_LOAD_SWAPDB) flags |= RDBFLAGS_EMPTY_DATA;
@@ -2823,16 +2766,12 @@ int replicaLoadPrimaryRDBFromSocket(connection *conn, char *buf, char *eofmark, 
     }
 
     if (loadingFailed) {
-        stopLoading(0);
+        stopLoading();
         rioFreeConn(&rdb, NULL);
 
         if (server.repl_diskless_load == REPL_DISKLESS_LOAD_SWAPDB) {
             /* Discard potentially partially loaded tempDb. */
-            moduleFireServerEvent(VALKEYMODULE_EVENT_REPL_ASYNC_LOAD, VALKEYMODULE_SUBEVENT_REPL_ASYNC_LOAD_ABORTED,
-                                  NULL);
-
             disklessLoadDiscardTempDb(diskless_load_tempDb);
-            disklessLoadDiscardFunctionsLibCtx(temp_functions_lib_ctx);
             serverLog(LL_NOTICE, "PRIMARY <-> REPLICA sync: Discarding temporary DB in background");
         } else {
             /* If we received RDB_INCOMPATIBLE, the old data was preserved */
@@ -2861,12 +2800,6 @@ int replicaLoadPrimaryRDBFromSocket(connection *conn, char *buf, char *eofmark, 
         serverLog(LL_NOTICE, "PRIMARY <-> REPLICA sync: Swapping active DB with loaded DB");
         swapMainDbWithTempDb(diskless_load_tempDb);
 
-        /* swap existing functions ctx with the temporary one */
-        functionsLibCtxSwapWithCurrent(temp_functions_lib_ctx, 1);
-
-        moduleFireServerEvent(VALKEYMODULE_EVENT_REPL_ASYNC_LOAD, VALKEYMODULE_SUBEVENT_REPL_ASYNC_LOAD_COMPLETED,
-                              NULL);
-
         /* Delete the old db as it's useless now. */
         disklessLoadDiscardTempDb(diskless_load_tempDb);
         serverLog(LL_NOTICE, "PRIMARY <-> REPLICA sync: Discarding old DB in background");
@@ -2875,7 +2808,7 @@ int replicaLoadPrimaryRDBFromSocket(connection *conn, char *buf, char *eofmark, 
     /* Inform about db change, as replication was diskless and didn't cause a save. */
     server.dirty++;
 
-    stopLoading(1);
+    stopLoading();
 
     /* Cleanup and restore the socket to the original state to continue
      * with the normal replication. */
@@ -2974,11 +2907,6 @@ int replicaLoadPrimaryRDBFromDisk(rdbSaveInfo *rsi) {
 /* Asynchronously read the SYNC payload we receive from a primary, parse it,
  * and load it directly to memory without going through the disk */
 void replicaReceiveRDBFromPrimaryToMemory(connection *conn) {
-    /* During full sync, the functions engine is freed right before loading
-     * the RDB. To avoid this happening while a function is still running,
-     * delay full sync processing until it finishes. */
-    if (isInsideYieldingLongCommand()) return;
-
     char buf[PROTO_IOBUF_LEN];
     int ret;
     rdbSaveInfo rsi = RDB_SAVE_INFO_INIT;
@@ -4350,8 +4278,8 @@ int syncWithPrimaryHandleSendHandshakeState(connection *conn) {
         lens[argc] = strlen(REPLICA_CAPA_SKIP_RDB_CHECKSUM_STR);
         argc++;
     }
-    /* Inline commands require direct loading and modules that handle forkless operations. */
-    if (server.repl_diskless_load != REPL_DISKLESS_LOAD_SWAPDB && moduleAllModulesHandleForkless()) {
+    /* Inline commands require direct loading. */
+    if (server.repl_diskless_load != REPL_DISKLESS_LOAD_SWAPDB) {
         argv[argc] = "capa";
         lens[argc] = strlen("capa");
         argc++;
@@ -4970,13 +4898,6 @@ void replicationSetPrimary(char *ip, int port, int full_sync_required, bool disc
         replicationCachePrimaryUsingMyself();
     }
 
-    /* Fire the role change modules event. */
-    moduleFireServerEvent(VALKEYMODULE_EVENT_REPLICATION_ROLE_CHANGED, VALKEYMODULE_EVENT_REPLROLECHANGED_NOW_REPLICA,
-                          NULL);
-
-    /* Fire the primary link modules event. */
-    if (server.repl_state == REPL_STATE_CONNECTED)
-        moduleFireServerEvent(VALKEYMODULE_EVENT_PRIMARY_LINK_CHANGE, VALKEYMODULE_SUBEVENT_PRIMARY_LINK_DOWN, NULL);
 
     server.repl_state = REPL_STATE_CONNECT;
     /* Allow trying dual-channel-replication with the new primary. If new primary doesn't
@@ -4989,9 +4910,6 @@ void replicationSetPrimary(char *ip, int port, int full_sync_required, bool disc
 void replicationUnsetPrimary(void) {
     if (server.primary_host == NULL) return; /* Nothing to do. */
 
-    /* Fire the primary link modules event. */
-    if (server.repl_state == REPL_STATE_CONNECTED)
-        moduleFireServerEvent(VALKEYMODULE_EVENT_PRIMARY_LINK_CHANGE, VALKEYMODULE_SUBEVENT_PRIMARY_LINK_DOWN, NULL);
 
     /* Clear primary_host first, since the freeClient calls
      * replicationHandlePrimaryDisconnection which can attempt to re-connect. */
@@ -5041,9 +4959,6 @@ void replicationUnsetPrimary(void) {
     /* Reset full sync complete duration since we are no longer a replica */
     server.repl_full_sync_complete_duration_ms = -1;
 
-    /* Fire the role change modules event. */
-    moduleFireServerEvent(VALKEYMODULE_EVENT_REPLICATION_ROLE_CHANGED, VALKEYMODULE_EVENT_REPLROLECHANGED_NOW_PRIMARY,
-                          NULL);
 
     /* Restart the AOF subsystem in case we shut it down during a sync when
      * we were still a replica. */
@@ -5053,10 +4968,6 @@ void replicationUnsetPrimary(void) {
 /* This function is called when the replica lose the connection with the
  * primary into an unexpected way. */
 void replicationHandlePrimaryDisconnection(void) {
-    /* Fire the primary link modules event. */
-    if (server.repl_state == REPL_STATE_CONNECTED)
-        moduleFireServerEvent(VALKEYMODULE_EVENT_PRIMARY_LINK_CHANGE, VALKEYMODULE_SUBEVENT_PRIMARY_LINK_DOWN, NULL);
-
     server.primary = NULL;
 
     /* freeClient(primary) can be deferred via freeClientAsync when the client
@@ -5338,7 +5249,7 @@ void replicationDiscardCachedPrimary(void) {
 
 /* Replication: Replica side.
  * This method performs the necessary steps to establish a connection with the primary server.
- * It sets private data, updates flags, and fires an event to notify modules about the primary link change. */
+ * It sets private data and updates flags. */
 void establishPrimaryConnection(void) {
     connSetPrivateData(server.primary->conn, server.primary);
     server.primary->flag.close_after_reply = 0;
@@ -5347,9 +5258,6 @@ void establishPrimaryConnection(void) {
     server.primary->last_interaction = server.unixtime;
     server.repl_state = REPL_STATE_CONNECTED;
     server.repl_down_since = 0;
-
-    /* Fire the primary link modules event. */
-    moduleFireServerEvent(VALKEYMODULE_EVENT_PRIMARY_LINK_CHANGE, VALKEYMODULE_SUBEVENT_PRIMARY_LINK_UP, NULL);
 }
 
 /* Replication: Replica side.
@@ -5470,15 +5378,6 @@ void replicationRequestAckFromReplicas(void) {
     server.get_ack_from_replicas = 1;
 }
 
-/* This function return client woff. If the script is currently running,
- * returns the actual client woff */
-long long getClientWriteOffset(client *c) {
-    if (scriptIsRunning()) {
-        c = scriptGetCaller();
-    }
-    return c->woff;
-}
-
 /* Return the number of replicas that already acknowledged the specified
  * replication offset. */
 int replicationCountAcksByOffset(long long offset) {
@@ -5518,7 +5417,7 @@ int replicationCountAOFAcksByOffset(long long offset) {
 void waitCommand(client *c) {
     mstime_t timeout;
     long numreplicas, ackreplicas;
-    long long offset = getClientWriteOffset(c);
+    long long offset = c->woff;
 
     if (server.primary_host) {
         addReplyError(
@@ -5571,7 +5470,7 @@ void waitaofCommand(client *c) {
         return;
     }
 
-    long long offset = getClientWriteOffset(c);
+    long long offset = c->woff;
 
     /* First try without blocking at all. */
     ackreplicas = replicationCountAOFAcksByOffset(offset);

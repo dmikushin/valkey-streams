@@ -7,12 +7,10 @@
         "arity": -2,
         "function": "watchCommand",
         "command_flags": [
-            "NOSCRIPT",
             "LOADING",
             "STALE",
             "FAST",
-            "NO_MULTI",
-            "ALLOW_BUSY"
+            "NO_MULTI"
         ],
         "acl_categories": [
             "FAST",

@@ -154,13 +154,11 @@ tags {"needs:debug"} {
         r config set lazyfree-lazy-expire no
         r flushdb
         if {$::valgrind} {set count 100000} else {set count 1000000}
-        r eval {
-            local i = 0
-            while (i < tonumber(ARGV[1])) do
-                redis.call('sadd',KEYS[1],i)
-                i = i+1
-             end
-        } 1 mybigkey $count
+        for {set i 0} {$i < $count} {incr i 10000} {
+            set members {}
+            for {set j $i} {$j < $i + 10000 && $j < $count} {incr j} { lappend members $j }
+            r sadd mybigkey {*}$members
+        }
         r pexpire mybigkey 50
         wait_for_condition 5 100 {
             [r dbsize] == 0

@@ -14,11 +14,9 @@
         ],
         "command_flags": [
             "ADMIN",
-            "NOSCRIPT",
             "LOADING",
             "STALE",
-            "NO_MULTI",
-            "ALLOW_BUSY"
+            "NO_MULTI"
         ],
         "arguments": [
             {

@@ -305,7 +305,7 @@ void *bioProcessBackgroundJobs(void *arg) {
             replicaReceiveRDBFromPrimaryToDisk(job->save_to_disk_args.conn, job->save_to_disk_args.is_dual_channel,
                                                job->save_to_disk_args.target_algo);
         } else if (job_type == BIO_TLS_RELOAD) {
-#if defined(USE_OPENSSL) && USE_OPENSSL == 1 /* BUILD_YES */
+#ifdef USE_OPENSSL
             tlsConfigureAsync();
 #else
             serverPanic("BIO_TLS_RELOAD job type requires built-in TLS (BUILD_TLS=yes).");

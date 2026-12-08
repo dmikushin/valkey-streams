@@ -32,10 +32,7 @@
 #include "hotkeys.h"
 #include "ordered_index.h"
 #include "latency.h"
-#include "script.h"
-#include "functions.h"
 #include "io_threads.h"
-#include "module.h"
 #include "vector.h"
 #include "expire.h"
 #include "bgiteration.h"
@@ -88,11 +85,7 @@ robj *lookupKey(serverDb *db, robj *key, int flags) {
         /* Forcing deletion of expired keys on a replica makes the replica
          * inconsistent with the primary. We forbid it on readonly replicas, but
          * we have to allow it on writable replicas to make write commands
-         * behave consistently.
-         *
-         * It's possible that the WRITE flag is set even during a readonly
-         * command, since the command may trigger events that cause modules to
-         * perform additional writes. */
+         * behave consistently. */
         int is_ro_replica = server.primary_host && server.repl_replica_ro;
         int expire_flags = 0;
         if (flags & LOOKUP_WRITE && !is_ro_replica) expire_flags |= EXPIRE_FORCE_DELETE_EXPIRED;
@@ -298,18 +291,8 @@ static void dbSetValue(serverDb *db, robj *key, robj **valref, int overwrite, vo
     robj *new;
 
     if (overwrite) {
-        /* VM_StringDMA may call dbUnshareStringValue which may free val, so we
-         * need to incr to retain old */
-        incrRefCount(old);
-        /* Although the key is not really deleted from the database, we regard
-         * overwrite as two steps of unlink+add, so we still need to call the unlink
-         * callback of the module. */
-        moduleNotifyKeyUnlink(key, old, db->id, DB_FLAG_KEY_OVERWRITE);
-        /* We want to try to unblock any module clients or clients using a blocking XREADGROUP */
+        /* We want to try to unblock clients using a blocking XREADGROUP */
         signalDeletedKeyAsReady(db, key, old->type);
-        decrRefCount(old);
-        /* Because of VM_StringDMA, old may be changed, so we need get old again */
-        old = *oldref;
     }
 
     if ((old->refcount == 1 && old->encoding != OBJ_ENCODING_EMBSTR) &&
@@ -358,7 +341,7 @@ static void dbSetValue(serverDb *db, robj *key, robj **valref, int overwrite, vo
     if (tryOffloadFreeObjToIOThreads(old) == C_OK) {
         /* OK */
     } else if (server.lazyfree_lazy_server_del) {
-        freeObjAsync(key, old, db->id);
+        freeObjAsync(old);
     } else {
         decrRefCount(old);
     }
@@ -453,17 +436,8 @@ int dbGenericDeleteWithDictIndex(serverDb *db, robj *key, int async, int flags, 
         hotkeysRecordDelete(key, db->id, flags);
 
         robj *val = *ref;
-        /* VM_StringDMA may call dbUnshareStringValue which may free val, so we
-         * need to incr to retain val */
-        incrRefCount(val);
-        /* Tells the module that the key has been unlinked from the database. */
-        moduleNotifyKeyUnlink(key, val, db->id, flags);
-        /* We want to try to unblock any module clients or clients using a blocking XREADGROUP */
+        /* We want to try to unblock clients using a blocking XREADGROUP */
         signalDeletedKeyAsReady(db, key, val->type);
-        /* Match the incrRefCount above. */
-        decrRefCount(val);
-        /* Because of dbUnshareStringValue, the val in de may change. */
-        val = *ref;
 
         /* Delete from keys and expires tables. This will not free the object.
          * (The expires table has no destructor callback.) */
@@ -481,7 +455,7 @@ int dbGenericDeleteWithDictIndex(serverDb *db, robj *key, int async, int flags, 
         }
 
         if (async) {
-            freeObjAsync(key, val, db->id);
+            freeObjAsync(val);
         } else {
             decrRefCount(val);
         }
@@ -615,7 +589,7 @@ long long emptyDbStructure(serverDb **dbarray, int dbnum, int async, void(callba
     return removed;
 }
 
-/* Remove all data (keys and functions) from all the databases in a
+/* Remove all keys from all the databases in a
  * server. If callback is given the function is called from
  * time to time to signal that work is in progress.
  *
@@ -624,16 +598,13 @@ long long emptyDbStructure(serverDb **dbarray, int dbnum, int async, void(callba
  *
  * Flags are be EMPTYDB_NO_FLAGS if no special flags are specified or
  * EMPTYDB_ASYNC if we want the memory to be freed in a different thread
- * and the function to return ASAP. EMPTYDB_NOFUNCTIONS can also be set
- * to specify that we do not want to delete the functions.
+ * and the function to return ASAP.
  *
  * On success the function returns the number of keys removed from the
  * database(s). Otherwise, -1 is returned in the specific case the
  * DB number is out of range, and errno is set to EINVAL. */
 long long emptyData(int dbnum, int flags, void(callback)(hashtable *)) {
     int async = (flags & EMPTYDB_ASYNC);
-    int with_functions = !(flags & EMPTYDB_NOFUNCTIONS);
-    ValkeyModuleFlushInfoV1 fi = {VALKEYMODULE_FLUSHINFO_VERSION, !async, dbnum};
     long long removed = 0;
 
     if (dbnum < -1 || dbnum >= server.dbnum) {
@@ -643,9 +614,6 @@ long long emptyData(int dbnum, int flags, void(callback)(hashtable *)) {
 
     /* bgIteration must be notified for flushall. */
     if (dbnum == -1) bgIteration_flushall();
-
-    /* Fire the flushdb modules event. */
-    moduleFireServerEvent(VALKEYMODULE_EVENT_FLUSHDB, VALKEYMODULE_SUBEVENT_FLUSHDB_START, &fi);
 
     /* Make sure the WATCHed keys are affected by the FLUSH* commands.
      * Note that we need to call the function while the keys are still
@@ -663,15 +631,6 @@ long long emptyData(int dbnum, int flags, void(callback)(hashtable *)) {
     }
 
     if (dbnum == -1) flushReplicaKeysWithExpireList(async);
-
-    if (with_functions) {
-        serverAssert(dbnum == -1);
-        functionReset(async);
-    }
-
-    /* Also fire the end event. Note that this event will fire almost
-     * immediately after the start event if the flush is asynchronous. */
-    moduleFireServerEvent(VALKEYMODULE_EVENT_FLUSHDB, VALKEYMODULE_SUBEVENT_FLUSHDB_END, &fi);
 
     return removed;
 }
@@ -818,8 +777,7 @@ void flushdbCommand(client *c) {
 
     if (parseFlushCommandFlagsOrReply(c, &flags) == C_ERR) return;
 
-    /* flushdb should not flush the functions */
-    server.dirty += emptyData(c->db->id, flags | EMPTYDB_NOFUNCTIONS, NULL);
+    server.dirty += emptyData(c->db->id, flags, NULL);
 
     /* Without the forceCommandPropagation, when DB was already empty,
      * FLUSHDB will neither be replicated nor put into the AOF. */
@@ -842,8 +800,7 @@ void flushallCommand(client *c) {
     int flags;
     if (parseFlushCommandFlagsOrReply(c, &flags) == C_ERR) return;
 
-    /* flushall should not flush the functions */
-    flushAllDataAndResetRDB(flags | EMPTYDB_NOFUNCTIONS);
+    flushAllDataAndResetRDB(flags);
 
     /* Without the forceCommandPropagation, when DBs were already empty,
      * FLUSHALL will neither be replicated nor put into the AOF. */
@@ -960,22 +917,6 @@ typedef struct {
     int only_keys;  /* set to 1 means to return keys only */
 } scanData;
 
-/* Helper function to compare key type in scan commands */
-int objectTypeCompare(robj *o, long long target) {
-    if (o->type != OBJ_MODULE) {
-        if (o->type != target)
-            return 0;
-        else
-            return 1;
-    }
-    /* module type compare */
-    long long mt = (long long)VALKEYMODULE_TYPE_SIGN(((moduleValue *)objectGetVal(o))->type->id);
-    if (target != -mt)
-        return 0;
-    else
-        return 1;
-}
-
 static void addScanDataItem(vector *result, const char *buf, size_t len) {
     stringRef *item = vectorPush(result);
     item->buf = buf;
@@ -990,7 +931,7 @@ void keysScanCallback(void *privdata, void *entry, int didx) {
 
     /* Filter an object if it isn't the type we want. */
     if (data->type != LLONG_MAX) {
-        if (!objectTypeCompare(obj, data->type)) return;
+        if (obj->type != data->type) return;
     }
 
     sds key = objectGetKey(obj);
@@ -1083,7 +1024,7 @@ int parseScanCursorOrReply(client *c, sds buf, unsigned long long *cursor) {
     return C_OK;
 }
 
-char *obj_type_name[OBJ_TYPE_MAX] = {"string", "list", "set", "zset", "hash", NULL, /* module type is special */
+char *obj_type_name[OBJ_TYPE_MAX] = {"string", "list", "set", "zset", "hash", NULL, /* 5 is unused */
                                      "stream", "pathhash"};
 
 /* Helper function to get type from a string in scan commands */
@@ -1093,9 +1034,6 @@ long long getObjectTypeByName(char *name) {
             return i;
         }
     }
-
-    moduleType *mt = moduleTypeLookupModuleByNameIgnoreCase(name);
-    if (mt != NULL) return -(VALKEYMODULE_TYPE_SIGN(mt->id));
 
     return LLONG_MAX;
 }
@@ -1107,12 +1045,7 @@ char *getObjectTypeName(robj *o) {
 
     serverAssert(o->type >= 0 && o->type < OBJ_TYPE_MAX);
 
-    if (o->type == OBJ_MODULE) {
-        moduleValue *mv = objectGetVal(o);
-        return mv->type->name;
-    } else {
-        return obj_type_name[o->type];
-    }
+    return obj_type_name[o->type];
 }
 
 /* Parse options for SCAN, HSCAN, SSCAN and ZSCAN commands,
@@ -1403,21 +1336,6 @@ void shutdownCommand(client *c) {
         return;
     }
 
-    if (!(flags & SHUTDOWN_NOSAVE) && isInsideYieldingLongCommand()) {
-        /* Script timed out. Shutdown allowed only with the NOSAVE flag. See
-         * also processCommand where these errors are returned. */
-        if (server.busy_module_yield_flags && server.busy_module_yield_reply) {
-            addReplyErrorFormat(c, "-BUSY %s", server.busy_module_yield_reply);
-        } else if (server.busy_module_yield_flags) {
-            addReplyErrorObject(c, shared.slowmoduleerr);
-        } else if (scriptIsEval()) {
-            addReplyErrorObject(c, shared.slowevalerr);
-        } else {
-            addReplyErrorObject(c, shared.slowscripterr);
-        }
-        return;
-    }
-
     /* Clear pending_command to avoid re-execution. */
     c->flag.pending_command = 0;
     blockClientShutdown(c);
@@ -1619,10 +1537,6 @@ void copyCommand(client *c) {
     case OBJ_HASH: newobj = hashTypeDup(o); break;
     case OBJ_STREAM: newobj = streamDup(o); break;
     case OBJ_PATH_HASH: newobj = pathHashTypeDup(o); break;
-    case OBJ_MODULE:
-        newobj = moduleTypeDupOrReply(c, key, newkey, dst->id, o);
-        if (!newobj) return;
-        break;
     default: addReplyError(c, "unknown type object"); return;
     }
 
@@ -1816,8 +1730,6 @@ void swapdbCommand(client *c) {
         addReplyError(c, "DB index is out of range");
         return;
     } else {
-        ValkeyModuleSwapDbInfo si = {VALKEYMODULE_SWAPDBINFO_VERSION, id1, id2};
-        moduleFireServerEvent(VALKEYMODULE_EVENT_SWAPDB, 0, &si);
         server.dirty++;
         addReply(c, shared.ok);
     }
@@ -1964,12 +1876,7 @@ void propagateDeletion(serverDb *db, robj *key, int lazy) {
     argv[0] = lazy ? shared.unlink : shared.del;
     argv[1] = key;
 
-    /* If the primary decided to delete a key we must propagate it to replicas no matter what.
-     * Even if module executed a command without asking for propagation. */
-    int prev_replication_allowed = server.replication_allowed;
-    server.replication_allowed = 1;
     alsoPropagate(db->id, argv, 2, PROPAGATE_AOF | PROPAGATE_REPL);
-    server.replication_allowed = prev_replication_allowed;
 }
 
 #define EXPIRE_BULK_LIMIT ((size_t)1024) /* Maximum number of fields to active-expire (per replicated HDEL command */
@@ -1977,13 +1884,9 @@ void propagateDeletion(serverDb *db, robj *key, int lazy) {
 /* Propagate HDEL commands for deleted hash fields to AOF and replicas.
  *
  * This function builds and propagates a single HDEL command with multiple fields
- * for the given hash object `o`. It temporarily enables replication (if needed),
- * constructs the command using the field names, and sends it via alsoPropagate().
+ * for the given hash object `o`. It constructs the command using the field names, and sends it via alsoPropagate().
  * Returns how many fields where propagated */
 int propagateFieldsDeletion(serverDb *db, robj *o, size_t n_fields, robj *fields[]) {
-    int prev_replication_allowed = server.replication_allowed;
-    server.replication_allowed = 1;
-
     robj *argv[EXPIRE_BULK_LIMIT + 2]; /* HDEL + key + fields */
     if (n_fields > EXPIRE_BULK_LIMIT) n_fields = EXPIRE_BULK_LIMIT;
 
@@ -1997,7 +1900,6 @@ int propagateFieldsDeletion(serverDb *db, robj *o, size_t n_fields, robj *fields
     }
 
     alsoPropagate(db->id, argv, argc, PROPAGATE_AOF | PROPAGATE_REPL);
-    server.replication_allowed = prev_replication_allowed;
     for (int i = 0; i < argc; i++) {
         decrRefCount(argv[i]);
     }
@@ -2210,10 +2112,6 @@ unsigned long long dbSize(serverDb *db) {
     return (db->keys) ? kvstoreSize(db->keys) : 0;
 }
 
-unsigned long long dbScan(serverDb *db, unsigned long long cursor, kvstoreScanFunction scan_cb, void *privdata) {
-    return kvstoreScan(db->keys, cursor, -1, -1, scan_cb, NULL, privdata);
-}
-
 /* -----------------------------------------------------------------------------
  * API to get key arguments from commands
  * ---------------------------------------------------------------------------*/
@@ -2353,13 +2251,12 @@ int getKeysUsingKeySpecs(struct serverCommand *cmd, robj **argv, int argc, int s
 
         for (i = first; i <= last; i += step) {
             if (i >= argc || i < first) {
-                /* Modules commands, and standard commands with a not fixed number
-                 * of arguments (negative arity parameter) do not have dispatch
-                 * time arity checks, so we need to handle the case where the user
-                 * passed an invalid number of arguments here. In this case we
-                 * return no keys and expect the command implementation to report
-                 * an arity or syntax error. */
-                if (cmd->flags & CMD_MODULE || cmd->arity < 0) {
+                /* Commands with a not fixed number of arguments (negative arity
+                 * parameter) do not have dispatch time arity checks, so we need to
+                 * handle the case where the user passed an invalid number of
+                 * arguments here. In this case we return no keys and expect the
+                 * command implementation to report an arity or syntax error. */
+                if (cmd->arity < 0) {
                     continue;
                 } else {
                     serverPanic("%s built-in command declared keys positions"
@@ -2423,9 +2320,6 @@ int getKeysFromCommandWithSpecs(struct serverCommand *cmd,
          * fall back to the callback method. */
     }
 
-    /* Resort to getkeys callback methods. */
-    if (cmd->flags & CMD_MODULE_GETKEYS) return moduleGetCommandKeysViaAPI(cmd, argv, argc, result);
-
     /* We use native getkeys as a last resort, since not all these native getkeys provide
      * flags properly (only the ones that correspond to INVALID, INCOMPLETE or VARIABLE_FLAGS do.*/
     if (cmd->getkeys_proc) return cmd->getkeys_proc(cmd, argv, argc, result);
@@ -2439,8 +2333,7 @@ int doesCommandHaveKeys(struct serverCommand *cmd) {
     /* If the command has getkeys_proc but all its key-specs are NOT_KEY,
      * the proc is only used for slot routing, not for real key arguments. */
     if (cmd->getkeys_proc && cmd->key_specs_num > 0) return 0;
-    return cmd->getkeys_proc ||               /* has getkeys_proc (non modules) */
-           (cmd->flags & CMD_MODULE_GETKEYS); /* module with GETKEYS */
+    return cmd->getkeys_proc != NULL;
 }
 
 /* A simplified channel spec table that contains all of the commands
@@ -2468,11 +2361,6 @@ ChannelSpecs commands_with_channels[] = {
 /* Returns 1 if the command may access any channels matched by the flags
  * argument. */
 int doesCommandHaveChannelsWithFlags(struct serverCommand *cmd, int flags) {
-    /* If a module declares get channels, we are just going to assume
-     * has channels. This API is allowed to return false positives. */
-    if (cmd->flags & CMD_MODULE_GETCHANNELS) {
-        return 1;
-    }
     for (ChannelSpecs *spec = commands_with_channels; spec->proc != NULL; spec += 1) {
         if (cmd->proc == spec->proc) {
             return !!(spec->flags & flags);
@@ -2494,13 +2382,9 @@ int doesCommandHaveChannelsWithFlags(struct serverCommand *cmd, int flags) {
  *
  * 'cmd' must be point to the corresponding entry into the serverCommand
  * table, according to the command name in argv[0]. */
-int getChannelsFromCommand(struct serverCommand *cmd, robj **argv, int argc, getKeysResult *result) {
+int getChannelsFromCommand(struct serverCommand *cmd, int argc, getKeysResult *result) {
     keyReference *keys;
-    /* If a module declares get channels, use that. */
-    if (cmd->flags & CMD_MODULE_GETCHANNELS) {
-        return moduleGetCommandChannelsViaAPI(cmd, argv, argc, result);
-    }
-    /* Otherwise, check the channel spec table */
+    /* Check the channel spec table */
     for (ChannelSpecs *spec = commands_with_channels; spec != NULL; spec += 1) {
         if (cmd->proc == spec->proc) {
             int start = spec->start;
@@ -2551,13 +2435,12 @@ int getKeysUsingLegacyRangeSpec(struct serverCommand *cmd, robj **argv, int argc
 
     for (j = first; j <= last; j += step) {
         if (j >= argc || j < first) {
-            /* Modules commands, and standard commands with a not fixed number
-             * of arguments (negative arity parameter) do not have dispatch
-             * time arity checks, so we need to handle the case where the user
-             * passed an invalid number of arguments here. In this case we
-             * return no keys and expect the command implementation to report
-             * an arity or syntax error. */
-            if (cmd->flags & CMD_MODULE || cmd->arity < 0) {
+            /* Commands with a not fixed number of arguments (negative arity
+             * parameter) do not have dispatch time arity checks, so we need to
+             * handle the case where the user passed an invalid number of
+             * arguments here. In this case we return no keys and expect the
+             * command implementation to report an arity or syntax error. */
+            if (cmd->arity < 0) {
                 result->numkeys = 0;
                 return 0;
             } else {
@@ -2586,9 +2469,7 @@ int getKeysUsingLegacyRangeSpec(struct serverCommand *cmd, robj **argv, int argc
  * This function uses the command table if a command-specific helper function
  * is not required; otherwise, it calls the command-specific function. */
 int getKeysFromCommand(struct serverCommand *cmd, robj **argv, int argc, getKeysResult *result) {
-    if (cmd->flags & CMD_MODULE_GETKEYS) {
-        return moduleGetCommandKeysViaAPI(cmd, argv, argc, result);
-    } else if (cmd->getkeys_proc) {
+    if (cmd->getkeys_proc) {
         return cmd->getkeys_proc(cmd, argv, argc, result);
     } else {
         return getKeysUsingLegacyRangeSpec(cmd, argv, argc, result);
@@ -2671,16 +2552,6 @@ int zunionInterDiffStoreGetKeys(struct serverCommand *cmd, robj **argv, int argc
 int zunionInterDiffGetKeys(struct serverCommand *cmd, robj **argv, int argc, getKeysResult *result) {
     UNUSED(cmd);
     return genericGetKeys(0, 1, 2, 1, argv, argc, result);
-}
-
-int evalGetKeys(struct serverCommand *cmd, robj **argv, int argc, getKeysResult *result) {
-    UNUSED(cmd);
-    return genericGetKeys(0, 2, 3, 1, argv, argc, result);
-}
-
-int functionGetKeys(struct serverCommand *cmd, robj **argv, int argc, getKeysResult *result) {
-    UNUSED(cmd);
-    return genericGetKeys(0, 2, 3, 1, argv, argc, result);
 }
 
 int lmpopGetKeys(struct serverCommand *cmd, robj **argv, int argc, getKeysResult *result) {

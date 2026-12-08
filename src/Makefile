@@ -299,40 +299,6 @@ endif
 endif
 endif
 
-# Lua scripting engine module
-ifeq ($(BUILD_LUA),no)
-	LUA_MODULE_NAME=
-	LUA_MODULE=
-	LUA_MODULE_INSTALL=
-	FINAL_CFLAGS+=-DSTATIC_LUA=0
-else ifeq ($(BUILD_LUA),module)
-	LUA_MODULE_NAME=modules/lua/libvalkeylua.so
-	LUA_MODULE=$(LUA_MODULE_NAME)
-	LUA_MODULE_INSTALL=install-lua-module
-
-	current_dir = $(shell pwd)
-	FINAL_CFLAGS+=-DLUA_ENABLED -DLUA_LIB=libvalkeylua.so -DSTATIC_LUA=0
-	ifeq ($(uname_S),Darwin)
-		FINAL_LDFLAGS+= -Wl,-rpath,$(PREFIX)/lib
-		FINAL_LDFLAGS+= -Wl,-rpath,$(current_dir)/modules/lua
-	else
-		FINAL_LDFLAGS+= -Wl,-rpath,$(PREFIX)/lib:$(current_dir)/modules/lua -Wl,--disable-new-dtags
-	endif
-else
-	# The default: building Lua as a static module.
-	LUA_MODULE_NAME=modules/lua/libvalkeylua.a
-	LUA_MODULE=$(LUA_MODULE_NAME)
-	current_dir = $(shell pwd)
-	FINAL_CFLAGS+=-DLUA_ENABLED -DSTATIC_LUA=1
-	ifeq ($(uname_S),Darwin)
-		LUA_LDFLAGS=-Wl,-export_dynamic -Wl,-force_load,$(current_dir)/modules/lua/libvalkeylua.a ../deps/lua/src/liblua.a
-	else ifeq ($(uname_S),FreeBSD)
-		LUA_LDFLAGS=-Wl,--export-dynamic -Wl,--whole-archive $(current_dir)/modules/lua/libvalkeylua.a -Wl,--no-whole-archive ../deps/lua/src/liblua.a
-	else
-		LUA_LDFLAGS=-Wl,--whole-archive $(current_dir)/modules/lua/libvalkeylua.a -Wl,--no-whole-archive ../deps/lua/src/liblua.a
-	endif
-endif
-
 # Determine systemd support and/or build preference (defaulting to auto-detection)
 BUILD_WITH_SYSTEMD=no
 LIBSYSTEMD_LIBS=-lsystemd
@@ -397,23 +363,10 @@ else
 	LIBCRYPTO_LIBS=-lcrypto
 endif
 
-BUILD_NO:=0
-BUILD_YES:=1
-BUILD_MODULE:=2
 ifeq ($(BUILD_TLS),yes)
-	FINAL_CFLAGS+=-DUSE_OPENSSL=$(BUILD_YES) $(OPENSSL_CFLAGS) -DBUILD_TLS_MODULE=$(BUILD_NO)
+	FINAL_CFLAGS+=-DUSE_OPENSSL $(OPENSSL_CFLAGS)
 	FINAL_LDFLAGS+=$(OPENSSL_LDFLAGS)
 	FINAL_LIBS += ../deps/libvalkey/lib/libvalkey_tls.a $(LIBSSL_LIBS) $(LIBCRYPTO_LIBS)
-endif
-
-TLS_MODULE=
-TLS_MODULE_NAME:=valkey-tls$(PROG_SUFFIX).so
-TLS_MODULE_CFLAGS:=$(FINAL_CFLAGS)
-ifeq ($(BUILD_TLS),module)
-	FINAL_CFLAGS+=-DUSE_OPENSSL=$(BUILD_MODULE) $(OPENSSL_CFLAGS)
-	TLS_CLIENT_LIBS = ../deps/libvalkey/lib/libvalkey_tls.a $(LIBSSL_LIBS) $(LIBCRYPTO_LIBS)
-	TLS_MODULE=$(TLS_MODULE_NAME)
-	TLS_MODULE_CFLAGS+=-DUSE_OPENSSL=$(BUILD_MODULE) $(OPENSSL_CFLAGS) -DBUILD_TLS_MODULE=$(BUILD_MODULE)
 endif
 
 RDMA_LIBS=
@@ -425,18 +378,8 @@ else
 endif
 
 ifeq ($(BUILD_RDMA),yes)
-	FINAL_CFLAGS+=-DUSE_RDMA=$(BUILD_YES) -DBUILD_RDMA_MODULE=$(BUILD_NO)
+	FINAL_CFLAGS+=-DUSE_RDMA
 	FINAL_LIBS += ../deps/libvalkey/lib/libvalkey_rdma.a $(RDMA_LIBS)
-endif
-
-RDMA_MODULE=
-RDMA_MODULE_NAME:=valkey-rdma$(PROG_SUFFIX).so
-RDMA_MODULE_CFLAGS:=$(FINAL_CFLAGS)
-ifeq ($(BUILD_RDMA),module)
-	FINAL_CFLAGS+=-DUSE_RDMA=$(BUILD_MODULE)
-	RDMA_CLIENT_LIBS = ../deps/libvalkey/lib/libvalkey_rdma.a
-	RDMA_MODULE=$(RDMA_MODULE_NAME)
-	RDMA_MODULE_CFLAGS+=-DUSE_RDMA=$(BUILD_MODULE) -DBUILD_RDMA_MODULE=$(BUILD_MODULE) $(RDMA_LIBS)
 endif
 
 ifndef V
@@ -520,7 +463,6 @@ ENGINE_SERVER_OBJ = \
     bio.o \
     bitops.o \
     blocked.o \
-    call_reply.o \
     childinfo.o \
     commandlog.o \
     commands.o \
@@ -537,13 +479,11 @@ ENGINE_SERVER_OBJ = \
     debug.o \
     defrag.o \
     entry.o \
-    eval.o \
     evict.o \
     expire.o \
     fbtree.o \
     fifo.o \
 	forkless.o \
-    functions.o \
     geo.o \
     geohash.o \
     geohash_helper.o \
@@ -568,7 +508,6 @@ ENGINE_SERVER_OBJ = \
     lzf_d.o \
     memory_prefetch.o \
     memtest.o \
-    module.o \
     monotonic.o \
     mt19937-64.o \
     multi.o \
@@ -580,17 +519,13 @@ ENGINE_SERVER_OBJ = \
     pqsort.o \
     pubsub.o \
     quicklist.o \
-    rand.o \
     rax.o \
     rdb.o \
     rdb_transcoder.o \
     rdma.o \
     release.o \
     replication.o \
-    resp_parser.o \
     rio.o \
-    script.o \
-    scripting_engine.o \
     sds.o \
     server.o \
     setcpuaffinity.o \
@@ -699,7 +634,7 @@ endif
 
 DEPENDENCY_TARGETS+= gtest-parallel
 
-ALL_BUILD_PREREQUISITES=$(SERVER_NAME) $(ENGINE_CLI_NAME) $(ENGINE_BENCHMARK_NAME) $(ENGINE_CHECK_RDB_NAME) $(ENGINE_CHECK_AOF_NAME) $(TLS_MODULE) $(RDMA_MODULE)
+ALL_BUILD_PREREQUISITES=$(SERVER_NAME) $(ENGINE_CLI_NAME) $(ENGINE_BENCHMARK_NAME) $(ENGINE_CHECK_RDB_NAME) $(ENGINE_CHECK_AOF_NAME)
 
 all: $(ALL_BUILD_PREREQUISITES)
 	@echo ""
@@ -730,7 +665,6 @@ persist-settings: distclean
 	echo BUILD_ZSTD=$(BUILD_ZSTD) >> .make-settings
 	echo ZSTD_PREFIX=$(ZSTD_PREFIX) >> .make-settings
 	echo USE_SYSTEMD=$(USE_SYSTEMD) >> .make-settings
-	echo BUILD_LUA=$(BUILD_LUA) >> .make-settings
 	echo USE_LIBBACKTRACE=$(USE_LIBBACKTRACE) >> .make-settings
 	echo LIBBACKTRACE_PREFIX=$(LIBBACKTRACE_PREFIX) >> .make-settings
 	echo CFLAGS=$(CFLAGS) >> .make-settings
@@ -759,8 +693,8 @@ ifneq ($(strip $(PREV_FINAL_LDFLAGS)), $(strip $(FINAL_LDFLAGS)))
 endif
 
 # valkey-server
-$(SERVER_NAME): $(ENGINE_SERVER_OBJ) $(LUA_MODULE)
-	$(SERVER_LD) -o $@ $(ENGINE_SERVER_OBJ) ../deps/libvalkey/lib/libvalkey.a ../deps/hdr_histogram/libhdrhistogram.a ../deps/fpconv/libfpconv.a ../deps/lz4/liblz4.a $(FINAL_LIBS) $(LUA_LDFLAGS)
+$(SERVER_NAME): $(ENGINE_SERVER_OBJ)
+	$(SERVER_LD) -o $@ $(ENGINE_SERVER_OBJ) ../deps/libvalkey/lib/libvalkey.a ../deps/hdr_histogram/libhdrhistogram.a ../deps/fpconv/libfpconv.a ../deps/lz4/liblz4.a $(FINAL_LIBS)
 
 # Valkey static library, used to compile against for unit testing
 $(ENGINE_LIB_NAME): $(ENGINE_SERVER_OBJ)
@@ -775,29 +709,13 @@ $(ENGINE_CHECK_RDB_NAME): $(SERVER_NAME)
 $(ENGINE_CHECK_AOF_NAME): $(SERVER_NAME)
 	$(ENGINE_INSTALL) $(SERVER_NAME) $(ENGINE_CHECK_AOF_NAME)
 
-# valkey-tls.so
-$(TLS_MODULE_NAME): $(SERVER_NAME)
-	$(QUIET_CC)$(CC) $(LDFLAGS) -o $@ tls.c -shared -fPIC $(TLS_MODULE_CFLAGS) $(TLS_CLIENT_LIBS)
-
-# valkey-rdma.so
-$(RDMA_MODULE_NAME): $(SERVER_NAME)
-	$(QUIET_CC)$(CC) $(LDFLAGS) -o $@ rdma.c -shared -fPIC $(RDMA_MODULE_CFLAGS)
-
-# engine_lua.so
-# FORCE runs the sub-make on every build so it can rebuild changed Lua sources.
-$(LUA_MODULE_NAME): .make-prerequisites FORCE
-	$(MAKE) -C modules/lua OPTIMIZATION="$(OPTIMIZATION)" BUILD_LUA="$(BUILD_LUA)"
-
-.PHONY: FORCE
-FORCE:
-
 # valkey-cli
 $(ENGINE_CLI_NAME): $(ENGINE_CLI_OBJ)
-	$(SERVER_LD) -o $@ $^ ../deps/libvalkey/lib/libvalkey.a ../deps/linenoise/linenoise.o ../deps/fpconv/libfpconv.a $(FINAL_LIBS) $(TLS_CLIENT_LIBS) $(RDMA_CLIENT_LIBS)
+	$(SERVER_LD) -o $@ $^ ../deps/libvalkey/lib/libvalkey.a ../deps/linenoise/linenoise.o ../deps/fpconv/libfpconv.a $(FINAL_LIBS)
 
 # valkey-benchmark
 $(ENGINE_BENCHMARK_NAME): $(ENGINE_BENCHMARK_OBJ)
-	$(SERVER_LD) -o $@ $^ ../deps/libvalkey/lib/libvalkey.a ../deps/hdr_histogram/libhdrhistogram.a ../deps/fpconv/libfpconv.a $(FINAL_LIBS) $(TLS_CLIENT_LIBS) $(RDMA_CLIENT_LIBS)
+	$(SERVER_LD) -o $@ $^ ../deps/libvalkey/lib/libvalkey.a ../deps/hdr_histogram/libhdrhistogram.a ../deps/fpconv/libfpconv.a $(FINAL_LIBS)
 
 DEP = $(ENGINE_SERVER_OBJ:%.o=%.d) $(ENGINE_CLI_OBJ:%.o=%.d) $(ENGINE_BENCHMARK_OBJ:%.o=%.d)
 -include $(DEP)
@@ -828,14 +746,11 @@ commands.c: $(COMMANDS_DEF_FILENAME).def
 clean:
 	rm -rf $(SERVER_NAME) $(ENGINE_CLI_NAME) $(ENGINE_BENCHMARK_NAME) $(ENGINE_CHECK_RDB_NAME) $(ENGINE_CHECK_AOF_NAME) $(ENGINE_UNIT_GTESTS) $(ENGINE_LIB_NAME) trace/*.o trace/*.d *.o *.gcda *.gcno *.gcov valkey.info lcov-html Makefile.dep *.so
 	rm -f $(DEP)
-	-(cd modules/lua && $(MAKE) clean)
 
 .PHONY: clean
 
 distclean: clean
 	-(cd ../deps && $(MAKE) distclean)
-	-(cd modules && $(MAKE) clean)
-	-(cd ../tests/modules && $(MAKE) clean)
 	-(cd unit && $(MAKE) clean)
 	-(rm -f .make-*)
 	-(find unit -type d -name __pycache__ -exec rm -rf {} +)
@@ -851,9 +766,6 @@ test-unit:
 # valkey-unit-gtests
 $(ENGINE_UNIT_GTESTS): $(ENGINE_LIB_NAME)
 	@(cd unit && $(MAKE) $(ENGINE_UNIT_GTESTS))
-
-test-modules: $(SERVER_NAME)
-	@(cd ..; ./runtest-moduleapi $(TEST_OPTIONS))
 
 check: test
 
@@ -888,7 +800,7 @@ valgrind:
 helgrind:
 	$(MAKE) OPTIMIZATION="-O0" MALLOC="libc" CFLAGS="-D__ATOMIC_VAR_FORCE_SYNC_MACROS" SERVER_CFLAGS="-I/usr/local/include" SERVER_LDFLAGS="-L/usr/local/lib"
 
-install: all $(LUA_MODULE_INSTALL)
+install: all
 	@mkdir -p $(INSTALL_BIN)
 	$(call MAKE_INSTALL,$(SERVER_NAME),$(INSTALL_BIN))
 	$(call MAKE_INSTALL,$(ENGINE_BENCHMARK_NAME),$(INSTALL_BIN))
@@ -900,10 +812,6 @@ install: all $(LUA_MODULE_INSTALL)
 	$(call MAYBE_INSTALL_REDIS_SYMLINK,$(ENGINE_BENCHMARK_NAME),$(INSTALL_BIN))
 	$(call MAYBE_INSTALL_REDIS_SYMLINK,$(ENGINE_CHECK_RDB_NAME),$(INSTALL_BIN))
 	$(call MAYBE_INSTALL_REDIS_SYMLINK,$(ENGINE_CHECK_AOF_NAME),$(INSTALL_BIN))
-
-install-lua-module: $(LUA_MODULE)
-	@mkdir -p $(INSTALL_LIB)
-	$(call MAKE_INSTALL,$(LUA_MODULE),$(INSTALL_LIB))
 
 uninstall:
 	@rm -f $(INSTALL_BIN)/{$(SERVER_NAME),$(ENGINE_BENCHMARK_NAME),$(ENGINE_CLI_NAME),$(ENGINE_CHECK_RDB_NAME),$(ENGINE_CHECK_AOF_NAME)}

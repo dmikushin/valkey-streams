@@ -40,7 +40,6 @@
 #include "bio.h"
 #include "latency.h"
 #include "mt19937-64.h"
-#include "functions.h"
 #include "hdr_histogram.h"
 #include "syscheck.h"
 #include "threads_mngr.h"
@@ -49,14 +48,11 @@
 #include "compression.h"
 #include "tls.h"
 #include "sds.h"
-#include "module.h"
-#include "scripting_engine.h"
 #include "throttle.h"
 #include "throttle_repl.h"
 #include "util.h"
 #include "forkless.h"
 
-#include "eval.h"
 #include "bgiteration.h"
 
 #include "trace/trace_commands.h"
@@ -339,10 +335,6 @@ mstime_t commandTimeSnapshot(void) {
      * may re-open the same key multiple times, can invalidate an already
      * open object in a next call, if the next call will see the key expired,
      * while the first did not.
-     * This is specifically important in the context of scripts, where we
-     * pretend that time freezes. This way a key can expire only the first time
-     * it is accessed and not in the middle of the script execution, making
-     * propagation to replicas / AOF consistent. See issue #1525 for more info.
      * Note that we cannot use the cached server.mstime because it can change
      * in processEventsWhileBlocked etc. */
     return server.cmd_time_snapshot;
@@ -570,13 +562,6 @@ void dictEntryDestructorObjectKeyHashtableValue(void *entry) {
 void dictEntryDestructorSdsKey(void *entry) {
     dictEntry *de = entry;
     dictSdsDestructor(dictGetKey(de));
-    zfree(de);
-}
-
-void dictEntryDestructorSdsKeyValue(void *entry) {
-    dictEntry *de = entry;
-    dictSdsDestructor(dictGetKey(de));
-    dictSdsDestructor(dictGetVal(de));
     zfree(de);
 }
 
@@ -887,14 +872,12 @@ const char *strChildType(int type) {
     switch (type) {
     case CHILD_TYPE_RDB: return "RDB";
     case CHILD_TYPE_AOF: return "AOF";
-    case CHILD_TYPE_LDB: return "LDB";
-    case CHILD_TYPE_MODULE: return "MODULE";
     default: return "Unknown";
     }
 }
 
-/* Return true if there are active children processes doing RDB saving,
- * AOF rewriting, or some side process spawned by a loaded module. */
+/* Return true if there are active children processes doing RDB saving
+ * or AOF rewriting. */
 int hasActiveChildProcess(void) {
     return server.child_pid != -1;
 }
@@ -912,21 +895,9 @@ void resetChildState(void) {
     server.stat_current_cow_bytes = 0;
     server.stat_current_cow_updated = 0;
     server.stat_current_save_keys_processed = 0;
-    server.stat_module_progress = 0;
     server.stat_current_save_keys_total = 0;
     updateDictResizePolicy();
     closeChildInfoPipe();
-    moduleFireServerEvent(VALKEYMODULE_EVENT_FORK_CHILD, VALKEYMODULE_SUBEVENT_FORK_CHILD_DIED, NULL);
-}
-
-/* Return if child type is mutually exclusive with other fork children */
-int isMutuallyExclusiveChildType(int type) {
-    return type == CHILD_TYPE_RDB || type == CHILD_TYPE_AOF || type == CHILD_TYPE_MODULE;
-}
-
-/* Returns true when we're inside a long command that yielded to the event loop. */
-int isInsideYieldingLongCommand(void) {
-    return scriptIsTimedOut() || server.busy_module_yield_flags;
 }
 
 /* Return true if this instance has persistence completely turned off:
@@ -1506,28 +1477,18 @@ void checkChildrenDone(void) {
                 backgroundSaveDoneHandler(exitcode, bysignal);
             } else if (server.child_type == CHILD_TYPE_AOF) {
                 backgroundRewriteDoneHandler(exitcode, bysignal);
-            } else if (server.child_type == CHILD_TYPE_MODULE) {
-                ModuleForkDoneHandler(exitcode, bysignal);
             } else {
                 serverPanic("Unknown child type %d for child pid %d", server.child_type, server.child_pid);
                 exit(1);
             }
             resetChildState();
         } else {
-            if (!scriptingEngineDebuggerRemoveChild(pid)) {
-                serverLog(LL_WARNING, "Warning, detected child with unmatched pid: %ld", (long)pid);
-            }
+            serverLog(LL_WARNING, "Warning, detected child with unmatched pid: %ld", (long)pid);
         }
 
         /* start any pending forks immediately. */
         replicationStartPendingFork();
     }
-}
-
-static void sumEngineUsedMemory(scriptingEngine *engine, void *context) {
-    size_t *total_memory = (size_t *)context;
-    engineMemoryInfo mem_info = scriptingEngineCallGetMemoryInfo(engine, VMSE_ALL);
-    *total_memory += mem_info.used_memory;
 }
 
 /* Called from serverCron and cronUpdateMemoryStats to update cached memory metrics. */
@@ -1543,7 +1504,7 @@ void cronUpdateMemoryStats(void) {
         server.cron_malloc_stats.zmalloc_used = zmalloc_used_memory();
         /* Sampling the allocator info can be slow too.
          * The fragmentation ratio it'll show is potentially more accurate
-         * it excludes other RSS pages such as: shared libraries, LUA and other non-zmalloc
+         * it excludes other RSS pages such as: shared libraries and other non-zmalloc
          * allocations, and allocator reserved pages that can be pursed (all not actual frag) */
         zmalloc_get_allocator_info(
             &server.cron_malloc_stats.allocator_allocated, &server.cron_malloc_stats.allocator_active,
@@ -1552,12 +1513,7 @@ void cronUpdateMemoryStats(void) {
         /* in case the allocator isn't providing these stats, fake them so that
          * fragmentation info still shows some (inaccurate metrics) */
         if (!server.cron_malloc_stats.allocator_resident) {
-            /* LUA memory isn't part of zmalloc_used, but it is part of the process RSS,
-             * so we must deduct it in order to be able to calculate correct
-             * "allocator fragmentation" ratio */
-            size_t engines_memory = 0;
-            scriptingEngineManagerForEachEngine(sumEngineUsedMemory, &engines_memory);
-            server.cron_malloc_stats.allocator_resident = server.cron_malloc_stats.process_rss - engines_memory;
+            server.cron_malloc_stats.allocator_resident = server.cron_malloc_stats.process_rss;
         }
         if (!server.cron_malloc_stats.allocator_active)
             server.cron_malloc_stats.allocator_active = server.cron_malloc_stats.allocator_resident;
@@ -1685,14 +1641,11 @@ long long serverCron(struct aeEventLoop *eventLoop, long long id, void *clientDa
 
     /* Check if a background saving or AOF rewrite in progress terminated. */
     int had_child = hasActiveChildProcess();
-    if (had_child || scriptingEngineDebuggerPendingChildren()) {
+    if (had_child) {
         run_with_period(1000) receiveChildInfo();
         checkChildrenDone();
     }
 
-    /* Forked script debugging sessions are not the active child, and an idle
-     * one can live indefinitely, so they must not postpone the save points and
-     * the automatic AOF rewrite. */
     if (!had_child && !hasActiveSaveOrChild()) {
         /* If there is not a background saving/rewrite in progress check if
          * we have to save/rewrite now. */
@@ -1787,7 +1740,7 @@ long long serverCron(struct aeEventLoop *eventLoop, long long id, void *clientDa
     }
 
     /* TLS auto-reload if enabled (only when TLS is built-in). */
-#if defined(USE_OPENSSL) && USE_OPENSSL == 1 /* BUILD_YES */
+#ifdef USE_OPENSSL
     if ((server.tls_port || server.tls_replication) &&
         server.tls_ctx_config.auto_reload_interval > 0) {
         run_with_period(1000) {
@@ -1796,14 +1749,6 @@ long long serverCron(struct aeEventLoop *eventLoop, long long id, void *clientDa
         }
     }
 #endif
-
-    if (moduleCount()) {
-        run_with_period(100) modulesCron();
-    }
-
-    /* Fire the cron loop modules event. */
-    ValkeyModuleCronLoopV1 ei = {VALKEYMODULE_CRON_LOOP_VERSION, server.hz};
-    moduleFireServerEvent(VALKEYMODULE_EVENT_CRON_LOOP, 0, &ei);
 
     server.cronloops++;
 
@@ -1826,8 +1771,7 @@ void blockingOperationEnds(void) {
     }
 }
 
-/* This function fills in the role of serverCron during RDB or AOF loading, and
- * also during blocked scripts.
+/* This function fills in the role of serverCron during RDB or AOF loading.
  * It attempts to do its duties at a similar rate as the configured server.hz,
  * and updates cronloops variable so that similarly to serverCron, the
  * run_with_period can be used. */
@@ -1858,7 +1802,7 @@ void whileBlockedCron(void) {
     /* serverCron() doesn't run while blocked, so refresh the cached daylight-saving info here. */
     updateCachedTime(1);
 
-    /* Update memory stats during loading (excluding blocked scripts) */
+    /* Update memory stats during loading */
     if (server.loading) cronUpdateMemoryStats();
 
     latencyEndMonitor(latency);
@@ -1983,10 +1927,6 @@ void beforeSleep(struct aeEventLoop *eventLoop) {
         expire_cycle_time = activeExpireCycle(ACTIVE_EXPIRE_CYCLE_FAST);
     }
 
-    if (moduleCount()) {
-        moduleFireServerEvent(VALKEYMODULE_EVENT_EVENTLOOP, VALKEYMODULE_SUBEVENT_EVENTLOOP_BEFORE_SLEEP, NULL);
-    }
-
     /* Send all the replicas an ACK request if at least one client blocked
      * during the previous event loop iteration. Note that we do this after
      * processUnblockedClients(), so if there are multiple pipelined WAITs
@@ -2107,17 +2047,6 @@ void beforeSleep(struct aeEventLoop *eventLoop) {
     aeSetDontWait(server.el, dont_sleep);
 
     IOThreadsBeforeSleep(current_time);
-
-    /* Before we are going to sleep, let the threads access the dataset by
-     * releasing the GIL. The server main thread will not touch anything at this
-     * time. */
-    if (moduleCount()) {
-        atomic_store_explicit(&server.module_gil_acquired, 0, memory_order_relaxed);
-        moduleReleaseGIL();
-    }
-    /********************* WARNING ********************
-     * Do NOT add anything below moduleReleaseGIL !!! *
-     ***************************** ********************/
 }
 
 /* This function is called immediately after the event loop multiplexing
@@ -2125,23 +2054,7 @@ void beforeSleep(struct aeEventLoop *eventLoop) {
  * the different events callbacks. */
 void afterSleep(struct aeEventLoop *eventLoop, int numevents) {
     UNUSED(eventLoop);
-    /********************* WARNING ********************
-     * Do NOT add anything above moduleAcquireGIL !!! *
-     ***************************** ********************/
     if (!ProcessingEventsWhileBlocked) {
-        /* Acquire the modules GIL so that their threads won't touch anything. */
-        if (moduleCount()) {
-            mstime_t latency;
-            latencyStartMonitor(latency);
-            atomic_store_explicit(&server.module_gil_acquiring, 1, memory_order_relaxed);
-            moduleAcquireGIL();
-            atomic_store_explicit(&server.module_gil_acquiring, 0, memory_order_relaxed);
-            atomic_store_explicit(&server.module_gil_acquired, 1, memory_order_relaxed);
-            moduleFireServerEvent(VALKEYMODULE_EVENT_EVENTLOOP, VALKEYMODULE_SUBEVENT_EVENTLOOP_AFTER_SLEEP, NULL);
-            latencyEndMonitor(latency);
-            latencyAddSampleIfNeeded("module-acquire-GIL", latency);
-            latencyTraceIfNeeded(server, module_acquire_gil, latency);
-        }
         /* Set the eventloop start time. */
         server.el_start = getMonotonicUs();
         /* Reset iteration work flag */
@@ -2154,9 +2067,9 @@ void afterSleep(struct aeEventLoop *eventLoop, int numevents) {
      * refresh here since afterSleep() runs on every event-loop wakeup. */
     updateCachedTime(0);
 
-    /* Update command time snapshot in case it'll be required without a command
-     * e.g. somehow used by module timers. Don't update it while yielding to a
-     * blocked command, call() will handle that and restore the original time. */
+    /* Update command time snapshot in case it'll be required without a command.
+     * Don't update it while processing events while blocked, call() will handle
+     * that and restore the original time. */
     if (!ProcessingEventsWhileBlocked) {
         server.cmd_time_snapshot = server.mstime;
     }
@@ -2196,14 +2109,6 @@ void createSharedObjectsForCompat(int compat) {
     const char *name = compat ? "Redis" : SERVER_TITLE;
     shared.loadingerr_variants[compat] =
         createSharedStringFromSds(sdscatfmt(sdsempty(), "-LOADING %s is loading the dataset in memory\r\n", name));
-    shared.slowevalerr_variants[compat] = createSharedStringFromSds(
-        sdscatfmt(sdsempty(),
-                  "-BUSY %s is busy running a script. You can only call SCRIPT KILL or SHUTDOWN NOSAVE.\r\n", name));
-    shared.slowscripterr_variants[compat] = createSharedStringFromSds(
-        sdscatfmt(sdsempty(),
-                  "-BUSY %s is busy running a script. You can only call FUNCTION KILL or SHUTDOWN NOSAVE.\r\n", name));
-    shared.slowmoduleerr_variants[compat] =
-        createSharedStringFromSds(sdscatfmt(sdsempty(), "-BUSY %s is busy running a module command.\r\n", name));
     shared.bgsaveerr_variants[compat] =
         createSharedStringFromSds(sdscatfmt(sdsempty(),
                                             "-MISCONF %s is configured to save RDB snapshots, but it's currently"
@@ -2218,9 +2123,6 @@ void createSharedObjectsForCompat(int compat) {
  * called at initialization and when the config changes. */
 void updateSharedObjectsWithCompat(void) {
     shared.loadingerr = shared.loadingerr_variants[server.extended_redis_compat];
-    shared.slowevalerr = shared.slowevalerr_variants[server.extended_redis_compat];
-    shared.slowscripterr = shared.slowscripterr_variants[server.extended_redis_compat];
-    shared.slowmoduleerr = shared.slowmoduleerr_variants[server.extended_redis_compat];
     shared.bgsaveerr = shared.bgsaveerr_variants[server.extended_redis_compat];
 }
 
@@ -2246,7 +2148,6 @@ void createSharedObjects(void) {
     shared.syntaxerr = createSharedString("-ERR syntax error\r\n");
     shared.sameobjecterr = createSharedString("-ERR source and destination objects are the same\r\n");
     shared.outofrangeerr = createSharedString("-ERR index out of range\r\n");
-    shared.noscripterr = createSharedString("-NOSCRIPT No matching script.\r\n");
     createSharedObjectsForCompat(0);
     createSharedObjectsForCompat(1);
     updateSharedObjectsWithCompat();
@@ -2319,13 +2220,11 @@ void createSharedObjects(void) {
     shared.xclaim = createSharedString("XCLAIM");
     shared.xdel = createSharedString("XDEL");
     shared.xack = createSharedString("XACK");
-    shared.script = createSharedString("SCRIPT");
     shared.replconf = createSharedString("REPLCONF");
     shared.pexpireat = createSharedString("PEXPIREAT");
     shared.pexpire = createSharedString("PEXPIRE");
     shared.persist = createSharedString("PERSIST");
     shared.set = createSharedString("SET");
-    shared.eval = createSharedString("EVAL");
     shared.zadd = createSharedString("ZADD");
 
     /* Shared command argument */
@@ -2904,7 +2803,6 @@ void resetServerStats(void) {
     server.stat_expire_cycle_time_used = 0;
     server.stat_evictedkeys = 0;
     server.stat_evictedclients = 0;
-    server.stat_evictedscripts = 0;
     server.stat_total_eviction_exceeded_time = 0;
     server.stat_last_eviction_exceeded_time = 0;
     server.stat_keyspace_misses = 0;
@@ -2919,7 +2817,6 @@ void resetServerStats(void) {
     server.stat_fork_time = 0;
     server.stat_fork_rate = 0;
     server.stat_total_forks = 0;
-    server.stat_forkless_fallbacks_module = 0;
     server.stat_forkless_fallbacks_exclude_data = 0;
     server.stat_forkless_fallbacks_missing_inband_repl = 0;
     server.stat_forkless_fallbacks_compression = 0;
@@ -3051,7 +2948,6 @@ void initServer(void) {
     server.wait_before_rdb_client_free = DEFAULT_WAIT_BEFORE_RDB_CLIENT_FREE;
     server.clients_pending_write = listCreate();
     server.clients_timeout_table = raxNew();
-    server.replication_allowed = 1;
     server.replicas_eldb = -1; /* Force to emit the first SELECT command. */
     server.unblocked_clients = listCreate();
     server.ready_keys = listCreate();
@@ -3132,8 +3028,6 @@ void initServer(void) {
     server.cronloops = 0;
     server.in_exec = 0;
     server.in_call = 0;
-    server.busy_module_yield_flags = BUSY_MODULE_YIELD_NONE;
-    server.busy_module_yield_reply = NULL;
     server.client_pause_in_transaction = 0;
     server.child_pid = -1;
     server.child_type = CHILD_TYPE_NONE;
@@ -3167,8 +3061,6 @@ void initServer(void) {
     server.stat_current_save_keys_total = 0;
     server.stat_rdb_cow_bytes = 0;
     server.stat_aof_cow_bytes = 0;
-    server.stat_module_cow_bytes = 0;
-    server.stat_module_progress = 0;
     for (int j = 0; j < CLIENT_TYPE_COUNT; j++) server.stat_clients_type_memory[j] = 0;
     server.cron_malloc_stats.zmalloc_used = 0;
     server.cron_malloc_stats.process_rss = 0;
@@ -3196,12 +3088,6 @@ void initServer(void) {
         exit(1);
     }
 
-    /* Register a readable event for the pipe used to awake the event loop
-     * from module threads. */
-    if (aeCreateFileEvent(server.el, server.module_pipe[0], AE_READABLE, modulePipeReadable, NULL) == AE_ERR) {
-        serverPanic("Error registering the readable event for the module pipe.");
-    }
-
     /* Register before and after sleep handlers (note this needs to be done
      * before loading persistence since it is used by processEventsWhileBlocked. */
     aeSetBeforeSleepProc(server.el, beforeSleep);
@@ -3218,14 +3104,6 @@ void initServer(void) {
         server.maxmemory_policy = MAXMEMORY_NO_EVICTION;
     }
 
-    if (scriptingEngineManagerInit() == C_ERR) {
-        serverPanic("Scripting engine manager initialization failed, check the server logs.");
-    }
-
-    /* Since we initialized the scripting engine manager, we need to ensure that
-     * commands with `CMD_NOSCRIPT` flag are not allowed to run in scripts. */
-    server.script_disable_deny_script = 0;
-
     commandlogInit();
     latencyMonitorInit();
     throttle_init();
@@ -3234,14 +3112,6 @@ void initServer(void) {
 
     /* Initialize ACL default password if it exists */
     ACLUpdateDefaultUserPassword(server.requirepass);
-
-    /* Initialize the functions engine based off of LUA initialization. */
-    if (functionsInit() == C_ERR) {
-        serverPanic("Functions initialization failed, check the server logs.");
-    }
-
-    /* Initialize the EVAL scripting component. */
-    evalInit();
 
     applyWatchdogPeriod();
 
@@ -3336,11 +3206,8 @@ void initListeners(void) {
     }
 }
 
-/* Some steps in server initialization need to be done last (after modules
- * are loaded).
- * Specifically, creation of threads due to a race bug in ld.so, in which
- * Thread Local Storage initialization collides with dlopen call.
- * see: https://sourceware.org/bugzilla/show_bug.cgi?id=19329 */
+/* Some steps in server initialization need to be done last: creation of
+ * threads, and the baseline of the initial memory usage. */
 void InitServerLast(void) {
     bioInit();
     initIOThreads(1);
@@ -3371,8 +3238,7 @@ void InitServerLast(void) {
  * 3. The order of the range specs must be ascending (i.e.
  *    lastkey of spec[i] == firstkey-1 of spec[i+1]).
  *
- * This function will succeed on all native commands and may
- * fail on module commands, even if it only has "range" specs that
+ * This function will fail, even if a command only has "range" specs that
  * could actually be "glued", in the following cases:
  * 1. The order of "range" specs is not ascending (e.g. the spec for
  *    the key at index 2 was added before the spec of the key at
@@ -3386,11 +3252,6 @@ void InitServerLast(void) {
  */
 void populateCommandLegacyRangeSpec(struct serverCommand *c) {
     memset(&c->legacy_range_key_spec, 0, sizeof(c->legacy_range_key_spec));
-
-    /* Set the movablekeys flag if we have a GETKEYS flag for modules.
-     * Note that for native commands, we always have keyspecs,
-     * with enough information to rely on for movablekeys. */
-    if (c->flags & CMD_MODULE_GETKEYS) c->flags |= CMD_MOVABLE_KEYS;
 
     /* no key-specs, no keys, exit. */
     if (c->key_specs_num == 0) {
@@ -3722,7 +3583,7 @@ bool clientSupportStandAloneRedirect(client *c) {
 }
 
 static int shouldPropagate(int target) {
-    if (!server.replication_allowed || target == PROPAGATE_NONE || server.loading) return 0;
+    if (target == PROPAGATE_NONE || server.loading) return 0;
 
     if (target & PROPAGATE_AOF) {
         if (server.aof_state != AOF_OFF) return 1;
@@ -3797,12 +3658,12 @@ static void propagateToBgIteration(int dbid, int argc, robj **argv, int target) 
     if (dbid >= 0) {
         // Called from alsoPropagate() to replicate a command
         if (target & PROPAGATE_REPL && bgIteration_iterationActive()) {
-            if (!sentMultiToBgIterator && (scriptIsRunning() || server.in_exec)) {
-                /* For a script or multi/exec, we should be sending the MULTI at
+            if (!sentMultiToBgIterator && server.in_exec) {
+                /* For a multi/exec, we should be sending the MULTI at
                  * the beginning of the execution unit.  There shouldn't be any
                  * commands in the propagation queue yet. */
                 serverAssert(server.also_propagate.numops == 0);
-                /* If this is the first propagated command of a script or multi,
+                /* If this is the first propagated command of a multi,
                  * make it a transaction.  It may turn out that there is only 1
                  * command in the MULTI block, but we can't know that now.
                  * Unlike regular replication, we can't defer all of the
@@ -3915,7 +3776,7 @@ static void propagatePendingCommands(void) {
     int transaction = server.also_propagate.numops > 1;
 
     /* In case a command that may modify random keys was run *directly*
-     * (i.e. not from within a script, MULTI/EXEC, RM_Call, etc.) we want
+     * (i.e. not from within MULTI/EXEC) we want
      * to avoid using a transaction (much like active-expire) */
     if (server.current_client && server.current_client->cmd &&
         server.current_client->cmd->flags & CMD_TOUCHES_ARBITRARY_KEYS) {
@@ -3942,59 +3803,33 @@ static void propagatePendingCommands(void) {
     serverOpArrayFree(&server.also_propagate);
 }
 
-/* Whether any of the module-jobs / propagation / module-yield post-execution-
- * unit work is pending. Shared by postExecutionUnitOperations() and
- * afterCommand() so the "is there anything to do?" condition for these three
- * sub-systems has a single home instead of being duplicated at both call
- * sites - static inline costs nothing here since both callers are in this
- * same translation unit. moduleHasPostExecUnitJobs() is a tiny cross-TU
- * accessor rather than reaching into module.c's list directly, so this file
- * doesn't need to know how the module subsystem tracks its pending jobs.
+/* Whether any propagation post-execution-unit work is pending. Shared by
+ * postExecutionUnitOperations() and afterCommand() so the "is there anything
+ * to do?" condition has a single home.
  *
  * Must stay an OR of every condition below - never drop one as an
  * optimization, since that would silently skip real pending work. */
 static inline int hasPostExecutionUnitPendingWork(void) {
-    return moduleHasPostExecUnitJobs() || server.also_propagate.numops || server.busy_module_yield_flags ||
-           bgIteration_iterationActive();
+    return server.also_propagate.numops || bgIteration_iterationActive();
 }
 
 /* Performs operations that should be performed after an execution unit ends.
  * Execution unit is a code that should be done atomically.
  * Execution units can be nested and do not necessarily start with a server command.
  *
- * For example the following is a logical unit:
- *   active expire ->
- *      trigger del notification of some module ->
- *          accessing a key ->
- *              trigger key miss notification of some other module
- *
- * What we want to achieve is that the entire execution unit will be done atomically,
- * currently with respect to replication and post jobs, but in the future there might
- * be other considerations. So we basically want the `postUnitOperations` to trigger
+ * What we want to achieve is that the entire execution unit will be done atomically
+ * with respect to replication. So we basically want the `postUnitOperations` to trigger
  * after the entire chain finished. */
 void postExecutionUnitOperations(void) {
     if (server.execution_nesting) return;
 
-    /* Combined pending-work gate: in the overwhelming majority of calls
-     * (e.g. after a plain read-only command like GET) none of the three
-     * sub-systems below have anything queued. Fold all of their "is there
-     * anything to do?" checks into a single branch here so the common case
-     * pays for one memory read + one branch instead of three separate
-     * (partly cross-translation-unit, non-inlinable) function calls.
-     *
-     * Deliberately NOT hinted unlikely() here: unlike the afterCommand()
+    /* Deliberately NOT hinted unlikely() here: unlike the afterCommand()
      * gate below, this function is also called right after queuing a
      * propagation (expire.c, evict.c, db.c) where the condition is
      * typically true, so a fixed hint would be wrong for those call sites. */
     if (hasPostExecutionUnitPendingWork()) {
-        firePostExecutionUnitJobs();
-
-        /* If we are at the top-most call() and not inside an active module
-         * context (e.g. within a module timer) we can propagate what we accumulated. */
+        /* We are at the top-most call(): propagate what we accumulated. */
         propagatePendingCommands();
-
-        /* Module subsystem post-execution-unit logic */
-        modulePostExecutionUnitOperations();
     }
 }
 
@@ -4073,8 +3908,8 @@ void call(client *c, int flags) {
     client *prev_client = server.executing_client;
     server.executing_client = c;
 
-    /* When call() is issued during loading the AOF we don't want commands called
-     * from module, exec or LUA to go into the commandlog or to populate statistics. */
+    /* When call() is issued during loading the AOF we don't want commands
+     * to go into the commandlog or to populate statistics. */
     int update_command_stats = !isAOFLoadingContext();
 
     /* We want to be aware of a client which is making a first time attempt to execute this command
@@ -4092,17 +3927,9 @@ void call(client *c, int flags) {
     /* The redaction bitmap describes the argv of the command about to execute and
      * is set on demand by the command itself. Clearing it here covers every case
      * where one client executes several commands without an intervening
-     * resetClient(): the queued commands of a MULTI, RM_Call sequences issued on a
-     * reused module temp client, and the server.call() chain of a script. Stale
-     * bits would otherwise redact the wrong argument of a later command. */
+     * resetClient(): the queued commands of a MULTI. Stale bits would otherwise
+     * redact the wrong argument of a later command. */
     c->redact_arg_bitmap = 0;
-
-    /* The server core is in charge of propagation when the first entry point
-     * of call() is processCommand().
-     * The only other option to get to call() without having processCommand
-     * as an entry point is if a module triggers RM_Call outside of call()
-     * context (for example, in a timer).
-     * In that case, the module is in charge of propagation. */
 
     /* Call the command. */
     dirty = server.dirty;
@@ -4118,52 +3945,10 @@ void call(client *c, int flags) {
      * re-processing and unblock the client.*/
     c->flag.executing_command = 1;
 
-    c->flag.buffered_reply = 0;
-    c->flag.keyspace_notified = 0;
-
     monotime monotonic_start = 0;
     if (monotonicGetType() == MONOTONIC_CLOCK_HW) monotonic_start = getMonotonicUs();
 
-    /* We need to ensure that if the client does not own the argv array, then the command
-     * does not modify it. This is important for debugging purposes to catch any unintended
-     * modifications. */
-    robj **debug_argv_clone = NULL;
-    int debug_argc_clone = 0;
-    int *debug_argv_refcount = NULL;
-    if (c->flag.argv_borrowed && server.enable_debug_assert) {
-        debug_argc_clone = c->original_argv ? c->original_argc : c->argc;
-        debug_argv_clone = zmalloc(sizeof(robj *) * debug_argc_clone);
-        debug_argv_refcount = zmalloc(sizeof(int) * debug_argc_clone);
-        for (int i = 0; i < debug_argc_clone; i++) {
-            debug_argv_clone[i] = c->original_argv ? c->original_argv[i] : c->argv[i];
-            debug_argv_refcount[i] = c->original_argv ? c->original_argv[i]->refcount : c->argv[i]->refcount;
-        }
-    }
-
     c->cmd->proc(c);
-
-    if (c->flag.argv_borrowed && server.enable_debug_assert) {
-        robj **argv = c->original_argv ? c->original_argv : c->argv;
-        int argc = c->original_argv ? c->original_argc : c->argc;
-        if (argc != debug_argc_clone) {
-            serverLog(LL_WARNING, "Debug: command %s modified argc, original value: %d, new value: %d",
-                      c->cmd->current_name, debug_argc_clone, argc);
-        }
-        serverAssert(argc == debug_argc_clone);
-        for (int i = 0; i < debug_argc_clone; i++) {
-            if (argv[i] != debug_argv_clone[i]) {
-                serverLog(LL_WARNING, "Debug: command %s modified argv[%d]", c->cmd->current_name, i);
-            }
-            serverAssert(debug_argv_clone[i] == argv[i]);
-            if (argv[i]->refcount < debug_argv_refcount[i]) {
-                serverLog(LL_WARNING, "Debug: command %s modified argv[%d] refcount, original value: %d, new value: %d",
-                          c->cmd->current_name, i, debug_argv_refcount[i], argv[i]->refcount);
-            }
-            serverAssert(argv[i]->refcount >= debug_argv_refcount[i]);
-        }
-        zfree(debug_argv_clone);
-        zfree(debug_argv_refcount);
-    }
 
     exitExecutionUnit();
 
@@ -4185,19 +3970,7 @@ void call(client *c, int flags) {
     if (dirty < 0) dirty = 0;
 
     /* Update failed command calls if required. */
-
-    int command_failed = incrCommandStatsOnError(real_cmd, ERROR_COMMAND_FAILED);
-    if (!command_failed && c->deferred_reply_errors) {
-        /* When call is used from a module client, error stats, and total_error_replies
-         * isn't updated since these errors, if handled by the module, are internal,
-         * and not reflected to users. however, the commandstats does show these calls
-         * (made by RM_Call), so it should log if they failed or succeeded. */
-        real_cmd->failed_calls++;
-        command_failed = 1;
-    }
-
-    /* Fire command result event for subscribed modules. */
-    moduleFireCommandResultEvent(c, real_cmd, command_failed, duration, dirty);
+    incrCommandStatsOnError(real_cmd, ERROR_COMMAND_FAILED);
 
     /* After executing command, we will close the client after writing entire
      * reply if it is set 'CLIENT_CLOSE_AFTER_COMMAND' flag. */
@@ -4261,10 +4034,8 @@ void call(client *c, int flags) {
 
     /* Propagate the command into the AOF and replication link.
      * We never propagate EXEC explicitly, it will be implicitly
-     * propagated if needed (see propagatePendingCommands).
-     * Also, module commands take care of themselves */
-    if (flags & CMD_CALL_PROPAGATE && !c->flag.prevent_prop && c->cmd->proc != execCommand &&
-        !(c->cmd->flags & CMD_MODULE)) {
+     * propagated if needed (see propagatePendingCommands). */
+    if (flags & CMD_CALL_PROPAGATE && !c->flag.prevent_prop && c->cmd->proc != execCommand) {
         int propagate_flags = PROPAGATE_NONE;
 
         /* Check if the command operated changes in the data set. If so
@@ -4279,9 +4050,9 @@ void call(client *c, int flags) {
         /* However prevent AOF / replication propagation if the command
          * implementation called preventCommandPropagation() or similar,
          * or if we don't have the call() flags to do so. */
-        if (c->flag.prevent_repl_prop || c->flag.module_prevent_repl_prop || !(flags & CMD_CALL_PROPAGATE_REPL))
+        if (c->flag.prevent_repl_prop || !(flags & CMD_CALL_PROPAGATE_REPL))
             propagate_flags &= ~PROPAGATE_REPL;
-        if (c->flag.prevent_aof_prop || c->flag.module_prevent_aof_prop || !(flags & CMD_CALL_PROPAGATE_AOF))
+        if (c->flag.prevent_aof_prop || !(flags & CMD_CALL_PROPAGATE_AOF))
             propagate_flags &= ~PROPAGATE_AOF;
 
         /* Call alsoPropagate() only if at least one of AOF / replication
@@ -4296,10 +4067,8 @@ void call(client *c, int flags) {
     c->flag.prevent_prop = client_old_flags.prevent_prop;
 
     /* If the client has keys tracking enabled for client side caching,
-     * make sure to remember the keys it fetched via this command. For read-only
-     * scripts, don't process the script, only the commands it executes. */
-    if ((c->cmd->flags & CMD_READONLY) && (c->cmd->proc != evalRoCommand) && (c->cmd->proc != evalShaRoCommand) &&
-        (c->cmd->proc != fcallroCommand)) {
+     * make sure to remember the keys it fetched via this command. */
+    if (c->cmd->flags & CMD_READONLY) {
         /* We use the tracking flag of the original external client that
          * triggered the command, but we take the keys from the actual command
          * being executed. */
@@ -4310,8 +4079,6 @@ void call(client *c, int flags) {
     }
 
     if (!c->flag.blocked) {
-        /* Modules may call commands in cron, in which case server.current_client
-         * is not set. */
         if (server.current_client) {
             server.current_client->commands_processed++;
         }
@@ -4345,9 +4112,8 @@ void call(client *c, int flags) {
  * If there's a transaction is flags it as dirty, and if the command is EXEC,
  * it aborts the transaction.
  * The duration is reset, since we reject the command, and it did not record.
- * Note: 'reply' is expected to end with \r\n.
- * If notify_modules is non-zero, fires ValkeyModuleEvent_CommandResultRejected. */
-void rejectCommand(client *c, robj *reply, int notify_modules) {
+ * Note: 'reply' is expected to end with \r\n. */
+void rejectCommand(client *c, robj *reply) {
     flagTransaction(c);
     c->duration = 0;
     if (c->cmd) c->cmd->rejected_calls++;
@@ -4357,16 +4123,12 @@ void rejectCommand(client *c, robj *reply, int notify_modules) {
         /* using addReplyError* rather than addReply so that the error can be logged. */
         addReplyErrorObject(c, reply);
     }
-    if (notify_modules) moduleFireCommandRejectedEvent(c, objectGetVal(reply));
 }
 
-/* notify_modules controls whether ValkeyModuleEvent_CommandResultRejected is fired.
- * The event is fired before 's' is consumed so the string remains valid for callbacks. */
-void rejectCommandSds(client *c, sds s, int notify_modules) {
+void rejectCommandSds(client *c, sds s) {
     flagTransaction(c);
     c->duration = 0;
     if (c->cmd) c->cmd->rejected_calls++;
-    if (notify_modules) moduleFireCommandRejectedEvent(c, s);
     if (c->cmd && c->cmd->proc == execCommand) {
         execCommandAbort(c, s);
         sdsfree(s);
@@ -4376,7 +4138,7 @@ void rejectCommandSds(client *c, sds s, int notify_modules) {
     }
 }
 
-void rejectCommandFormat(client *c, int notify_modules, const char *fmt, ...) {
+void rejectCommandFormat(client *c, const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
     sds s = sdscatvprintf(sdsempty(), fmt, ap);
@@ -4384,7 +4146,7 @@ void rejectCommandFormat(client *c, int notify_modules, const char *fmt, ...) {
     /* Make sure there are no newlines in the string; otherwise, invalid protocol
      * is emitted (The args come from the user, they may contain any character). */
     sdsmapchars(s, "\r\n", "  ", 2);
-    rejectCommandSds(c, s, notify_modules);
+    rejectCommandSds(c, s);
 }
 
 /* This is called after a command in call, we can do some maintenance job in it. */
@@ -4392,10 +4154,9 @@ void afterCommand(client *c) {
     UNUSED(c);
 
     /* Combined pending-work gate for command-completion tail work.
-     * See postExecutionUnitOperations() for why each callee below still
-     * needs its own defensive check - this gate exists purely so the
+     * This gate exists purely so the
      * overwhelmingly common "nothing pending" case (e.g. after a plain
-     * GET, or after each sub-command of a MULTI/EXEC or script) short-
+     * GET, or after each sub-command of a MULTI/EXEC) short-
      * circuits before paying for any of the calls below.
      *
      * Unlike the shared hasPostExecutionUnitPendingWork() conditions, the
@@ -4461,22 +4222,6 @@ int commandCheckArity(struct serverCommand *cmd, int argc, sds *err) {
     return 1;
 }
 
-/* If we're executing a script, try to extract a set of command flags from
- * it, in case it declared them. Note this is just an attempt, we don't yet
- * know the script command is well formed.*/
-uint64_t getCommandFlags(client *c) {
-    uint64_t cmd_flags = c->cmd->flags;
-
-    if (c->cmd->proc == fcallCommand || c->cmd->proc == fcallroCommand) {
-        cmd_flags = fcallGetCommandFlags(c, cmd_flags);
-    } else if (c->cmd->proc == evalCommand || c->cmd->proc == evalRoCommand || c->cmd->proc == evalShaCommand ||
-               c->cmd->proc == evalShaRoCommand) {
-        cmd_flags = evalGetCommandFlags(c, cmd_flags);
-    }
-
-    return cmd_flags;
-}
-
 /* Helper for prepareCommand() and prepareCommandQueue(). Prepares a command for
  * processing, including looking up the command and checking arity. This should
  * be done before calling processCommand() and can be done by I/O threads to
@@ -4510,13 +4255,6 @@ void prepareCommandQueue(client *c) {
     }
 }
 
-/* Undo prepareCommand(), to allow prepareCommand() again after applying command filters. */
-void unprepareCommand(client *c) {
-    c->parsed_cmd = NULL;
-    c->read_flags &= ~(READ_FLAGS_COMMAND_NOT_FOUND |
-                       READ_FLAGS_BAD_ARITY);
-}
-
 /* If this function gets called we already read a whole
  * command, arguments are in the client argv/argc fields.
  * processCommand() execute the command or prepare the
@@ -4531,30 +4269,14 @@ int processCommand(client *c) {
     debugServerAssert(c->flag.processing_command);
     serverAssert(!c->flag.blocked && !c->flag.unblocked);
 
-    if (!scriptIsTimedOut()) {
-        /* Both EXEC and scripts call call() directly so there should be
-         * no way in_exec or scriptIsRunning() is 1. */
-        serverAssert(!server.in_exec);
-        serverAssert(!scriptIsRunning());
-    }
+    /* EXEC calls call() directly so there should be no way in_exec is 1. */
+    serverAssert(!server.in_exec);
 
     /* in case we are starting to ProcessCommand and we already have a command we assume
      * this is a reprocessing of this command, so we do not want to perform some of the actions again. */
     int client_reprocessing_command = c->cmd ? 1 : 0;
 
-    /* only run command filter if not reprocessing command */
-    if (!client_reprocessing_command) {
-        moduleCallCommandFilters(c);
-        reqresAppendRequest(c);
-    }
-
-    /* If we're inside a module blocked context yielding that wants to avoid
-     * processing clients, postpone the command. */
-    if (server.busy_module_yield_flags != BUSY_MODULE_YIELD_NONE &&
-        !(server.busy_module_yield_flags & BUSY_MODULE_YIELD_CLIENTS)) {
-        blockPostponeClient(c);
-        return C_OK;
-    }
+    if (!client_reprocessing_command) reqresAppendRequest(c);
 
     /* Now lookup the command and check ASAP about trivial error conditions
      * such as wrong arity, bad command name and so forth.
@@ -4578,45 +4300,35 @@ int processCommand(client *c) {
             /* AUTH and HELLO and no auth commands are valid even in
              * non-authenticated state. */
             if (!c->cmd || !(c->cmd->flags & CMD_NO_AUTH)) {
-                rejectCommand(c, shared.noautherr, 0);
-                moduleFireCommandACLRejectedEvent(c, VALKEYMODULE_ACL_LOG_AUTH, -1);
+                rejectCommand(c, shared.noautherr);
                 return C_OK;
             }
         }
-
-        c->flag.buffered_reply = 0;
         sds err;
 
         if (!commandCheckExistence(c, &err)) {
-            rejectCommandSds(c, err, 1);
+            rejectCommandSds(c, err);
             return C_OK;
         }
         if (c->read_flags & READ_FLAGS_BAD_ARITY) {
             /* Already detected this, but do it again just to get the error message. */
             serverAssert(!commandCheckArity(c->cmd, c->argc, &err));
-            rejectCommandSds(c, err, 1);
+            rejectCommandSds(c, err);
             return C_OK;
         }
 
         /* Check if the command is marked as protected and the relevant configuration allows it */
         if (c->cmd->flags & CMD_PROTECTED) {
-            if ((c->cmd->proc == debugCommand && !allowProtectedAction(server.enable_debug_cmd, c)) ||
-                (c->cmd->proc == moduleCommand && !allowProtectedAction(server.enable_module_cmd, c))) {
-                sds protected_err = sdscatprintf(
-                    sdsempty(),
-                    "%s command not allowed. If the %s option is set to \"local\", "
-                    "you can run it from a local connection, otherwise you need to set this option "
-                    "in the configuration file, and then restart the server.",
-                    c->cmd->proc == debugCommand ? "DEBUG" : "MODULE",
-                    c->cmd->proc == debugCommand ? "enable-debug-command" : "enable-module-command");
-                sdsmapchars(protected_err, "\r\n", "  ", 2);
-                rejectCommandSds(c, protected_err, 1);
+            if (c->cmd->proc == debugCommand && !allowProtectedAction(server.enable_debug_cmd, c)) {
+                rejectCommandSds(c, sdsnew("DEBUG command not allowed. If the enable-debug-command option is set to "
+                                           "\"local\", you can run it from a local connection, otherwise you need to "
+                                           "set this option in the configuration file, and then restart the server."));
                 return C_OK;
             }
         }
     }
 
-    uint64_t cmd_flags = getCommandFlags(c);
+    uint64_t cmd_flags = c->cmd->flags;
 
     int is_exec = (c->mstate && c->cmd->proc == execCommand);
     int ms_flags = is_exec ? c->mstate->cmd_flags : 0;
@@ -4638,7 +4350,7 @@ int processCommand(client *c) {
         sds nomulti_err =
             sdscatprintf(sdsempty(), "Command '%s' not allowed inside a transaction", c->cmd->fullname);
         sdsmapchars(nomulti_err, "\r\n", "  ", 2);
-        rejectCommandSds(c, nomulti_err, 1);
+        rejectCommandSds(c, nomulti_err);
         return C_OK;
     }
 
@@ -4650,16 +4362,8 @@ int processCommand(client *c) {
         addACLLogEntry(c, acl_retval, (c->flag.multi) ? ACL_LOG_CTX_MULTI : ACL_LOG_CTX_TOPLEVEL, acl_errpos, NULL,
                        NULL);
         sds msg = getAclErrorMessage(acl_retval, c->user, c->cmd, objectGetVal(c->argv[acl_errpos]), 0);
-        rejectCommandFormat(c, 0, "-NOPERM %s", msg);
+        rejectCommandFormat(c, "-NOPERM %s", msg);
         sdsfree(msg);
-        uint64_t acl_subevent;
-        switch (acl_retval) {
-        case ACL_DENIED_DB: acl_subevent = VALKEYMODULE_ACL_LOG_DB; break;
-        case ACL_DENIED_KEY: acl_subevent = VALKEYMODULE_ACL_LOG_KEY; break;
-        case ACL_DENIED_CHANNEL: acl_subevent = VALKEYMODULE_ACL_LOG_CHANNEL; break;
-        default: acl_subevent = VALKEYMODULE_ACL_LOG_CMD; break;
-        }
-        moduleFireCommandACLRejectedEvent(c, acl_subevent, acl_errpos);
         return C_OK;
     }
 
@@ -4694,7 +4398,6 @@ int processCommand(client *c) {
             }
             c->duration = 0;
             c->cmd->rejected_calls++;
-            moduleFireCommandRejectedEvent(c, "-REDIRECT");
             addReplyErrorSds(c, sdscatprintf(sdsempty(), "-REDIRECT %s:%d", server.primary_host, server.primary_port));
         }
         return C_OK;
@@ -4709,13 +4412,8 @@ int processCommand(client *c) {
         return C_ERR;
     }
 
-    /* Handle the maxmemory directive.
-     *
-     * Note that we do not want to reclaim memory if we are here re-entering
-     * the event loop since there is a busy Lua script running in timeout
-     * condition, to avoid mixing the propagation of scripts with the
-     * propagation of DELs due to eviction. */
-    if (server.maxmemory && !isInsideYieldingLongCommand()) {
+    /* Handle the maxmemory directive. */
+    if (server.maxmemory) {
         int out_of_memory = (performEvictions() == EVICT_FAIL);
 
         /* performEvictions may evict keys, so we need flush pending tracking
@@ -4729,16 +4427,9 @@ int processCommand(client *c) {
         if (server.current_client == NULL) return C_ERR;
 
         if (out_of_memory && is_denyoom_command) {
-            rejectCommand(c, shared.oomerr, 1);
+            rejectCommand(c, shared.oomerr);
             return C_OK;
         }
-
-        /* Save out_of_memory result at command start; otherwise, if we check OOM
-         * in the first write within script, memory used by lua stack and
-         * arguments might interfere. We need to save it for EXEC and module
-         * calls too, since these can call EVAL, but avoid saving it during an
-         * interrupted / yielding busy script / module. */
-        server.pre_command_oom_state = out_of_memory;
     }
 
     /* Make sure to use a reasonable amount of memory for client side
@@ -4766,7 +4457,7 @@ int processCommand(client *c) {
             sds err = writeCommandsGetDiskErrorMessage(deny_write_type);
             /* remove the newline since rejectCommandSds adds it. */
             sdssubstr(err, 0, sdslen(err) - 2);
-            rejectCommandSds(c, err, 1);
+            rejectCommandSds(c, err);
             return C_OK;
         }
     }
@@ -4774,14 +4465,14 @@ int processCommand(client *c) {
     /* Don't accept write commands if there are not enough good replicas and
      * user configured the min-replicas-to-write option. */
     if (is_write_command && !checkGoodReplicasStatus()) {
-        rejectCommand(c, shared.noreplicaserr, 1);
+        rejectCommand(c, shared.noreplicaserr);
         return C_OK;
     }
 
     /* Don't accept write commands if this is a read only replica. But
      * accept write commands if this is our primary. */
     if (server.primary_host && server.repl_replica_ro && !obey_client && is_write_command) {
-        rejectCommand(c, shared.roreplicaerr, 1);
+        rejectCommand(c, shared.roreplicaerr);
         return C_OK;
     }
 
@@ -4796,7 +4487,7 @@ int processCommand(client *c) {
                                       "(P|S)UNSUBSCRIBE / PING / QUIT / RESET are allowed in this context",
                                       c->cmd->fullname);
         sdsmapchars(pubsub_err, "\r\n", "  ", 2);
-        rejectCommandSds(c, pubsub_err, 1);
+        rejectCommandSds(c, pubsub_err);
         return C_OK;
     }
 
@@ -4805,42 +4496,20 @@ int processCommand(client *c) {
      * link with primary. */
     if (server.primary_host && server.repl_state != REPL_STATE_CONNECTED && server.repl_serve_stale_data == 0 &&
         is_denystale_command) {
-        rejectCommand(c, shared.primarydownerr, 1);
+        rejectCommand(c, shared.primarydownerr);
         return C_OK;
     }
 
     /* Loading DB? Return an error if the command has not the
      * CMD_LOADING flag. */
     if (server.loading && !server.async_loading && is_denyloading_command) {
-        rejectCommand(c, shared.loadingerr, 1);
+        rejectCommand(c, shared.loadingerr);
         return C_OK;
     }
 
     /* During async-loading, block certain commands. */
     if (server.async_loading && is_deny_async_loading_command) {
-        rejectCommand(c, shared.loadingerr, 1);
-        return C_OK;
-    }
-
-    /* when a busy job is being done (script / module)
-     * Only allow a limited number of commands.
-     * Note that we need to allow the transactions commands; otherwise, clients
-     * sending a transaction with pipelining without error checking, may have
-     * the MULTI plus a few initial commands refused, then the timeout
-     * condition resolves, and the bottom-half of the transaction gets
-     * executed, see Github PR #7022. */
-    if (isInsideYieldingLongCommand() && !(c->cmd->flags & CMD_ALLOW_BUSY)) {
-        if (server.busy_module_yield_flags && server.busy_module_yield_reply) {
-            sds busy_err = sdscatprintf(sdsempty(), "-BUSY %s", server.busy_module_yield_reply);
-            sdsmapchars(busy_err, "\r\n", "  ", 2);
-            rejectCommandSds(c, busy_err, 1);
-        } else if (server.busy_module_yield_flags) {
-            rejectCommand(c, shared.slowmoduleerr, 1);
-        } else if (scriptIsEval()) {
-            rejectCommand(c, shared.slowevalerr, 1);
-        } else {
-            rejectCommand(c, shared.slowscripterr, 1);
-        }
+        rejectCommand(c, shared.loadingerr);
         return C_OK;
     }
 
@@ -4849,7 +4518,7 @@ int processCommand(client *c) {
      * from which replicas are exempt. */
     if (c->flag.replica && (is_may_replicate_command || is_write_command || is_read_command)) {
         sds replica_err = sdsnew("Replica can't interact with the keyspace");
-        rejectCommandSds(c, replica_err, 1);
+        rejectCommandSds(c, replica_err);
         return C_OK;
     }
 
@@ -4872,7 +4541,7 @@ int processCommand(client *c) {
     } else {
         int flags = CMD_CALL_FULL;
         call(c, flags);
-        if (listLength(server.ready_keys) && !isInsideYieldingLongCommand()) handleClientsBlockedOnKeys();
+        if (listLength(server.ready_keys)) handleClientsBlockedOnKeys();
     }
     return C_OK;
 }
@@ -5047,9 +4716,6 @@ int finishShutdown(void) {
                   num_replicas);
     }
 
-    /* Kill all the Lua debugger forked sessions. */
-    scriptingEngineDebuggerKillForkedSessions();
-
     /* Kill the saving child if there is a background saving in progress.
        We want to avoid race conditions, for instance our saving child may
        overwrite the synchronous saving did by SHUTDOWN. */
@@ -5067,12 +4733,6 @@ int finishShutdown(void) {
     if (isForklessSaveInProgress()) {
         serverLog(LL_WARNING, "There is a thread saving an .rdb. Cancelling it!");
         forklessSaveCancel();
-    }
-
-    /* Kill module child if there is one. */
-    if (server.child_type == CHILD_TYPE_MODULE) {
-        serverLog(LL_WARNING, "There is a module fork child. Killing it!");
-        TerminateModuleForkChild(server.child_pid, 0);
     }
 
     /* Kill the AOF saving child as the AOF we already have may be longer
@@ -5131,9 +4791,6 @@ int finishShutdown(void) {
     /* Free the AOF manifest. */
     if (server.aof_manifest) aofManifestFree(server.aof_manifest);
 
-    /* Fire the shutdown modules event. */
-    moduleFireServerEvent(VALKEYMODULE_EVENT_SHUTDOWN, 0, NULL);
-
     /* Remove the pid file if possible and needed. */
     if (server.daemonize || server.pidfile) {
         serverLog(LL_NOTICE, "Removing the pid file.");
@@ -5147,9 +4804,6 @@ int finishShutdown(void) {
     /* Close the listening sockets. Apparently this allows faster restarts. */
     closeListeningSockets(1);
 
-    moduleUnloadAllModules();
-
-    /* Module unloading may drain IO queues, so stop workers afterward. */
     killIOThreads();
 
     serverLog(LL_WARNING, "Valkey is now ready to exit, bye bye...");
@@ -5263,10 +4917,8 @@ void addReplyFlagsForCommand(client *c, struct serverCommand *cmd) {
     replyFlagNames flagNames[] = {{CMD_WRITE, "write"},
                                   {CMD_READONLY, "readonly"},
                                   {CMD_DENYOOM, "denyoom"},
-                                  {CMD_MODULE, "module"},
                                   {CMD_ADMIN, "admin"},
                                   {CMD_PUBSUB, "pubsub"},
-                                  {CMD_NOSCRIPT, "noscript"},
                                   {CMD_BLOCKING, "blocking"},
                                   {CMD_LOADING, "loading"},
                                   {CMD_STALE, "stale"},
@@ -5280,7 +4932,6 @@ void addReplyFlagsForCommand(client *c, struct serverCommand *cmd) {
                                   {CMD_NO_ASYNC_LOADING, "no_async_loading"},
                                   {CMD_NO_MULTI, "no_multi"},
                                   {CMD_MOVABLE_KEYS, "movablekeys"},
-                                  {CMD_ALLOW_BUSY, "allow_busy"},
                                   /* {CMD_TOUCHES_ARBITRARY_KEYS,  "TOUCHES_ARBITRARY_KEYS"}, Hidden on purpose */
                                   {0, NULL}};
     addReplyCommandFlags(c, cmd->flags, flagNames);
@@ -5619,7 +5270,6 @@ void addReplyCommandDocs(client *c, struct serverCommand *cmd) {
     long maplen = 1;
     if (cmd->summary) maplen++;
     if (cmd->since) maplen++;
-    if (cmd->flags & CMD_MODULE) maplen++;
     if (cmd->complexity) maplen++;
     if (cmd->doc_flags) maplen++;
     if (cmd->deprecated_since) maplen++;
@@ -5641,17 +5291,13 @@ void addReplyCommandDocs(client *c, struct serverCommand *cmd) {
         addReplyBulkCString(c, cmd->since);
     }
 
-    /* Always have the group, for module commands the group is always "module". */
+    /* Always have the group. */
     addReplyBulkCString(c, "group");
     addReplyBulkCString(c, commandGroupStr(cmd->group));
 
     if (cmd->complexity) {
         addReplyBulkCString(c, "complexity");
         addReplyBulkCString(c, cmd->complexity);
-    }
-    if (cmd->flags & CMD_MODULE) {
-        addReplyBulkCString(c, "module");
-        addReplyBulkCString(c, moduleNameFromCommand(cmd));
     }
     if (cmd->doc_flags) {
         addReplyBulkCString(c, "doc_flags");
@@ -5734,16 +5380,6 @@ void getKeysSubcommand(client *c) {
     getKeysSubcommandImpl(c, 0);
 }
 
-/* Invalidate the cached COMMAND response when command table changes */
-void invalidateCommandCache(void) {
-    for (int i = 0; i < RESP_CACHE_INDEX_MAX; i++) {
-        if (server.command_response_cache[i]) {
-            sdsfree(server.command_response_cache[i]);
-            server.command_response_cache[i] = NULL;
-        }
-    }
-}
-
 /* Generate the full COMMAND response */
 static sds generateCommandResponse(int resp) {
     client *caching_client = createCachedResponseClient(resp);
@@ -5795,7 +5431,6 @@ void commandCountCommand(client *c) {
 }
 
 typedef enum {
-    COMMAND_LIST_FILTER_MODULE,
     COMMAND_LIST_FILTER_ACLCAT,
     COMMAND_LIST_FILTER_PATTERN,
 } commandListFilterType;
@@ -5807,19 +5442,12 @@ typedef struct {
         int valid;
         union {
             uint64_t aclcat;
-            void *module_handle;
         } u;
     } cache;
 } commandListFilter;
 
 int shouldFilterFromCommandList(struct serverCommand *cmd, commandListFilter *filter) {
     switch (filter->type) {
-    case (COMMAND_LIST_FILTER_MODULE):
-        if (!filter->cache.valid) {
-            filter->cache.u.module_handle = moduleGetHandleByName(filter->arg);
-            filter->cache.valid = 1;
-        }
-        return !moduleIsModuleCommand(filter->cache.u.module_handle, cmd);
     case (COMMAND_LIST_FILTER_ACLCAT): {
         if (!filter->cache.valid) {
             filter->cache.u.aclcat = ACLGetCommandCategoryFlagByName(filter->arg);
@@ -5836,7 +5464,7 @@ int shouldFilterFromCommandList(struct serverCommand *cmd, commandListFilter *fi
     }
 }
 
-/* COMMAND LIST FILTERBY (MODULE <module-name>|ACLCAT <cat>|PATTERN <pattern>) */
+/* COMMAND LIST FILTERBY (ACLCAT <cat>|PATTERN <pattern>) */
 void commandListWithFilter(client *c, hashtable *commands, commandListFilter filter, int *numcmds) {
     hashtableIterator iter;
     void *next;
@@ -5872,7 +5500,7 @@ void commandListWithoutFilter(client *c, hashtable *commands, int *numcmds) {
     hashtableCleanupIterator(&iter);
 }
 
-/* COMMAND LIST [FILTERBY (MODULE <module-name>|ACLCAT <cat>|PATTERN <pattern>)] */
+/* COMMAND LIST [FILTERBY (ACLCAT <cat>|PATTERN <pattern>)] */
 void commandListCommand(client *c) {
     /* Parse options. */
     int i = 2, got_filter = 0;
@@ -5882,9 +5510,7 @@ void commandListCommand(client *c) {
         char *opt = objectGetVal(c->argv[i]);
         if (!strcasecmp(opt, "filterby") && moreargs == 2) {
             char *filtertype = objectGetVal(c->argv[i + 1]);
-            if (!strcasecmp(filtertype, "module")) {
-                filter.type = COMMAND_LIST_FILTER_MODULE;
-            } else if (!strcasecmp(filtertype, "aclcat")) {
+            if (!strcasecmp(filtertype, "aclcat")) {
                 filter.type = COMMAND_LIST_FILTER_ACLCAT;
             } else if (!strcasecmp(filtertype, "pattern")) {
                 filter.type = COMMAND_LIST_FILTER_PATTERN;
@@ -6147,62 +5773,6 @@ void releaseInfoSectionDict(dict *sec) {
     if (sec != cached_default_info_sections) dictRelease(sec);
 }
 
-typedef struct scriptingEngineInfoCollector {
-    sds info;
-    int total_engines;
-    size_t total_used_memory;
-    size_t total_overhead;
-} scriptingEngineInfoCollector;
-
-static void collectScriptingEngineInfo(scriptingEngine *engine, void *context) {
-    scriptingEngineInfoCollector *collector = (scriptingEngineInfoCollector *)context;
-
-    sds engine_name = scriptingEngineGetName(engine);
-    ValkeyModule *module = scriptingEngineGetModule(engine);
-    uint64_t abi_version = scriptingEngineGetAbiVersion(engine);
-
-    /* Get memory information for the engine */
-    engineMemoryInfo mem_info = scriptingEngineCallGetMemoryInfo(engine, VMSE_ALL);
-
-    collector->info = sdscatprintf(collector->info,
-                                   "engine_%d:name=%s,module=%s,abi_version=%lu,used_memory=%zu,memory_overhead=%zu\r\n",
-                                   collector->total_engines,
-                                   engine_name,
-                                   module ? module->name : "built-in",
-                                   (unsigned long)abi_version,
-                                   mem_info.used_memory,
-                                   mem_info.engine_memory_overhead);
-
-    collector->total_engines++;
-    collector->total_used_memory += mem_info.used_memory;
-    collector->total_overhead += mem_info.engine_memory_overhead;
-}
-
-sds genValkeyInfoStringScriptingEngines(sds info) {
-    scriptingEngineInfoCollector collector = {
-        .info = sdsempty(),
-        .total_engines = 0,
-        .total_used_memory = 0,
-        .total_overhead = 0};
-
-    /* Collect information from all registered engines */
-    scriptingEngineManagerForEachEngine(collectScriptingEngineInfo, &collector);
-
-    info = sdscatprintf(info,
-                        "# Scripting Engines\r\n"
-                        "engines_count:%d\r\n"
-                        "engines_total_used_memory:%zu\r\n"
-                        "engines_total_memory_overhead:%zu\r\n"
-                        "%s",
-                        collector.total_engines,
-                        collector.total_used_memory,
-                        collector.total_overhead,
-                        collector.info);
-
-    sdsfree(collector.info);
-    return info;
-}
-
 /* Create a dictionary with unique section names to be used by genValkeyInfoString.
  * 'argv' and 'argc' are list of arguments for INFO.
  * 'defaults' is an optional null terminated list of default sections.
@@ -6217,7 +5787,6 @@ dict *genInfoSectionDict(robj **argv, int argc, char **defaults, int *out_all, i
         "stats",
         "replication",
         "cpu",
-        "module_list",
         "errorstats",
         "keyspace",
         NULL,
@@ -6439,16 +6008,11 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
         char hmem[64];
         char peak_hmem[64];
         char total_system_hmem[64];
-        char used_memory_lua_hmem[64];
-        char used_memory_vm_total_hmem[64];
-        char used_memory_scripts_hmem[64];
         char used_memory_rss_hmem[64];
         char maxmemory_hmem[64];
         size_t zmalloc_used = zmalloc_used_memory();
         size_t total_system_mem = server.system_memory_size;
         const char *evict_policy = evictPolicyToString();
-        long long memory_lua = evalMemory();
-        long long memory_functions = functionsMemory();
         struct serverMemOverhead *mh = getMemoryOverheadData();
 
         /* Peak memory is updated from time to time by serverCron() so it
@@ -6460,9 +6024,6 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
         bytesToHuman(hmem, sizeof(hmem), zmalloc_used);
         bytesToHuman(peak_hmem, sizeof(peak_hmem), server.stat_peak_memory);
         bytesToHuman(total_system_hmem, sizeof(total_system_hmem), total_system_mem);
-        bytesToHuman(used_memory_lua_hmem, sizeof(used_memory_lua_hmem), memory_lua);
-        bytesToHuman(used_memory_vm_total_hmem, sizeof(used_memory_vm_total_hmem), memory_functions + memory_lua);
-        bytesToHuman(used_memory_scripts_hmem, sizeof(used_memory_scripts_hmem), mh->lua_caches + mh->functions_caches);
         bytesToHuman(used_memory_rss_hmem, sizeof(used_memory_rss_hmem), server.cron_malloc_stats.process_rss);
         bytesToHuman(maxmemory_hmem, sizeof(maxmemory_hmem), server.maxmemory);
 
@@ -6487,19 +6048,6 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                 "allocator_muzzy:%zu\r\n", server.cron_malloc_stats.allocator_muzzy,
                 "total_system_memory:%lu\r\n", (unsigned long)total_system_mem,
                 "total_system_memory_human:%s\r\n", total_system_hmem,
-                "used_memory_lua:%lld\r\n", memory_lua, /* deprecated, renamed to used_memory_vm_eval */
-                "used_memory_vm_eval:%lld\r\n", memory_lua,
-                "used_memory_lua_human:%s\r\n", used_memory_lua_hmem, /* deprecated */
-                "used_memory_scripts_eval:%lld\r\n", (long long)mh->lua_caches,
-                "number_of_cached_scripts:%zu\r\n", dictSize(evalCtxScriptsDict()),
-                "number_of_functions:%lu\r\n", functionsNum(),
-                "number_of_libraries:%lu\r\n", functionsLibNum(),
-                "used_memory_vm_functions:%lld\r\n", memory_functions,
-                "used_memory_vm_total:%lld\r\n", memory_functions + memory_lua,
-                "used_memory_vm_total_human:%s\r\n", used_memory_vm_total_hmem,
-                "used_memory_functions:%lld\r\n", (long long)mh->functions_caches,
-                "used_memory_scripts:%lld\r\n", (long long)mh->lua_caches + (long long)mh->functions_caches,
-                "used_memory_scripts_human:%s\r\n", used_memory_scripts_hmem,
                 "maxmemory:%lld\r\n", server.maxmemory,
                 "maxmemory_human:%s\r\n", maxmemory_hmem,
                 "maxmemory_policy:%s\r\n", evict_policy,
@@ -6534,9 +6082,7 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
     if (all_sections || (dictFind(section_dict, "persistence") != NULL)) {
         if (sections++) info = sdscat(info, "\r\n");
         double save_perc = 0;
-        if (server.stat_module_progress) {
-            save_perc = server.stat_module_progress * 100;
-        } else if (server.stat_current_save_keys_total) {
+        if (server.stat_current_save_keys_total) {
             save_perc = ((double)server.stat_current_save_keys_processed / server.stat_current_save_keys_total) * 100;
         }
         int aof_bio_fsync_status = atomic_load_explicit(&server.aof_bio_fsync_status, memory_order_relaxed);
@@ -6589,9 +6135,7 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                 "aof_rewrites:%lld\r\n", server.stat_aof_rewrites,
                 "aof_rewrites_consecutive_failures:%lld\r\n", server.stat_aofrw_consecutive_failures,
                 "aof_last_write_status:%s\r\n", (server.aof_last_write_status == C_OK && aof_bio_fsync_status == C_OK) ? "ok" : "err",
-                "aof_last_cow_size:%zu\r\n", server.stat_aof_cow_bytes,
-                "module_fork_in_progress:%d\r\n", server.child_type == CHILD_TYPE_MODULE,
-                "module_fork_last_cow_size:%zu\r\n", server.stat_module_cow_bytes));
+                "aof_last_cow_size:%zu\r\n", server.stat_aof_cow_bytes));
 
         if (server.aof_enabled) {
             info = sdscatprintf(
@@ -6679,7 +6223,6 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                 "expire_cycle_cpu_milliseconds:%lld\r\n", server.stat_expire_cycle_time_used / 1000,
                 "evicted_keys:%lld\r\n", server.stat_evictedkeys,
                 "evicted_clients:%lld\r\n", server.stat_evictedclients,
-                "evicted_scripts:%lld\r\n", server.stat_evictedscripts,
                 "total_eviction_exceeded_time:%lld\r\n", (server.stat_total_eviction_exceeded_time + current_eviction_exceeded_time) / 1000,
                 "current_eviction_exceeded_time:%lld\r\n", current_eviction_exceeded_time / 1000,
                 "keyspace_hits:%lld\r\n", server.stat_keyspace_hits,
@@ -6899,14 +6442,6 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
         }
     }
 
-    /* Modules */
-    if (all_sections || (dictFind(section_dict, "module_list") != NULL) ||
-        (dictFind(section_dict, "modules") != NULL)) {
-        if (sections++) info = sdscat(info, "\r\n");
-        info = sdscatprintf(info, "# Modules\r\n");
-        info = genModulesInfoString(info);
-    }
-
     /* Command statistics */
     if (all_sections || (dictFind(section_dict, "commandstats") != NULL)) {
         if (sections++) info = sdscat(info, "\r\n");
@@ -6941,12 +6476,6 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
         }
     }
 
-    /* Scripting engines */
-    if (all_sections || (dictFind(section_dict, "scriptingengines") != NULL)) {
-        if (sections++) info = sdscat(info, "\r\n");
-        info = genValkeyInfoStringScriptingEngines(info);
-    }
-
     /* Key space */
     if (all_sections || (dictFind(section_dict, "keyspace") != NULL)) {
         if (sections++) info = sdscat(info, "\r\n");
@@ -6975,25 +6504,11 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
         info = throttleRepl_sdscatInfoMetrics(info);
     }
 
-    /* Get info from modules.
-     * Returned when the user asked for "everything", "modules", or a specific module section.
-     * We're not aware of the module section names here, and we rather avoid the search when we can.
-     * so we proceed if there's a requested section name that's not found yet, or when the user asked
-     * for "all" with any additional section names. */
-    if (everything || dictFind(section_dict, "modules") != NULL || sections < (int)dictSize(section_dict) ||
-        (all_sections && dictSize(section_dict))) {
-        info = modulesCollectInfo(info, everything || dictFind(section_dict, "modules") != NULL ? NULL : section_dict,
-                                  0, /* not a crash report */
-                                  sections);
-    }
-
     if (dictFind(section_dict, "debug") != NULL) {
-        size_t module_external_memory = zmalloc_used_external_memory();
         if (sections++) info = sdscat(info, "\r\n");
         info = sdscatprintf(
             info,
             "# Debug\r\n" FMTARGS(
-                "used_memory_module_external:%zu\r\n", module_external_memory,
                 "eventloop_duration_aof_sum:%llu\r\n", server.duration_stats[EL_DURATION_TYPE_AOF].sum,
                 "eventloop_duration_cron_sum:%llu\r\n", server.duration_stats[EL_DURATION_TYPE_CRON].sum,
                 "eventloop_duration_max:%llu\r\n", server.duration_stats[EL_DURATION_TYPE_EL].max,
@@ -7002,7 +6517,6 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                 "eventloop_priority_cmd_per_cycle_max:%lld\r\n", server.priority_el_cmd_cnt_max,
                 "io_threaded_reads_pending:%lld\r\n", server.stat_io_reads_pending,
                 "io_threaded_writes_pending:%lld\r\n", server.stat_io_writes_pending,
-                "forkless_fallbacks_module:%lld\r\n", server.stat_forkless_fallbacks_module,
                 "forkless_fallbacks_exclude_data:%lld\r\n", server.stat_forkless_fallbacks_exclude_data,
                 "forkless_fallbacks_missing_inband_repl:%lld\r\n", server.stat_forkless_fallbacks_missing_inband_repl,
                 "forkless_fallbacks_compression:%lld\r\n", server.stat_forkless_fallbacks_compression));
@@ -7261,8 +6775,7 @@ void setupSignalHandlers(void) {
  * accepting writes because of a write error condition. */
 static void sigKillChildHandler(int sig) {
     UNUSED(sig);
-    int level = server.in_fork_child == CHILD_TYPE_MODULE ? LL_VERBOSE : LL_WARNING;
-    serverLogRawFromHandler(level, "Received SIGUSR1 in child, exiting now.");
+    serverLogRawFromHandler(LL_WARNING, "Received SIGUSR1 in child, exiting now.");
     /* Only async-signal-safe functions may be called from a signal handler,
      * so use _exit() directly rather than exitFromChild(), whose exit() path
      * in coverage builds runs the gcov atexit dump. A child killed by its
@@ -7297,14 +6810,12 @@ void closeChildUnusedResourceAfterFork(void) {
 
 /* purpose is one of CHILD_TYPE_ types */
 int serverFork(int purpose) {
-    if (isMutuallyExclusiveChildType(purpose)) {
-        if (hasActiveSaveOrChild()) {
-            errno = EALREADY;
-            return -1;
-        }
-
-        openChildInfoPipe();
+    if (hasActiveSaveOrChild()) {
+        errno = EALREADY;
+        return -1;
     }
+
+    openChildInfoPipe();
 
     int childpid;
     ustime_t start = ustime();
@@ -7329,7 +6840,7 @@ int serverFork(int purpose) {
         /* Parent */
         if (childpid == -1) {
             int fork_errno = errno;
-            if (isMutuallyExclusiveChildType(purpose)) closeChildInfoPipe();
+            closeChildInfoPipe();
             errno = fork_errno;
             return -1;
         }
@@ -7345,36 +6856,25 @@ int serverFork(int purpose) {
             latencyTraceIfNeeded(aof, fork, server.stat_fork_time);
         }
 
-        /* The child_pid and child_type are only for mutually exclusive children.
-         * other child types should handle and store their pid's in dedicated variables.
-         *
-         * Today, we allows CHILD_TYPE_LDB to run in parallel with the other fork types:
-         * - it isn't used for production, so it will not make the server be less efficient
-         * - used for debugging, and we don't want to block it from running while other
-         *   forks are running (like RDB and AOF) */
-        if (isMutuallyExclusiveChildType(purpose)) {
-            server.child_pid = childpid;
-            server.child_type = purpose;
-            server.stat_current_cow_peak = 0;
-            server.stat_current_cow_bytes = 0;
-            server.stat_current_cow_updated = 0;
-            server.stat_current_save_keys_processed = 0;
-            server.stat_module_progress = 0;
-            server.stat_current_save_keys_total = dbTotalServerKeyCount();
-        }
+        server.child_pid = childpid;
+        server.child_type = purpose;
+        server.stat_current_cow_peak = 0;
+        server.stat_current_cow_bytes = 0;
+        server.stat_current_cow_updated = 0;
+        server.stat_current_save_keys_processed = 0;
+        server.stat_current_save_keys_total = dbTotalServerKeyCount();
 
         updateDictResizePolicy();
-        moduleFireServerEvent(VALKEYMODULE_EVENT_FORK_CHILD, VALKEYMODULE_SUBEVENT_FORK_CHILD_BORN, NULL);
     }
     return childpid;
 }
 
 void sendChildCowInfo(childInfoType info_type, char *pname) {
-    sendChildInfoGeneric(info_type, 0, 0, -1, pname);
+    sendChildInfoGeneric(info_type, 0, 0, pname);
 }
 
 void sendChildInfo(childInfoType info_type, size_t keys, char *pname) {
-    sendChildInfoGeneric(info_type, keys, 0, -1, pname);
+    sendChildInfoGeneric(info_type, keys, 0, pname);
 }
 
 /* Dismiss big chunks of memory inside a client structure, see zmadvise_dontneed() */
@@ -7699,7 +7199,6 @@ __attribute__((weak)) int main(int argc, char **argv) {
     server.pid = getpid();
     ACLInit(); /* The ACL subsystem must be initialized ASAP because the
                   basic networking code and client creation depends on it. */
-    moduleInitModulesSystem();
     connTypeInitialize();
 
     /* Store the executable path and arguments in a safe place in order
@@ -7888,25 +7387,8 @@ __attribute__((weak)) int main(int argc, char **argv) {
     if (server.set_proc_title) serverSetProcTitle(NULL);
     serverAsciiArt();
     checkTcpBacklogSettings();
-    moduleInitModulesSystemLast();
-    moduleLoadFromQueue();
     ACLLoadUsersAtStartup();
     initListeners();
-
-#if defined(LUA_ENABLED) && STATIC_LUA
-    /* Initialize the LUA scripting engine on-startup only when LUA is built statically. */
-    if (scriptingEngineManagerFind("lua") == NULL) {
-        if (moduleLoadStatic("lua", NULL, 0, 0) != C_OK) {
-            serverPanic("Lua engine initialization failed, check the server logs.");
-        }
-    }
-#endif
-
-    /* Sync lua_insecure_api_current with the final config value after all
-     * config sources (default, config file, command-line args) have been
-     * applied, so that updateLuaEnableInsecureApi() can correctly detect
-     * subsequent changes via CONFIG SET. */
-    server.lua_insecure_api_current = server.lua_enable_insecure_api;
 
     InitServerLast();
 

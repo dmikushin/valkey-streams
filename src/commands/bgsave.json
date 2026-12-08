@@ -18,8 +18,7 @@
         ],
         "command_flags": [
             "NO_ASYNC_LOADING",
-            "ADMIN",
-            "NOSCRIPT"
+            "ADMIN"
         ],
         "arguments": [
             {

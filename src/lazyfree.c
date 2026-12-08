@@ -1,8 +1,6 @@
 #include "server.h"
 #include "ordered_index.h"
 #include "bio.h"
-#include "functions.h"
-#include "module.h"
 
 #include <stdatomic.h>
 
@@ -48,27 +46,6 @@ void lazyFreeErrors(void *args[]) {
     rax *errors = args[0];
     size_t len = errors->numele;
     raxFreeWithCallback(errors, zfree);
-    atomic_fetch_sub_explicit(&lazyfree_objects, len, memory_order_relaxed);
-    atomic_fetch_add_explicit(&lazyfreed_objects, len, memory_order_relaxed);
-}
-
-/* Release the eval scripts data structures. */
-void lazyFreeEvalScripts(void *args[]) {
-    dict *scripts = args[0];
-    list *scripts_lru_list = args[1];
-    list *engine_callbacks = args[2];
-    long long len = dictSize(scripts);
-    freeEvalScripts(scripts, scripts_lru_list, engine_callbacks);
-    atomic_fetch_sub_explicit(&lazyfree_objects, len, memory_order_relaxed);
-    atomic_fetch_add_explicit(&lazyfreed_objects, len, memory_order_relaxed);
-}
-
-/* Release the functions ctx. */
-void lazyFreeFunctionsCtx(void *args[]) {
-    functionsLibCtx *functions_lib_ctx = args[0];
-    list *engine_callbacks = args[1];
-    size_t len = functionsLibCtxFunctionsLen(functions_lib_ctx);
-    functionsLibCtxFree(functions_lib_ctx, engine_callbacks);
     atomic_fetch_sub_explicit(&lazyfree_objects, len, memory_order_relaxed);
     atomic_fetch_add_explicit(&lazyfreed_objects, len, memory_order_relaxed);
 }
@@ -134,7 +111,7 @@ void lazyfreeResetStats(void) {
  *
  * For lists the function returns the number of elements in the quicklist
  * representing the list. */
-size_t lazyfreeGetFreeEffort(robj *key, robj *obj, int dbid) {
+static size_t lazyfreeGetFreeEffort(robj *obj) {
     if (obj->type == OBJ_LIST && obj->encoding == OBJ_ENCODING_QUICKLIST) {
         quicklist *ql = objectGetVal(obj);
         return ql->len;
@@ -174,11 +151,6 @@ size_t lazyfreeGetFreeEffort(robj *key, robj *obj, int dbid) {
     } else if (obj->type == OBJ_PATH_HASH) {
         pathHashObject *path_hash = objectGetVal(obj);
         return path_hash->index->numnodes + path_hash->num_fields;
-    } else if (obj->type == OBJ_MODULE) {
-        size_t effort = moduleGetFreeEffort(key, obj, dbid);
-        /* If the module's free_effort returns 0, we will use asynchronous free
-         * memory by default. */
-        return effort == 0 ? ULONG_MAX : effort;
     } else {
         return 1; /* Everything else is a single allocation. */
     }
@@ -192,8 +164,8 @@ size_t lazyfreeGetFreeEffort(robj *key, robj *obj, int dbid) {
 #define LAZYFREE_THRESHOLD 64
 
 /* Free an object, if the object is huge enough, free it in async way. */
-void freeObjAsync(robj *key, robj *obj, int dbid) {
-    size_t free_effort = lazyfreeGetFreeEffort(key, obj, dbid);
+void freeObjAsync(robj *obj) {
+    size_t free_effort = lazyfreeGetFreeEffort(obj);
     /* Note that if the object is shared, to reclaim it now it is not
      * possible. This rarely happens, however sometimes the implementation
      * of parts of the server core may call incrRefCount() to protect
@@ -240,35 +212,6 @@ void freeErrorsRadixTreeAsync(rax *errors) {
         bioCreateLazyFreeJob(lazyFreeErrors, 1, errors);
     } else {
         raxFreeWithCallback(errors, zfree);
-    }
-}
-
-/* Free scripts dict, and lru list, if the dict is huge enough, free them in
- * async way.
- * Close lua interpreter, if there are a lot of lua scripts, close it in async way. */
-void freeEvalScriptsAsync(dict *scripts, list *scripts_lru_list, list *engine_callbacks) {
-    if (dictSize(scripts) > LAZYFREE_THRESHOLD) {
-        atomic_fetch_add_explicit(&lazyfree_objects, dictSize(scripts), memory_order_relaxed);
-        bioCreateLazyFreeJob(lazyFreeEvalScripts, 3, scripts, scripts_lru_list, engine_callbacks);
-    } else {
-        freeEvalScripts(scripts, scripts_lru_list, engine_callbacks);
-    }
-}
-
-/* Free functions ctx, if the functions ctx contains enough functions, free it in async way.
- *
- * Without engine_callbacks, the functions still live in the engines' current
- * environment, e.g. the ctx replaced by FUNCTION RESTORE FLUSH. The main thread
- * may reset and recreate that environment before a background job runs, and
- * the Lua engine can get the new state at the old address, so the job would
- * unref functions that now belong to someone else. Free those synchronously. */
-void freeFunctionsAsync(functionsLibCtx *functions_lib_ctx, list *engine_callbacks) {
-    if (engine_callbacks && functionsLibCtxFunctionsLen(functions_lib_ctx) > LAZYFREE_THRESHOLD) {
-        atomic_fetch_add_explicit(&lazyfree_objects, functionsLibCtxFunctionsLen(functions_lib_ctx),
-                                  memory_order_relaxed);
-        bioCreateLazyFreeJob(lazyFreeFunctionsCtx, 2, functions_lib_ctx, engine_callbacks);
-    } else {
-        functionsLibCtxFree(functions_lib_ctx, engine_callbacks);
     }
 }
 

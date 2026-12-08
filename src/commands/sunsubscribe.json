@@ -8,7 +8,6 @@
         "function": "sunsubscribeCommand",
         "command_flags": [
             "PUBSUB",
-            "NOSCRIPT",
             "LOADING",
             "STALE"
         ],

@@ -26,11 +26,6 @@
                 "optional": true,
                 "arguments": [
                     {
-                        "name": "module-name",
-                        "type": "string",
-                        "token": "MODULE"
-                    },
-                    {
                         "name": "category",
                         "type": "string",
                         "token": "ACLCAT"

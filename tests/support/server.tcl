@@ -436,7 +436,6 @@ proc run_external_server_test {code overrides} {
     }
 
     r flushall
-    r function flush
 
     # store overrides
     set saved_config {}
@@ -570,9 +569,6 @@ proc start_server {options {code undefined}} {
     set data [split [exec cat "tests/assets/$baseconfig"] "\n"]
     set config {}
     if {$::tls} {
-        if {$::tls_module} {
-            lappend config_lines [list "loadmodule" $::VALKEY_TLS_MODULE]
-        }
         dict set config "tls-cert-file" [format "%s/tests/tls/server.crt" [pwd]]
         dict set config "tls-key-file" [format "%s/tests/tls/server.key" [pwd]]
         dict set config "tls-client-cert-file" [format "%s/tests/tls/client.crt" [pwd]]

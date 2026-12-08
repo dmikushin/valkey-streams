@@ -28,7 +28,6 @@
  */
 
 #include "server.h"
-#include "script.h"
 #include "forkless.h"
 #include "bgiteration.h"
 #include "intset.h"
@@ -40,7 +39,6 @@
 #include "throttle.h"
 #include "throttle_repl.h"
 #include "stat_calc.h"
-#include "module.h"
 #include "connection.h"
 #include "zmalloc.h"
 #include <strings.h>
@@ -298,7 +296,7 @@ static int shouldDeferPushMessage(client *c) {
  * Copy avoidance can be allowed only for regular Valkey clients
  * that use _writeToClient handler to write replies to client connection */
 static int isCopyAvoidPreferred(client *c, robj *obj) {
-    if (c->flag.fake || isDeferredReplyEnabled(c)) return 0;
+    if (c->flag.fake) return 0;
     /* Skip copy avoidance when push bytes would be deferred into pending_push_messages. */
     if (shouldDeferPushMessage(c)) return 0;
 
@@ -330,7 +328,7 @@ client *createClient(connection *conn) {
     /* passing NULL as conn it is possible to create a non connected client.
      * This is useful since all the commands needs to be executed
      * in the context of a client. When commands are executed in other
-     * contexts (for instance a Lua script) we need a non connected client. */
+     * contexts (for instance AOF loading) we need a non connected client. */
     if (conn) {
         connSetReadHandler(conn, readQueryFromClient);
         connSetPrivateData(conn, c);
@@ -372,7 +370,6 @@ client *createClient(connection *conn) {
     c->cmd_queue.cmds = NULL;
     c->cmd_queue.len = c->cmd_queue.off = c->cmd_queue.cap = 0;
     c->cmd = c->lastcmd = c->realcmd = c->parsed_cmd = NULL;
-    c->cur_script = NULL;
     c->multibulklen = 0;
     c->bulklen = -1;
     c->raw_flag1 = 0;
@@ -382,10 +379,7 @@ client *createClient(connection *conn) {
     c->duration = 0;
     clientSetDefaultAuth(c);
     c->reply = listCreate();
-    c->deferred_reply = NULL;
-    c->deferred_reply_errors = NULL;
     c->reply_bytes = 0;
-    c->deferred_reply_bytes = ULLONG_MAX;
     c->obuf_soft_limit_reached_time = 0;
     listSetFreeMethod(c->reply, freeClientReplyValue);
     listSetDupMethod(c->reply, dupClientReplyValue);
@@ -396,7 +390,6 @@ client *createClient(connection *conn) {
     c->cob_trend = NULL;
     c->bstate = NULL;
     c->pubsub_data = NULL;
-    c->module_data = NULL;
     c->mstate = NULL;
     c->woff = 0;
     c->peerid = NULL;
@@ -489,10 +482,6 @@ void putClientInPendingWriteQueue(client *c) {
  * data to the clients output buffers. If the function returns C_ERR no
  * data should be appended to the output buffers. */
 int prepareClientToWrite(client *c) {
-    /* If it's the Lua client we always return ok without installing any
-     * handler since there is no socket at all. */
-    if (c->flag.script || c->flag.module) return C_OK;
-
     /* If CLIENT_CLOSE_ASAP flag is set, we need not write anything. */
     if (c->flag.close_asap) return C_ERR;
 
@@ -513,8 +502,6 @@ int prepareClientToWrite(client *c) {
     /* Schedule the client to write the output buffers to the socket, unless
      * it should already be setup to do so (it has already pending data). */
     if (!clientHasPendingReplies(c)) putClientInPendingWriteQueue(c);
-
-    if (!isDeferredReplyEnabled(c)) c->flag.buffered_reply = 1;
     /* Authorize the caller to queue in the output buffer of this client. */
     return C_OK;
 }
@@ -564,20 +551,6 @@ void deleteCachedResponseClient(client *recording_client) {
     zfree(recording_client->conn);
     recording_client->conn = NULL;
     freeClient(recording_client);
-}
-
-/* Return the reply list that new reply data should be appended to.
- * When the deferred reply buffer is active, replies go to
- * c->deferred_reply; otherwise they go to c->reply. */
-static inline list *clientGetReplyList(client *c) {
-    return isDeferredReplyEnabled(c) ? c->deferred_reply : c->reply;
-}
-
-/* Return the reply bytes for the client.
- * When the deferred reply buffer is active, replies go to
- * c->deferred_reply_bytes; otherwise they go to c->reply_bytes. */
-static inline unsigned long long *clientGetReplyBytesPtr(client *c) {
-    return isDeferredReplyEnabled(c) ? &c->deferred_reply_bytes : &c->reply_bytes;
 }
 
 /* -----------------------------------------------------------------------------
@@ -674,8 +647,7 @@ static size_t _addBulkStrRefToBuffer(client *c, const void *payload, size_t len)
     return _addReplyPayloadToBuffer(c, payload, len, BULK_STR_REF);
 }
 
-/* Adds the payload to the reply linked list.
- * Note: some edits to this function need to be relayed to AddReplyFromClient. */
+/* Adds the payload to the reply linked list. */
 static void _addReplyPayloadToList(client *c, list *reply_list, const char *payload, size_t len, uint8_t payload_type) {
     listNode *ln = listLast(reply_list);
     clientReplyBlock *tail = ln ? listNodeValue(ln) : NULL;
@@ -713,9 +685,8 @@ static void _addReplyPayloadToList(client *c, list *reply_list, const char *payl
         /* Create a new node, make sure it is allocated to at
          * least PROTO_REPLY_CHUNK_BYTES */
         size_t usable_size;
-        size_t min_reply_size = isDeferredReplyEnabled(c) ? PROTO_REPLY_MIN_BYTES : PROTO_REPLY_CHUNK_BYTES;
         size_t required_size = encoded ? len + sizeof(payloadHeader) : len;
-        size_t size = required_size < min_reply_size ? min_reply_size : required_size;
+        size_t size = required_size < PROTO_REPLY_CHUNK_BYTES ? PROTO_REPLY_CHUNK_BYTES : required_size;
         tail = zmalloc_usable(size + sizeof(clientReplyBlock), &usable_size);
         /* take over the allocation's internal fragmentation */
         tail->size = usable_size - sizeof(clientReplyBlock);
@@ -729,8 +700,7 @@ static void _addReplyPayloadToList(client *c, list *reply_list, const char *payl
         memcpy(tail->buf + tail->used, payload, len);
         tail->used += len;
         listAddNodeTail(reply_list, tail);
-        unsigned long long *reply_bytes = clientGetReplyBytesPtr(c);
-        *reply_bytes += tail->size;
+        c->reply_bytes += tail->size;
 
         closeClientOnOutputBufferLimitReached(c, 1);
     }
@@ -769,15 +739,8 @@ void _addReplyToBufferOrList(client *c, const char *s, size_t len) {
      * to a channel which we are subscribed to, then we wanna postpone that message to be added
      * after the command's reply (specifically important during multi-exec). the exception is
      * the SUBSCRIBE command family, which (currently) have a push message instead of a proper reply.
-     * The check for executing_client also avoids affecting push messages that are part of eviction.
-     * Check CLIENT_PUSHING first to avoid race conditions, as it's absent in module's fake client. */
-    int defer_push_message = shouldDeferPushMessage(c);
-    if (defer_push_message == 0 && isDeferredReplyEnabled(c)) {
-        _addReplyProtoToList(c, c->deferred_reply, s, len);
-        return;
-    }
-
-    if (defer_push_message) {
+     * The check for executing_client also avoids affecting push messages that are part of eviction. */
+    if (shouldDeferPushMessage(c)) {
         _addReplyProtoToList(c, server.pending_push_messages, s, len);
         return;
     }
@@ -876,20 +839,6 @@ void addReplyErrorLength(client *c, const char *s, size_t len) {
  * Possible flags:
  * * ERR_REPLY_FLAG_NO_STATS_UPDATE - indicate not to update any error stats. */
 void afterErrorReply(client *c, const char *s, size_t len, int flags) {
-    /* Module clients fall into two categories:
-     * Calls to RM_Call, in which case the error isn't being returned to a client, so should not be counted.
-     * Module thread safe context calls to RM_ReplyWithError, which will be added to a real client by the main thread
-     * later. */
-    if (c->flag.module) {
-        if (!c->deferred_reply_errors) {
-            c->deferred_reply_errors = listCreate();
-            listSetFreeMethod(c->deferred_reply_errors, sdsfreeVoid);
-        }
-        listAddNodeTail(c->deferred_reply_errors, sdsnewlen(s, len));
-        return;
-    }
-
-    commitDeferredReplyBuffer(c, 1);
     if (!(flags & ERR_REPLY_FLAG_NO_STATS_UPDATE)) {
         /* Increment the global error counter */
         server.stat_total_error_replies++;
@@ -906,13 +855,6 @@ void afterErrorReply(client *c, const char *s, size_t len, int flags) {
                 err_prefix = (char *)s + 1;
                 prefix_len = errEndPos - 1;
             }
-        }
-        /* After the errors RAX reaches its limit, instead of tracking
-         * custom errors (e.g. LUA), we track the error under `errorstat_ERRORSTATS_OVERFLOW` */
-        if (flags & ERR_REPLY_FLAG_CUSTOM && raxSize(server.errors) >= ERRORSTATS_LIMIT &&
-            !raxFind(server.errors, (unsigned char *)err_prefix, prefix_len, NULL)) {
-            err_prefix = ERRORSTATS_OVERFLOW_ERR;
-            prefix_len = strlen(ERRORSTATS_OVERFLOW_ERR);
         }
         incrementErrorCount(err_prefix, prefix_len);
     } else {
@@ -1107,9 +1049,8 @@ void addReplyStatusFormat(client *c, const char *fmt, ...) {
  * the previous one, when that happens, we wanna try to trim the unused space
  * at the end of the last reply node which we won't use anymore. */
 void trimReplyUnusedTailSpace(client *c) {
-    listNode *ln = listLast(clientGetReplyList(c));
+    listNode *ln = listLast(c->reply);
     clientReplyBlock *tail = ln ? listNodeValue(ln) : NULL;
-    unsigned long long *reply_bytes = clientGetReplyBytesPtr(c);
 
     /* Note that 'tail' may be NULL even if we have a tail node, because when
      * addReplyDeferredLen() is used */
@@ -1142,7 +1083,7 @@ void trimReplyUnusedTailSpace(client *c) {
         /* take over the allocation's internal fragmentation (at least for
          * memory usage tracking) */
         tail->size = usable_size - sizeof(clientReplyBlock);
-        *reply_bytes = *reply_bytes + tail->size - old_size;
+        c->reply_bytes = c->reply_bytes + tail->size - old_size;
         listNodeValue(ln) = tail;
     }
 }
@@ -1170,15 +1111,9 @@ void *addReplyDeferredLen(client *c) {
      * buffer offset (see function comment) */
     reqresSaveClientReplyOffset(c);
 
-    /* When the deferred reply buffer is active, the placeholder must go into
-     * the same list that subsequent ReplyWith* calls will append to.
-     * Otherwise, setDeferredReply will fill the placeholder in c->reply while
-     * the array elements live in c->deferred_reply, producing a malformed
-     * response after commitDeferredReplyBuffer joins the two lists. */
-    list *reply_list = clientGetReplyList(c);
     trimReplyUnusedTailSpace(c);
-    listAddNodeTail(reply_list, NULL); /* NULL is our placeholder. */
-    return listLast(reply_list);
+    listAddNodeTail(c->reply, NULL); /* NULL is our placeholder. */
+    return listLast(c->reply);
 }
 
 void setDeferredReply(client *c, void *node, const char *s, size_t length) {
@@ -1189,11 +1124,6 @@ void setDeferredReply(client *c, void *node, const char *s, size_t length) {
      * we return NULL in addReplyDeferredLen() */
     if (node == NULL) return;
     serverAssert(!listNodeValue(ln));
-
-    /* The placeholder node may live in c->deferred_reply when the deferred
-     * reply buffer is active.  Use the same list for deletion/accounting. */
-    list *reply_list = clientGetReplyList(c);
-    unsigned long long *reply_bytes = clientGetReplyBytesPtr(c);
 
     /* Normally we fill this dummy NULL node, added by addReplyDeferredLen(),
      * with a new buffer structure containing the protocol needed to specify
@@ -1220,7 +1150,7 @@ void setDeferredReply(client *c, void *node, const char *s, size_t length) {
         prev->used += len_to_copy;
         length -= len_to_copy;
         if (length == 0) {
-            listDelNode(reply_list, ln);
+            listDelNode(c->reply, ln);
             return;
         }
         s += len_to_copy;
@@ -1233,7 +1163,7 @@ void setDeferredReply(client *c, void *node, const char *s, size_t length) {
         memcpy(next->buf, s, length);
         c->net_output_bytes_curr_cmd += length;
         next->used += length;
-        listDelNode(reply_list, ln);
+        listDelNode(c->reply, ln);
     } else {
         /* Create a new node */
         size_t usable_size;
@@ -1245,7 +1175,7 @@ void setDeferredReply(client *c, void *node, const char *s, size_t length) {
         memcpy(buf->buf, s, length);
         c->net_output_bytes_curr_cmd += length;
         listNodeValue(ln) = buf;
-        *reply_bytes += buf->size;
+        c->reply_bytes += buf->size;
 
         closeClientOnOutputBufferLimitReached(c, 1);
     }
@@ -1298,11 +1228,6 @@ void setDeferredMapLen(client *c, void *node, long length) {
 void setDeferredSetLen(client *c, void *node, long length) {
     int prefix = c->resp == 2 ? '*' : '~';
     setDeferredAggregateLen(c, node, length, prefix);
-}
-
-void setDeferredAttributeLen(client *c, void *node, long length) {
-    serverAssert(c->resp >= 3);
-    setDeferredAggregateLen(c, node, length, '|');
 }
 
 void setDeferredPushLen(client *c, void *node, long length) {
@@ -1696,108 +1621,6 @@ void addReplySubcommandSyntaxError(client *c) {
     sdsfree(cmd);
 }
 
-inline int isDeferredReplyEnabled(client *c) {
-    return c->deferred_reply_bytes != ULLONG_MAX;
-}
-
-/* Commands that generate replies before triggering keyspace notifications must
- * use a deferred reply buffer. This allows postponing the actual transmission
- * of the reply until after the client is unblocked, in case it was blocked by
- * a keyspace notification. This is necessary because modules subscribed to
- * keyspace notifications can block the client from within the notification
- * callback. */
-void initDeferredReplyBuffer(client *c) {
-    if (moduleNotifyKeyspaceSubscribersCnt() == 0) return;
-    if (c->deferred_reply == NULL) {
-        c->deferred_reply = listCreate();
-        listSetFreeMethod(c->deferred_reply, freeClientReplyValue);
-    }
-    if (!isDeferredReplyEnabled(c)) c->deferred_reply_bytes = 0;
-}
-
-static void resetDeferredReplyBuffer(client *c) {
-    listEmpty(c->deferred_reply);
-    c->deferred_reply_bytes = ULLONG_MAX;
-}
-
-/* Move the client deferred reply buffer into the client reply buffer and put the client
- * in the pending write queue. */
-void commitDeferredReplyBuffer(client *c, int skip_if_blocked) {
-    if (skip_if_blocked && c->flag.blocked) return;
-
-    if (!isDeferredReplyEnabled(c) || (c->deferred_reply && listLength(c->deferred_reply) == 0)) {
-        resetDeferredReplyBuffer(c);
-        return;
-    }
-
-    listJoin(c->reply, c->deferred_reply);
-    c->reply_bytes += c->deferred_reply_bytes;
-
-    resetDeferredReplyBuffer(c);
-    if (prepareClientToWrite(c) != C_OK) {
-        return;
-    }
-    /* We call it here because this function may affect the reply
-     * buffer offset (see function comment) */
-    reqresSaveClientReplyOffset(c);
-}
-
-/* Append 'src' client output buffers into 'dst' client output buffers.
- * This function clears the output buffers of 'src' */
-void AddReplyFromClient(client *dst, client *src) {
-    /* If the source client contains a partial response due to client output
-     * buffer limits, propagate that to the dest rather than copy a partial
-     * reply. We don't wanna run the risk of copying partial response in case
-     * for some reason the output limits don't reach the same decision (maybe
-     * they changed) */
-    if (src->flag.close_asap) {
-        sds client = catClientInfoString(sdsempty(), dst, server.hide_user_data_from_log);
-        freeClientAsync(dst);
-        serverLog(LL_WARNING, "Client %s scheduled to be closed ASAP for overcoming of output buffer limits.", client);
-        sdsfree(client);
-        return;
-    }
-
-    /* First add the static buffer (either into the static buffer or reply list) */
-    serverAssert(src->flag.buf_encoded == 0);
-    addReplyProto(dst, src->buf, src->bufpos);
-
-    /* We need to check with prepareClientToWrite again (after addReplyProto)
-     * since addReplyProto may have changed something (like CLIENT_CLOSE_ASAP) */
-    if (prepareClientToWrite(dst) != C_OK) return;
-
-    /* We're bypassing _addReplyProtoToList, so we need to add the pre/post
-     * checks in it. */
-    if (dst->flag.close_after_reply) return;
-
-    /* Concatenate the reply list into the dest */
-    if (listLength(src->reply)) listJoin(dst->reply, src->reply);
-    dst->reply_bytes += src->reply_bytes;
-    src->reply_bytes = 0;
-    src->bufpos = 0;
-
-    if (src->deferred_reply_errors) {
-        deferredAfterErrorReply(dst, src->deferred_reply_errors);
-        listRelease(src->deferred_reply_errors);
-        src->deferred_reply_errors = NULL;
-    }
-
-    /* Check output buffer limits */
-    closeClientOnOutputBufferLimitReached(dst, 1);
-}
-
-/* Append the listed errors to the server error statistics. the input
- * list is not modified and remains the responsibility of the caller. */
-void deferredAfterErrorReply(client *c, list *errors) {
-    listIter li;
-    listNode *ln;
-    listRewind(errors, &li);
-    while ((ln = listNext(&li))) {
-        sds err = ln->value;
-        afterErrorReply(c, err, sdslen(err), 0);
-    }
-}
-
 /* Logically copy 'src' replica client buffers info to 'dst' replica.
  * Basically increase referenced buffer block node reference count. */
 void copyReplicaOutputBuffer(client *dst, client *src) {
@@ -1888,7 +1711,6 @@ void clientAcceptHandler(connection *conn) {
     user *u = connGetPeerUser(conn, &cert_username);
     if (u) {
         clientSetUser(c, u, 1);
-        moduleNotifyUserChanged(c);
         serverLog(LL_VERBOSE, "TLS: Auto-authenticated client as %s",
                   server.hide_user_data_from_log ? "*redacted*" : u->name);
     } else if (cert_username) {
@@ -1897,7 +1719,6 @@ void clientAcceptHandler(connection *conn) {
     sdsfree(cert_username);
 
     server.stat_numconnections++;
-    moduleFireServerEvent(VALKEYMODULE_EVENT_CLIENT_CHANGE, VALKEYMODULE_SUBEVENT_CLIENT_CHANGE_CONNECTED, c);
 }
 
 /* ====================================================================
@@ -2099,13 +1920,6 @@ void freeClientOriginalArgv(client *c) {
     /* We didn't rewrite this client */
     if (!c->original_argv) return;
 
-    /* Client does not own the original argv, it just borrowed it. */
-    if (c->flag.argv_borrowed) {
-        c->original_argv = NULL;
-        c->original_argc = 0;
-        return;
-    }
-
     if (tryOffloadFreeArgvToIOThreads(c, c->original_argc, c->original_argv) == C_ERR) {
         for (int j = 0; j < c->original_argc; j++) decrRefCount(c->original_argv[j]);
         zfree(c->original_argv);
@@ -2116,18 +1930,12 @@ void freeClientOriginalArgv(client *c) {
 }
 
 void freeClientArgv(client *c) {
-    if (c->flag.argv_borrowed && !c->original_argv) {
-        /* Client does not own the argv, and there is no original argv, so just clear the fields. */
-        goto clear;
-    }
-
     /* If original_argv exists, 'c->argv' was allocated by the main thread,
      * so it's more efficient to free it directly here rather than offloading to IO threads */
     if (c->original_argv || tryOffloadFreeArgvToIOThreads(c, c->argc, c->argv) == C_ERR) {
         for (int j = 0; j < c->argc; j++) decrRefCount(c->argv[j]);
         zfree(c->argv);
     }
-clear:
     c->argc = 0;
     c->cmd = NULL;
     c->parsed_cmd = NULL;
@@ -2272,7 +2080,6 @@ void clearClientConnectionState(client *c) {
 #endif
 
     clientSetDefaultAuth(c);
-    moduleNotifyUserChanged(c);
     discardTransaction(c);
     freeClientPubSubData(c);
 
@@ -2324,15 +2131,6 @@ int freeClient(client *c) {
         atomic_store_explicit(&c->repl_data->forkless_pending_close, 1, memory_order_relaxed);
         return 0;
     }
-
-    /* For connected clients, call the disconnection event of modules hooks. */
-    if (c->conn) {
-        moduleFireServerEvent(VALKEYMODULE_EVENT_CLIENT_CHANGE, VALKEYMODULE_SUBEVENT_CLIENT_CHANGE_DISCONNECTED, c);
-    }
-
-    /* Notify module system that this client auth status changed. */
-    moduleNotifyUserChanged(c);
-    freeClientModuleData(c);
 
     /* If this client was scheduled for async freeing we need to remove it
      * from the queue. Note that we need to do this here, because later
@@ -2389,13 +2187,10 @@ int freeClient(client *c) {
     c->reply = NULL;
     zfree_with_size(c->buf, c->buf_usable_size);
     c->buf = NULL;
-    listRelease(c->deferred_reply);
 
     freeClientArgv(c);
     freeClientOriginalArgv(c);
     discardCommandQueue(c);
-    if (c->deferred_reply_errors) listRelease(c->deferred_reply_errors);
-    c->deferred_reply_errors = NULL;
 #ifdef LOG_REQ_RES
     reqresReset(c, 1);
 #endif
@@ -2444,7 +2239,7 @@ int freeClient(client *c) {
  * a context where calling freeClient() is not possible, because the client
  * should be valid for the continuation of the flow of the program. */
 void freeClientAsync(client *c) {
-    if (c->flag.close_asap || c->flag.script) return;
+    if (c->flag.close_asap) return;
     c->flag.close_asap = 1;
     debugServerAssertWithInfo(c, NULL, listSearchKey(server.clients_to_close, c) == NULL);
     listAddNodeTail(server.clients_to_close, c);
@@ -2525,10 +2320,7 @@ void trimClientQueryBuffer(client *c) {
  * wait until we're done with all clients. In other words, it can't wait until beforeSleep().
  * With IO threads enabled, this function offloads the write to the IO threads if possible. */
 void beforeNextClient(client *c) {
-    /* Notice, this code is also called from 'processUnblockedClients'.
-     * But in case of a module blocked client (see RM_Call 'K' flag) we do not reach this code path.
-     * So whenever we change the code here we need to consider if we need this change on module
-     * blocked client as well */
+    /* Notice, this code is also called from 'processUnblockedClients'. */
 
     /* Trim the query buffer to the current position. */
     if (isReplicatedClient(c)) {
@@ -3746,12 +3538,9 @@ void resetClient(client *c) {
     freeClientArgv(c);
     freeClientOriginalArgv(c);
     c->redact_arg_bitmap = 0;
-    c->cur_script = NULL;
     c->net_input_bytes_curr_cmd = 0;
     c->flag.executing_command = 0;
     c->flag.replication_done = 0;
-    c->flag.buffered_reply = 0;
-    c->flag.keyspace_notified = 0;
     c->flag.throttle_checked = 0;
     c->net_output_bytes_curr_cmd = 0;
 
@@ -3760,10 +3549,6 @@ void resetClient(client *c) {
 #ifdef LOG_REQ_RES
     reqresReset(c, 1);
 #endif
-
-    if (c->deferred_reply_errors) listRelease(c->deferred_reply_errors);
-    c->deferred_reply_errors = NULL;
-    commitDeferredReplyBuffer(c, 1);
 
     /* We clear the CACHING flag if we are not inside a MULTI, and if what we
      * just executed is not the CLIENT CACHING command itself: it only affects
@@ -3782,7 +3567,6 @@ void resetClient(client *c) {
     /* Clear the borrowed-argv flag: the argv array was only borrowed for the
      * duration of a single VM_CallArgv dispatch; after execution it no longer
      * points to the caller's array. */
-    c->flag.argv_borrowed = 0;
 }
 
 void resetClientIOState(client *c) {
@@ -3819,7 +3603,6 @@ int isSharedQueryBufRegistered(int tid) {
  * way. This happens for instance in:
  *
  * * DEBUG RELOAD and similar.
- * * When a Lua script is in -BUSY state.
  *
  * So the function will protect the client by doing two things:
  *
@@ -4338,11 +4121,11 @@ int processCommandAndResetClient(client *c) {
         c->flag.processing_command = 0;
     }
     /*
-     * Restore the old client, this is needed because when a script
-     * times out, we will get into this code from processEventsWhileBlocked.
-     * Which will cause to set the server.current_client. If not restored
-     * we will return 1 to our caller which will falsely indicate the client
-     * is dead and will stop reading from its buffer.
+     * Restore the old client, this is needed because we may get into this
+     * code from processEventsWhileBlocked, which will cause to set the
+     * server.current_client. If not restored we will return 1 to our caller
+     * which will falsely indicate the client is dead and will stop reading
+     * from its buffer.
      */
     server.current_client = old_client;
     /* performEvictions may flush replica output buffers. This may
@@ -4363,10 +4146,7 @@ int processPendingCommandAndInputBuffer(client *c) {
      * client released by CLIENT UNPAUSE earlier in the same IO read batch. */
     if (c->flag.blocked || c->flag.unblocked || c->flag.throttled) return C_OK;
 
-    /* Notice, this code is also called from 'processUnblockedClients'.
-     * But in case of a module blocked client (see RM_Call 'K' flag) we do not reach this code path.
-     * So whenever we change the code here we need to consider if we need this change on module
-     * blocked client as well */
+    /* Notice, this code is also called from 'processUnblockedClients'. */
     if (c->flag.close_asap) return C_ERR;
     if (c->flag.pending_command) {
         if (processCommandAndResetClient(c) == C_ERR) {
@@ -4458,12 +4238,6 @@ int canParseCommand(client *c) {
     /* Don't process more buffers from clients that have already pending
      * commands to execute in c->argv. */
     if (c->flag.pending_command) return 0;
-
-    /* Don't process input from replicated clients while there is a busy script
-     * condition on this node. We want just to accumulate the replication
-     * stream (instead of replying -BUSY like we do with other clients) and
-     * later resume the processing. */
-    if (isInsideYieldingLongCommand() && isReplicatedClient(c)) return 0;
 
     /* CLIENT_CLOSE_AFTER_REPLY closes the connection once the reply is
      * written to the client. Make sure to not let the reply grow after
@@ -4874,9 +4648,8 @@ int isClientConnIpV6(client *c) {
     }
 
     if (c->flag.fake || !c->conn) {
-        /* If we still don't have a client with a real connection (e.g., called
-         * from module timer with no real current client), default to IPv4 to
-         * avoid crashing. */
+        /* If we still don't have a client with a real connection, default to
+         * IPv4 to avoid crashing. */
         return 0;
     }
 
@@ -5142,7 +4915,7 @@ void resetCommand(client *c) {
         flags.replica = 0;
     }
 
-    if (flags.replica || flags.primary || flags.module) {
+    if (flags.replica || flags.primary) {
         addReplyError(c, "can only reset normal client connections");
         return;
     }
@@ -5948,8 +5721,7 @@ void clientUnblockCommand(client *c) {
     }
     if (getLongLongFromObjectOrReply(c, c->argv[2], &id, NULL) != C_OK) return;
     struct client *target = lookupClientByID(id);
-    /* Note that we never try to unblock a client blocked on a module command,
-     * or a client blocked by CLIENT PAUSE or some other blocking type which
+    /* Note that we never try to unblock a client blocked by CLIENT PAUSE or some other blocking type which
      * doesn't have a timeout callback (even in the case of UNBLOCK ERROR).
      * The reason is that we assume that if a command doesn't expect to be timed out,
      * it also doesn't expect to be unblocked by CLIENT UNBLOCK */
@@ -6318,15 +6090,8 @@ void helloCommand(client *c) {
     }
 
     if (username && password) {
-        robj *err = NULL;
-        int auth_result = ACLAuthenticateUser(c, username, password, &err);
-        if (auth_result == AUTH_ERR) {
-            addAuthErrReply(c, err);
-        }
-        if (err) decrRefCount(err);
-        /* In case of auth errors, return early since we already replied with an ERR.
-         * In case of blocking module auth, we reply to the client/setname later upon unblocking. */
-        if (auth_result == AUTH_ERR || auth_result == AUTH_BLOCKED) {
+        if (ACLAuthenticateUser(c, username, password) == AUTH_ERR) {
+            addAuthErrReply(c);
             return;
         }
     }
@@ -6365,8 +6130,9 @@ void helloCommand(client *c) {
     addReplyBulkCString(c, "role");
     addReplyBulkCString(c, server.primary_host ? "replica" : "master");
 
+    /* The HELLO reply format includes the list of loaded modules; there are none. */
     addReplyBulkCString(c, "modules");
-    addReplyLoadedModules(c);
+    addReplyArrayLen(c, 0);
 
     if (sdslen(server.availability_zone) != 0) {
         addReplyBulkCString(c, "availability_zone");
@@ -6503,7 +6269,6 @@ void rewriteClientCommandVector(client *c, int argc, ...) {
 void replaceClientCommandVector(client *c, int argc, robj **argv) {
     backupAndUpdateClientArgv(c, argc, argv);
     c->argv_len_sum = 0;
-    c->flag.buffered_reply = 0;
     for (int j = 0; j < c->argc; j++)
         if (c->argv[j]) c->argv_len_sum += getStringObjectLen(c->argv[j]);
     c->cmd = lookupCommandOrOriginal(c->argv, c->argc);
@@ -6535,7 +6300,6 @@ void rewriteClientCommandArgument(client *c, int i, robj *newval) {
 
     /* If this is the command name make sure to fix c->cmd. */
     if (i == 0) {
-        c->flag.buffered_reply = 0;
         c->cmd = lookupCommandOrOriginal(c->argv, c->argc);
         serverAssertWithInfo(c, NULL, c->cmd != NULL);
     }
@@ -6570,10 +6334,6 @@ size_t getClientOutputBufferMemoryUsage(client *c) {
 
     size_t list_item_size = sizeof(listNode) + sizeof(clientReplyBlock);
     size_t usage = c->reply_bytes + (list_item_size * listLength(c->reply));
-    if (isDeferredReplyEnabled(c)) {
-        usage += c->deferred_reply_bytes +
-                 (list_item_size * listLength(c->deferred_reply));
-    }
 
     usage += atomic_load_explicit(&c->io_tracked_reply_len, memory_order_relaxed);
 
@@ -6938,20 +6698,16 @@ void processEventsWhileBlocked(void) {
      * interaction time with clients and for other important things. */
     updateCachedTime(0);
 
-    /* For the few commands that are allowed during busy scripts, we rather
-     * provide a fresher time than the one from when the script started (they
-     * still won't get it from the call due to execution_nesting. For commands
+    /* Provide a fresher command time snapshot while processing events (commands
+     * still won't get it from the call due to execution_nesting). For commands
      * during loading this doesn't matter. */
     mstime_t prev_cmd_time_snapshot = server.cmd_time_snapshot;
     server.cmd_time_snapshot = server.mstime;
 
     /* Note: when we are processing events while blocked (for instance during
-     * busy Lua scripts), we set a global flag. When such flag is set, we
+     * loading), we set a global flag. When such flag is set, we
      * avoid handling the read part of clients using threaded I/O.
-     * See https://github.com/redis/redis/issues/6988 for more info.
-     * Note that there could be cases of nested calls to this function,
-     * specifically on a busy script during async_loading rdb, and scripts
-     * that came from AOF. */
+     * See https://github.com/redis/redis/issues/6988 for more info. */
     ProcessingEventsWhileBlocked++;
     while (iterations--) {
         long long startval = server.events_processed_while_blocked;

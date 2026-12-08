@@ -534,39 +534,15 @@ tags {"aof external:skip logreqres:skip"} {
         assert_match {*aborting*} $e
     }
 
-    test {EVAL timeout with slow verbatim Lua script from AOF} {
-        start_server [list overrides [list dir $server_path appendonly yes lua-time-limit 1 aof-use-rdb-preamble no]] {
-            # generate a long running script that is propagated to the AOF as script
-            # make sure that the script times out during loading
-            create_aof $aof_dirpath $aof_file {
-                append_to_aof [formatCommand select $db]
-                append_to_aof [formatCommand eval {redis.call('set',KEYS[1],'y'); for i=1,1500000 do redis.call('ping') end return 'ok'} 1 x]
-            }
-            set rd [valkey_deferring_client]
-            $rd debug loadaof
-            $rd flush
-            wait_for_condition 100 10 {
-                [catch {r ping} e] == 1
-            } else {
-                fail "server didn't start loading"
-            }
-            assert_error {LOADING*} {r ping}
-            $rd read
-            $rd close
-            wait_for_log_messages 0 {"*Slow script detected*"} 0 100 100
-            assert_equal [r get x] y
-        }
-    }
-
-    test {EVAL can process writes from AOF in read-only replicas} {
+    test {AOF writes are processed in read-only replicas} {
         create_aof_manifest $aof_dirpath $aof_manifest_file {
             append_to_manifest "file appendonly.aof.1.incr.aof seq 1 type i\n"
         }
         create_aof $aof_dirpath $aof_file {
             append_to_aof [formatCommand select $db]
-            append_to_aof [formatCommand eval {redis.call("set",KEYS[1],"100")} 1 foo]
-            append_to_aof [formatCommand eval {redis.call("incr",KEYS[1])} 1 foo]
-            append_to_aof [formatCommand eval {redis.call("incr",KEYS[1])} 1 foo]
+            append_to_aof [formatCommand set foo 100]
+            append_to_aof [formatCommand incr foo]
+            append_to_aof [formatCommand incr foo]
         }
         start_server [list overrides [list dir $server_path appendonly yes replica-read-only yes replicaof "127.0.0.1 0"]] {
             assert_equal [r get foo] 102

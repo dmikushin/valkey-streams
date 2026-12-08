@@ -136,9 +136,7 @@ enum RdbType {
     RDB_TYPE_ZSET = 3,
     RDB_TYPE_HASH = 4,
     RDB_TYPE_ZSET_2 = 5,        /* ZSET version 2 with doubles stored in binary. */
-    RDB_TYPE_MODULE_PRE_GA = 6, /* Used in 4.0 release candidates */
-    RDB_TYPE_MODULE_2 = 7,      /* Module value with annotations for parsing without \
-                                    the generating module being loaded. */
+    /* 6 and 7 were module values; modules are not supported. */
     RDB_TYPE_HASH_ZIPMAP = 9,
     RDB_TYPE_LIST_ZIPLIST = 10,
     RDB_TYPE_SET_INTSET = 11,
@@ -164,15 +162,12 @@ enum RdbType {
 #define RDB_FOREIGN_TYPE_MAX 243
 
 /* Test if a type is an object type. */
-#define rdbIsObjectType(t) (((t) >= 0 && (t) <= 7) || ((t) >= 9 && (t) < RDB_TYPE_LAST))
+#define rdbIsObjectType(t) (((t) >= 0 && (t) <= 5) || ((t) >= 9 && (t) < RDB_TYPE_LAST))
 
 /* Special RDB opcodes (saved/loaded with rdbSaveType/rdbLoadType).
  * These are special RDB types, but they start from 255 and grow down. */
 #define RDB_OPCODE_UPDATE 242          /* Inline replication command during forkless sync. \
                                         * Followed by a RESP-encoded command name and arguments. */
-#define RDB_OPCODE_FUNCTION2 245       /* function library data */
-#define RDB_OPCODE_FUNCTION_PRE_GA 246 /* old function library data for 7.0 rc1 and rc2 */
-#define RDB_OPCODE_MODULE_AUX 247      /* Module auxiliary data. */
 #define RDB_OPCODE_IDLE 248            /* LRU idle time. */
 #define RDB_OPCODE_FREQ 249            /* LFU frequency. */
 #define RDB_OPCODE_AUX 250             /* RDB aux field. */
@@ -181,14 +176,6 @@ enum RdbType {
 #define RDB_OPCODE_EXPIRETIME 253      /* Old expire time in seconds. */
 #define RDB_OPCODE_SELECTDB 254        /* DB number of the following keys. */
 #define RDB_OPCODE_EOF 255             /* End of the RDB file. */
-
-/* Module serialized values sub opcodes */
-#define RDB_MODULE_OPCODE_EOF 0    /* End of module value. */
-#define RDB_MODULE_OPCODE_SINT 1   /* Signed integer. */
-#define RDB_MODULE_OPCODE_UINT 2   /* Unsigned integer. */
-#define RDB_MODULE_OPCODE_FLOAT 3  /* Float. */
-#define RDB_MODULE_OPCODE_DOUBLE 4 /* Double. */
-#define RDB_MODULE_OPCODE_STRING 5 /* String. */
 
 /* rdbLoad...() functions flags. */
 #define RDB_LOAD_NONE 0
@@ -234,24 +221,19 @@ int rdbStartBgsave(int bgsave_type);
 int resolveBgsaveType(void);
 int rdbSaveToReplicasSockets(int req, int rdbver, compressionAlgo compr, rdbSaveInfo *rsi);
 void rdbRemoveTempFile(pid_t childpid, int from_signal);
-int rdbSaveToFile(const char *filename);
 compressionAlgo rdbCompressionAlgorithm(rdb_compression_mode mode);
 int rdbSave(int req, char *filename, rdbSaveInfo *rsi, int rdbflags);
-ssize_t rdbSaveObject(rio *rdb, robj *o, robj *key, int dbid, unsigned char type);
-size_t rdbSavedObjectLen(robj *o, robj *key, int dbid);
+ssize_t rdbSaveObject(rio *rdb, robj *o, unsigned char type);
+size_t rdbSavedObjectLen(robj *o);
 robj *rdbLoadObject(int rdbtype, rio *rdb, sds key, int dbid, int *error, int rdbflags, mstime_t now);
 void backgroundSaveDoneHandler(int exitcode, int bysignal);
 int rdbSaveKeyValuePair(rio *rdb, robj *key, robj *val, long long expiretime, int dbid, int rdbver);
-ssize_t rdbSaveSingleModuleAux(rio *rdb, int when, moduleType *mt);
-robj *rdbLoadCheckModuleValue(rio *rdb, char *modulename);
 robj *rdbLoadStringObject(rio *rdb);
 ssize_t rdbSaveStringObject(rio *rdb, robj *obj);
 ssize_t rdbSaveRawString(rio *rdb, unsigned char *s, size_t len);
 void *rdbGenericLoadStringObject(rio *rdb, int flags, size_t *lenptr);
 int rdbSaveBinaryDoubleValue(rio *rdb, double val);
 int rdbLoadBinaryDoubleValue(rio *rdb, double *val);
-int rdbSaveBinaryFloatValue(rio *rdb, float val);
-int rdbLoadBinaryFloatValue(rio *rdb, float *val);
 int rdbLoadRio(rio *rdb, int rdbflags, rdbSaveInfo *rsi, const char *filename);
 int rdbLoadRioWithLoadingCtx(rio *rdb,
                              int rdbflags,
@@ -277,9 +259,7 @@ rdbStreamReaderInitResult rdbInitStreamReader(rio *rdb,
                                               bool skip_codec_checksum_validation,
                                               compressionAlgo *algo);
 void rdbFreeStreamReader(rio *rdb, streamReader *reader);
-int rdbFunctionLoad(rio *rdb, int ver, functionsLibCtx *lib_ctx, int rdbflags, size_t timeout, sds *err);
 int rdbSaveRio(compressionAlgo compression_algo, int req, int rdbver, rio *rdb, int *error, int rdbflags, rdbSaveInfo *rsi);
-ssize_t rdbSaveFunctions(rio *rdb);
 int rdbSaveInfoAuxFields(rio *rdb, int rdbflags, rdbSaveInfo *rsi);
 int rdbSaveInfoReplAuxFields(rio *rdb, rdbSaveInfo *rsi);
 ssize_t rdbSaveAuxFieldStrStr(rio *rdb, char *key, char *val);
@@ -287,9 +267,7 @@ ssize_t rdbSaveAuxFieldStrInt(rio *rdb, char *key, long long val);
 rdbSaveInfo *rdbPopulateSaveInfo(rdbSaveInfo *rsi);
 void replicationEmptyDbCallback(hashtable *ht);
 ssize_t rdbSaveDbSizeHints(rio *rdb, serverDb *db, int include_importing);
-int rdbWriteHeader(rio *rdb, int req, int rdbver, int rdbflags, rdbSaveInfo *rsi);
-int rdbWriteFooter(rio *rdb, int req);
-int rdbWriteModulesAuxAfter(rio *rdb, int req);
+int rdbWriteHeader(rio *rdb, int rdbver, int rdbflags, rdbSaveInfo *rsi);
 int rdbWriteEofAndChecksum(rio *rdb);
 int rdbWriteEofMarkStart(rio *rdb, char *eofmark);
 int rdbWriteEofMarkEnd(rio *rdb, const char *eofmark);

@@ -497,9 +497,10 @@ start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
         # each PHGET on it does an incremental rehash step unless rehashing is paused.
         # The small path keeps a listpack payload in the same key.
         set fields [expr {[s arch_bits] == 64 ? 230000 : 200000}]
-        r eval {for i = 1, tonumber(ARGV[1]) do
-            redis.call('phset', KEYS[1], 'p', 'FIELDS', 1, 'f' .. i, 'v')
-        end} 1 ph $fields
+        set rd [valkey_deferring_client]
+        for {set i 1} {$i <= $fields} {incr i} { $rd phset ph p FIELDS 1 f$i v }
+        for {set i 1} {$i <= $fields} {incr i} { $rd read }
+        $rd close
         r phset ph small FIELDS 1 f v
 
         r bgsave
@@ -606,14 +607,15 @@ start_server {overrides {forkless-infrastructure-enabled yes forkless-policy pre
         # bytes are LZF compressed on save, which keeps the saver slower than
         # ZINTERCARD so the two pass each other on the same member. The extra
         # zset member makes s the smaller source, which ZINTERCARD iterates.
-        r eval {
-            for i = 1, 50000 do
-                local m = string.format('member-padding-%010d', i)
-                redis.call('sadd', 's', m)
-                redis.call('zadd', 'z', 0, m)
-            end
-            redis.call('zadd', 'z', 0, 'extra')
-        } 0
+        set rd [valkey_deferring_client]
+        for {set i 1} {$i <= 50000} {incr i} {
+            set m [format "member-padding-%010d" $i]
+            $rd sadd s $m
+            $rd zadd z 0 $m
+        }
+        for {set i 1} {$i <= 100000} {incr i} { $rd read }
+        $rd close
+        r zadd z 0 extra
         assert_encoding hashtable s
         assert_encoding btree z
         set digest [r debug digest-value s]
@@ -944,36 +946,6 @@ foreach repl {REPL_ALL REPL_AOF REPL_NONE} {
     # A fresh server per case keeps the iterator's adaptive queue small, so
     # the iterator is still in db0 when the swap runs.
     start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
-        test "SWAPDB from a script with $repl during forkless bgsave" {
-            r select 1
-            r debug populate 500 db1
-            r select 0
-            r debug populate 500 db0
-
-            r config set rdb-key-save-delay 10000
-            r config set forkless-policy prefer-forkless
-            r bgsave
-            wait_for_condition 50 100 {
-                [s rdb_bgsave_in_progress] == 1
-            } else {
-                fail "forkless bgsave did not start"
-            }
-
-            r eval "server.set_repl(server.$repl); return server.call('swapdb', '0', '1')" 0
-
-            r config set rdb-key-save-delay 0
-            waitForBgsave r
-            assert_equal [s rdb_last_bgsave_status] ok
-
-            # The snapshot is point-in-time, so each DB holds its own keys from
-            # before the swap.
-            r debug reload nosave
-            for {set db 0} {$db < 2} {incr db} {
-                r select $db
-                assert_equal 500 [r dbsize]
-                assert_equal 500 [llength [r keys db$db:*]]
-            }
-        } {} {needs:debug}
     }
 }
 
@@ -1838,10 +1810,9 @@ start_server {overrides {save ""}} {
 
 exec cp -f tests/assets/scriptbackup.rdb $server_path
 start_server [list overrides [list "dir" $server_path "dbfilename" "scriptbackup.rdb" "appendonly" "no"]] {
-    # the script is: "return redis.call('set', 'foo', 'bar')""
-    # its sha1   is: a0c38691e9fffe4563723c32ba77a34398e090e6
-    test {script won't load anymore if it's in rdb} {
-        assert_equal [r script exists a0c38691e9fffe4563723c32ba77a34398e090e6] 0
+    # The RDB carries a "lua" aux field with a script, written by an older version.
+    test {RDB with a lua script aux field still loads} {
+        assert_equal [r ping] PONG
     }
 }
 
@@ -1882,26 +1853,6 @@ start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
 
             # make sure a write command fails
             assert_error {MISCONF *} {r set x y}
-
-            # repeat with script
-            assert_error {MISCONF *} {r eval {
-                return redis.call('set','x',1)
-                } 1 x
-            }
-            assert_equal {x} [r eval {
-                return redis.call('get','x')
-                } 1 x
-            ]
-
-            # again with script using shebang
-            assert_error {MISCONF *} {r eval {#!lua
-                return redis.call('set','x',1)
-                } 1 x
-            }
-            assert_equal {x} [r eval {#!lua flags=no-writes
-                return redis.call('get','x')
-                } 1 x
-            ]
 
             r config set rdb-key-save-delay 0
             if {$bgsave_type eq "forkless"} {

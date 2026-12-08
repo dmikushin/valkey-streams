@@ -27,7 +27,6 @@
         ],
         "command_flags": [
             "ADMIN",
-            "NOSCRIPT",
             "LOADING",
             "STALE"
         ],

@@ -7,11 +7,9 @@
         "arity": 1,
         "function": "discardCommand",
         "command_flags": [
-            "NOSCRIPT",
             "LOADING",
             "STALE",
-            "FAST",
-            "ALLOW_BUSY"
+            "FAST"
         ],
         "acl_categories": [
             "FAST",

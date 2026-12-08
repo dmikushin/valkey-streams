@@ -15,8 +15,6 @@ start_server {tags {"other"}} {
         assert_match "*CLIENT <subcommand> *" [r CLIENT HELP]
         assert_match "*COMMAND <subcommand> *" [r COMMAND HELP]
         assert_match "*CONFIG <subcommand> *" [r CONFIG HELP]
-        assert_match "*FUNCTION <subcommand> *" [r FUNCTION HELP]
-        assert_match "*MODULE <subcommand> *" [r MODULE HELP]
     }
 
     test {CONFIG INFO with config name - enum type} {

@@ -880,24 +880,6 @@ int64_t streamTrim(stream *s, streamAddTrimArgs *args) {
     return deleted;
 }
 
-/* Trims a stream by length. Returns the number of deleted items. */
-int64_t streamTrimByLength(stream *s, long long maxlen, int approx) {
-    streamAddTrimArgs args = {.trim_strategy = TRIM_STRATEGY_MAXLEN,
-                              .approx_trim = approx,
-                              .limit = approx ? 100 * server.stream_node_max_entries : 0,
-                              .maxlen = maxlen};
-    return streamTrim(s, &args);
-}
-
-/* Trims a stream by minimum ID. Returns the number of deleted items. */
-int64_t streamTrimByID(stream *s, streamID minid, int approx) {
-    streamAddTrimArgs args = {.trim_strategy = TRIM_STRATEGY_MINID,
-                              .approx_trim = approx,
-                              .limit = approx ? 100 * server.stream_node_max_entries : 0,
-                              .minid = minid};
-    return streamTrim(s, &args);
-}
-
 /* Parse the arguments of XADD/XTRIM.
  *
  * See streamAddTrimArgs for more details about the arguments handled.
@@ -2004,11 +1986,6 @@ invalid:
         addReplyError(c, "Invalid stream ID specified as stream "
                          "command argument");
     return C_ERR;
-}
-
-/* Wrapper for streamGenericParseIDOrReply() used by module API. */
-int streamParseID(const robj *o, streamID *id) {
-    return streamGenericParseIDOrReply(NULL, o, id, 0, 0, NULL);
 }
 
 /* Wrapper for streamGenericParseIDOrReply() with 'strict' argument set to

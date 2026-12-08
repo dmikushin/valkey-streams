@@ -434,38 +434,6 @@ int hashTypeExists(robj *o, sds field) {
     return hashTypeGetValue(o, field, &vstr, &vlen, &vll, NULL) == C_OK;
 }
 
-/* Test if the value of the specified field is a string reference (stringRef).
- * Returns false if the field doesn't exist, is already expired or its value is
- * not a string reference. Listpack encoded hashes can't hold string references. */
-bool hashTypeHasStringRef(robj *o, sds field) {
-    if (objectGetEncoding(o) == OBJ_ENCODING_LISTPACK) return false;
-    void *entry = NULL;
-    if (!hashtableFind(objectGetVal(o), field, &entry)) return false;
-    return entryHasStringRef(entry);
-}
-
-/* Update a hash field value with a string reference value.
- * Returns C_ERR if the hash field value not found. Otherwise, returns C_OK. */
-int hashTypeUpdateAsStringRef(robj *o, sds field, const char *buf, size_t len) {
-    unsigned char *vstr = NULL;
-    unsigned int vlen = UINT_MAX;
-    long long vll = LLONG_MAX;
-
-    if (hashTypeGetValue(o, field, &vstr, &vlen, &vll, NULL) != C_OK) return C_ERR;
-    // require HASHTABLE encoding due to aux bits and pointer storage.
-    if (objectGetEncoding(o) == OBJ_ENCODING_LISTPACK) hashTypeConvert(o, OBJ_ENCODING_HASHTABLE);
-
-    hashtable *ht = objectGetVal(o);
-    void **entry_ref = hashtableFindRef(ht, field);
-    entry *entry = *entry_ref;
-    mstime_t expiry = entryGetExpiry(entry);
-    void *new_entry = entryUpdateAsStringRef(entry, buf, len, expiry);
-    bool replaced = hashtableReplaceReallocatedEntry(ht, entry, new_entry);
-    serverAssert(replaced);
-    hashTypeTrackUpdateEntry(o, entry, new_entry, expiry, expiry);
-    return C_OK;
-}
-
 /* Add a new field, overwrite the old with the new value if it already exists.
  * Return 0 on insert and 1 on update.
  *
@@ -1573,7 +1541,6 @@ void hgetdelCommand(client *c) {
     int new_argc = 0, skipped = 0;
     if (o && o->encoding == OBJ_ENCODING_HASHTABLE) hashtablePauseAutoShrink(objectGetVal(o));
 
-    initDeferredReplyBuffer(c);
 
     /* Reply with array of values and delete at the same time */
     addReplyArrayLen(c, num_fields);
@@ -1617,8 +1584,6 @@ void hgetdelCommand(client *c) {
         if (keyremoved) notifyKeyspaceEvent(NOTIFY_GENERIC, "del", c->argv[1], c->db->id);
         server.dirty += deleted;
     }
-
-    commitDeferredReplyBuffer(c, 1);
 }
 
 void hlenCommand(client *c) {
@@ -2095,7 +2060,6 @@ void hgetexCommand(client *c) {
         }
     }
 
-    initDeferredReplyBuffer(c);
 
     addReplyArrayLen(c, num_fields);
     /* This command is never propagated as is. It is either propagated as HDEL, HPEXPIREAT or PERSIST.
@@ -2183,8 +2147,6 @@ void hgetexCommand(client *c) {
         }
         if (new_argv) zfree(new_argv);
     }
-
-    commitDeferredReplyBuffer(c, 1);
 }
 
 /* Number of hash entries prefetched at a time by the HGETALL fast path. */
@@ -2432,7 +2394,6 @@ void hexpireGenericCommand(client *c, mstime_t basetime, int unit) {
 
     bool has_volatile_fields = hashTypeHasVolatileFields(obj);
 
-    initDeferredReplyBuffer(c);
 
     /* From this point we would return array reply */
     addReplyArrayLen(c, num_fields);
@@ -2508,8 +2469,6 @@ void hexpireGenericCommand(client *c, mstime_t basetime, int unit) {
             notifyKeyspaceEvent(NOTIFY_GENERIC, "del", c->argv[1], c->db->id);
         }
     }
-
-    commitDeferredReplyBuffer(c, 1);
 }
 
 void hexpireCommand(client *c) {
@@ -2566,7 +2525,6 @@ void hpersistCommand(client *c) {
     if (checkType(c, hash, OBJ_HASH))
         return;
 
-    initDeferredReplyBuffer(c);
 
     /* From this point we would return array reply */
     addReplyArrayLen(c, num_fields);
@@ -2608,8 +2566,6 @@ void hpersistCommand(client *c) {
         notifyKeyspaceEvent(NOTIFY_HASH, "hpersist", c->argv[1], c->db->id);
         signalModifiedKey(c, c->db, c->argv[1]);
     }
-
-    commitDeferredReplyBuffer(c, 1);
 }
 
 /* High-Level Algorithm of HTTL / HPTTL / HEXPIRETIME / HPEXPIRETIME Commands:

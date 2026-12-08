@@ -28,7 +28,6 @@
  */
 
 #include "server.h"
-#include "module.h"
 
 /* This file implements keyspace events notification via Pub/Sub and
  * described at https://valkey.io/topics/notifications */
@@ -57,7 +56,6 @@ int keyspaceEventsStringToFlags(char *classes) {
         case 'E': flags |= NOTIFY_KEYEVENT; break;
         case 't': flags |= NOTIFY_STREAM; break;
         case 'm': flags |= NOTIFY_KEY_MISS; break;
-        case 'd': flags |= NOTIFY_MODULE; break;
         case 'n': flags |= NOTIFY_NEW; break;
         case 'p': flags |= NOTIFY_PATH_HASH; break;
         default: return -1;
@@ -86,7 +84,6 @@ sds keyspaceEventsFlagsToString(int flags) {
         if (flags & NOTIFY_EXPIRED) res = sdscatlen(res, "x", 1);
         if (flags & NOTIFY_EVICTED) res = sdscatlen(res, "e", 1);
         if (flags & NOTIFY_STREAM) res = sdscatlen(res, "t", 1);
-        if (flags & NOTIFY_MODULE) res = sdscatlen(res, "d", 1);
         if (flags & NOTIFY_PATH_HASH) res = sdscatlen(res, "p", 1);
     }
     if (flags & NOTIFY_NEW) res = sdscatlen(res, "n", 1);
@@ -108,26 +105,6 @@ void notifyKeyspaceEvent(int type, char *event, robj *key, int dbid) {
     sds chan;
     robj *chanobj, *eventobj;
     char buf[24];
-    client *c = server.executing_client;
-    debugServerAssert(moduleNotifyKeyspaceSubscribersCnt() == 0 ||
-                      (type & (NOTIFY_GENERIC | NOTIFY_STRING | NOTIFY_LIST | NOTIFY_SET | NOTIFY_HASH | NOTIFY_ZSET | NOTIFY_STREAM | NOTIFY_PATH_HASH)) == 0 ||
-                      c == NULL ||
-                      c->cmd == NULL ||
-                      (c->cmd->flags & CMD_WRITE) == 0 ||
-                      c->flag.buffered_reply == 0 ||
-                      c->flag.keyspace_notified == 1 ||
-                      c->id == UINT64_MAX || // AOF client
-                      getClientType(c) != CLIENT_TYPE_NORMAL);
-    /* If any modules are interested in events, notify the module system now.
-     * This bypasses the notifications configuration, but the module engine
-     * will only call event subscribers if the event type matches the types
-     * they are interested in. */
-    moduleNotifyKeyspaceEvent(type, event, key, dbid);
-    if (c) {
-        c->flag.keyspace_notified = 1;
-        commitDeferredReplyBuffer(c, 1);
-    }
-
     /* If notifications for this class of events are off, return ASAP. */
     if (!(server.notify_keyspace_events & type)) return;
 

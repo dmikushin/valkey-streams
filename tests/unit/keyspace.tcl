@@ -55,7 +55,10 @@ start_server {tags {"keyspace"}} {
         r set foo bar
         r flushdb sync
         # The pause counter is an int16_t, so 32768 leaked pauses wrap it.
-        r eval {for i = 1, 32768 do server.call('keys', '*') end} 0
+        set rd [valkey_deferring_client]
+        for {set i 0} {$i < 32768} {incr i} { $rd keys * }
+        for {set i 0} {$i < 32768} {incr i} { $rd read }
+        $rd close
         r set foo bar
         r del foo
         assert_equal PONG [r ping]

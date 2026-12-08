@@ -189,10 +189,6 @@ start_server {tags {"tls"}} {
         }
 
         test {TLS: INFO follows the config across a background reload} {
-            if {$::tls_module} {
-                # The auto-reload cron is only installed when TLS is built in
-                skip "Not supported with TLS built as a module"
-            }
 
             set rsa_crt [format "%s/tests/tls/valkey.crt" [pwd]]
             set rsa_key [format "%s/tests/tls/valkey.key" [pwd]]
@@ -476,10 +472,6 @@ start_server {tags {"tls"}} {
         }
 
         test {TLS: Auto-reload detects changes} {
-            if {$::tls_module} {
-                # Auto-reload requires built-in TLS
-                skip "Not supported with TLS built as a module"
-            }
             # Get current certificate files
             set orig_server_crt [lindex [r config get tls-cert-file] 1]
             set orig_server_key [lindex [r config get tls-key-file] 1]
@@ -599,10 +591,6 @@ start_server {tags {"tls"}} {
         }
 
         test {TLS: Auto-reload skips unchanged materials} {
-            if {$::tls_module} {
-                # Auto-reload requires built-in TLS
-                skip "Not supported with TLS built as a module"
-            }
             # Save original loglevel
             set orig_loglevel [lindex [r config get loglevel] 1]
 
@@ -624,10 +612,6 @@ start_server {tags {"tls"}} {
         }
 
         test {TLS: Auto-reload interval validation} {
-            if {$::tls_module} {
-                # Auto-reload requires built-in TLS
-                skip "Not supported with TLS built as a module"
-            }
             try {
                 # Valid intervals
                 r CONFIG SET tls-auto-reload-interval 0
@@ -644,10 +628,6 @@ start_server {tags {"tls"}} {
         }
 
         test {TLS: Auto-reload with CA cert directory} {
-            if {$::tls_module} {
-                # Auto-reload requires built-in TLS
-                skip "Not supported with TLS built as a module"
-            }
             # Get current CA cert directory
             set ca_cert_dir [lindex [r config get tls-ca-cert-dir] 1]
 
@@ -837,15 +817,6 @@ start_server {tags {"tls"}} {
 
             $plain_client CONFIG SET tls-port $tls_port
             $plain_client CONFIG SET tls-replication yes
-            if {$::tls_module} {
-                # Force TLS module to refresh cert info after re-enable.
-                set cert [lindex [$plain_client config get tls-cert-file] 1]
-                set key [lindex [$plain_client config get tls-key-file] 1]
-                set cafile [lindex [$plain_client config get tls-ca-cert-file] 1]
-                $plain_client config set tls-cert-file $cert
-                $plain_client config set tls-key-file $key
-                $plain_client config set tls-ca-cert-file $cafile
-            }
 
             wait_for_condition 50 100 {
                 [catch {set tls_client [valkey $host $tls_port 0 1]} err] == 0
@@ -928,15 +899,6 @@ start_server {tags {"tls"}} {
 
             $plain_client CONFIG SET tls-port $tls_port
             $plain_client CONFIG SET tls-replication yes
-            if {$::tls_module} {
-                # Force TLS module to refresh cert info after re-enable.
-                set cert [lindex [$plain_client config get tls-cert-file] 1]
-                set key [lindex [$plain_client config get tls-key-file] 1]
-                set cafile [lindex [$plain_client config get tls-ca-cert-file] 1]
-                $plain_client config set tls-cert-file $cert
-                $plain_client config set tls-key-file $key
-                $plain_client config set tls-ca-cert-file $cafile
-            }
 
             wait_for_condition 50 100 {
                 [catch {set tls_client [valkey $host $tls_port 0 1]} err] == 0

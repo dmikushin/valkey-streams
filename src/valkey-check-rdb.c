@@ -31,7 +31,6 @@
 #include "server.h"
 #include "ordered_index.h"
 #include "rdb.h"
-#include "module.h"
 #include "hdr_histogram.h"
 #include "fpconv_dtoa.h"
 
@@ -81,8 +80,6 @@ struct {
     unsigned long keys;            /* Number of keys processed. */
     unsigned long expires;         /* Number of keys with an expire. */
     unsigned long already_expired; /* Number of keys already expired. */
-    unsigned long lua_scripts;     /* Number of lua scripts. */
-    unsigned long functions_num;   /* Number of functions. */
     int doing;                     /* The state while reading the RDB. */
     int error_set;                 /* True if error is populated. */
     char error[1024];
@@ -120,8 +117,6 @@ static void rdbCheckPrintOffset(const char *msg) {
 #define RDB_CHECK_DOING_CHECK_SUM 5
 #define RDB_CHECK_DOING_READ_LEN 6
 #define RDB_CHECK_DOING_READ_AUX 7
-#define RDB_CHECK_DOING_READ_MODULE_AUX 8
-#define RDB_CHECK_DOING_READ_FUNCTIONS 9
 
 #define OUTPUT_FORMAT_INFO 0
 #define OUTPUT_FORMAT_TABLE 1
@@ -136,8 +131,6 @@ char *rdb_check_doing_string[] = {
     "check-sum",
     "read-len",
     "read-aux",
-    "read-module-aux",
-    "read-functions",
 };
 
 char *rdb_type_string[] = {
@@ -147,8 +140,8 @@ char *rdb_type_string[] = {
     "zset-v1",
     "hash-hashtable",
     "zset-v2",
-    "module-pre-release",
-    "module-value",
+    "", /* 6 and 7 were module values */
+    "",
     "",
     "hash-zipmap",
     "list-ziplist",
@@ -169,7 +162,7 @@ char *rdb_type_string[] = {
 
 static_assert(sizeof(rdb_type_string) / sizeof(rdb_type_string[0]) == RDB_TYPE_LAST, "Mismatch between enum and string table");
 
-char *type_name[OBJ_TYPE_MAX] = {"string", "list", "set", "zset", "hash", "module", /* module type is special */
+char *type_name[OBJ_TYPE_MAX] = {"string", "list", "set", "zset", "hash", "", /* 5 is unused */
                                  "stream", "pathhash"};
 
 /********************** Rdb stats **********************/
@@ -411,8 +404,6 @@ void computeDatasetProfile(int dbid, robj *keyobj, robj *o, long long expiretime
         }
         raxStop(&paths);
         statsRecordCount(raxSize(path_hash->index), stats);
-    } else if (o->type == OBJ_MODULE) {
-        statsRecordCount(1, stats);
     } else {
         serverPanic("Unknown object type");
     }
@@ -484,10 +475,6 @@ void rdbShowGenericInfo(void) {
     printf("[info] %lu keys read\n", rdbstate.keys);
     printf("[info] %lu expires\n", rdbstate.expires);
     printf("[info] %lu already expired\n", rdbstate.already_expired);
-    printf("[info] %lu functions\n", rdbstate.functions_num);
-    if (rdbstate.lua_scripts) {
-        printf("[info] %lu lua scripts read\n", rdbstate.lua_scripts);
-    }
 
     char buffer[64];
     int stats_fd = -1;
@@ -654,7 +641,7 @@ int redis_check_rdb(char *rdbfilename, FILE *fp) {
 
     if (fstat(fileno(fp), &sb) == -1) sb.st_size = 0;
 
-    startLoadingFile(sb.st_size, rdbfilename, RDBFLAGS_NONE);
+    startLoadingFile(sb.st_size, rdbfilename);
     rioInitWithFile(&file_rdb, fp);
 
     /* Support both plain RDB files and VCS-wrapped streaming-compressed RDBs. */
@@ -774,46 +761,10 @@ int redis_check_rdb(char *rdbfilename, FILE *fp) {
                 decrRefCount(auxkey);
                 goto eoferr;
             }
-            if (!strcasecmp(objectGetVal(auxkey), "lua")) {
-                /* In older version before 7.0, we may save lua scripts in a replication RDB. */
-                rdbstate.lua_scripts++;
-            }
             rdbCheckInfo("AUX FIELD %s = '%s'", (char *)objectGetVal(auxkey), (char *)objectGetVal(auxval));
             decrRefCount(auxkey);
             decrRefCount(auxval);
             continue; /* Read type again. */
-        } else if (type == RDB_OPCODE_MODULE_AUX) {
-            /* AUX: Auxiliary data for modules. */
-            uint64_t moduleid, when_opcode, when;
-            rdbstate.doing = RDB_CHECK_DOING_READ_MODULE_AUX;
-            if ((moduleid = rdbLoadLen(rdb, NULL)) == RDB_LENERR) goto eoferr;
-            if ((when_opcode = rdbLoadLen(rdb, NULL)) == RDB_LENERR) goto eoferr;
-            if ((when = rdbLoadLen(rdb, NULL)) == RDB_LENERR) goto eoferr;
-            if (when_opcode != RDB_MODULE_OPCODE_UINT) {
-                rdbCheckError("bad when_opcode");
-                goto err;
-            }
-
-            char name[10];
-            moduleTypeNameByID(name, moduleid);
-            rdbCheckInfo("MODULE AUX for: %s", name);
-
-            robj *o = rdbLoadCheckModuleValue(rdb, name);
-            decrRefCount(o);
-            continue; /* Read type again. */
-        } else if (type == RDB_OPCODE_FUNCTION_PRE_GA) {
-            rdbCheckError("Pre-release function format not supported %d", rdbver);
-            goto err;
-        } else if (type == RDB_OPCODE_FUNCTION2) {
-            sds err = NULL;
-            rdbstate.doing = RDB_CHECK_DOING_READ_FUNCTIONS;
-            if (rdbFunctionLoad(rdb, rdbver, NULL, 0, 0, &err) != C_OK) {
-                rdbCheckError("Failed loading library, %s", err);
-                sdsfree(err);
-                goto err;
-            }
-            rdbstate.functions_num++;
-            continue;
         } else if (rdbIsForeignVersion(rdbver) &&
                    type >= RDB_FOREIGN_TYPE_MIN &&
                    type <= RDB_FOREIGN_TYPE_MAX) {
@@ -882,7 +833,7 @@ int redis_check_rdb(char *rdbfilename, FILE *fp) {
 
     if (stream_reader_initialized) rdbFreeStreamReader(&file_rdb, &stream_reader);
     if (closefile) fclose(fp);
-    stopLoading(1);
+    stopLoading();
     return 0;
 
 eoferr: /* unexpected end of file is handled here with a fatal exit */
@@ -898,7 +849,7 @@ eoferr: /* unexpected end of file is handled here with a fatal exit */
 err:
     if (stream_reader_initialized) rdbFreeStreamReader(&file_rdb, &stream_reader);
     if (closefile) fclose(fp);
-    stopLoading(0);
+    stopLoading();
     return 1;
 }
 
@@ -975,8 +926,6 @@ int redis_check_rdb_main(int argc, char **argv, FILE *fp) {
     rdbstate.stats = initRdbStats(OBJ_TYPE_MAX);
     rdbstate.stats_num = OBJ_TYPE_MAX;
     rdbstate.databases = 0;
-    rdbstate.functions_num = 0;
-    rdbstate.lua_scripts = 0;
 
     /* In order to call the loading functions we need to create the shared
      * integer objects, however since this function may be called from

@@ -80,7 +80,7 @@ size_t pathHashTypeMemUsage(robj *o, size_t sample_size) {
     raxStart(&iter, path_hash->index);
     raxSeek(&iter, "^", NULL, 0);
     while (samples < sample_size && raxNext(&iter)) {
-        payload_size += objectComputeSize(NULL, iter.data, sample_size, -1);
+        payload_size += objectComputeSize(iter.data, sample_size);
         samples++;
     }
     raxStop(&iter);

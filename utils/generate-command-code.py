@@ -31,7 +31,6 @@ GROUPS = {
     "transactions": "COMMAND_GROUP_TRANSACTIONS",
     "connection": "COMMAND_GROUP_CONNECTION",
     "server": "COMMAND_GROUP_SERVER",
-    "scripting": "COMMAND_GROUP_SCRIPTING",
     "hyperloglog": "COMMAND_GROUP_HYPERLOGLOG",
     "geo": "COMMAND_GROUP_GEO",
     "stream": "COMMAND_GROUP_STREAM",
@@ -102,7 +101,7 @@ def check_acl_categories(command):
     Validate that ACL categories in JSON files follow rules:
     
     1. WRITE flag and WRITE category must match
-    2. READONLY flag (and NOT SCRIPTING category) requires READ category
+    2. READONLY flag requires READ category
     3. ADMIN flag requires ADMIN and DANGEROUS categories
     4. PUBSUB flag and PUBSUB category must match
     5. FAST flag and FAST category must match
@@ -118,9 +117,8 @@ def check_acl_categories(command):
     if ("WRITE" in command_flags) != ("WRITE" in acl_categories):
         errors.append("WRITE flag and WRITE category must match")
     
-    if "READONLY" in command_flags and "SCRIPTING" not in acl_categories:
-        if "READ" not in acl_categories:
-            errors.append("READONLY flag (without SCRIPTING category) requires READ category")
+    if "READONLY" in command_flags and "READ" not in acl_categories:
+        errors.append("READONLY flag requires READ category")
     
     if "ADMIN" in command_flags:
         if "ADMIN" not in acl_categories:
@@ -708,13 +706,11 @@ const char *COMMAND_GROUP_STR[] = {
     "transactions",
     "connection",
     "server",
-    "scripting",
     "hyperloglog",
     "geo",
     "stream",
     "bitmap",
-    "pathhash",
-    "module"
+    "pathhash"
 };
 
 const char *commandGroupStr(int index) {

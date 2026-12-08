@@ -872,13 +872,6 @@ start_server {tags {"introspection"}} {
             fail "Unblocked BLPOP didn't increment expected client fields"
         }
         $rd close
-        # test recursive command
-        set info [r client info]
-        set cmd6 [get_field_in_client_info $info "tot-cmds"]
-        r eval "server.call('ping')" 0
-        set info [r client info]
-        set cmd7 [get_field_in_client_info $info "tot-cmds"]
-        assert_equal [expr $cmd6+3] $cmd7
     }
 
     test {CLIENT KILL with illegal arguments} {
@@ -1051,29 +1044,6 @@ start_server {tags {"introspection"}} {
         assert_match {*OK*} [$rd read]
         r echo "backslash\\quotes\"newline\ncarriagereturn\rtab\talert\abackspace\bhexnormal\x7Ahexspecial\x7F"
         assert_match {*"echo" "backslash\\\\quotes\\"newline\\ncarriagereturn\\rtab\\talert\\abackspace\\bhexnormalzhexspecial\\x7f"*} [$rd read]
-        $rd close
-    }
-
-    test {MONITOR can log commands issued by the scripting engine} {
-        set rd [valkey_deferring_client]
-        $rd monitor
-        $rd read ;# Discard the OK
-        r eval {redis.call('set',KEYS[1],ARGV[1])} 1 foo bar
-        assert_match {*eval*} [$rd read]
-        assert_match {*lua*"set"*"foo"*"bar"*} [$rd read]
-        $rd close
-    }
-
-    test {MONITOR can log commands issued by functions} {
-        r function load replace {#!lua name=test
-            server.register_function('test', function() return redis.call('set', 'foo', 'bar') end)
-        }
-        set rd [valkey_deferring_client]
-        $rd monitor
-        $rd read ;# Discard the OK
-        r fcall test 0
-        assert_match {*fcall*test*} [$rd read]
-        assert_match {*lua*"set"*"foo"*"bar"*} [$rd read]
         $rd close
     }
 
@@ -1355,7 +1325,6 @@ start_server {tags {"introspection"}} {
             oom-score-adj-values
             enable-protected-configs
             enable-debug-command
-            enable-module-command
             dbfilename
             logfile
             dir

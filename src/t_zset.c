@@ -234,22 +234,6 @@ int zzlValidateScores(unsigned char *zl) {
     return 1;
 }
 
-/* Return a listpack element as an SDS string. */
-sds lpGetObject(unsigned char *sptr) {
-    unsigned char *vstr;
-    unsigned int vlen;
-    long long vlong;
-
-    serverAssert(sptr != NULL);
-    vstr = lpGetValue(sptr, &vlen, &vlong);
-
-    if (vstr) {
-        return sdsnewlen((char *)vstr, vlen);
-    } else {
-        return sdsfromlonglong(vlong);
-    }
-}
-
 /* Compare element in sorted set with given element. */
 static int zzlCompareElements(unsigned char *eptr, unsigned char *cstr, unsigned int clen) {
     unsigned char *vstr;
@@ -2339,7 +2323,7 @@ static void zunionInterDiffGenericCommand(client *c, robj *dstkey, int numkeysIn
             addReplyBulkCBuffer(c, ele_ptr, ele_len);
             if (withscores) addReplyDouble(c, orderedIndexItemGetScore(zn));
         }
-        server.lazyfree_lazy_server_del ? freeObjAsync(NULL, dstobj, -1) : decrRefCount(dstobj);
+        server.lazyfree_lazy_server_del ? freeObjAsync(dstobj) : decrRefCount(dstobj);
     }
     zfree(src);
 }

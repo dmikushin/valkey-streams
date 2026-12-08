@@ -41,12 +41,9 @@ start_server {tags {"introspection"}} {
 
     proc test_touch_alters_access_time {} {
         r set foo bar
-        r set script_foo bar
         after 3000
         r touch foo
-        r eval {redis.call('touch', KEYS[1])} 1 script_foo
         assert {[r object idletime foo] < 2}
-        assert {[r object idletime script_foo] < 2}
     }
 
     test {TOUCH alters the last access time of a key} {
@@ -122,20 +119,6 @@ start_server {tags {"introspection"}} {
         assert_match {*calls=1,*} [cmdstat multi]
         assert_match {*calls=1,*} [cmdstat exec]
         assert_match {*calls=1,*} [cmdstat set]
-        assert_match {*calls=1,*} [cmdstat expire]
-        assert_match {*calls=1,*} [cmdstat geoadd]
-    } {} {needs:config-resetstat}
-
-    test {command stats for scripts} {
-        r config resetstat
-        r set mykey myval
-        r eval {
-            redis.call('set', KEYS[1], 0)
-            redis.call('expire', KEYS[1], 0)
-            redis.call('geoadd', KEYS[1], 0, 0, "bar")
-        } 1 mykey
-        assert_match {*calls=1,*} [cmdstat eval]
-        assert_match {*calls=2,*} [cmdstat set]
         assert_match {*calls=1,*} [cmdstat expire]
         assert_match {*calls=1,*} [cmdstat geoadd]
     } {} {needs:config-resetstat}
@@ -280,18 +263,6 @@ start_server {tags {"introspection"}} {
         assert_equal {key} [r command getkeys xgroup create key groupname $]
     }
 
-    test {COMMAND GETKEYS EVAL with keys} {
-        assert_equal {key} [r command getkeys eval "return 1" 1 key]
-    }
-
-    test {COMMAND GETKEYS EVAL without keys} {
-        assert_equal {} [r command getkeys eval "return 1" 0]
-    }
-
-    test {COMMAND GETKEYS EVAL with huge numkeys} {
-        assert_equal {} [r command getkeys eval "return 1" 2147483647 key1]
-    }
-
     test {COMMAND GETKEYS LCS} {
         assert_equal {key1 key2} [r command getkeys lcs key1 key2]
     }
@@ -377,9 +348,9 @@ start_server {tags {"introspection"}} {
     }
 
     test "COMMAND LIST FILTERBY ACLCAT - list all commands/subcommands" {
-        set commands [r command list filterby aclcat scripting]
-        assert_not_equal [lsearch $commands "eval"] -1
-        assert_not_equal [lsearch $commands "script|kill"] -1
+        set commands [r command list filterby aclcat stream]
+        assert_not_equal [lsearch $commands "xadd"] -1
+        assert_not_equal [lsearch $commands "xgroup|create"] -1
 
         # Negative check, a command that should not be here
         assert_equal [lsearch $commands "set"] -1
@@ -408,11 +379,6 @@ start_server {tags {"introspection"}} {
         # Negative check, command that doesn't exist.
         assert_equal {} [r command list filterby pattern non_exists]
         assert_equal {} [r command list filterby pattern non_exists*]
-    }
-
-    test "COMMAND LIST FILTERBY MODULE against nonexistent module" {
-        # This should be empty, the real one is in subcommands.tcl
-        assert_equal {} [r command list filterby module non_existing_module]
     }
 
     test {COMMAND INFO of invalid subcommands} {
@@ -455,7 +421,7 @@ start_server {tags {"introspection"}} {
         }
     }
 
-    foreach cmd {ZUNIONSTORE XREAD EVAL EXEC SORT SORT_RO GEORADIUS} {
+    foreach cmd {ZUNIONSTORE XREAD EXEC SORT SORT_RO GEORADIUS} {
         test "$cmd command is marked with movablekeys" {
             set info [lindex [r command info $cmd] 0]
             assert_match {*movablekeys*} [lindex $info 2]
@@ -474,7 +440,7 @@ start_server {tags {"introspection"}} {
                                      hash hash stream stream pathhash pathhash]
         # Groups whose commands operate on the types above rather than adding one
         # of their own, plus the groups that are not about keys at all.
-        set typeless_groups {bitmap connection generic geo hyperloglog pubsub scripting server transactions}
+        set typeless_groups {bitmap connection generic geo hyperloglog pubsub server transactions}
 
         set supported [fuzzy_traffic_commands_by_type]
         set uncovered {}

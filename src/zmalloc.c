@@ -124,7 +124,6 @@ static atomic_int total_active_threads = 0;
 static atomic_size_t used_memory_for_additional_threads = 0;
 /* Memory tracked by modules outside the allocator. Writers are serialized by moduleGIL,
  * but readers may sample it without the GIL. */
-static atomic_size_t used_memory_external = 0;
 
 /* Register the thread index in start_routine. */
 static inline void zmalloc_register_thread_index(void) {
@@ -307,16 +306,6 @@ static inline void *ztrycalloc_usable_internal(size_t size, size_t *usable) {
 #endif
 }
 
-void *ztrycalloc_usable(size_t size, size_t *usable) {
-    size_t usable_size = 0;
-    void *ptr = ztrycalloc_usable_internal(size, &usable_size);
-#ifdef HAVE_MALLOC_SIZE
-    ptr = extend_to_usable(ptr, usable_size);
-#endif
-    if (usable) *usable = usable_size;
-    return ptr;
-}
-
 /* Allocate memory and zero it or panic.
  * We need this wrapper to have a calloc compatible signature */
 void *zcalloc_num(size_t num, size_t size) {
@@ -341,19 +330,6 @@ void *zcalloc(size_t size) {
 /* Try allocating memory, and return NULL if failed. */
 void *ztrycalloc(size_t size) {
     void *ptr = ztrycalloc_usable_internal(size, NULL);
-    return ptr;
-}
-
-/* Allocate memory or panic.
- * '*usable' is set to the usable size if non NULL. */
-void *zcalloc_usable(size_t size, size_t *usable) {
-    size_t usable_size = 0;
-    void *ptr = ztrycalloc_usable_internal(size, &usable_size);
-    if (!ptr) zmalloc_oom_handler(size);
-#ifdef HAVE_MALLOC_SIZE
-    ptr = extend_to_usable(ptr, usable_size);
-#endif
-    if (usable) *usable = usable_size;
     return ptr;
 }
 
@@ -537,34 +513,7 @@ size_t zmalloc_used_memory(void) {
     for (int i = 0; i < threads_num; i++) {
         um += used_memory_thread[i].value;
     }
-    um += atomic_load_explicit(&used_memory_external, memory_order_relaxed);
     return um;
-}
-
-size_t zmalloc_used_external_memory(void) {
-    return atomic_load_explicit(&used_memory_external, memory_order_relaxed);
-}
-
-int zmalloc_increase_used_memory_external(size_t size) {
-    size_t current = atomic_load_explicit(&used_memory_external, memory_order_relaxed);
-    while (1) {
-        size_t next;
-        if (SIZE_MAX - current < size) return -1;
-        next = current + size;
-        if (atomic_compare_exchange_weak_explicit(&used_memory_external, &current, next, memory_order_relaxed, memory_order_relaxed))
-            return 0;
-    }
-}
-
-int zmalloc_decrease_used_memory_external(size_t size) {
-    size_t current = atomic_load_explicit(&used_memory_external, memory_order_relaxed);
-    while (1) {
-        size_t next;
-        if (current < size) return -1;
-        next = current - size;
-        if (atomic_compare_exchange_weak_explicit(&used_memory_external, &current, next, memory_order_relaxed, memory_order_relaxed))
-            return 0;
-    }
 }
 
 void zmalloc_set_oom_handler(void (*oom_handler)(size_t)) {

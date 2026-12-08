@@ -289,12 +289,12 @@ void sortCommandGeneric(client *c, int readonly) {
         sortval = createQuicklistObject(server.list_max_listpack_size, server.list_compress_depth);
 
     /* When sorting a set with no sort specified, we must sort the output
-     * so the result is consistent across scripting and replication.
+     * so the result is consistent across replication.
      *
      * The other types (list, sorted set) will retain their native order
      * even if no sort order is requested, so they remain stable across
-     * scripting and replication. */
-    if (dontsort && sortval->type == OBJ_SET && (storekey || c->flag.script)) {
+     * replication. */
+    if (dontsort && sortval->type == OBJ_SET && storekey) {
         /* Force ALPHA sorting */
         dontsort = 0;
         alpha = 1;

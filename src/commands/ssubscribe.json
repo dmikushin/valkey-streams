@@ -8,7 +8,6 @@
         "function": "ssubscribeCommand",
         "command_flags": [
             "PUBSUB",
-            "NOSCRIPT",
             "LOADING",
             "STALE"
         ],

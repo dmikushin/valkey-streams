@@ -29,12 +29,10 @@
 
 #include "server.h"
 #include "sha256.h"
-#include "module.h"
 #include "intset.h"
 #include <fcntl.h>
 #include <ctype.h>
 
-#include "script.h"
 
 /* =============================================================================
  * Global state for ACLs
@@ -101,7 +99,6 @@ struct ACLCategoryItem {
     {"dangerous", ACL_CATEGORY_DANGEROUS},
     {"connection", ACL_CATEGORY_CONNECTION},
     {"transaction", ACL_CATEGORY_TRANSACTION},
-    {"scripting", ACL_CATEGORY_SCRIPTING},
     {"pathhash", ACL_CATEGORY_PATHHASH},
     {NULL, 0} /* Terminator. */
 };
@@ -138,20 +135,6 @@ void ACLInitCommandCategories(void) {
     for (int j = 0; ACLDefaultCommandCategories[j].flag; j++) {
         serverAssert(ACLAddCommandCategory(ACLDefaultCommandCategories[j].name, ACLDefaultCommandCategories[j].flag));
     }
-}
-
-/* This function removes the specified number of categories from the trailing end of
- * the `ACLCommandCategories` array.
- * The purpose of this is to remove the categories added by modules that fail
- * during the onload function.
- */
-void ACLCleanupCategoriesOnFailure(size_t num_acl_categories_added) {
-    for (size_t j = nextCommandCategory - num_acl_categories_added; j < nextCommandCategory; j++) {
-        zfree(ACLCommandCategories[j].name);
-        ACLCommandCategories[j].name = NULL;
-        ACLCommandCategories[j].flag = 0;
-    }
-    nextCommandCategory -= num_acl_categories_added;
 }
 
 struct ACLUserFlag {
@@ -964,50 +947,6 @@ static void ACLSetSelectorCommandBitsForCategory(hashtable *commands, aclSelecto
     hashtableCleanupIterator(&iter);
 }
 
-/* Recompute the command bits for all selectors of every entry in table, which
- * is either the Users or the Roles radix tree. */
-static void ACLRecomputeCommandBitsFromCommandRulesInTable(rax *table) {
-    raxIterator ri;
-    raxStart(&ri, table);
-    raxSeek(&ri, "^", NULL, 0);
-    while (raxNext(&ri)) {
-        user *u = ri.data;
-        listIter li;
-        listNode *ln;
-        listRewind(u->selectors, &li);
-        while ((ln = listNext(&li))) {
-            aclSelector *selector = (aclSelector *)listNodeValue(ln);
-            int argc = 0;
-            sds *argv = sdssplitargs(selector->command_rules, &argc);
-            serverAssert(argv != NULL);
-            /* Checking selector's permissions for all commands to start with a clean state. */
-            if (ACLSelectorCanExecuteFutureCommands(selector)) {
-                int res = ACLSetSelector(selector, "+@all", -1);
-                serverAssert(res == C_OK);
-            } else {
-                int res = ACLSetSelector(selector, "-@all", -1);
-                serverAssert(res == C_OK);
-            }
-
-            /* Apply all of the commands and categories to this selector. */
-            for (int i = 0; i < argc; i++) {
-                int res = ACLSetSelector(selector, argv[i], sdslen(argv[i]));
-                serverAssert(res == C_OK);
-            }
-            sdsfreesplitres(argv, argc);
-        }
-    }
-    raxStop(&ri);
-}
-
-/* This function is responsible for recomputing the command bits for all selectors of the existing users.
- * It uses the 'command_rules', a string representation of the ordered categories and commands,
- * to recompute the command bits. */
-void ACLRecomputeCommandBitsFromCommandRulesAllUsers(void) {
-    ACLRecomputeCommandBitsFromCommandRulesInTable(Users);
-    ACLRecomputeCommandBitsFromCommandRulesInTable(Roles);
-}
-
 static int ACLSetSelectorCategory(aclSelector *selector, const char *category, int allow) {
     uint64_t cflag = ACLGetCommandCategoryFlagByName(category + 1);
     if (!cflag) return C_ERR;
@@ -1017,64 +956,6 @@ static int ACLSetSelectorCategory(aclSelector *selector, const char *category, i
     /* Set the actual command bits on the selector. */
     ACLSetSelectorCommandBitsForCategory(server.orig_commands, selector, cflag, allow);
     return C_OK;
-}
-
-/* Check if any entry in table, which is either the Users or the Roles radix
- * tree, has command rules referencing the specified module. */
-static int ACLTableHasModuleCommandRules(rax *table, const struct ValkeyModule *module, sds *rule_out) {
-    raxIterator ri;
-    raxStart(&ri, table);
-    raxSeek(&ri, "^", NULL, 0);
-    while (raxNext(&ri)) {
-        user *u = ri.data;
-        listIter li;
-        listNode *ln;
-        listRewind(u->selectors, &li);
-        while ((ln = listNext(&li)) != NULL) {
-            aclSelector *selector = listNodeValue(ln);
-            if (sdslen(selector->command_rules) == 0) continue;
-
-            int argc = 0;
-            sds *argv = sdssplitargs(selector->command_rules, &argc);
-            if (!argv) continue;
-
-            for (int i = 0; i < argc; i++) {
-                sds rule = argv[i];
-                if (rule[0] != '+' && rule[0] != '-') continue;
-                if (rule[1] == '@') continue;
-
-                struct serverCommand *cmd = ACLLookupCommand(rule + 1);
-                if (!cmd) {
-                    const char *subsep = strchr(rule + 1, '|');
-                    if (subsep) {
-                        size_t base_len = (size_t)(subsep - (rule + 1));
-                        sds base = sdsnewlen(rule + 1, base_len);
-                        cmd = ACLLookupCommand(base);
-                        sdsfree(base);
-                    }
-                }
-                if (!cmd || !(cmd->flags & CMD_MODULE)) continue;
-                if (moduleFromCommand(cmd) != module) continue;
-
-                if (rule_out) *rule_out = sdsdup(rule);
-                sdsfreesplitres(argv, argc);
-                raxStop(&ri);
-                return 1;
-            }
-            sdsfreesplitres(argv, argc);
-        }
-    }
-    raxStop(&ri);
-    return 0;
-}
-
-/* Check if any ACL user has command rules referencing the specified module.
- * If rule_out is not NULL, it will be set to a duplicate of the first matching
- * rule.
- * Returns 1 if any rules are found, 0 otherwise. */
-int ACLModuleHasCommandRules(const struct ValkeyModule *module, sds *rule_out) {
-    if (ACLTableHasModuleCommandRules(Users, module, rule_out)) return 1;
-    return ACLTableHasModuleCommandRules(Roles, module, rule_out);
 }
 
 /* This function returns an SDS string representing the specified selector ACL
@@ -1992,20 +1873,9 @@ int ACLCheckUserCredentials(robj *username, robj *password) {
     return C_ERR;
 }
 
-/* If `err` is provided, this is added as an error reply to the client.
- * Otherwise, the standard Auth error is added as a reply. */
-void addAuthErrReply(client *c, robj *err) {
-    /* Note that a module auth can add reply in its callback, or not
-     * add reply and just return an error robj in its callback. So in
-     * here, we use buffered_reply flag to determine if auth command
-     * has already had a reply added. */
-    if (c->flag.buffered_reply) return;
-
-    if (!err) {
-        addReplyError(c, "-WRONGPASS invalid username-password pair or user is disabled.");
-        return;
-    }
-    addReplyError(c, objectGetVal(err));
+/* Add the standard Auth error as a reply. */
+void addAuthErrReply(client *c) {
+    addReplyError(c, "-WRONGPASS invalid username-password pair or user is disabled.");
 }
 
 /* This is like ACLCheckUserCredentials(), however if the user/pass
@@ -2013,13 +1883,12 @@ void addAuthErrReply(client *c, robj *err) {
  * connection user reference is populated.
  *
  * The return value is AUTH_OK on success (valid username / password pair) & AUTH_ERR otherwise. */
-static int checkPasswordBasedAuth(client *c, robj *username, robj *password) {
+int ACLAuthenticateUser(client *c, robj *username, robj *password) {
     int result;
 
     if (ACLCheckUserCredentials(username, password) == C_OK) {
         user *user = ACLGetUserByName(objectGetVal(username), sdslen(objectGetVal(username)));
         clientSetUser(c, user, 1);
-        moduleNotifyUserChanged(c);
         result = AUTH_OK;
     } else {
         addACLLogEntry(c, ACL_DENIED_AUTH, (c->flag.multi) ? ACL_LOG_CTX_MULTI : ACL_LOG_CTX_TOPLEVEL, 0, objectGetVal(username),
@@ -2027,27 +1896,6 @@ static int checkPasswordBasedAuth(client *c, robj *username, robj *password) {
         result = AUTH_ERR;
     }
 
-    moduleFireAuthenticationEvent(c->id,
-                                  objectGetVal(username),
-                                  NULL,
-                                  result == AUTH_OK);
-
-    return result;
-}
-
-/* Attempt authenticating the user - first through module based authentication,
- * and then, if needed, with normal password based authentication.
- * Returns one of the following codes:
- * AUTH_OK - Indicates that authentication succeeded.
- * AUTH_ERR - Indicates that authentication failed.
- * AUTH_BLOCKED - Indicates module authentication is in progress through a blocking implementation.
- */
-int ACLAuthenticateUser(client *c, robj *username, robj *password, robj **err) {
-    int result = checkModuleAuthentication(c, username, password, err);
-    /* If authentication was not handled by any Module, attempt normal password based auth. */
-    if (result == AUTH_NOT_HANDLED) {
-        result = checkPasswordBasedAuth(c, username, password);
-    }
     return result;
 }
 
@@ -2344,7 +2192,7 @@ static int ACLSelectorCheckCmd(aclSelector *selector,
     if (!(selector->flags & SELECTOR_FLAG_ALLCHANNELS) && doesCommandHaveChannelsWithFlags(cmd, channel_flags)) {
         getKeysResult channels;
         initGetKeysResult(&channels);
-        getChannelsFromCommand(cmd, argv, argc, &channels);
+        getChannelsFromCommand(cmd, argc, &channels);
         keyReference *channelref = channels.keys;
         for (int j = 0; j < channels.numkeys; j++) {
             int idx = channelref[j].pos;
@@ -2404,44 +2252,6 @@ static aclSelector *ACLSelectorIteratorNext(aclSelectorIterator *it) {
     }
 }
 
-/* Checks whether the given user has permission to access a specified key.
- *
- * This function verifies the access control list (ACL) permissions for a user on a key.
- * If the user pointer is  NULL, the connection is considered authorized to run any
- * command and the function returns  ACL_OK.  Otherwise, the function iterates
- * through the user's ACL selectors and returns  ACL_OK as soon as any selector
- * grants permission.  If no selector grants permission,  ACL_DENIED_KEY is returned.
- *
- * Input parameters:
- *
- * - u Pointer to a user structure. If  NULL, the user is treated as
- *    having unrestricted access.
- * - key Pointer to the key string to check.
- * - keylen Length of the key string in bytes.
- * - flags Flags that may influence selector checks (implementation-specific).
- * - is_prefix true if key should be treated as a prefix in selector
- *    evaluation; false otherwise.
- *
- * Returns ACL_OK if access is granted, ACL_DENIED_KEY if access is denied.
- *
- * NOTE: The function performs no modification of the  user structure or the key;
- *       it only evaluates read-only selectors.
- */
-int ACLUserCheckKeyPerm(user *u, const char *key, int keylen, int flags, bool is_prefix) {
-    /* If there is no associated user, the connection can run anything. */
-    if (u == NULL) return ACL_OK;
-
-    aclSelectorIterator it;
-    aclSelector *s;
-    ACLSelectorIteratorInit(&it, u);
-    while ((s = ACLSelectorIteratorNext(&it))) {
-        if (ACLSelectorCheckKey(s, key, keylen, flags, is_prefix) == ACL_OK) {
-            return ACL_OK;
-        }
-    }
-    return ACL_DENIED_KEY;
-}
-
 /* Checks if the user can execute the given command with the added restriction
  * it must also have the access specified in flags to any key in the key space.
  * For example, CMD_KEY_READ access requires either '%R~*', '~*', or allkeys to be
@@ -2471,28 +2281,6 @@ int ACLUserCheckCmdWithUnrestrictedKeyAccess(user *u, struct serverCommand *cmd,
     }
     cleanupACLKeyResultCache(&cache);
     return 0;
-}
-
-/* Check if the channel can be accessed by the client according to
- * the ACLs associated with the specified user.
- *
- * If the user can access the key, ACL_OK is returned; otherwise,
- * ACL_DENIED_CHANNEL is returned. */
-int ACLUserCheckChannelPerm(user *u, sds channel, int is_pattern) {
-    /* If there is no associated user, the connection can run anything. */
-    if (u == NULL) return ACL_OK;
-
-    aclSelectorIterator it;
-    aclSelector *s;
-    ACLSelectorIteratorInit(&it, u);
-    while ((s = ACLSelectorIteratorNext(&it))) {
-        /* The selector can run any channel, or names this one. */
-        if ((s->flags & SELECTOR_FLAG_ALLCHANNELS) ||
-            ACLCheckChannelAgainstList(s->channels, channel, sdslen(channel), is_pattern) == ACL_OK) {
-            return ACL_OK;
-        }
-    }
-    return ACL_DENIED_CHANNEL;
 }
 
 /* Lower level API that checks if a specified user is able to execute a given command.
@@ -3507,7 +3295,7 @@ void ACLLoadUsersAtStartup(void) {
 typedef struct ACLLogEntry {
     uint64_t count;             /* Number of times this happened recently. */
     int reason;                 /* Reason for denying the command. ACL_DENIED_*. */
-    int context;                /* Toplevel, Lua, Script or MULTI/EXEC? ACL_LOG_CTX_*. */
+    int context;                /* Toplevel or MULTI/EXEC? ACL_LOG_CTX_*. */
     sds object;                 /* The key name or command name. */
     sds username;               /* User the client is authenticated with. */
     mstime_t ctime;             /* Milliseconds time of last update to this entry. */
@@ -3615,18 +3403,10 @@ void addACLLogEntry(client *c, int reason, int context, int argpos, sds username
         }
     }
 
-    /* if we have a real client from the network, use it (could be missing on module timers) */
+    /* if we have a real client from the network, use it */
     client *realclient = server.current_client ? server.current_client : c;
 
     le->cinfo = catClientInfoString(sdsempty(), realclient, 0);
-
-    if (context == ACL_LOG_CTX_SCRIPT &&
-        strcmp(scriptGetRunningEngineName(), "LUA") == 0) {
-        /* For backward compatibility, we track that it's Lua using a special
-         * lua ACL log context. Any other scripting language is just "script" in
-         * the ACL log. */
-        context = ACL_LOG_CTX_LUA;
-    }
 
     le->context = context;
 
@@ -4088,9 +3868,6 @@ void aclCommand(client *c) {
             switch (le->context) {
             case ACL_LOG_CTX_TOPLEVEL: ctxstr = "toplevel"; break;
             case ACL_LOG_CTX_MULTI: ctxstr = "multi"; break;
-            case ACL_LOG_CTX_LUA: ctxstr = "lua"; break;
-            case ACL_LOG_CTX_MODULE: ctxstr = "module"; break;
-            case ACL_LOG_CTX_SCRIPT: ctxstr = "script"; break;
             default: ctxstr = "unknown";
             }
             addReplyBulkCString(c, ctxstr);
@@ -4330,14 +4107,11 @@ void authCommand(client *c) {
         password = c->argv[2];
     }
 
-    robj *err = NULL;
-    int result = ACLAuthenticateUser(c, username, password, &err);
-    if (result == AUTH_OK) {
+    if (ACLAuthenticateUser(c, username, password) == AUTH_OK) {
         addReply(c, shared.ok);
-    } else if (result == AUTH_ERR) {
-        addAuthErrReply(c, err);
+    } else {
+        addAuthErrReply(c);
     }
-    if (err) decrRefCount(err);
 }
 
 /* Set the password for the "default" ACL user. This implements supports for

@@ -68,13 +68,11 @@
 #include "commandlog.h"
 #include "latency.h"
 #include "monotonic.h"
-#include "module.h"
 
 /* forward declarations */
 static void unblockClientWaitingData(client *c);
 static void handleClientsBlockedOnKey(readyList *rl);
 static void unblockClientOnKey(client *c, robj *key);
-static void moduleUnblockClientOnKey(client *c, robj *key);
 static void releaseBlockedEntry(client *c, dictEntry *de, int remove_key);
 static void unlinkBlockInUseClient(client *c);
 
@@ -89,8 +87,6 @@ void initClientBlockingState(client *c) {
     c->bstate->numlocal = 0;
     c->bstate->reploffset = 0;
     c->bstate->generic_blocked_list_node = NULL;
-    c->bstate->module_blocked_handle = NULL;
-    c->bstate->async_rm_call_handle = NULL;
 }
 
 void freeClientBlockingState(client *c) {
@@ -104,22 +100,21 @@ void freeClientBlockingState(client *c) {
  * flag is set client query buffer is not longer processed, but accumulated,
  * and will be processed when the client is unblocked. */
 void blockClient(client *c, int btype) {
-    /* Replicated clients should never be blocked unless pause, module or blocked in use. */
-    serverAssert(!(isReplicatedClient(c) && btype != BLOCKED_MODULE && btype != BLOCKED_POSTPONE && btype != BLOCKED_INUSE));
+    /* Replicated clients should never be blocked unless pause or blocked in use. */
+    serverAssert(!(isReplicatedClient(c) && btype != BLOCKED_POSTPONE && btype != BLOCKED_INUSE));
 
     initClientBlockingState(c);
 
     c->flag.blocked = 1;
     c->bstate->btype = btype;
-    if (!c->flag.module)
-        server.blocked_clients++; /* We count blocked client stats on regular clients and not on module clients */
+    server.blocked_clients++;
     server.blocked_clients_by_type[btype]++;
     addClientToTimeoutTable(c);
 }
 
 /* Usually when a client is unblocked due to being blocked while processing some command
  * he will attempt to reprocess the command which will update the statistics.
- * However in case the client was timed out or in case of module blocked client is being unblocked
+ * However in case the client was timed out
  * the command will not be reprocessed and we need to make stats update.
  * This function will make updates to the commandstats, slot-stats, commandlog and monitors.
  * The failed_or_rejected parameter is an indication that the blocked command was either failed internally or
@@ -163,16 +158,10 @@ void processUnblockedClients(void) {
         serverAssert(ln != NULL);
         c = ln->value;
         listDelNode(server.unblocked_clients, ln);
-        serverAssert(c->flag.module || !c->flag.blocked);
+        serverAssert(!c->flag.blocked);
         c->flag.unblocked = 0;
         serverAssert(!c->flag.throttled);
 
-        if (c->flag.module) {
-            if (!c->flag.blocked) {
-                moduleCallCommandUnblockedHandler(c);
-            }
-            continue;
-        }
 
         if (c->conn && !connHasReadHandler(c->conn)) {
             if (connSetReadHandler(c->conn, readQueryFromClient) == C_ERR) {
@@ -236,10 +225,6 @@ void unblockClient(client *c, int queue_for_reprocessing) {
     case BLOCKED_WAIT:
         unblockClientWaitingReplicas(c);
         break;
-    case BLOCKED_MODULE:
-        if (moduleClientIsBlockedOnKeys(c)) unblockClientWaitingData(c);
-        unblockClientFromModule(c);
-        break;
     case BLOCKED_POSTPONE:
         serverAssert(c->bstate->postponed_list_node);
         listDelNode(server.postponed_clients, c->bstate->postponed_list_node);
@@ -266,8 +251,7 @@ void unblockClient(client *c, int queue_for_reprocessing) {
         resetClient(c);
     }
 
-    /* We count blocked client stats on regular clients and not on module clients */
-    if (!c->flag.module) server.blocked_clients--;
+    server.blocked_clients--;
     server.blocked_clients_by_type[c->bstate->btype]--;
     /* Clear the flags, and put the client in the unblocked list so that
      * we'll process new commands in its query buffer ASAP. */
@@ -281,10 +265,6 @@ void unblockClient(client *c, int queue_for_reprocessing) {
 /* Check if the specified client can be safely timed out using
  * unblockClientOnTimeout(). */
 int blockedClientMayTimeout(client *c) {
-    if (c->bstate->btype == BLOCKED_MODULE) {
-        return moduleBlockedClientMayTimeout(c);
-    }
-
     if (c->bstate->btype == BLOCKED_LIST ||
         c->bstate->btype == BLOCKED_ZSET ||
         c->bstate->btype == BLOCKED_STREAM ||
@@ -311,8 +291,6 @@ void replyToBlockedClientTimedOut(client *c) {
         } else {
             serverPanic("Unknown wait command %s in replyToBlockedClientTimedOut().", c->cmd->declared_name);
         }
-    } else if (c->bstate->btype == BLOCKED_MODULE) {
-        moduleBlockedClientTimedOut(c, 0);
     } else {
         serverPanic("Unknown btype in replyToBlockedClientTimedOut().");
     }
@@ -362,8 +340,7 @@ void disconnectOrRedirectAllBlockedClients(void) {
             if (c->bstate->btype == BLOCKED_INUSE) continue;
 
             if (clientSupportStandAloneRedirect(c) && (c->bstate->btype == BLOCKED_LIST || c->bstate->btype == BLOCKED_ZSET ||
-                                                       c->bstate->btype == BLOCKED_STREAM || c->bstate->btype == BLOCKED_MODULE)) {
-                if (c->bstate->btype == BLOCKED_MODULE && !moduleClientIsBlockedOnKeys(c)) continue;
+                                                       c->bstate->btype == BLOCKED_STREAM)) {
                 /* Client has redirect capability and blocked on keys */
                 addReplyErrorSds(c, sdscatprintf(sdsempty(), "-REDIRECT %s:%d", server.primary_host, server.primary_port));
                 unblockClientOnError(c, NULL);
@@ -377,7 +354,7 @@ void disconnectOrRedirectAllBlockedClients(void) {
 }
 
 /* This function should be called by the server every time a single command,
- * a MULTI/EXEC block, or a Lua script, terminated its execution after
+ * a MULTI/EXEC block, terminated its execution after
  * being called by a client. It handles serving clients blocked in all scenarios
  * where a specific key access requires to block until that key is available.
  *
@@ -404,7 +381,7 @@ void handleClientsBlockedOnKeys(void) {
     in_handling_blocked_clients = 1;
 
     /* This function is called only when also_propagate is in its basic state
-     * (i.e. not from call(), module context, etc.) */
+     * (i.e. not from call(), etc.) */
     serverAssert(server.also_propagate.numops == 0);
 
     /* If a command being unblocked causes another command to get unblocked,
@@ -495,8 +472,7 @@ void blockForKeys(client *c, int btype, robj **keys, int numkeys, mstime_t timeo
     }
     c->bstate->unblock_on_nokey = unblock_on_nokey;
     /* Key-blocked clients require pending_command for reprocessing on unblock.
-     * The caller must have set it (processInputBuffer for real clients,
-     * RM_Call for module fake clients). */
+     * The caller must have set it (processInputBuffer). */
     serverAssert(c->flag.pending_command == 1);
     blockClient(c, btype);
 }
@@ -522,7 +498,6 @@ static blocking_type getBlockedTypeByType(int type) {
     switch (type) {
     case OBJ_LIST: return BLOCKED_LIST;
     case OBJ_ZSET: return BLOCKED_ZSET;
-    case OBJ_MODULE: return BLOCKED_MODULE;
     case OBJ_STREAM: return BLOCKED_STREAM;
     default: return BLOCKED_NONE;
     }
@@ -532,7 +507,7 @@ static blocking_type getBlockedTypeByType(int type) {
  * function will put the key reference into the server.ready_keys list.
  * Note that db->ready_keys is a hash table that allows us to avoid putting
  * the same key again and again in the list in case of multiple pushes
- * made by a script or in the context of MULTI/EXEC.
+ * made in the context of MULTI/EXEC.
  *
  * The list will be finally processed by handleClientsBlockedOnKeys() */
 static void signalKeyAsReadyLogic(serverDb *db, robj *key, int type, int deleted) {
@@ -544,11 +519,8 @@ static void signalKeyAsReadyLogic(serverDb *db, robj *key, int type, int deleted
         /* The type can never block. */
         return;
     }
-    if (!server.blocked_clients_by_type[btype] && !server.blocked_clients_by_type[BLOCKED_MODULE]) {
-        /* No clients block on this type. Note: Blocked modules are represented
-         * by BLOCKED_MODULE, even if the intention is to wake up by normal
-         * types (list, zset, stream), so we need to check that there are no
-         * blocked modules before we do a quick return here. */
+    if (!server.blocked_clients_by_type[btype]) {
+        /* No clients block on this type. */
         return;
     }
 
@@ -666,17 +638,11 @@ static void handleClientsBlockedOnKey(readyList *rl) {
             robj *o = lookupKeyReadWithFlags(rl->db, rl->key, LOOKUP_NOEFFECTS);
             /* 1. In case new key was added/touched we need to verify it satisfy the
              *    blocked type, since we might process the wrong key type.
-             * 2. We want to serve clients blocked on module keys
-             *    regardless of the object type: we don't know what the
-             *    module is trying to accomplish right now.
-             * 3. In case of XREADGROUP call we will want to unblock on any change in object type
+             * 2. In case of XREADGROUP call we will want to unblock on any change in object type
              *    or in case the key was deleted, since the group is no longer valid. */
             if ((o != NULL && (receiver->bstate->btype == getBlockedTypeByType(objectGetType(o)))) ||
-                (o != NULL && (receiver->bstate->btype == BLOCKED_MODULE)) || (receiver->bstate->unblock_on_nokey)) {
-                if (receiver->bstate->btype != BLOCKED_MODULE)
-                    unblockClientOnKey(receiver, rl->key);
-                else
-                    moduleUnblockClientOnKey(receiver, rl->key);
+                (receiver->bstate->unblock_on_nokey)) {
+                unblockClientOnKey(receiver, rl->key);
             }
         }
     }
@@ -756,11 +722,7 @@ static void unblockClientOnKey(client *c, robj *key) {
         }
 
         if (!c->flag.blocked) {
-            if (c->flag.module) {
-                moduleCallCommandUnblockedHandler(c);
-            } else {
-                queueClientForReprocessing(c);
-            }
+            queueClientForReprocessing(c);
         }
         exitExecutionUnit();
         afterCommand(c);
@@ -770,39 +732,12 @@ static void unblockClientOnKey(client *c, robj *key) {
     }
 }
 
-/* Unblock a client blocked on the specific key from module context.
- * This function will try to serve the module call, and in case it succeeds,
- * it will add the client to the list of module unblocked clients which will
- * be processed in moduleHandleBlockedClients. */
-static void moduleUnblockClientOnKey(client *c, robj *key) {
-    long long prev_error_replies = server.stat_total_error_replies;
-    client *old_client = server.current_client;
-    server.current_client = c;
-    monotime replyTimer;
-    elapsedStart(&replyTimer);
-
-    if (moduleTryServeClientBlockedOnKey(c, key)) {
-        updateStatsOnUnblock(c, 0, elapsedUs(replyTimer),
-                             ((server.stat_total_error_replies != prev_error_replies) ? ERROR_COMMAND_FAILED : 0));
-        moduleUnblockClient(c);
-    }
-    /* We need to call afterCommand even if the client was not unblocked
-     * in order to propagate any changes that could have been done inside
-     * moduleTryServeClientBlockedOnKey */
-    afterCommand(c);
-    server.current_client = old_client;
-}
-
 /* Unblock a client which is currently Blocked on and provided a timeout.
- * The implementation will first reply to the blocked client with null response
- * or, in case of module blocked client the timeout callback will be used.
+ * The implementation will first reply to the blocked client with null response.
  * In this case since we might have a command pending
  * we want to remove the pending flag to indicate we already responded to the
  * command with timeout reply. */
 void unblockClientOnTimeout(client *c) {
-    /* The client has been unlocked (in the moduleUnblocked list), return ASAP. */
-    if (c->bstate->btype == BLOCKED_MODULE && isModuleClientUnblocked(c)) return;
-
     replyToBlockedClientTimedOut(c);
     if (c->flag.pending_command) c->flag.pending_command = 0;
     unblockClient(c, 1);
@@ -1018,15 +953,11 @@ void blockedBeforeSleep(void) {
 
     /* Try to process blocked clients every once in while.
      *
-     * Example: A module calls RM_SignalKeyAsReady from within a timer callback
+     * Example: A key is deleted by active expiry from a timer callback
      * (So we don't visit processCommand() at all).
      *
      * This may unblock clients, so must be done before processUnblockedClients */
     handleClientsBlockedOnKeys();
-
-    /* Check if there are clients unblocked by modules that implement
-     * blocking commands. */
-    if (moduleCount()) moduleHandleBlockedClients();
 
     /* Try to process pending commands for clients that were just unblocked. */
     if (listLength(server.unblocked_clients)) processUnblockedClients();

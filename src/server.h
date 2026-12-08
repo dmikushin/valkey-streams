@@ -103,8 +103,6 @@ static_assert(sizeof(off_t) >= 8, "off_t must be 64-bit; ensure _FILE_OFFSET_BIT
 
 #define dismissMemory zmadvise_dontneed
 
-#define VALKEYMODULE_CORE 1
-
 /* serverObject (aka robj) is currently overloaded for 2 purposes.  This is a legacy artifact.
  *   1. It's carries a reference counted STRING (a keyless value) during parsing and command execution.
  *   2. It's also used to carry a key/value pair which is inserted into the DB.  In this form, the
@@ -117,8 +115,6 @@ static_assert(sizeof(off_t) >= 8, "off_t must be 64-bit; ensure _FILE_OFFSET_BIT
 typedef struct serverObject robj;    // A keyless string OR a key/value pair
 typedef struct serverObject dbEntry; // Explicitly a key/value pair
 
-#include "valkeymodule.h" /* Modules API defines. */
-
 /* Following includes allow test functions to be called from main() */
 #include "zipmap.h"
 #include "ziplist.h" /* Compact list data structure */
@@ -127,7 +123,6 @@ typedef struct serverObject dbEntry; // Explicitly a key/value pair
 #include "crc64.h"
 
 struct hdr_histogram;
-struct ValkeyModule;
 
 
 /* helpers */
@@ -269,7 +264,6 @@ extern int configOOMScoreAdjValuesDefaults[CONFIG_OOM_COUNT];
 #define ACL_CATEGORY_DANGEROUS (1ULL << 17)
 #define ACL_CATEGORY_CONNECTION (1ULL << 18)
 #define ACL_CATEGORY_TRANSACTION (1ULL << 19)
-#define ACL_CATEGORY_SCRIPTING (1ULL << 20)
 #define ACL_CATEGORY_PATHHASH (1ULL << 21)
 
 /* Key-spec flags *
@@ -316,7 +310,6 @@ extern int configOOMScoreAdjValuesDefaults[CONFIG_OOM_COUNT];
 #define DB_FLAG_KEY_DELETED (1ULL << 0)
 #define DB_FLAG_KEY_EXPIRED (1ULL << 1)
 #define DB_FLAG_KEY_EVICTED (1ULL << 2)
-#define DB_FLAG_KEY_OVERWRITE (1ULL << 3)
 
 /* Channel flags share the same flag space as the key flags */
 #define CMD_CHANNEL_PATTERN (1ULL << 11)     /* The argument is a channel pattern */
@@ -357,7 +350,6 @@ typedef enum blocking_type {
     BLOCKED_NONE,     /* Not blocked, no CLIENT_BLOCKED flag set. */
     BLOCKED_LIST,     /* BLPOP & co. */
     BLOCKED_WAIT,     /* WAIT for synchronous replication. */
-    BLOCKED_MODULE,   /* Blocked by a loadable module. */
     BLOCKED_STREAM,   /* XREAD. */
     BLOCKED_ZSET,     /* BZPOP et al. */
     BLOCKED_POSTPONE, /* Blocked by processCommand, re-try processing later. */
@@ -479,10 +471,9 @@ typedef enum {
 /* Replica requirements */
 #define REPLICA_REQ_NONE 0
 #define REPLICA_REQ_RDB_EXCLUDE_DATA (1 << 0)      /* Exclude data from RDB */
-#define REPLICA_REQ_RDB_EXCLUDE_FUNCTIONS (1 << 1) /* Exclude functions from RDB */
 #define REPLICA_REQ_RDB_CHANNEL (1 << 2)           /* Use dual-channel-replication */
 /* Mask of all bits in the replica requirements bitfield that represent non-standard (filtered) RDB requirements */
-#define REPLICA_REQ_RDB_MASK (REPLICA_REQ_RDB_EXCLUDE_DATA | REPLICA_REQ_RDB_EXCLUDE_FUNCTIONS)
+#define REPLICA_REQ_RDB_MASK (REPLICA_REQ_RDB_EXCLUDE_DATA)
 
 /* Synchronous read timeout - replica side */
 #define CONFIG_REPL_SYNCIO_TIMEOUT 5
@@ -586,7 +577,6 @@ typedef enum {
 #define CMD_CALL_NONE 0
 #define CMD_CALL_PROPAGATE_AOF (1 << 0)
 #define CMD_CALL_PROPAGATE_REPL (1 << 1)
-#define CMD_CALL_FROM_MODULE (1 << 2) /* From RM_Call */
 #define CMD_CALL_PROPAGATE (CMD_CALL_PROPAGATE_AOF | CMD_CALL_PROPAGATE_REPL)
 #define CMD_CALL_FULL (CMD_CALL_PROPAGATE)
 
@@ -699,13 +689,11 @@ typedef enum {
 #define NOTIFY_EVICTED (1 << 9)    /* e */
 #define NOTIFY_STREAM (1 << 10)    /* t */
 #define NOTIFY_KEY_MISS (1 << 11)  /* m (Note: This one is excluded from NOTIFY_ALL on purpose) */
-#define NOTIFY_LOADED (1 << 12)    /* module only key space notification, indicate a key loaded from rdb */
-#define NOTIFY_MODULE (1 << 13)    /* d, module key space notification */
 #define NOTIFY_NEW (1 << 14)       /* n, new key notification */
 #define NOTIFY_PATH_HASH (1 << 15) /* p */
 #define NOTIFY_ALL                                                                                            \
     (NOTIFY_GENERIC | NOTIFY_STRING | NOTIFY_LIST | NOTIFY_SET | NOTIFY_HASH | NOTIFY_ZSET | NOTIFY_EXPIRED | \
-     NOTIFY_EVICTED | NOTIFY_STREAM | NOTIFY_MODULE | NOTIFY_PATH_HASH) /* A flag */
+     NOTIFY_EVICTED | NOTIFY_STREAM | NOTIFY_PATH_HASH) /* A flag */
 
 /* Using the following macro you can run code inside serverCron() with the
  * specified period, specified in milliseconds.
@@ -731,11 +719,6 @@ typedef enum {
 #define LATENCY_HISTOGRAM_PRECISION 2           /* Maintain a value precision of 2 significant digits across LATENCY_HISTOGRAM_MIN_VALUE and                  \
                                                  * LATENCY_HISTOGRAM_MAX_VALUE range. Value quantization within the range will thus be no larger than 1/100th \
                                                  * (or 1%) of any value. The total size per histogram should sit around 40 KiB Bytes. */
-
-/* Busy module flags, see busy_module_yield_flags */
-#define BUSY_MODULE_YIELD_NONE (0)
-#define BUSY_MODULE_YIELD_EVENTS (1 << 0)
-#define BUSY_MODULE_YIELD_CLIENTS (1 << 1)
 
 /* IO poll */
 typedef enum {
@@ -784,26 +767,9 @@ typedef enum {
 #define OBJ_ZSET 3   /* Sorted set object. */
 #define OBJ_HASH 4   /* Hash object. */
 
-/* The "module" object type is a special one that signals that the object
- * is one directly managed by a module. In this case the value points
- * to a moduleValue struct, which contains the object value (which is only
- * handled by the module itself) and the ValkeyModuleType struct which lists
- * function pointers in order to serialize, deserialize, AOF-rewrite and
- * free the object.
- *
- * Inside the RDB file, module types are encoded as OBJ_MODULE followed
- * by a 64 bit module type ID, which has a 54 bits module-specific signature
- * in order to dispatch the loading to the right module, plus a 10 bits
- * encoding version. */
-#define OBJ_MODULE 5    /* Module object. */
 #define OBJ_STREAM 6    /* Stream object. */
 #define OBJ_PATH_HASH 7 /* Path hash object. */
 #define OBJ_TYPE_MAX 8  /* Maximum number of object types */
-
-typedef struct ValkeyModuleType moduleType;
-
-/* Macro to check if the client is in the middle of module based authentication. */
-#define clientHasModuleAuthInProgress(c) (((c)->module_data && (c)->module_data->module_auth_ctx != NULL))
 
 /* Objects encoding. Some kind of objects like Strings and Hashes can be
  * internally represented in multiple ways. The 'encoding' field of the object
@@ -964,9 +930,6 @@ typedef struct serverDb {
     } expiry[ACTIVE_EXPIRY_TYPE_COUNT];
 } serverDb;
 
-/* forward declaration for functions ctx */
-typedef struct functionsLibCtx functionsLibCtx;
-
 /* Holding object that need to be populated during
  * rdb loading. On loading end it is possible to decide
  * whether not to set those objects on their rightful place.
@@ -974,7 +937,6 @@ typedef struct functionsLibCtx functionsLibCtx;
  *              successful loading and dropped on failure. */
 typedef struct rdbLoadingCtx {
     serverDb **dbarray;
-    functionsLibCtx *functions_lib_ctx;
     client *update_client; /* Fake client for executing inline replication commands during RDB load. */
 } rdbLoadingCtx;
 
@@ -1034,14 +996,6 @@ typedef struct blockingState {
     int numlocal;         /* Indication if WAITAOF is waiting for local fsync. */
     long long reploffset; /* Replication offset to reach. */
 
-    /* BLOCKED_MODULE */
-    void *module_blocked_handle; /* ValkeyModuleBlockedClient structure.
-                                    which is opaque for the Redis core, only
-                                    handled in module.c. */
-
-    void *async_rm_call_handle; /* ValkeyModuleAsyncRMCallPromise structure.
-                                   which is opaque for the Redis core, only
-                                   handled in module.c. */
 } blockingState;
 
 /* The following structure represents a node in the server.ready_keys list,
@@ -1181,7 +1135,6 @@ typedef struct ClientFlags {
     uint64_t dirty_cas : 1;                /* Watched keys modified. EXEC will fail. */
     uint64_t close_after_reply : 1;        /* Close after writing entire reply. */
     uint64_t unblocked : 1;                /* This client was unblocked and is stored in server.unblocked_clients */
-    uint64_t script : 1;                   /* This is a non connected client used by Lua */
     uint64_t close_asap : 1;               /* Close this client ASAP */
     uint64_t unix_socket : 1;              /* Client connected via Unix domain socket */
     uint64_t dirty_exec : 1;               /* EXEC will fail for errors while queueing */
@@ -1199,9 +1152,6 @@ typedef struct ClientFlags {
     uint64_t reply_off : 1;                /* Don't send replies to client. */
     uint64_t reply_skip_next : 1;          /* Set CLIENT_REPLY_SKIP for next cmd */
     uint64_t reply_skip : 1;               /* Don't send just this reply. */
-    uint64_t lua_debug : 1;                /* Run EVAL in debug mode. */
-    uint64_t lua_debug_sync : 1;           /* EVAL debugging without fork() */
-    uint64_t module : 1;                   /* Non connected client used by some module. */
     uint64_t protected : 1;                /* Client should not be freed for now. */
     uint64_t executing_command : 1;        /* Indicates that the client is currently in the process of handling a command. */
     uint64_t pending_command : 1;          /* Indicates the client has a fully parsed command ready for execution. */
@@ -1218,13 +1168,8 @@ typedef struct ClientFlags {
     uint64_t deny_blocking : 1;            /* Indicate that the client should not be blocked. */
     uint64_t repl_rdbonly : 1;             /* This client is a replica that only wants RDB without replication buffer. */
     uint64_t no_evict : 1;                 /* This client is protected against client memory eviction. */
-    uint64_t allow_oom : 1;                /* Client used by RM_Call is allowed to fully execute scripts even when in OOM */
     uint64_t no_touch : 1;                 /* This client will not touch LFU/LRU stats. */
     uint64_t pushing : 1;                  /* This client is pushing notifications. */
-    uint64_t module_auth_has_result : 1;   /* Indicates a client in the middle of module based auth had been authenticated
-                                              from the Module. */
-    uint64_t module_prevent_aof_prop : 1;  /* Module client do not want to propagate to AOF */
-    uint64_t module_prevent_repl_prop : 1; /* Module client do not want to propagate to replica */
     uint64_t reexecuting_command : 1;      /* The client is re-executing the command. */
     uint64_t processing_command : 1;       /* The client is inside processCommandAndResetClient(). */
     uint64_t replication_done : 1;         /* Indicate that replication has been done on the client */
@@ -1250,11 +1195,6 @@ typedef struct ClientFlags {
                                             * flag, we won't cache the primary in freeClient. */
     uint64_t fake : 1;                     /* This is a fake client without a real connection. */
     uint64_t import_source : 1;            /* This client is importing data to server and can visit expired key. */
-    uint64_t buffered_reply : 1;           /* Indicates the reply for the current command was buffered, either in client::reply
-                                              or client::buf. */
-    uint64_t keyspace_notified : 1;        /* Indicates that a keyspace notification was triggered during the execution of the
-                                              current command. */
-    uint64_t argv_borrowed : 1;            /* The argv array and its elements are borrowed from the caller (VM_CallArgv) and must not be freed. */
     uint64_t throttled : 1;                /* Currently queued in a throttler */
     uint64_t throttle_checked : 1;         /* Already passed throttle check for this command */
     uint64_t throttle_multi : 1;           /* Matches multiple throttlers */
@@ -1338,24 +1278,6 @@ typedef struct ClientReplicationData {
     replicaCompressionState *repl_compression; /* Primary-side compression state for this link, or NULL for plaintext. */
 } ClientReplicationData;
 
-typedef struct ClientModuleData {
-    void *module_blocked_client;               /* Pointer to the ValkeyModuleBlockedClient associated with this
-                                                * client. This is set in case of module authentication before the
-                                                * unblocked client is reprocessed to handle reply callbacks. */
-    void *module_auth_ctx;                     /* Ongoing / attempted module based auth callback's ctx.
-                                                * This is only tracked within the context of the command attempting
-                                                * authentication. If not NULL, it means module auth is in progress. */
-    ValkeyModuleUserChangedFunc auth_callback; /* Module callback to execute
-                                                * when the authenticated user
-                                                * changes. */
-    void *auth_callback_privdata;              /* Private data that is passed when the auth
-                                                * changed callback is executed. Opaque for
-                                                * the Server Core. */
-    void *auth_module;                         /* The module that owns the callback, which is used
-                                                * to disconnect the client if the module is
-                                                * unloaded for cleanup. Opaque for the Server Core.*/
-} ClientModuleData;
-
 /* Parser state and parse result of a command from a client's input buffer. */
 typedef struct parsedCommand {
     int read_flags; /* complete, error or 0 (parsing not complete) */
@@ -1413,7 +1335,6 @@ typedef struct client {
     /* Client state structs. */
     ClientPubSubData *pubsub_data;    /* Required for: pubsub commands and tracking. lazily initialized when first needed */
     ClientReplicationData *repl_data; /* Required for Replication operations. lazily initialized when first needed */
-    ClientModuleData *module_data;    /* Required for Module operations. lazily initialized when first needed */
     multiState *mstate;               /* MULTI/EXEC state, lazily initialized when first needed */
     blockingState *bstate;            /* Blocking state, lazily initialized when first needed */
     /* Output buffer and reply handling */
@@ -1474,19 +1395,14 @@ typedef struct client {
     listNode *client_list_node;        /* list node in client list */
     mstime_t buf_peak_last_reset_time; /* keeps the last time the buffer peak value was reset */
     size_t querybuf_peak;              /* Recent (100ms or more) peak of querybuf size. */
-    dictEntry *cur_script;             /* Cached pointer to the dictEntry of the script being executed. */
     user *user;                        /* User associated with this connection */
     time_t obuf_soft_limit_reached_time;
-    list *deferred_reply_errors;             /* Used for module thread safe contexts. */
     robj *name;                              /* As set by CLIENT SETNAME. */
     robj *lib_name;                          /* The client library name as set by CLIENT SETINFO. */
     robj *lib_ver;                           /* The client library version as set by CLIENT SETINFO. */
     sds peerid;                              /* Cached peer ID. */
     sds sockname;                            /* Cached connection target address. */
     time_t ctime;                            /* Client creation time. */
-    list *deferred_reply;                    /* List of reply objects to be sent to the client, typically after
-                                                the client has been unblocked. */
-    unsigned long long deferred_reply_bytes; /* Total bytes of objects in the blocked client pending list.*/
     /* Throttling */
     struct throttler *throttler;       /* Current throttler this client is queued in, or NULL */
     listNode *throttle_node;           /* Node in throttler's client_queue */
@@ -1547,14 +1463,13 @@ struct saveparam {
 
 struct sharedObjectsStruct {
     robj *ok, *err, *emptybulk, *czero, *cone, *pong, *space, *queued, *null[4], *nullarray[4], *emptymap[4],
-        *emptyset[4], *emptyarray, *wrongtypeerr, *nokeyerr, *syntaxerr, *sameobjecterr, *outofrangeerr, *noscripterr,
-        *loadingerr, *slowevalerr, *slowscripterr, *slowmoduleerr, *bgsaveerr, *primarydownerr, *roreplicaerr,
-        *loadingerr_variants[2], *slowevalerr_variants[2], *slowscripterr_variants[2], *slowmoduleerr_variants[2],
-        *bgsaveerr_variants[2],
+        *emptyset[4], *emptyarray, *wrongtypeerr, *nokeyerr, *syntaxerr, *sameobjecterr, *outofrangeerr,
+        *loadingerr, *bgsaveerr, *primarydownerr, *roreplicaerr,
+        *loadingerr_variants[2], *bgsaveerr_variants[2],
         *execaborterr, *noautherr, *noreplicaserr, *busykeyerr, *oomerr, *plus, *messagebulk, *pmessagebulk,
         *subscribebulk, *unsubscribebulk, *psubscribebulk, *punsubscribebulk, *del, *unlink, *rpop, *lpop, *lpush, *zadd,
         *rpoplpush, *lmove, *blmove, *zpopmin, *zpopmax, *emptyscan, *multi, *exec, *left, *right, *hset, *hsetex, *hdel, *hpexpireat, *hpersist, *srem,
-        *xgroup, *xclaim, *xdel, *xack, *script, *replconf, *eval, *persist, *set, *pexpireat, *pexpire, *time, *pxat, *absttl,
+        *xgroup, *xclaim, *xdel, *xack, *replconf, *persist, *set, *pexpireat, *pexpire, *time, *pxat, *absttl,
         *retrycount, *force, *justid, *entriesread, *lastid, *ping, *setid, *keepttl, *load, *createconsumer, *getack,
         *special_asterisk, *special_equals, *default_username, *redacted, *ssubscribebulk, *sunsubscribebulk, *fields,
         *finish, *state, *success, *failed, *name, *message,
@@ -1639,8 +1554,6 @@ struct serverMemOverhead {
     size_t clients_replicas;
     size_t clients_normal;
     size_t aof_buffer;
-    size_t lua_caches;
-    size_t functions_caches;
     size_t overhead_total;
     size_t dataset;
     size_t total_keys;
@@ -1805,14 +1718,11 @@ typedef struct {
 #define CHILD_TYPE_NONE 0
 #define CHILD_TYPE_RDB 1
 #define CHILD_TYPE_AOF 2
-#define CHILD_TYPE_LDB 3
-#define CHILD_TYPE_MODULE 4
 
 typedef enum childInfoType {
     CHILD_INFO_TYPE_CURRENT_INFO,
     CHILD_INFO_TYPE_AOF_COW_SIZE,
     CHILD_INFO_TYPE_RDB_COW_SIZE,
-    CHILD_INFO_TYPE_MODULE_COW_SIZE,
     CHILD_INFO_TYPE_REPL_OUTPUT_BYTES
 } childInfoType;
 
@@ -1849,24 +1759,12 @@ struct valkeyServer {
     int always_show_logo;                             /* Show logo even for non-stdout logging. */
     int in_exec;                                      /* Are we inside EXEC? */
     int in_call;                                      /* Nesting level within the call() function. */
-    int busy_module_yield_flags;                      /* Are we inside a busy module? (triggered by RM_Yield). see BUSY_MODULE_YIELD_ flags. */
-    const char *busy_module_yield_reply;              /* When non-null, we are inside RM_Yield. */
     char *ignore_warnings;                            /* Config: warnings that should be ignored. */
     int client_pause_in_transaction;                  /* Was a client pause executed during this Exec? */
     int thp_enabled;                                  /* If true, THP is enabled. */
     size_t page_size;                                 /* The page size of OS. */
-    /* Modules */
-    dict *moduleapi;                   /* Exported core APIs dictionary for modules. */
-    dict *sharedapi;                   /* Like moduleapi but containing the APIs that
-                                          modules share with each other. */
-    dict *module_configs_queue;        /* Dict that stores module configurations from .conf file until after modules are loaded
-                                          during startup or arguments to loadex. */
-    list *loadmodule_queue;            /* List of modules to load at startup. */
-    int module_pipe[2];                /* Pipe used to awake the event loop by module threads. */
     pid_t child_pid;                   /* PID of current child */
     int child_type;                    /* Type of current child */
-    _Atomic(int) module_gil_acquiring; /* Indicates whether the GIL is being acquiring by the main thread. */
-    _Atomic(int) module_gil_acquired;  /* Indicates if the main thread has the GIL acquired. */
     /* Networking */
     int port;                              /* TCP listening port */
     int tls_port;                          /* TLS listening port */
@@ -1888,7 +1786,7 @@ struct valkeyServer {
                                             * This structure holds dual-channel sync replicas from the start of their
                                             * RDB transfer until their main channel establishes partial synchronization. */
     client *current_client;                /* The client that triggered the command execution (External or AOF). */
-    client *executing_client;              /* The client executing the current command (possibly script or module). */
+    client *executing_client;              /* The client executing the current command. */
 
 #ifdef LOG_REQ_RES
     char *req_res_logfile; /* Path of log file for logging all requests and their replies. If NULL, no logging will be
@@ -1901,7 +1799,7 @@ struct valkeyServer {
 
     rax *clients_timeout_table; /* Radix tree for blocked clients timeouts. */
     int execution_nesting;      /* Execution nesting level.
-                                 * e.g. call(), async module stuff (timers, events, etc.),
+                                 * e.g. call(),
                                  * cron stuff (active expire, eviction) */
     rax *clients_index;         /* Active clients dictionary by client ID. */
     uint32_t paused_actions;    /* Bitmask of actions that are currently paused */
@@ -1917,7 +1815,6 @@ struct valkeyServer {
     long long events_processed_while_blocked; /* processEventsWhileBlocked() */
     int enable_protected_configs;             /* Enable the modification of protected configs, see PROTECTED_ACTION_ALLOWED_* */
     int enable_debug_cmd;                     /* Enable DEBUG commands, see PROTECTED_ACTION_ALLOWED_* */
-    int enable_module_cmd;                    /* Enable MODULE commands, see PROTECTED_ACTION_ALLOWED_* */
     int enable_debug_assert;                  /* Enable debug asserts */
     int debug_client_enforce_reply_list;      /* Force client to always use the reply list */
     int debug_force_free_primary_async;       /* Force freeClient on primary to use async path */
@@ -1946,7 +1843,6 @@ struct valkeyServer {
     long long stat_expire_cycle_time_used;                 /* Cumulative microseconds used. */
     long long stat_evictedkeys;                            /* Number of evicted keys (maxmemory) */
     long long stat_evictedclients;                         /* Number of evicted clients */
-    long long stat_evictedscripts;                         /* Number of evicted lua scripts. */
     long long stat_total_eviction_exceeded_time;           /* Total time over the memory limit, unit us */
     monotime stat_last_eviction_exceeded_time;             /* Timestamp of current eviction start, unit us */
     long long stat_keyspace_hits;                          /* Number of successful lookups of keys */
@@ -1965,7 +1861,6 @@ struct valkeyServer {
     long long stat_fork_time;                              /* Time needed to perform latest fork() */
     double stat_fork_rate;                                 /* Fork rate in GB/sec. */
     long long stat_total_forks;                            /* Total count of fork. */
-    long long stat_forkless_fallbacks_module;              /* Forkless fallbacks caused by loaded modules. */
     long long stat_forkless_fallbacks_exclude_data;        /* Forkless fallbacks caused by data-excluding RDB requests. */
     long long stat_forkless_fallbacks_missing_inband_repl; /* Forkless fallbacks caused by missing inline replication support. */
     long long stat_forkless_fallbacks_compression;         /* Forkless fallbacks caused by stream compression. */
@@ -1989,8 +1884,6 @@ struct valkeyServer {
     _Atomic(size_t) stat_current_save_keys_total;       /* Number of keys when save started. */
     size_t stat_rdb_cow_bytes;                          /* Copy on write bytes during RDB saving. */
     size_t stat_aof_cow_bytes;                          /* Copy on write bytes during AOF rewrite. */
-    size_t stat_module_cow_bytes;                       /* Copy on write bytes during module fork. */
-    double stat_module_progress;                        /* Module save progress. */
     size_t stat_clients_type_memory[CLIENT_TYPE_COUNT]; /* Mem usage by type */
     long long
         stat_unexpected_error_replies;                 /* Number of unexpected (aof-loading, replica to primary, etc.) error replies */
@@ -2161,7 +2054,6 @@ struct valkeyServer {
     int child_info_nread;   /* Num of bytes of the last read from pipe */
     /* Propagation of commands in AOF / replication */
     serverOpArray also_propagate; /* Additional command to propagate. */
-    int replication_allowed;      /* Are we allowed to replicate? */
     /* Logging */
     char *logfile;            /* Path of log file */
     int syslog_enabled;       /* Is syslog enabled? */
@@ -2300,7 +2192,6 @@ struct valkeyServer {
     int priority_subnets_count;                 /* Count of compiled priority subnets */
     unsigned long long maxmemory;               /* Max number of memory bytes to use */
     ssize_t maxmemory_clients;                  /* Memory limit for total client buffers */
-    ssize_t maxmemory_scripts;                  /* Memory limit for cached EVAL scripts */
     int maxmemory_policy;                       /* Policy for key eviction */
     int maxmemory_samples;                      /* Precision of random sampling */
     int maxmemory_eviction_tenacity;            /* Aggressiveness of eviction processing */
@@ -2356,12 +2247,6 @@ struct valkeyServer {
     unsigned int pubsub_clients;   /* # of clients in Pub/Sub mode */
     unsigned int watching_clients; /* # of clients are watching keys */
     sds hash_seed;                                         /* Configurable DB hash seed */
-    /* Scripting */
-    mstime_t busy_reply_threshold;  /* Script / module timeout in milliseconds */
-    int pre_command_oom_state;      /* OOM before command (script?) was started */
-    int script_disable_deny_script; /* Allow running commands marked "noscript" inside a script. */
-    int lua_enable_insecure_api;    /* Config to enable insecure api */
-    int lua_insecure_api_current;   /* Current value of if insecure apis are enabled, used to determine if flush is needed. */
     /* Lazy free */
     int lazyfree_lazy_eviction;
     int lazyfree_lazy_expire;
@@ -2468,7 +2353,7 @@ static inline void initGetKeysResult(getKeysResult *result) {
  * 2. keynum: there's an arg that contains the number of key args somewhere before the keys themselves
  */
 
-/* WARNING! Must be synced with generate-command-code.py and ValkeyModuleKeySpecBeginSearchType */
+/* WARNING! Must be synced with generate-command-code.py */
 typedef enum {
     KSPEC_BS_INVALID = 0, /* Must be 0 */
     KSPEC_BS_UNKNOWN,
@@ -2476,7 +2361,7 @@ typedef enum {
     KSPEC_BS_KEYWORD
 } kspec_bs_type;
 
-/* WARNING! Must be synced with generate-command-code.py and ValkeyModuleKeySpecFindKeysType */
+/* WARNING! Must be synced with generate-command-code.py */
 typedef enum {
     KSPEC_FK_INVALID = 0, /* Must be 0 */
     KSPEC_FK_UNKNOWN,
@@ -2484,7 +2369,6 @@ typedef enum {
     KSPEC_FK_KEYNUM
 } kspec_fk_type;
 
-/* WARNING! This struct must match ValkeyModuleCommandKeySpec */
 typedef struct {
     /* Declarative data */
     const char *notes;
@@ -2564,7 +2448,6 @@ typedef struct jsonObject {
 
 #endif
 
-/* WARNING! This struct must match ValkeyModuleCommandHistoryEntry */
 typedef struct {
     const char *since;
     const char *changes;
@@ -2582,13 +2465,11 @@ typedef enum {
     COMMAND_GROUP_TRANSACTIONS,
     COMMAND_GROUP_CONNECTION,
     COMMAND_GROUP_SERVER,
-    COMMAND_GROUP_SCRIPTING,
     COMMAND_GROUP_HYPERLOGLOG,
     COMMAND_GROUP_GEO,
     COMMAND_GROUP_STREAM,
     COMMAND_GROUP_BITMAP,
     COMMAND_GROUP_PATH_HASH,
-    COMMAND_GROUP_MODULE,
 } serverCommandGroup;
 
 typedef void serverCommandProc(client *c);
@@ -2630,13 +2511,9 @@ typedef int *commandDbIdArgs(robj **argv, int argc, int *count);
  * CMD_DENYOOM:     May increase memory usage once called. Don't allow if out
  *                  of memory.
  *
- * CMD_MODULE:      Command exported by module.
- *
  * CMD_ADMIN:       Administrative command, like SAVE or SHUTDOWN.
  *
  * CMD_PUBSUB:      Pub/Sub related command.
- *
- * CMD_NOSCRIPT:    Command not allowed in scripts.
  *
  * CMD_BLOCKING:    The command has the potential to block the client.
  *
@@ -2661,9 +2538,8 @@ typedef int *commandDbIdArgs(robj **argv, int argc, int *count);
  *
  * CMD_MAY_REPLICATE:   Command may produce replication traffic, but should be
  *                      allowed under circumstances where write commands are disallowed.
- *                      Examples include PUBLISH, which replicates pubsub messages,and
- *                      EVAL, which may execute write commands, which are replicated,
- *                      or may just execute read commands. A command cannot be marked
+ *                      Examples include PUBLISH, which replicates pubsub messages.
+ *                      A command cannot be marked
  *                      both CMD_WRITE and CMD_MAY_REPLICATE
  *                      WARNING: like CMD_WRITE, a command marked CMD_MAY_REPLICATE
  *                      is accepted by the RDB inline-replication opcode and runs
@@ -2675,17 +2551,10 @@ typedef int *commandDbIdArgs(robj **argv, int argc, int *count);
  *
  * CMD_PROTECTED: The command is a protected command, see enable-debug-command for more details.
  *
- * CMD_MODULE_GETKEYS: Use the modules getkeys interface.
- *
  * CMD_NO_MULTI: The command is not allowed inside a transaction
  *
  * CMD_MOVABLE_KEYS: The legacy range spec doesn't cover all keys. Populated by
  *                   populateCommandLegacyRangeSpec.
- *
- * CMD_ALLOW_BUSY: The command can run while another command is running for
- *                 a long time (timed out script, module command that yields)
- *
- * CMD_MODULE_GETCHANNELS: Use the modules getchannels interface.
  *
  * CMD_TOUCHES_ARBITRARY_KEYS: The command may touch (and cause lazy-expire)
  *                             arbitrary key (i.e not provided in argv)
@@ -2701,7 +2570,7 @@ typedef int *commandDbIdArgs(robj **argv, int argc, int *count);
  *
  * @keyspace, @read, @write, @set, @sortedset, @list, @hash, @string, @bitmap,
  * @hyperloglog, @stream, @pathhash, @admin, @fast, @slow, @pubsub, @blocking, @dangerous,
- * @connection, @transaction, @scripting, @geo.
+ * @connection, @transaction, @geo.
  *
  * Note that:
  *
@@ -2718,8 +2587,7 @@ typedef int *commandDbIdArgs(robj **argv, int argc, int *count);
  */
 struct serverCommand {
     /* Declarative data */
-    const char *declared_name;    /* A string representing the command declared_name.
-                                   * It is a const char * for native commands and SDS for module commands. */
+    const char *declared_name;    /* A string representing the command declared_name. */
     const char *summary;          /* Summary of the command (optional). */
     const char *complexity;       /* Complexity description (optional). */
     const char *since;            /* Debut version of the command (optional). */
@@ -2771,7 +2639,6 @@ struct serverCommand {
     hashtable *subcommands_ht;     /* Subcommands hash table. The key is the subcommand sds name
                                     * (not the fullname), and the value is the serverCommand structure pointer. */
     struct serverCommand *parent;
-    struct ValkeyModuleCommand *module_cmd; /* A pointer to the module command data (NULL if native command) */
     sds info_cache[RESP_CACHE_INDEX_MAX];   /* Cached COMMAND INFO response: [0]=RESP2, [1]=RESP3 */
 };
 
@@ -2888,7 +2755,6 @@ extern hashtableType clientHashtableType;
 extern hashtableType kvstoreChannelHashtableType;
 extern hashtableType sdsReplyHashtableType;
 extern dictType keylistDictType;
-extern list *modules;
 
 /*-----------------------------------------------------------------------------
  * Functions prototypes
@@ -2911,17 +2777,10 @@ void dictVanillaFree(void *val);
 
 /* ERROR STATS constants */
 
-/* Once the errors RAX reaches this limit, instead of tracking custom
- * errors (e.g. LUA), we track the error under the prefix below. */
-#define ERRORSTATS_LIMIT 128
-#define ERRORSTATS_OVERFLOW_ERR "ERRORSTATS_OVERFLOW"
-
 /* afterErrorReply flags */
 
 /* Indicating that we should not update error stats after sending error reply. */
 #define ERR_REPLY_FLAG_NO_STATS_UPDATE (1ULL << 0)
-/* Indicates the error message is custom (e.g. from LUA). */
-#define ERR_REPLY_FLAG_CUSTOM (1ULL << 1)
 
 /* networking.c -- Networking and Client related operations */
 
@@ -2971,13 +2830,10 @@ void discardCommandQueue(client *c);
 void freeClientOriginalArgv(client *c);
 void freeClientArgv(client *c);
 void sendReplyToClient(connection *conn);
-int isDeferredReplyEnabled(client *c);
-void initDeferredReplyBuffer(client *c);
 void *addReplyDeferredLen(client *c);
 void setDeferredArrayLen(client *c, void *node, long length);
 void setDeferredMapLen(client *c, void *node, long length);
 void setDeferredSetLen(client *c, void *node, long length);
-void setDeferredAttributeLen(client *c, void *node, long length);
 void setDeferredPushLen(client *c, void *node, long length);
 int processInputBuffer(client *c);
 void acceptCommonHandler(connection *conn, struct ClientFlags flags, char *ip);
@@ -2991,8 +2847,6 @@ void addReplyNullArray(client *c);
 void addReplyBool(client *c, int b);
 void addReplyVerbatim(client *c, const char *s, size_t len, const char *ext);
 void addReplyProto(client *c, const char *s, size_t len);
-void AddReplyFromClient(client *c, client *src);
-void commitDeferredReplyBuffer(client *c, int skip_if_blocked);
 void addReplyBulk(client *c, robj *obj);
 void addReplyBulkCString(client *c, const char *s);
 void addReplyBulkCBuffer(client *c, const void *p, size_t len);
@@ -3030,10 +2884,8 @@ void addReplyAttributeLen(client *c, long length);
 void addReplyPushLen(client *c, long length);
 void addReplyHelp(client *c, const char **help);
 void addReplySubcommandSyntaxError(client *c);
-void addReplyLoadedModules(client *c);
 void copyReplicaOutputBuffer(client *dst, client *src);
 void addListRangeReply(client *c, robj *o, long start, long end, int reverse);
-void deferredAfterErrorReply(client *c, list *errors);
 size_t getStringObjectSdsUsedMemory(robj *o);
 size_t getStringObjectMemory(robj *o);
 void freeClientReplyValue(void *o);
@@ -3153,12 +3005,10 @@ robj *listTypePop(robj *subject, int where);
 unsigned long listTypeLength(const robj *subject);
 listTypeIterator *listTypeInitIterator(robj *subject, long index, unsigned char direction);
 void listTypeReleaseIterator(listTypeIterator *li);
-void listTypeSetIteratorDirection(listTypeIterator *li, listTypeEntry *entry, unsigned char direction);
 int listTypeNext(listTypeIterator *li, listTypeEntry *entry);
 robj *listTypeGet(listTypeEntry *entry);
 unsigned char *listTypeGetValue(listTypeEntry *entry, size_t *vlen, long long *lval);
 void listTypeInsert(listTypeEntry *entry, robj *value, int where);
-void listTypeReplace(listTypeEntry *entry, robj *value);
 int listTypeEqual(listTypeEntry *entry, robj *o);
 void listTypeDelete(listTypeIterator *iter, listTypeEntry *entry);
 robj *listTypeDup(robj *o);
@@ -3198,7 +3048,7 @@ void freeSetObject(robj *o);
 void freeZsetObject(robj *o);
 void freeHashObject(robj *o);
 void dismissObject(robj *o, size_t dump_size);
-size_t objectComputeSize(robj *key, robj *o, size_t sample_size, int dbid);
+size_t objectComputeSize(robj *o, size_t sample_size);
 robj *createObject(int type, void *ptr);
 void initObjectLRUOrLFU(robj *o);
 robj *createStringObject(const char *ptr, size_t len);
@@ -3228,7 +3078,6 @@ robj *createPathHashObject(void);
 robj *createZsetObject(void);
 robj *createZsetListpackObject(void);
 robj *createStreamObject(void);
-robj *createModuleObject(moduleType *mt, void *value);
 int getLongFromObjectOrReply(client *c, robj *o, long *target, const char *msg);
 int getPositiveLongFromObjectOrReply(client *c, robj *o, long *target, const char *msg);
 int getRangeLongFromObjectOrReply(client *c, robj *o, long min, long max, long *target, const char *msg);
@@ -3244,7 +3093,7 @@ char *strEncoding(int encoding);
 int compareStringObjects(const robj *a, const robj *b);
 int collateStringObjects(const robj *a, const robj *b);
 int equalStringObjects(robj *a, robj *b);
-void trimStringObjectIfNeeded(robj *o, int trim_small_values);
+void trimStringObjectIfNeeded(robj *o);
 #define sdsEncodedObject(objptr) (objectGetEncoding(objptr) == OBJ_ENCODING_RAW || objectGetEncoding(objptr) == OBJ_ENCODING_EMBSTR)
 
 /* Objects with val and/or key embedded */
@@ -3342,14 +3191,12 @@ ConnectionType *connTypeOfReplication(void);
 robj *generateSelectCommand(int dictid);
 
 /* Generic persistence functions */
-void startLoadingFile(size_t size, char *filename, int rdbflags);
-void startLoading(size_t size, int rdbflags, int async);
+void startLoadingFile(size_t size, char *filename);
+void startLoading(size_t size, int async);
 void loadingAbsProgress(off_t pos);
 void loadingIncrProgress(off_t size);
-void stopLoading(int success);
+void stopLoading(void);
 void updateLoadingFileName(char *filename);
-void startSaving(int rdbflags);
-void stopSaving(int success);
 int allPersistenceDisabled(void);
 
 #define DISK_ERROR_TYPE_AOF 1  /* Don't accept writes: AOF errors. */
@@ -3387,7 +3234,7 @@ int rewriteSelectDbRio(rio *aof, int db_num);
 /* Child info */
 void openChildInfoPipe(void);
 void closeChildInfoPipe(void);
-void sendChildInfoGeneric(childInfoType info_type, size_t keys, size_t repl_output_bytes, double progress, char *pname);
+void sendChildInfoGeneric(childInfoType info_type, size_t keys, size_t repl_output_bytes, char *pname);
 void sendChildCowInfo(childInfoType info_type, char *pname);
 void sendChildInfo(childInfoType info_type, size_t keys, char *pname);
 void receiveChildInfo(void);
@@ -3399,14 +3246,12 @@ int isSaveInProgress(void);
 int hasActiveSaveOrChild(void);
 int isForkBgsaveInProgress(void);
 void resetChildState(void);
-int isMutuallyExclusiveChildType(int type);
 
 /* acl.c -- Authentication related prototypes. */
 extern rax *Users;
 extern rax *Roles;
 extern user *DefaultUser;
 void ACLInit(void);
-int ACLModuleHasCommandRules(const struct ValkeyModule *module, sds *rule_out);
 /* Return values for ACLCheckAllPerm(). */
 #define ACL_OK 0                    /* Permission granted */
 #define ACL_DENIED_DB 1             /* Database access denied */
@@ -3418,10 +3263,7 @@ int ACLModuleHasCommandRules(const struct ValkeyModule *module, sds *rule_out);
 
 /* Context values for addACLLogEntry(). */
 #define ACL_LOG_CTX_TOPLEVEL 0
-#define ACL_LOG_CTX_LUA 1
 #define ACL_LOG_CTX_MULTI 2
-#define ACL_LOG_CTX_MODULE 3
-#define ACL_LOG_CTX_SCRIPT 4
 
 /* ACL key permission types */
 #define ACL_READ_PERMISSION (1 << 0)
@@ -3431,18 +3273,14 @@ int ACLModuleHasCommandRules(const struct ValkeyModule *module, sds *rule_out);
 /* Return codes for Authentication functions to indicate the result. */
 typedef enum {
     AUTH_OK = 0,
-    AUTH_ERR,
-    AUTH_NOT_HANDLED,
-    AUTH_BLOCKED
+    AUTH_ERR
 } AuthResult;
 
 int ACLCheckUserCredentials(robj *username, robj *password);
-int ACLAuthenticateUser(client *c, robj *username, robj *password, robj **err);
-void addAuthErrReply(client *c, robj *err);
+int ACLAuthenticateUser(client *c, robj *username, robj *password);
+void addAuthErrReply(client *c);
 unsigned long ACLGetCommandID(sds cmdname);
 user *ACLGetUserByName(const char *name, size_t namelen);
-int ACLUserCheckKeyPerm(user *u, const char *key, int keylen, int flags, bool is_prefix);
-int ACLUserCheckChannelPerm(user *u, sds channel, int literal);
 int ACLCheckAllUserCommandPerm(user *u, struct serverCommand *cmd, robj **argv, int argc, int dbid, int *idxptr);
 int ACLUserCheckCmdWithUnrestrictedKeyAccess(user *u, struct serverCommand *cmd, robj **argv, int argc, int dbid, int flags);
 int ACLCheckAllPerm(client *c, int *idxptr);
@@ -3450,7 +3288,6 @@ int ACLSetUser(user *u, const char *op, ssize_t oplen);
 sds ACLStringSetUser(user *u, sds username, sds *argv, int argc);
 uint64_t ACLGetCommandCategoryFlagByName(const char *name);
 int ACLAddCommandCategory(const char *name, uint64_t flag);
-void ACLCleanupCategoriesOnFailure(size_t num_acl_categories_added);
 int ACLAppendUserForLoading(sds *argv, int argc, int *argc_err);
 const char *ACLSetStringError(void);
 robj *ACLDescribeUser(user *u);
@@ -3462,7 +3299,6 @@ void addACLLogEntry(client *c, int reason, int context, int argpos, sds username
 sds getAclErrorMessage(int acl_res, user *user, struct serverCommand *cmd, sds errored_val, int verbose);
 void ACLUpdateDefaultUserPassword(sds password);
 sds genValkeyInfoStringACLStats(sds info);
-void ACLRecomputeCommandBitsFromCommandRulesAllUsers(void);
 user *ACLGetRoleByName(const char *name, size_t namelen);
 int ACLAppendRoleForLoading(sds *argv, int argc, int *argc_err);
 
@@ -3527,7 +3363,6 @@ void genericZpopCommand(client *c,
                         int use_nested_array,
                         int reply_nil_when_empty,
                         int *deleted);
-sds lpGetObject(unsigned char *sptr);
 void zsetFreeLexRange(zlexrangespec *spec);
 int zsetParseLexRange(robj *min, robj *max, zlexrangespec *spec);
 unsigned char *zzlFirstInLexRange(unsigned char *zl, zlexrangespec *range);
@@ -3539,10 +3374,8 @@ int zzlLexValueLteMax(unsigned char *p, zlexrangespec *spec);
 int getMaxmemoryState(size_t *total, size_t *logical, size_t *tofree, float *level);
 size_t freeMemoryGetNotCountedMemory(void);
 int overMaxmemoryAfterAlloc(size_t moremem);
-uint64_t getCommandFlags(client *c);
 void prepareCommand(client *c);
 void prepareCommandQueue(client *c);
-void unprepareCommand(client *c);
 int processCommand(client *c);
 int processPendingCommandAndInputBuffer(client *c);
 int processCommandAndResetClient(client *c);
@@ -3606,13 +3439,12 @@ void resetServerStats(void);
 void monitorActiveDefrag(void);
 void defragWhileBlocked(void);
 const char *evictPolicyToString(void);
-size_t objectComputeSize(robj *key, robj *o, size_t sample_size, int dbid);
 robj *createStringObjectWithKeyAndExpire(const char *ptr, size_t len, const_sds key, long long expire);
 struct serverMemOverhead *getMemoryOverheadData(void);
 void freeMemoryOverheadData(struct serverMemOverhead *mh);
 void checkChildrenDone(void);
 int setOOMScoreAdj(int process_class);
-void rejectCommandFormat(client *c, int notify_modules, const char *fmt, ...);
+void rejectCommandFormat(client *c, const char *fmt, ...);
 void *activeDefragAlloc(void *ptr);
 sds activeDefragSds(sds sdsptr);
 robj *activeDefragStringOb(robj *ob);
@@ -3634,7 +3466,6 @@ robj *dbFind(serverDb *db, sds key);
 robj *dbFindExpires(serverDb *db, sds key);
 robj *dbFindExpiresWithDictIndex(serverDb *db, sds key, int dict_index);
 unsigned long long dbSize(serverDb *db);
-unsigned long long dbScan(serverDb *db, unsigned long long cursor, kvstoreScanFunction scan_cb, void *privdata);
 
 /* Set data type */
 robj *setTypeCreate(sds value, size_t size_hint);
@@ -3693,8 +3524,6 @@ robj *hashTypeGetValueObject(robj *o, sds field);
 int hashTypeSet(robj *o, sds field, sds value, mstime_t expiry, int flags, bool *expired_overwritten);
 robj *hashTypeDup(robj *o);
 bool hashTypeHasVolatileFields(robj *o);
-int hashTypeUpdateAsStringRef(robj *o, sds field, const char *buf, size_t len);
-bool hashTypeHasStringRef(robj *o, sds field);
 
 /* Path hash data type */
 typedef struct pathHashObject {
@@ -3756,7 +3585,6 @@ sds keyspaceEventsFlagsToString(int flags);
 #define PROTECTED_CONFIG (1ULL << 5)    /* Becomes immutable if enable-protected-configs is enabled. */
 #define DENY_LOADING_CONFIG (1ULL << 6) /* This config is forbidden during loading. */
 #define ALIAS_CONFIG (1ULL << 7)        /* For configs with multiple names, this flag is set on the alias. */
-#define MODULE_CONFIG (1ULL << 8)       /* This config is a module config */
 #define VOLATILE_CONFIG (1ULL << 9)     /* The config is a reference to the config data and not the config data itself (ex. \
                                          * a file name containing more configuration like a tls key). In this case we want  \
                                          * to apply the configuration change even if the new config value is the same as    \
@@ -3794,53 +3622,12 @@ int rewriteConfigRewriteLine(struct rewriteConfigState *state, const char *optio
 void rewriteConfigMarkAsProcessed(struct rewriteConfigState *state, const char *option);
 int rewriteConfig(char *path, int force_write);
 void initConfigValues(void);
-void removeConfig(sds name);
 sds getConfigDebugInfo(void);
 int allowProtectedAction(int config, client *c);
 void updateSharedObjectsWithCompat(void);
 void initServerClientMemUsageBuckets(void);
 void freeServerClientMemUsageBuckets(void);
 
-/* Module Configuration */
-typedef struct ModuleConfig ModuleConfig;
-int performModuleConfigSetFromName(sds name, sds value, const char **err);
-int performModuleConfigSetDefaultFromName(sds name, const char **err);
-void addModuleBoolConfig(const char *module_name, const char *name, int flags, void *privdata, int default_val);
-void addModuleStringConfig(const char *module_name, const char *name, int flags, void *privdata, sds default_val);
-void addModuleEnumConfig(const char *module_name,
-                         const char *name,
-                         int flags,
-                         void *privdata,
-                         int default_val,
-                         configEnum *enum_vals);
-void addModuleNumericConfig(const char *module_name,
-                            const char *name,
-                            int flags,
-                            void *privdata,
-                            long long default_val,
-                            int conf_flags,
-                            long long lower,
-                            long long upper);
-void addModuleUnsignedNumericConfig(const char *module_name,
-                                    const char *name,
-                                    int flags,
-                                    void *privdata,
-                                    unsigned long long default_val,
-                                    int conf_flags,
-                                    unsigned long long lower,
-                                    unsigned long long upper);
-void addModuleConfigApply(list *module_configs, ModuleConfig *module_config);
-int moduleConfigApplyConfig(list *module_configs, const char **err, const char **err_arg_name);
-int getModuleBoolConfig(ModuleConfig *module_config);
-int setModuleBoolConfig(ModuleConfig *config, int val, const char **err);
-sds getModuleStringConfig(ModuleConfig *module_config);
-int setModuleStringConfig(ModuleConfig *config, sds strval, const char **err);
-int getModuleEnumConfig(ModuleConfig *module_config);
-int setModuleEnumConfig(ModuleConfig *config, int val, const char **err);
-long long getModuleNumericConfig(ModuleConfig *module_config);
-int setModuleNumericConfig(ModuleConfig *config, long long val, const char **err);
-unsigned long long getModuleUnsignedNumericConfig(ModuleConfig *module_config);
-int setModuleUnsignedNumericConfig(ModuleConfig *config, unsigned long long val, const char **err);
 
 /* db.c -- Keyspace access API */
 int removeExpire(serverDb *db, robj *key);
@@ -3890,7 +3677,6 @@ robj *dbUnshareStringValue(serverDb *db, robj *key, robj *o);
 
 #define EMPTYDB_NO_FLAGS 0           /* No flags. */
 #define EMPTYDB_ASYNC (1 << 0)       /* Reclaim memory in another thread. */
-#define EMPTYDB_NOFUNCTIONS (1 << 1) /* Indicate not to flush the functions. */
 typedef int(emptyDataHashtableFilter)(int didx);
 long long emptyData(int dbnum, int flags, void(callback)(hashtable *));
 long long emptyDbStructure(serverDb **dbarray, int dbnum, int async, void(callback)(hashtable *));
@@ -3913,7 +3699,7 @@ void emptyDbAsync(serverDb *db);
 size_t lazyfreeGetPendingObjectsCount(void);
 size_t lazyfreeGetFreedObjectsCount(void);
 void lazyfreeResetStats(void);
-void freeObjAsync(robj *key, robj *obj, int dbid);
+void freeObjAsync(robj *obj);
 void freeReplicationBacklogRefMemAsync(list *blocks, rax *index);
 void freePendingReplDataBufAsync(list *pending_repl_data_blocks);
 void dbUntrackKeyWithVolatileItems(serverDb *db, robj *o);
@@ -3933,15 +3719,13 @@ int getKeysFromCommandWithSpecs(struct serverCommand *cmd,
 keyReference *getKeysPrepareResult(getKeysResult *result, int numkeys);
 int getKeysFromCommand(struct serverCommand *cmd, robj **argv, int argc, getKeysResult *result);
 int doesCommandHaveKeys(struct serverCommand *cmd);
-int getChannelsFromCommand(struct serverCommand *cmd, robj **argv, int argc, getKeysResult *result);
+int getChannelsFromCommand(struct serverCommand *cmd, int argc, getKeysResult *result);
 int doesCommandHaveChannelsWithFlags(struct serverCommand *cmd, int flags);
 void getKeysFreeResult(getKeysResult *result);
 int sintercardGetKeys(struct serverCommand *cmd, robj **argv, int argc, getKeysResult *result);
 int msetexGetKeys(struct serverCommand *cmd, robj **argv, int argc, getKeysResult *result);
 int zunionInterDiffGetKeys(struct serverCommand *cmd, robj **argv, int argc, getKeysResult *result);
 int zunionInterDiffStoreGetKeys(struct serverCommand *cmd, robj **argv, int argc, getKeysResult *result);
-int evalGetKeys(struct serverCommand *cmd, robj **argv, int argc, getKeysResult *result);
-int functionGetKeys(struct serverCommand *cmd, robj **argv, int argc, getKeysResult *result);
 int sortGetKeys(struct serverCommand *cmd, robj **argv, int argc, getKeysResult *result);
 int sortROGetKeys(struct serverCommand *cmd, robj **argv, int argc, getKeysResult *result);
 int georadiusGetKeys(struct serverCommand *cmd, robj **argv, int argc, getKeysResult *result);
@@ -3958,24 +3742,6 @@ int bitfieldGetKeys(struct serverCommand *cmd, robj **argv, int argc, getKeysRes
 int redis_check_rdb(char *rdbfilename, FILE *fp);
 int redis_check_rdb_main(int argc, char **argv, FILE *fp);
 int redis_check_aof_main(int argc, char **argv);
-
-/* Scripting */
-void freeEvalScripts(dict *scripts, list *scripts_lru_list, list *engine_callbacks);
-void freeEvalScriptsAsync(dict *scripts, list *scripts_lru_list, list *engine_callbacks);
-void freeFunctionsAsync(functionsLibCtx *lib_ctx, list *engine_callbacks);
-void sha1hex(char *digest, char *script, size_t len);
-unsigned long evalMemory(void);
-dict *evalCtxScriptsDict(void);
-unsigned long scriptsMemoryOverhead(void);
-unsigned long evalScriptsMemoryOverhead(void);
-void startScriptsEvictionTimeProc(void);
-uint64_t evalGetCommandFlags(client *c, uint64_t orig_flags);
-uint64_t fcallGetCommandFlags(client *c, uint64_t orig_flags);
-int isInsideYieldingLongCommand(void);
-
-/* Cache of recently used small arguments to avoid malloc calls. */
-#define LUA_CMD_OBJCACHE_SIZE 32
-#define LUA_CMD_OBJCACHE_MAX_LEN 64
 
 /* Blocked clients API */
 void processUnblockedClients(void);
@@ -4042,7 +3808,6 @@ int dictEncObjKeyCompare(const void *key1, const void *key2);
 void dictSdsDestructor(void *val);
 void dictListDestructor(void *val);
 void dictEntryDestructorSdsKey(void *entry);
-void dictEntryDestructorSdsKeyValue(void *entry);
 void dictEntryDestructorSdsKeyListValue(void *entry);
 
 /* Git SHA1 */
@@ -4060,7 +3825,6 @@ void commandCommand(client *c);
 void commandCountCommand(client *c);
 void commandListCommand(client *c);
 void commandInfoCommand(client *c);
-void invalidateCommandCache(void);
 void commandGetKeysCommand(client *c);
 void commandGetKeysAndFlagsCommand(client *c);
 void commandHelpCommand(client *c);
@@ -4283,22 +4047,6 @@ void clientCapaCommand(client *c);
 void clientImportSourceCommand(client *c);
 void helloCommand(client *c);
 void clientSetinfoCommand(client *c);
-void evalCommand(client *c);
-void evalRoCommand(client *c);
-void evalShaCommand(client *c);
-void evalShaRoCommand(client *c);
-void scriptCommand(client *c);
-void fcallCommand(client *c);
-void fcallroCommand(client *c);
-void functionLoadCommand(client *c);
-void functionDeleteCommand(client *c);
-void functionKillCommand(client *c);
-void functionStatsCommand(client *c);
-void functionListCommand(client *c);
-void functionHelpCommand(client *c);
-void functionFlushCommand(client *c);
-void functionRestoreCommand(client *c);
-void functionDumpCommand(client *c);
 void timeCommand(client *c);
 void bitopCommand(client *c);
 void bitcountCommand(client *c);
@@ -4322,7 +4070,6 @@ void pfcountCommand(client *c);
 void pfmergeCommand(client *c);
 void pfdebugCommand(client *c);
 void latencyCommand(client *c);
-void moduleCommand(client *c);
 void securityWarningCommand(client *c);
 void xaddCommand(client *c);
 void xrangeCommand(client *c);
@@ -4379,7 +4126,6 @@ const char *getSafeInfoString(const char *s, size_t len, char **tmp);
 dict *genInfoSectionDict(robj **argv, int argc, char **defaults, int *out_all, int *out_everything);
 void releaseInfoSectionDict(dict *sec);
 sds genValkeyInfoString(dict *section_dict, int all_sections, int everything);
-sds genModulesInfoString(sds info);
 void applyWatchdogPeriod(void);
 void watchdogScheduleSignal(int period);
 void serverLogHexDump(int level, char *descr, void *value, size_t len);

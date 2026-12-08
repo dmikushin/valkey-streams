@@ -7,8 +7,6 @@
         "arity": -1,
         "function": "quitCommand",
         "command_flags": [
-            "ALLOW_BUSY",
-            "NOSCRIPT",
             "LOADING",
             "STALE",
             "FAST",

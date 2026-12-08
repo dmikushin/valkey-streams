@@ -17,12 +17,10 @@
             ]
         ],
         "command_flags": [
-            "NOSCRIPT",
             "LOADING",
             "STALE",
             "FAST",
-            "NO_AUTH",
-            "ALLOW_BUSY"
+            "NO_AUTH"
         ],
         "acl_categories": [
             "CONNECTION",

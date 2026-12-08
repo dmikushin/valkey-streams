@@ -88,7 +88,6 @@ Generally valkey-server would not run in full utilization, the overhead is accep
 | eventloop                | valkey_server   |
 | eventloop_cron           | valkey_server   |
 | while_blocked_cron       | valkey_server   |
-| module_acquire_gil       | valkey_server   |
 | command_unblocking       | valkey_server   |
 | fast_command             | valkey_server   |
 | command                  | valkey_server   |

@@ -17,11 +17,6 @@
 static bool receiveItemsBackFromOneIterator(bgIterator *it);
 
 
-// Returns true if the cmd is a script command that may replicate.
-static bool isScriptCallWriteCmd(struct serverCommand *cmd) {
-    return ((cmd->proc == fcallCommand) || (cmd->proc == evalCommand) || (cmd->proc == evalShaCommand));
-}
-
 /* Some read commands also change the internal format (not great).  We need to treat these like
  * write commands, blocking them from modifying the format while the background thread might be
  * operating on the item.
@@ -35,7 +30,7 @@ static bool isFormatChangingCommand(struct serverCommand *cmd) {
 /* The PFCOUNT command (which does NOT have the CMD_WRITE flag) modifies the underlying string and
  * is replicated as a write.  So it needs to be detected and handled specially. */
 static bool isWriteCmd(struct serverCommand *cmd) {
-    return ((cmd->flags & CMD_WRITE) || isFormatChangingCommand(cmd) || (cmd->proc == execCommand) || (isScriptCallWriteCmd(cmd)));
+    return ((cmd->flags & CMD_WRITE) || isFormatChangingCommand(cmd) || (cmd->proc == execCommand));
 }
 
 // Returns true if the command is a deletion based command (DEL or UNLINK)
@@ -47,10 +42,7 @@ static bool isDeleteCmd(struct serverCommand *cmd) {
  * with some of the functions intended for the main thread and others intended for the background
  * clients.  This sanity check ensures that we maintain thread safety, calling the API as intended. */
 static bool hasMainThreadExclusivity(void) {
-    /* Modules interact with the main thread using a mutex.  If a module owns the mutex, consider
-     *  that equivalent to being on the main thread. */
-    bool mightBeInModule = (atomic_load_explicit(&server.module_gil_acquired, memory_order_relaxed) == 0);
-    return onServerMainThread() || mightBeInModule;
+    return onServerMainThread();
 }
 
 
@@ -461,7 +453,7 @@ static uint32_t bgIteration_epoch = 1;
 /* If true, the iterators' cur_cmd_may_replicate flag was determined for the current top-level
  * command (or a write nested inside it).  Otherwise, we skipped over computing this flag (maybe
  * because it was a READ command).  The flag is only cleared at top level, so a nested READ
- * (inside EXEC, a script, or RM_Call) doesn't hide the flags of the write that contains it.
+ * (inside EXEC) doesn't hide the flags of the write that contains it.
  * If this is true, AND we are in the context of executing a command inside of call(), then we
  * should respect the setting of cur_cmd_may_replicate. */
 static bool iteratorReplicationFlagsWereUpdated;
@@ -1386,7 +1378,7 @@ static size_t replicationItemSize(bgIteratorItem *item) {
     serverAssert(item->type == BGITERATOR_ITEM_REPLICATION);
     size_t itemSize = sizeof(bgIteratorItem);
     for (int i = 0; i < item->u.repl.argc; i++) {
-        itemSize += objectComputeSize(NULL, item->u.repl.argv[i], 0, 0);
+        itemSize += objectComputeSize(item->u.repl.argv[i], 0);
     }
     return itemSize;
 }
@@ -1628,11 +1620,11 @@ void bgIteration_feedIterators(void) {
 static void resetReplicationFlagForIterators(client *c) {
     /* For any given command, the command may or may not need to be replicated based on the status
      * and flags of each iterator.  Furthermore, if a command does need to be replicated, this
-     * replication must occur for an entire atomic unit; we can't replicate only part of a script
-     * or multi/exec.
+     * replication must occur for an entire atomic unit; we can't replicate only part of a
+     * multi/exec.
      * This function is the only place where the replication flag is cleared. */
 
-    if (c->flag.multi || c->flag.script) {
+    if (c->flag.multi) {
         /* REGARDING MULTI/EXEC
          * --------------------
          * When processing a MULTI/EXEC, blockClientIfRequired is called first for the MULTI.  Then,
@@ -1657,14 +1649,6 @@ static void resetReplicationFlagForIterators(client *c) {
          * SO - if the MULTI flag is set, we DON'T clear the flag.  It should only be cleared at the
          * start of the transaction, when MULTI is received - and the flag isn't set yet. */
 
-        /* REGARDING SCRIPTS
-         * -----------------
-         * When processing a script, blockClientIfRequired is called first for the EVAL/EVALSHA/FCALL.
-         * Then, all of the commands are processed using a special script client.  The script
-         * client has the CLIENT_SCRIPT flag set.  For scripts, the replication flag is set when
-         * processing the EVAL/EVALSHA/FCALL and should not be cleared when executing individual
-         * commands in the script. */
-
         /* If it's the EXEC command, we fall through and clear the flag below.  But for all other
          *  commands within the transaction, we don't clear the flag. */
         if (c->cmd->proc != execCommand) return;
@@ -1673,46 +1657,15 @@ static void resetReplicationFlagForIterators(client *c) {
     /* For most commands, the replication flag is cleared and we determine if replication is needed
      * based on the keys being used and their state in each iterator. If a modified key hasn't been
      * processed yet, there's no need to expedite the key or send the replication.  The key will be
-     * sent later, when reached by the iterator.
-     *
-     * However, for scripts, it is not possible to perform this optimization.  There is no way to
-     * know if an undeclared key might be modified.  Since the entire script needs to be replicated
-     * (or not replicated) atomically, we can't take the chance that an undeclared key might be
-     * hit which requires replication. */
-    bool isScript = isScriptCallWriteCmd(c->cmd);
-
-    sds firstScriptKey = NULL;
-    if (isScript) {
-        /* If it's a script, we will normally replicate.  But if the keys are out of scope for the
-         * iteration, we shouldn't.  The use-case for this is with slot iteration, when the script
-         * is acting on keys from a different slot.  Here, we just check the first declared key, and
-         * if it's out of scope for the iteration, we won't replicate it.  This might cause issues
-         * for cross-slot scripts (anti-pattern), but the alternative is replicating all scripts,
-         * regardless of slot. */
-        getKeysResult result;
-        initGetKeysResult(&result);
-        getKeysFromCommand(c->cmd, c->argv, c->argc, &result);
-        if (result.numkeys > 0) firstScriptKey = objectGetVal(c->argv[result.keys[0].pos]);
-        getKeysFreeResult(&result);
-    }
-
+     * sent later, when reached by the iterator. */
     listIter li;
     listNode *node;
     listRewind(allIterators, &li);
     while ((node = listNext(&li)) != NULL) {
         bgIterator *it = listNodeValue(node);
-        if (it->completed || it->terminated) {
-            it->cur_cmd_may_replicate = false;
-        } else {
-            /* For normal commands, the flag is initialized to false (not to replicate).  For these
-             * commands, we decide later based on the actual commands.
-             *
-             * However, for scripts, we don't know what commands will be executed.  So IF it's a
-             * script, and the keys are in scope (on the right slot) we initialize the replication
-             * flag to true. */
-            it->cur_cmd_may_replicate = isScript && firstScriptKey &&
-                                        it->keyset_iter->isKeyInScope(it->keyset_iter, firstScriptKey);
-        }
+        /* The flag is initialized to false (not to replicate) and decided later based on the
+         * actual keys the command touches. */
+        it->cur_cmd_may_replicate = false;
     }
 }
 
@@ -2115,7 +2068,7 @@ bgIteratorItem *bgIteratorRead(bgIterator *it) {
         /* To support unit tests.  Normal clients call bgIteratorRead from an alternate thread.
          * Without this, a unit test could get stuck waiting on the completion event because
          * feed won't get invoked.  For production, feed is called regularly from the main thread.
-         * Note - this is checking that the exact same thread is used and shouldn't count modules. */
+         * Note - this is checking that the exact same thread is used. */
         if (onServerMainThread()) bgIteration_feedIterators();
     } else {
         it->client_is_active = true;
@@ -2296,37 +2249,10 @@ bool bgIteration_blockClientIfRequired(client *c) {
         if (numkeys > 0) {
             mustBlock = expediteKeysForWriteOnAllIterators(
                 c->db->id, c->cmd, c->argc, c->argv, keyrefs, numkeys, waitOnKeys);
-            // We shouldn't need to block on a command within a multi (that's not a script)
-            serverAssert(!(mustBlock && c->flag.multi && !c->flag.script));
-
-            if (mustBlock && (c->flag.script)) {
-                /* For scripts, we will block for keys declared in EVAL/EVALSHA/FCALL.
-                 *  However, scripts are NOT required to declare keys.  Even if it declares keys,
-                 *  it's not declaring the DB for the key.  After a SELECT or SWAPDB, we might be on
-                 *  a key we haven't blocked for.  In this case, there is no option but to execute a
-                 *  synchronous block and wait for the iterator(s) to be done with the key(s).
-                 *  (Yuck.)  */
-                static const mstime_t SYNC_BLOCKING_LOG_INTERVAL = 60000;
-                static mstime_t last_log = 0; // STATIC: persists to prevent log spamming
-                static int blocked_count = 0; // STATIC: persistent count since last log
-                blocked_count++;
-                if (server.mstime - last_log > SYNC_BLOCKING_LOG_INTERVAL) {
-                    serverLog(LL_WARNING,
-                              "Forkless operation synchronously blocked %d times for scripts with undeclared keys",
-                              blocked_count);
-                    last_log = server.mstime;
-                    blocked_count = 0;
-                }
-
-                while (mustBlock) {
-                    receiveItemsBackFromIterators(true); // Blocking
-                    hashtableEmpty(waitOnKeys, NULL);
-                    mustBlock = expediteKeysForWriteOnAllIterators(
-                        c->db->id, c->cmd, c->argc, c->argv, keyrefs, numkeys, waitOnKeys);
-                }
-            }
+            // We shouldn't need to block on a command within a multi
+            serverAssert(!(mustBlock && c->flag.multi));
         } else {
-            // WRITE commands with no keys should always be replicated.  SWAPDB, FLUSH, FUNCTION, etc.
+            // WRITE commands with no keys should always be replicated.  SWAPDB, FLUSH, etc.
             listIter li;
             listNode *node;
             listRewind(allIterators, &li);
@@ -2435,11 +2361,11 @@ void bgIteration_handleCommandReplication(int dbid,
         special_dbEntry = dbFind(server.db[special_dbid], special_key);
     }
 
-    /* Implementation note regarding LUA and MULTI:  LUA scripts and MULTI-EXEC blocks must be
+    /* Implementation note regarding MULTI:  MULTI-EXEC blocks must be
      * treated atomically.  We need to ensure that either ALL of the replication (or none of the
      * replication) for the atomic operation is processed by the iterator(s).  This is handled
      * naturally as we can only "complete" the iteration during the feeding process - and feeding
-     * is only performed when handling timer events (after the LUA/MULTI has completed).  */
+     * is only performed when handling timer events (after the MULTI has completed).  */
 
     listIter li;
     listNode *node;

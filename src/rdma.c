@@ -13,14 +13,11 @@
  * SPDX-License-Identifier: BSD-3-Clause
  */
 
-#define VALKEYMODULE_CORE_MODULE
 #include "server.h" // Include server.h to use serverLog.
 #include "serverassert.h"
 #include "connection.h"
 
 #if defined __linux__ && defined USE_RDMA /* currently RDMA is only supported on Linux */
-#if (USE_RDMA == 1 /* BUILD_YES */) || \
-    ((USE_RDMA == 2 /* BUILD_MODULE */) && defined(BUILD_RDMA_MODULE) && (BUILD_RDMA_MODULE == 2))
 #include "connhelpers.h"
 
 #include <arpa/inet.h>
@@ -1903,50 +1900,3 @@ int RegisterConnectionTypeRdma(void) {
 }
 
 #endif
-
-#if defined(BUILD_RDMA_MODULE) && BUILD_RDMA_MODULE == 2 /* BUILD_MODULE */
-
-#include "release.h"
-
-
-int ValkeyModule_OnLoad(void *ctx, ValkeyModuleString **argv, int argc) {
-    UNUSED(argv);
-    UNUSED(argc);
-
-    /* Connection modules MUST be part of the same build as valkey. */
-    if (strcmp(REDIS_BUILD_ID_RAW, serverBuildIdRaw())) {
-        serverLog(LL_NOTICE, "Connection type %s was not built together with the valkey-server used.", getConnectionTypeName(CONN_TYPE_RDMA));
-        return VALKEYMODULE_ERR;
-    }
-
-    if (ValkeyModule_Init(ctx, getConnectionTypeName(CONN_TYPE_RDMA), 1, VALKEYMODULE_APIVER_1) == VALKEYMODULE_ERR) return VALKEYMODULE_ERR;
-
-    /* Connection modules is available only bootup. */
-    if ((ValkeyModule_GetContextFlags(ctx) & VALKEYMODULE_CTX_FLAGS_SERVER_STARTUP) == 0) {
-        serverLog(LL_NOTICE, "Connection type %s can be loaded only during bootup", getConnectionTypeName(CONN_TYPE_RDMA));
-        return VALKEYMODULE_ERR;
-    }
-
-    ValkeyModule_SetModuleOptions(ctx, VALKEYMODULE_OPTIONS_HANDLE_REPL_ASYNC_LOAD | VALKEYMODULE_OPTIONS_HANDLE_ATOMIC_SLOT_MIGRATION | VALKEYMODULE_OPTIONS_HANDLE_FORKLESS);
-
-    if (connTypeRegister(&CT_RDMA) != C_OK) return VALKEYMODULE_ERR;
-
-    return VALKEYMODULE_OK;
-}
-
-int ValkeyModule_OnUnload(void *arg) {
-    UNUSED(arg);
-    serverLog(LL_NOTICE, "Connection type %s cannot be unloaded", getConnectionTypeName(CONN_TYPE_RDMA));
-    return VALKEYMODULE_ERR;
-}
-
-#endif /* BUILD_RDMA_MODULE */
-
-#else /* __linux__ */
-
-int RegisterConnectionTypeRdma(void) {
-    serverLog(LL_VERBOSE, "Connection type %s is supported on Linux only", getConnectionTypeName(CONN_TYPE_RDMA));
-    return C_ERR;
-}
-
-#endif /* __linux__ */

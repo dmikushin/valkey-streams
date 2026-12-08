@@ -125,7 +125,6 @@ static uint64_t dictSdsHash(const void *key);
 static int dictSdsKeyCompare(const void *key1, const void *key2);
 
 
-
 static valkeyContext *context;
 static struct config {
     enum valkeyConnectionType ct;
@@ -153,7 +152,6 @@ static struct config {
     int pipe_mode;
     int pipe_timeout;
     int getrdb_mode;
-    int get_functions_rdb_mode;
     int stat_mode;
     int scan_mode;
     int count;
@@ -176,11 +174,6 @@ static struct config {
     sds mb_delim;
     sds cmd_delim;
     char prompt[128];
-    char *eval;
-    int eval_ldb;
-    int eval_ldb_sync;      /* Ask for synchronous mode of the Lua debugger. */
-    int eval_ldb_end;       /* Lua debugging session ended. */
-    int enable_ldb_on_eval; /* Handle manual SCRIPT DEBUG + EVAL commands. */
     int last_cmd_type;
     valkeyReply *last_reply;
     int verbose;
@@ -220,8 +213,6 @@ static void cliPushHandler(void *, void *);
 
 
 static void cliRefreshPrompt(void) {
-    if (config.eval_ldb) return;
-
     sds prompt = sdsempty();
     if (config.ct == VALKEY_CONN_UNIX) {
         prompt = sdscatfmt(prompt, "valkey %s", config.conn_info.hostip);
@@ -1761,55 +1752,6 @@ int isColorTerm(void) {
     return t != NULL && strstr(t, "xterm") != NULL;
 }
 
-/* Helper function for sdsCatColorizedLdbReply() appending colorize strings
- * to an SDS string. */
-sds sdscatcolor(sds o, char *s, size_t len, char *color) {
-    if (!isColorTerm()) return sdscatlen(o, s, len);
-
-    int bold = strstr(color, "bold") != NULL;
-    int ccode = 37; /* Defaults to white. */
-    if (strstr(color, "red"))
-        ccode = 31;
-    else if (strstr(color, "green"))
-        ccode = 32;
-    else if (strstr(color, "yellow"))
-        ccode = 33;
-    else if (strstr(color, "blue"))
-        ccode = 34;
-    else if (strstr(color, "magenta"))
-        ccode = 35;
-    else if (strstr(color, "cyan"))
-        ccode = 36;
-    else if (strstr(color, "white"))
-        ccode = 37;
-
-    o = sdscatfmt(o, "\033[%i;%i;49m", bold, ccode);
-    o = sdscatlen(o, s, len);
-    o = sdscat(o, "\033[0m");
-    return o;
-}
-
-/* Colorize Lua debugger status replies according to the prefix they
- * have. */
-sds sdsCatColorizedLdbReply(sds o, char *s, size_t len) {
-    char *color = "white";
-
-    if (strstr(s, "<debug>")) color = "bold";
-    if (strstr(s, "<command>")) color = "green";
-    if (strstr(s, "<redis>")) color = "green";
-    if (strstr(s, "<reply>")) color = "cyan";
-    if (strstr(s, "<error>")) color = "red";
-    if (strstr(s, "<hint>")) color = "bold";
-    if (strstr(s, "<value>") || strstr(s, "<retval>")) color = "magenta";
-    if (len > 4 && isdigit(s[3])) {
-        if (s[1] == '>')
-            color = "yellow"; /* Current line. */
-        else if (s[2] == '#')
-            color = "bold"; /* Break point. */
-    }
-    return sdscatcolor(o, s, len, color);
-}
-
 static sds cliFormatReplyRaw(valkeyReply *r) {
     sds out = sdsempty(), tmp;
     size_t i;
@@ -1825,24 +1767,7 @@ static sds cliFormatReplyRaw(valkeyReply *r) {
     case VALKEY_REPLY_STATUS:
     case VALKEY_REPLY_STRING:
     case VALKEY_REPLY_VERB:
-        if (r->type == VALKEY_REPLY_STATUS && config.eval_ldb) {
-            /* The Lua debugger replies with arrays of simple (status)
-             * strings. We colorize the output for more fun if this
-             * is a debugging session. */
-
-            /* Detect the end of a debugging session. */
-            if (strstr(r->str, "<endsession>") == r->str) {
-                config.enable_ldb_on_eval = 0;
-                config.eval_ldb = 0;
-                config.eval_ldb_end = 1; /* Signal the caller session ended. */
-                config.output = OUTPUT_STANDARD;
-                cliRefreshPrompt();
-            } else {
-                out = sdsCatColorizedLdbReply(out, r->str, r->len);
-            }
-        } else {
-            out = sdscatlen(out, r->str, r->len);
-        }
+        out = sdscatlen(out, r->str, r->len);
         break;
     case VALKEY_REPLY_BOOL: out = sdscat(out, r->integer ? "(true)" : "(false)"); break;
     case VALKEY_REPLY_INTEGER: out = sdscatprintf(out, "%lld", r->integer); break;
@@ -2218,22 +2143,6 @@ static int cliSendCommand(int argc, char **argv, long repeat) {
                           !strcasecmp(command, "sunsubscribe"));
     if (!strcasecmp(command, "sync") || !strcasecmp(command, "psync")) config.replica_mode = 1;
 
-    /* When the user manually calls SCRIPT DEBUG, set up the activation of
-     * debugging mode on the next eval if needed. */
-    if (argc == 3 && !strcasecmp(argv[0], "script") && !strcasecmp(argv[1], "debug")) {
-        if (!strcasecmp(argv[2], "yes") || !strcasecmp(argv[2], "sync")) {
-            config.enable_ldb_on_eval = 1;
-        } else {
-            config.enable_ldb_on_eval = 0;
-        }
-    }
-
-    /* Actually activate LDB on EVAL if needed. */
-    if (!strcasecmp(command, "eval") && config.enable_ldb_on_eval) {
-        config.eval_ldb = 1;
-        config.output = OUTPUT_RAW;
-    }
-
     /* Set up argument length */
     argvlen = zmalloc(argc * sizeof(size_t));
     for (j = 0; j < argc; j++) argvlen[j] = sdslen(argv[j]);
@@ -2517,9 +2426,6 @@ static int parseOptions(int argc, char **argv) {
         } else if (!strcmp(argv[i], "--rdb") && !lastarg) {
             config.getrdb_mode = 1;
             config.rdb_filename = argv[++i];
-        } else if (!strcmp(argv[i], "--functions-rdb") && !lastarg) {
-            config.get_functions_rdb_mode = 1;
-            config.rdb_filename = argv[++i];
         } else if (!strcmp(argv[i], "--pipe")) {
             config.pipe_mode = 1;
         } else if (!strcmp(argv[i], "--pipe-timeout") && !lastarg) {
@@ -2543,15 +2449,6 @@ static int parseOptions(int argc, char **argv) {
                 exit(1);
             }
             config.hotkeys_count = count;
-        } else if (!strcmp(argv[i], "--eval") && !lastarg) {
-            config.eval = argv[++i];
-        } else if (!strcmp(argv[i], "--ldb")) {
-            config.eval_ldb = 1;
-            config.output = OUTPUT_RAW;
-        } else if (!strcmp(argv[i], "--ldb-sync-mode")) {
-            config.eval_ldb = 1;
-            config.eval_ldb_sync = 1;
-            config.output = OUTPUT_RAW;
         } else if (!strcmp(argv[i], "-d") && !lastarg) {
             sdsfree(config.mb_delim);
             config.mb_delim = sdsnew(argv[++i]);
@@ -2639,22 +2536,10 @@ static int parseOptions(int argc, char **argv) {
         exit(1);
     }
 
-    /* --ldb requires --eval. */
-    if (config.eval_ldb && config.eval == NULL) {
-        fprintf(stderr, "Options --ldb and --ldb-sync-mode require --eval.\n");
-        fprintf(stderr, "Try %s --help for more information.\n", argv[0]);
-        exit(1);
-    }
-
     if (!config.no_auth_warning && config.conn_info.auth != env_auth) {
         fputs("Warning: Using a password with '-a' or '-u' option on the command"
               " line interface may not be safe.\n",
               stderr);
-    }
-
-    if (config.get_functions_rdb_mode && config.getrdb_mode) {
-        fprintf(stderr, "Option --functions-rdb and --rdb are mutually exclusive.\n");
-        exit(1);
     }
 
     if (config.stdin_lastarg && config.stdin_tag_arg) {
@@ -2802,8 +2687,6 @@ static void usage(int err) {
             "  --replica          Simulate a replica showing commands received from the primaries.\n"
             "  --rdb <filename>   Transfer an RDB dump from remote server to local file.\n"
             "                     Use filename of \"-\" to write to stdout.\n"
-            "  --functions-rdb <filename> Like --rdb but only get the functions (not the keys)\n"
-            "                     when getting the RDB dump file.\n"
             "  --pipe             Transfer raw RESP protocol from stdin to server.\n"
             "  --pipe-timeout <n> In --pipe mode, abort with error if after sending all data.\n"
             "                     no reply is received within <n> seconds.\n"
@@ -2827,11 +2710,6 @@ static void usage(int err) {
             "                         quoted, in order to pass an otherwise non binary-safe string.\n"
             "  --intrinsic-latency <sec> Run a test to measure intrinsic system latency.\n"
             "                     The test will run for the specified amount of seconds.\n"
-            "  --eval <file>      Send an EVAL command using the Lua script at <file>.\n"
-            "  --ldb              Used with --eval enable the Server Lua debugger.\n"
-            "  --ldb-sync-mode    Like --ldb but uses the synchronous Lua debugger, in\n"
-            "                     this mode the server is blocked and script changes are\n"
-            "                     not rolled back from the server memory.\n"
             "  --verbose          Verbose mode.\n"
             "  --no-auth-warning  Don't show warning message when using password on command\n"
             "                     line interface.\n"
@@ -2847,11 +2725,8 @@ static void usage(int err) {
             "  valkey-cli -r 100 lpush mylist x\n"
             "  valkey-cli -r 100 -i 1 info | grep used_memory_human:\n"
             "  valkey-cli --quoted-input set '\"null-\\x00-separated\"' value\n"
-            "  valkey-cli --eval myscript.lua key1 key2 , arg1 arg2 arg3\n"
             "  valkey-cli --scan --pattern '*:12345*'\n"
             "  valkey-cli --scan --pattern '*:12345*' --count 100\n"
-            "\n"
-            "  (Note: when using --eval the comma separates KEYS[] from ARGV[] items)\n"
             "\n"
             "When no command is given, valkey-cli starts in interactive mode.\n"
             "Type \"help\" in interactive mode for information on available commands\n"
@@ -2862,11 +2737,8 @@ static void usage(int err) {
 }
 
 static int issueCommandRepeat(int argc, char **argv, long repeat) {
-    /* In Lua debugging mode, we want to pass the "help" to the server to get
-     * its own HELP message, rather than handle it by the CLI, see ldbRepl.
-     *
-     * For the normal server HELP, we can process it without a connection. */
-    if (!config.eval_ldb && (!strcasecmp(argv[0], "help") || !strcasecmp(argv[0], "?"))) {
+    /* The server HELP is processed without a connection. */
+    if (!strcasecmp(argv[0], "help") || !strcasecmp(argv[0], "?")) {
         cliOutputHelp(--argc, ++argv);
         return VALKEY_OK;
     }
@@ -2891,26 +2763,6 @@ static int issueCommandRepeat(int argc, char **argv, long repeat) {
 
 static int issueCommand(int argc, char **argv) {
     return issueCommandRepeat(argc, argv, config.repeat);
-}
-
-/* Split the user provided command into multiple SDS arguments.
- * This function normally uses sdssplitargs() from sds.c which is able
- * to understand "quoted strings", escapes and so forth. However when
- * we are in Lua debugging mode and the "eval" command is used, we want
- * the remaining Lua script (after "e " or "eval ") to be passed verbatim
- * as a single big argument. */
-static sds *cliSplitArgs(char *line, int *argc) {
-    if (config.eval_ldb && (strstr(line, "eval ") == line || strstr(line, "e ") == line)) {
-        sds *argv = sds_malloc(sizeof(sds) * 2);
-        *argc = 2;
-        int len = strlen(line);
-        int elen = line[1] == ' ' ? 2 : 5; /* "e " or "eval "? */
-        argv[0] = sdsnewlen(line, elen - 1);
-        argv[1] = sdsnewlen(line + elen, len - elen);
-        return argv;
-    } else {
-        return sdssplitargs(line, argc);
-    }
 }
 
 /* Set the CLI preferences. This function is invoked when an interactive
@@ -3018,10 +2870,7 @@ static void repl(void) {
     int argc;
     sds *argv;
 
-    /* There is no need to initialize HELP when we are in lua debugger mode.
-     * It has its own HELP and commands (COMMAND or COMMAND DOCS will fail and got nothing).
-     * We will initialize the HELP after the Lua debugging session ended.*/
-    if ((!config.eval_ldb) && isatty(fileno(stdin))) {
+    if (isatty(fileno(stdin))) {
         /* Initialize the help using the results of the COMMAND command. */
         cliInitHelp();
     }
@@ -3058,7 +2907,7 @@ static void repl(void) {
             int skipargs = 0;
             char *endptr = NULL;
 
-            argv = cliSplitArgs(line, &argc);
+            argv = sdssplitargs(line, &argc);
             if (argv == NULL) {
                 printf("Invalid argument(s)\n");
                 fflush(stdout);
@@ -3101,17 +2950,6 @@ static void repl(void) {
                 sdsfreesplitres(argv, argc);
                 linenoiseFree(line);
                 continue;
-            } else if (strcasecmp(argv[0], "restart") == 0) {
-                if (config.eval) {
-                    config.eval_ldb = 1;
-                    config.output = OUTPUT_RAW;
-                    sdsfreesplitres(argv, argc);
-                    linenoiseFree(line);
-                    return; /* Return to evalMode to restart the session. */
-                } else {
-                    printf("Use 'restart' only in Lua debugging mode.\n");
-                    fflush(stdout);
-                }
             } else if (argc == 3 && !strcasecmp(argv[0], "connect")) {
                 sdsfree(config.conn_info.hostip);
                 config.conn_info.hostip = sdsnew(argv[1]);
@@ -3124,16 +2962,6 @@ static void repl(void) {
                 long long start_time = mstime(), elapsed;
 
                 issueCommandRepeat(argc - skipargs, argv + skipargs, repeat);
-
-                /* If our debugging session ended, show the EVAL final
-                 * reply. */
-                if (config.eval_ldb_end) {
-                    config.eval_ldb_end = 0;
-                    cliReadReply(0);
-                    printf("\n(Lua debugging session ended%s)\n\n",
-                           config.eval_ldb_sync ? "" : " -- dataset changes rolled back");
-                    cliInitHelp();
-                }
 
                 elapsed = mstime() - start_time;
                 if (elapsed >= 500 && config.output == OUTPUT_STANDARD) {
@@ -3194,109 +3022,6 @@ static int noninteractive(int argc, char **argv) {
             exit(1);
         }
         fflush(stdout);
-    }
-    return retval == VALKEY_OK ? 0 : 1;
-}
-
-/*------------------------------------------------------------------------------
- * Eval mode
- *--------------------------------------------------------------------------- */
-
-static int evalMode(int argc, char **argv) {
-    sds script = NULL;
-    FILE *fp;
-    char buf[1024];
-    size_t nread;
-    char **argv2;
-    int j, got_comma, keys;
-    int retval = VALKEY_OK;
-
-    while (1) {
-        if (config.eval_ldb) {
-            printf("Lua debugging session started, please use:\n"
-                   "quit    -- End the session.\n"
-                   "restart -- Restart the script in debug mode again.\n"
-                   "help    -- Show Lua script debugging commands.\n\n");
-        }
-
-        sdsfree(script);
-        script = sdsempty();
-        got_comma = 0;
-        keys = 0;
-
-        /* Load the script from the file, as an sds string. */
-        fp = fopen(config.eval, "r");
-        if (!fp) {
-            fprintf(stderr, "Can't open file '%s': %s\n", config.eval, strerror(errno));
-            exit(1);
-        }
-        while ((nread = fread(buf, 1, sizeof(buf), fp)) != 0) {
-            script = sdscatlen(script, buf, nread);
-        }
-        fclose(fp);
-
-        char *engine_name = NULL;
-        if (script[0] == '#' && script[1] == '!') {
-            const char *sp = strpbrk(script, "\r\n ");
-            engine_name = strndup(script + 2, (sp - script) - 2);
-        } else {
-            engine_name = strdup("lua");
-        }
-
-        /* If we are debugging a script, enable the Lua debugger. */
-        if (config.eval_ldb) {
-            valkeyReply *reply = valkeyCommand(
-                context,
-                config.eval_ldb_sync ? "SCRIPT DEBUG sync %s" : "SCRIPT DEBUG yes %s",
-                engine_name ? engine_name : "");
-            if (reply) freeReplyObject(reply);
-        }
-
-        if (engine_name) {
-            free(engine_name);
-        }
-
-        /* Create our argument vector */
-        argv2 = zmalloc(sizeof(sds) * (argc + 3));
-        argv2[0] = sdsnew("EVAL");
-        argv2[1] = script;
-        for (j = 0; j < argc; j++) {
-            if (!got_comma && argv[j][0] == ',' && argv[j][1] == 0) {
-                got_comma = 1;
-                continue;
-            }
-            argv2[j + 3 - got_comma] = sdsnew(argv[j]);
-            if (!got_comma) keys++;
-        }
-        argv2[2] = sdscatprintf(sdsempty(), "%d", keys);
-
-        /* Call it */
-        int eval_ldb = config.eval_ldb; /* Save it, may be reverted. */
-        retval = issueCommand(argc + 3 - got_comma, argv2);
-
-        for (j = 0; j < argc + 3 - got_comma; j++) {
-            sdsfree(argv2[j]);
-        }
-        zfree(argv2);
-
-        if (eval_ldb) {
-            if (!config.eval_ldb) {
-                /* If the debugging session ended immediately, there was an
-                 * error compiling the script. Show it and they don't enter
-                 * the REPL at all. */
-                printf("Eval debugging session can't start:\n");
-                cliReadReply(0);
-                break; /* Return to the caller. */
-            } else {
-                strncpy(config.prompt, "lua debugger> ", sizeof(config.prompt));
-                repl();
-                /* Restart the session if repl() returned. */
-                cliConnect(CC_FORCE);
-                printf("\n");
-            }
-        } else {
-            break; /* Return to the caller. */
-        }
     }
     return retval == VALKEY_OK ? 0 : 1;
 }
@@ -4888,7 +4613,6 @@ int main(int argc, char **argv) {
     config.lru_test_sample_size = 0;
     config.replica_mode = 0;
     config.getrdb_mode = 0;
-    config.get_functions_rdb_mode = 0;
     config.stat_mode = 0;
     config.scan_mode = 0;
     config.count = 10;
@@ -4906,11 +4630,6 @@ int main(int argc, char **argv) {
     config.conn_info.auth = NULL;
     config.askpass = 0;
     config.conn_info.user = NULL;
-    config.eval = NULL;
-    config.eval_ldb = 0;
-    config.eval_ldb_end = 0;
-    config.eval_ldb_sync = 0;
-    config.enable_ldb_on_eval = 0;
     config.last_cmd_type = -1;
     config.last_reply = NULL;
     config.verbose = 0;
@@ -4976,15 +4695,11 @@ int main(int argc, char **argv) {
         replicaMode(1);
     }
 
-    /* Get RDB/functions mode. */
-    if (config.getrdb_mode || config.get_functions_rdb_mode) {
+    /* Get RDB mode. */
+    if (config.getrdb_mode) {
         if (cliConnect(0) == VALKEY_ERR) exit(1);
         sendCapa();
         sendRdbOnly();
-        if (config.get_functions_rdb_mode && !sendReplconf("rdb-filter-only", "functions")) {
-            fprintf(stderr, "Failed requesting functions only RDB from server, aborting\n");
-            exit(1);
-        }
         getRDB();
     }
 
@@ -5044,7 +4759,7 @@ int main(int argc, char **argv) {
     }
 
     /* Start interactive mode when no command is provided */
-    if (argc == 0 && !config.eval) {
+    if (argc == 0) {
         /* Ignore SIGPIPE in interactive mode to force a reconnect */
         signal(SIGPIPE, SIG_IGN);
         signal(SIGINT, sigIntHandler);
@@ -5056,11 +4771,6 @@ int main(int argc, char **argv) {
     }
 
     /* Otherwise, we have some arguments to execute */
-    if (config.eval) {
-        if (cliConnect(0) != VALKEY_OK) exit(1);
-        return evalMode(argc, argv);
-    } else {
-        cliConnect(CC_QUIET);
-        return noninteractive(argc, argv);
-    }
+    cliConnect(CC_QUIET);
+    return noninteractive(argc, argv);
 }

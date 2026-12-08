@@ -40,11 +40,9 @@
 #include "endianconv.h"
 #include "fpconv_dtoa.h"
 #include "stream.h"
-#include "functions.h"
 #include "intset.h" /* Compact integer set structure */
 #include "bio.h"
 #include "zmalloc.h"
-#include "module.h"
 #include "compression.h"
 #include "compression_stream.h"
 #include "forkless.h"
@@ -739,19 +737,6 @@ int rdbLoadBinaryDoubleValue(rio *rdb, double *val) {
     return 0;
 }
 
-/* Like rdbSaveBinaryDoubleValue() but single precision. */
-int rdbSaveBinaryFloatValue(rio *rdb, float val) {
-    memrev32ifbe(&val);
-    return rdbWriteRaw(rdb, &val, sizeof(val));
-}
-
-/* Like rdbLoadBinaryDoubleValue() but single precision. */
-int rdbLoadBinaryFloatValue(rio *rdb, float *val) {
-    if (rioRead(rdb, val, sizeof(*val)) == 0) return -1;
-    memrev32ifbe(val);
-    return 0;
-}
-
 /* Return the RDB object type to use for saving object "o", or -1 if the object
  * can't be represented in the given RDB version (only for older RDB). */
 int rdbGetObjectType(robj *o, int rdbver) {
@@ -795,7 +780,6 @@ int rdbGetObjectType(robj *o, int rdbver) {
             return RDB_TYPE_PATH_HASH;
         else
             return -1; /* can't be stored in old RDB */
-    case OBJ_MODULE: return RDB_TYPE_MODULE_2;
     default: serverPanic("Unknown object type");
     }
     return -1; /* avoid warning */
@@ -912,7 +896,7 @@ ssize_t rdbSaveStreamConsumers(rio *rdb, streamCG *cg) {
 
 /* Save an Object.
  * Returns -1 on error, number of bytes written on success. */
-ssize_t rdbSaveObject(rio *rdb, robj *o, robj *key, int dbid, unsigned char rdbtype) {
+ssize_t rdbSaveObject(rio *rdb, robj *o, unsigned char rdbtype) {
     ssize_t n = 0, nwritten = 0;
     if (objectGetType(o) == OBJ_STRING) {
         /* Save a string value */
@@ -1258,32 +1242,6 @@ ssize_t rdbSaveObject(rio *rdb, robj *o, robj *key, int dbid, unsigned char rdbt
             hashTypeResetIterator(&fields);
         }
         raxStop(&paths);
-    } else if (objectGetType(o) == OBJ_MODULE) {
-        /* Save a module-specific value. */
-        ValkeyModuleIO io;
-        moduleValue *mv = objectGetVal(o);
-        moduleType *mt = mv->type;
-
-        /* Write the "module" identifier as prefix, so that we'll be able
-         * to call the right module during loading. */
-        int retval = rdbSaveLen(rdb, mt->id);
-        if (retval == -1) return -1;
-        moduleInitIOContext(&io, mt, rdb, key, dbid);
-        io.bytes += retval;
-
-        /* Then write the module-specific representation + EOF marker. */
-        mt->rdb_save(&io, mv->value);
-        retval = rdbSaveLen(rdb, RDB_MODULE_OPCODE_EOF);
-        if (retval == -1)
-            io.error = 1;
-        else
-            io.bytes += retval;
-
-        if (io.ctx) {
-            moduleFreeContext(io.ctx);
-            zfree(io.ctx);
-        }
-        return io.error ? -1 : (ssize_t)io.bytes;
     } else {
         serverPanic("Unknown object type");
     }
@@ -1294,10 +1252,10 @@ ssize_t rdbSaveObject(rio *rdb, robj *o, robj *key, int dbid, unsigned char rdbt
  * the rdbSaveObject() function. Currently we use a trick to get
  * this length with very little changes to the code. In the future
  * we could switch to a faster solution. */
-size_t rdbSavedObjectLen(robj *o, robj *key, int dbid) {
+size_t rdbSavedObjectLen(robj *o) {
     int rdbtype = rdbGetObjectType(o, RDB_VERSION);
     serverAssert(rdbtype != -1);
-    ssize_t len = rdbSaveObject(NULL, o, key, dbid, rdbtype);
+    ssize_t len = rdbSaveObject(NULL, o, rdbtype);
     serverAssertWithInfo(NULL, o, len != -1);
     return len;
 }
@@ -1349,7 +1307,7 @@ int rdbSaveKeyValuePair(rio *rdb, robj *key, robj *val, long long expiretime, in
     }
     if (rdbSaveType(rdb, rdbtype) == -1) return -1;
     if (rdbSaveStringObject(rdb, key) == -1) return -1;
-    if (rdbSaveObject(rdb, val, key, dbid, rdbtype) == -1) return -1;
+    if (rdbSaveObject(rdb, val, rdbtype) == -1) return -1;
 
     /* Delay return if required (for testing) */
     if (server.rdb_key_save_delay) debugDelay(server.rdb_key_save_delay);
@@ -1426,93 +1384,6 @@ int rdbSaveInfoAuxFields(rio *rdb, int rdbflags, rdbSaveInfo *rsi) {
     return 1;
 }
 
-ssize_t rdbSaveSingleModuleAux(rio *rdb, int when, moduleType *mt) {
-    /* Save a module-specific aux value. */
-    ValkeyModuleIO io;
-    int retval = 0;
-    moduleInitIOContext(&io, mt, rdb, NULL, -1);
-
-    /* We save the AUX field header in a temporary buffer so we can support aux_save2 API.
-     * If aux_save2 is used the buffer will be flushed at the first time the module will perform
-     * a write operation to the RDB and will be ignored is case there was no writes. */
-    rio aux_save_headers_rio;
-    rioInitWithBuffer(&aux_save_headers_rio, sdsempty());
-
-    if (rdbSaveType(&aux_save_headers_rio, RDB_OPCODE_MODULE_AUX) == -1) goto error;
-
-    /* Write the "module" identifier as prefix, so that we'll be able
-     * to call the right module during loading. */
-    if (rdbSaveLen(&aux_save_headers_rio, mt->id) == -1) goto error;
-
-    /* write the 'when' so that we can provide it on loading. add a UINT opcode
-     * for backwards compatibility, everything after the MT needs to be prefixed
-     * by an opcode. */
-    if (rdbSaveLen(&aux_save_headers_rio, RDB_MODULE_OPCODE_UINT) == -1) goto error;
-    if (rdbSaveLen(&aux_save_headers_rio, when) == -1) goto error;
-
-    /* Then write the module-specific representation + EOF marker. */
-    if (mt->aux_save2) {
-        io.pre_flush_buffer = aux_save_headers_rio.io.buffer.ptr;
-        mt->aux_save2(&io, when);
-        if (io.pre_flush_buffer) {
-            /* aux_save did not save any data to the RDB.
-             * We will avoid saving any data related to this aux type
-             * to allow loading this RDB if the module is not present. */
-            sdsfree(io.pre_flush_buffer);
-            io.pre_flush_buffer = NULL;
-            if (io.ctx) {
-                moduleFreeContext(io.ctx);
-                zfree(io.ctx);
-            }
-            return 0;
-        }
-    } else {
-        /* Write headers now, aux_save does not do lazy saving of the headers. */
-        retval = rdbWriteRaw(rdb, aux_save_headers_rio.io.buffer.ptr, sdslen(aux_save_headers_rio.io.buffer.ptr));
-        if (retval == -1) goto error;
-        io.bytes += retval;
-        sdsfree(aux_save_headers_rio.io.buffer.ptr);
-        mt->aux_save(&io, when);
-    }
-    retval = rdbSaveLen(rdb, RDB_MODULE_OPCODE_EOF);
-    serverAssert(!io.pre_flush_buffer);
-    if (retval == -1)
-        io.error = 1;
-    else
-        io.bytes += retval;
-
-    if (io.ctx) {
-        moduleFreeContext(io.ctx);
-        zfree(io.ctx);
-    }
-    if (io.error) return -1;
-    return io.bytes;
-error:
-    sdsfree(aux_save_headers_rio.io.buffer.ptr);
-    return -1;
-}
-
-ssize_t rdbSaveFunctions(rio *rdb) {
-    dict *functions = functionsLibGet();
-    dictIterator *iter = dictGetIterator(functions);
-    dictEntry *entry = NULL;
-    ssize_t written = 0;
-    ssize_t ret;
-    while ((entry = dictNext(iter))) {
-        if ((ret = rdbSaveType(rdb, RDB_OPCODE_FUNCTION2)) < 0) goto werr;
-        written += ret;
-        functionLibInfo *li = dictGetVal(entry);
-        if ((ret = rdbSaveRawString(rdb, (unsigned char *)li->code, sdslen(li->code))) < 0) goto werr;
-        written += ret;
-    }
-    dictReleaseIterator(iter);
-    return written;
-
-werr:
-    dictReleaseIterator(iter);
-    return -1;
-}
-
 ssize_t rdbSaveDb(rio *rdb, int dbid, int rdbflags, int rdbver, long *key_counter) {
     ssize_t written = 0;
     ssize_t res;
@@ -1587,16 +1458,16 @@ static int rdbSaveRioInternal(int req, int rdbver, rio *rdb, int *error, int rdb
     long key_counter = 0;
     int j;
 
-    if (rdbWriteHeader(rdb, req, rdbver, rdbflags, rsi) == C_ERR) goto werr;
+    if (rdbWriteHeader(rdb, rdbver, rdbflags, rsi) == C_ERR) goto werr;
 
-    /* save all databases, skip this if we're in functions-only mode */
+    /* save all databases, unless the replica asked for an RDB without data */
     if (!(req & REPLICA_REQ_RDB_EXCLUDE_DATA)) {
         for (j = 0; j < server.dbnum; j++) {
             if (rdbSaveDb(rdb, j, rdbflags, rdbver, &key_counter) == -1) goto werr;
         }
     }
 
-    if (rdbWriteFooter(rdb, req) == C_ERR) goto werr;
+    if (rdbWriteEofAndChecksum(rdb) == C_ERR) goto werr;
     return C_OK;
 
 werr:
@@ -1637,8 +1508,6 @@ int rdbWriteEofMarkEnd(rio *rdb, const char *eofmark) {
 
 static int rdbSaveRioWithEOFMark(int req, int rdbver, rio *rdb, int *error, rdbSaveInfo *rsi, compressionAlgo compression_algo) {
     char eofmark[RDB_EOF_MARK_SIZE];
-
-    startSaving(RDBFLAGS_REPLICATION);
     if (error) *error = 0;
     if (rdbWriteEofMarkStart(rdb, eofmark) == C_ERR) goto werr;
 
@@ -1648,13 +1517,11 @@ static int rdbSaveRioWithEOFMark(int req, int rdbver, rio *rdb, int *error, rdbS
         goto werr;
 
     if (rdbWriteEofMarkEnd(rdb, eofmark) == C_ERR) goto werr;
-    stopSaving(1);
     return C_OK;
 
 werr: /* Write error. */
     /* Set 'error' only if not already set by rdbSaveRio(). */
     if (error && *error == 0) *error = errno;
-    stopSaving(0);
     return C_ERR;
 }
 
@@ -1786,32 +1653,13 @@ werr:
     return C_ERR;
 }
 
-/* Save DB to the file. Similar to rdbSave() but this function won't use a
- * temporary file and won't update the metrics. */
-int rdbSaveToFile(const char *filename) {
-    startSaving(RDBFLAGS_NONE);
-
-    if (rdbSaveInternal(REPLICA_REQ_NONE, filename, NULL, RDBFLAGS_NONE) != C_OK) {
-        int saved_errno = errno;
-        stopSaving(0);
-        errno = saved_errno;
-        return C_ERR;
-    }
-
-    stopSaving(1);
-    return C_OK;
-}
-
 /* Save the DB on disk. Return C_ERR on error, C_OK on success. */
 int rdbSave(int req, char *filename, rdbSaveInfo *rsi, int rdbflags) {
     char tmpfile[256];
     char cwd[MAXPATHLEN]; /* Current working dir path for error messages. */
-
-    startSaving(rdbflags);
     snprintf(tmpfile, 256, "temp-%d.rdb", (int)getpid());
 
     if (rdbSaveInternal(req, tmpfile, rsi, rdbflags) != C_OK) {
-        stopSaving(0);
         return C_ERR;
     }
 
@@ -1825,12 +1673,10 @@ int rdbSave(int req, char *filename, rdbSaveInfo *rsi, int rdbflags) {
                   "destination %s (in server root dir %s): %s",
                   tmpfile, filename, cwdp ? cwdp : "unknown", str_err);
         unlink(tmpfile);
-        stopSaving(0);
         return C_ERR;
     }
     if (fsyncFileDir(filename) != 0) {
         serverLog(LL_WARNING, "Failed to fsync directory while saving DB: %s", strerror(errno));
-        stopSaving(0);
         return C_ERR;
     }
 
@@ -1838,7 +1684,6 @@ int rdbSave(int req, char *filename, rdbSaveInfo *rsi, int rdbflags) {
     server.dirty = 0;
     server.lastsave = time(NULL);
     server.lastbgsave_status = C_OK;
-    stopSaving(1);
     return C_OK;
 }
 
@@ -1851,22 +1696,13 @@ int isSaveInProgress(void) {
 }
 
 /* Choose the background save method based on configuration. Returns forkless
- * only when it is configured, the infrastructure is enabled, and every loaded
- * module can handle a forkless save. Otherwise fall back to a fork-based save
- * and log why, so the fallback is not silent. */
+ * only when it is configured and the infrastructure is enabled. */
 int resolveBgsaveType(void) {
     if (server.forkless_policy != FORKLESS_POLICY_PREFER_FORKLESS) return RDB_BGSAVE_TYPE_FORK;
 
     /* forkless-policy can only be set to prefer-forkless when the infrastructure
      * is enabled (enforced by config validation), so it must be enabled here. */
     serverAssert(server.forkless_infrastructure_enabled);
-
-    if (!moduleAllModulesHandleForkless()) {
-        server.stat_forkless_fallbacks_module++;
-        serverLog(LL_WARNING, "Falling back to fork-based save: forkless is configured but a loaded "
-                              "module has not declared VALKEYMODULE_OPTIONS_HANDLE_FORKLESS");
-        return RDB_BGSAVE_TYPE_FORK;
-    }
     return RDB_BGSAVE_TYPE_FORKLESS;
 }
 
@@ -1941,39 +1777,6 @@ void rdbRemoveTempFile(pid_t childpid, int from_signal) {
     } else {
         bg_unlink(tmpfile);
     }
-}
-
-/* This function is called by rdbLoadObject() when the code is in RDB-check
- * mode and we find a module value of type 2 that can be parsed without
- * the need of the actual module. The value is parsed for errors, finally
- * a dummy Object is returned just to conform to the API. */
-robj *rdbLoadCheckModuleValue(rio *rdb, char *modulename) {
-    uint64_t opcode;
-    while ((opcode = rdbLoadLen(rdb, NULL)) != RDB_MODULE_OPCODE_EOF) {
-        if (opcode == RDB_MODULE_OPCODE_SINT || opcode == RDB_MODULE_OPCODE_UINT) {
-            uint64_t len;
-            if (rdbLoadLenByRef(rdb, NULL, &len) == -1) {
-                rdbReportCorruptRDB("Error reading integer from module %s value", modulename);
-            }
-        } else if (opcode == RDB_MODULE_OPCODE_STRING) {
-            robj *o = rdbGenericLoadStringObject(rdb, RDB_LOAD_NONE, NULL);
-            if (o == NULL) {
-                rdbReportCorruptRDB("Error reading string from module %s value", modulename);
-            }
-            decrRefCount(o);
-        } else if (opcode == RDB_MODULE_OPCODE_FLOAT) {
-            float val;
-            if (rdbLoadBinaryFloatValue(rdb, &val) == -1) {
-                rdbReportCorruptRDB("Error reading float from module %s value", modulename);
-            }
-        } else if (opcode == RDB_MODULE_OPCODE_DOUBLE) {
-            double val;
-            if (rdbLoadBinaryDoubleValue(rdb, &val) == -1) {
-                rdbReportCorruptRDB("Error reading double from module %s value", modulename);
-            }
-        }
-    }
-    return createStringObject("module-dummy-value", 18);
 }
 
 /* callback for hashZiplistConvertAndValidateIntegrity.
@@ -3299,68 +3102,6 @@ robj *rdbLoadObject(int rdbtype, rio *rdb, sds key, int dbid, int *error, int rd
             }
             raxStop(&ri_cg_pel);
         }
-    } else if (rdbtype == RDB_TYPE_MODULE_PRE_GA) {
-        rdbReportCorruptRDB("Pre-release module format not supported");
-        return NULL;
-    } else if (rdbtype == RDB_TYPE_MODULE_2) {
-        uint64_t moduleid = rdbLoadLen(rdb, NULL);
-        if (rioGetReadError(rdb)) {
-            rdbReportReadError("Short read module id");
-            return NULL;
-        }
-        moduleType *mt = moduleTypeLookupModuleByID(moduleid);
-
-        if (rdbCheckMode) {
-            char name[10];
-            moduleTypeNameByID(name, moduleid);
-            return rdbLoadCheckModuleValue(rdb, name);
-        }
-
-        if (mt == NULL) {
-            char name[10];
-            moduleTypeNameByID(name, moduleid);
-            rdbReportCorruptRDB("The RDB file contains module data I can't load: no matching module type '%s'", name);
-            return NULL;
-        }
-        ValkeyModuleIO io;
-        robj keyobj;
-        initStaticStringObject(keyobj, key);
-        moduleInitIOContext(&io, mt, rdb, &keyobj, dbid);
-        /* Call the rdb_load method of the module providing the 10 bit
-         * encoding version in the lower 10 bits of the module ID. */
-        void *ptr = mt->rdb_load(&io, moduleid & 1023);
-        if (io.ctx) {
-            moduleFreeContext(io.ctx);
-            zfree(io.ctx);
-        }
-
-        /* Module v2 serialization has an EOF mark at the end. */
-        uint64_t eof = rdbLoadLen(rdb, NULL);
-        if (eof == RDB_LENERR) {
-            if (ptr) {
-                o = createModuleObject(mt, ptr); /* creating just in order to easily destroy */
-                decrRefCount(o);
-            }
-            return NULL;
-        }
-        if (eof != RDB_MODULE_OPCODE_EOF) {
-            rdbReportCorruptRDB("The RDB file contains module data for the module '%s' that is not terminated by "
-                                "the proper module value EOF marker",
-                                moduleTypeModuleName(mt));
-            if (ptr) {
-                o = createModuleObject(mt, ptr); /* creating just in order to easily destroy */
-                decrRefCount(o);
-            }
-            return NULL;
-        }
-
-        if (ptr == NULL) {
-            rdbReportCorruptRDB("The RDB file contains module data for the module type '%s', that the responsible "
-                                "module is not able to load. Check for modules log above for additional clues.",
-                                moduleTypeModuleName(mt));
-            return NULL;
-        }
-        o = createModuleObject(mt, ptr);
     } else if (server.rdb_version_check == RDB_VERSION_CHECK_RELAXED) {
         /* Future or foreign type. Don't report it as an internal error. */
         if (error) *error = RDB_LOAD_ERR_UNKNOWN_TYPE;
@@ -3379,7 +3120,7 @@ emptykey:
 
 /* Mark that we are loading in the global state and set up the fields
  * needed to provide loading stats. */
-void startLoading(size_t size, int rdbflags, int async) {
+void startLoading(size_t size, int async) {
     /* Load the DB */
     server.loading = 1;
     if (async == 1) server.async_loading = 1;
@@ -3390,24 +3131,14 @@ void startLoading(size_t size, int rdbflags, int async) {
     server.rdb_last_load_keys_expired = 0;
     server.rdb_last_load_keys_loaded = 0;
     blockingOperationStarts();
-
-    /* Fire the loading modules start event. */
-    int subevent;
-    if (rdbflags & RDBFLAGS_AOF_PREAMBLE)
-        subevent = VALKEYMODULE_SUBEVENT_LOADING_AOF_START;
-    else if (rdbflags & RDBFLAGS_REPLICATION)
-        subevent = VALKEYMODULE_SUBEVENT_LOADING_REPL_START;
-    else
-        subevent = VALKEYMODULE_SUBEVENT_LOADING_RDB_START;
-    moduleFireServerEvent(VALKEYMODULE_EVENT_LOADING, subevent, NULL);
 }
 
 /* Mark that we are loading in the global state and set up the fields
  * needed to provide loading stats.
  * 'filename' is optional and used for rdb-check on error */
-void startLoadingFile(size_t size, char *filename, int rdbflags) {
+void startLoadingFile(size_t size, char *filename) {
     rdbFileBeingLoaded = filename;
-    startLoading(size, rdbflags, 0);
+    startLoading(size, 0);
 }
 
 /* Refresh the absolute loading progress info */
@@ -3428,41 +3159,11 @@ void updateLoadingFileName(char *filename) {
 }
 
 /* Loading finished */
-void stopLoading(int success) {
+void stopLoading(void) {
     server.loading = 0;
     server.async_loading = 0;
     blockingOperationEnds();
     rdbFileBeingLoaded = NULL;
-
-    /* Fire the loading modules end event. */
-    moduleFireServerEvent(VALKEYMODULE_EVENT_LOADING,
-                          success ? VALKEYMODULE_SUBEVENT_LOADING_ENDED : VALKEYMODULE_SUBEVENT_LOADING_FAILED, NULL);
-}
-
-void startSaving(int rdbflags) {
-    /* Fire the persistence modules start event. */
-    int subevent;
-    if (rdbflags & RDBFLAGS_AOF_PREAMBLE) {
-        if (getpid() != server.pid) {
-            subevent = VALKEYMODULE_SUBEVENT_PERSISTENCE_AOF_START;
-        } else {
-            subevent = VALKEYMODULE_SUBEVENT_PERSISTENCE_SYNC_AOF_START;
-        }
-    } else {
-        if (getpid() != server.pid || (rdbflags & RDBFLAGS_FORKLESS_SAVE)) {
-            subevent = VALKEYMODULE_SUBEVENT_PERSISTENCE_RDB_START;
-        } else {
-            subevent = VALKEYMODULE_SUBEVENT_PERSISTENCE_SYNC_RDB_START;
-        }
-    }
-    moduleFireServerEvent(VALKEYMODULE_EVENT_PERSISTENCE, subevent, NULL);
-}
-
-void stopSaving(int success) {
-    /* Fire the persistence modules end event. */
-    moduleFireServerEvent(VALKEYMODULE_EVENT_PERSISTENCE,
-                          success ? VALKEYMODULE_SUBEVENT_PERSISTENCE_ENDED : VALKEYMODULE_SUBEVENT_PERSISTENCE_FAILED,
-                          NULL);
 }
 
 /* Track loading progress in order to serve client's from time to time
@@ -3487,7 +3188,6 @@ void rdbLoadProgressCallback(rio *r, const void *buf, size_t len) {
         if (server.primary_host && server.repl_state == REPL_STATE_TRANSFER) replicationSendNewlineToPrimary();
         loadingAbsProgress(report_pos);
         processEventsWhileBlocked();
-        processModuleLoadingProgressEvent(0);
     }
     /* Dual-channel loads on the rdb channel before REPL_STATE_TRANSFER, so count those bytes too. */
     if ((server.repl_state == REPL_STATE_TRANSFER || server.repl_rdb_channel_state == REPL_DUAL_CHANNEL_RDB_LOAD) &&
@@ -3653,55 +3353,8 @@ int rdbLoadRioWithLoadingCtx(rio *rdb,
 /* Load a plain or VCS-wrapped RDB, auto-detecting whole-stream compression.
  * The filename is used only for diagnostic messages. */
 int rdbLoadRio(rio *rdb, int rdbflags, rdbSaveInfo *rsi, const char *filename) {
-    functionsLibCtx *functions_lib_ctx = functionsLibCtxGetCurrent();
-    rdbLoadingCtx loading_ctx = {.dbarray = server.db, .functions_lib_ctx = functions_lib_ctx};
+    rdbLoadingCtx loading_ctx = {.dbarray = server.db};
     return rdbLoadRioWithLoadingCtx(rdb, rdbflags, rsi, &loading_ctx, filename);
-}
-
-/* Save the given functions_ctx to the rdb.
- * The err output parameter is optional and will be set with relevant error
- * message on failure, it is the caller responsibility to free the error
- * message on failure.
- *
- * The lib_ctx argument is also optional. If NULL is given, only verify rdb
- * structure without performing the actual functions loading.
- *
- * The timeout is in milliseconds, 0 means no limit. */
-int rdbFunctionLoad(rio *rdb, int ver, functionsLibCtx *lib_ctx, int rdbflags, size_t timeout, sds *err) {
-    UNUSED(ver);
-    sds error = NULL;
-    sds final_payload = NULL;
-    int res = C_ERR;
-    if (!(final_payload = rdbGenericLoadStringObject(rdb, RDB_LOAD_SDS, NULL))) {
-        error = sdsnew("Failed loading library payload");
-        goto done;
-    }
-
-    if (lib_ctx) {
-        sds library_name = NULL;
-        if (!(library_name =
-                  functionsCreateWithLibraryCtx(final_payload, rdbflags & RDBFLAGS_ALLOW_DUP, &error, lib_ctx, timeout))) {
-            if (!error) {
-                error = sdsnew("Failed creating the library");
-            }
-            goto done;
-        }
-        sdsfree(library_name);
-    }
-
-    res = C_OK;
-
-done:
-    if (final_payload) sdsfree(final_payload);
-    if (error) {
-        if (err) {
-            *err = error;
-        } else {
-            serverLog(LL_WARNING, "Failed creating function, %s", error);
-            sdsfree(error);
-        }
-    }
-    return res;
 }
 
 /* Adapts rioRead to the read_fn signature used by parseRespCommandFromReader. */
@@ -3765,9 +3418,6 @@ static int rdbLoadRioInternal(rio *rdb, int rdbflags, rdbSaveInfo *rsi, rdbLoadi
         int empty_db_flags = server.repl_replica_lazy_flush ? EMPTYDB_ASYNC : EMPTYDB_NO_FLAGS;
         serverLog(LL_NOTICE, "RDB signature and version check passed. Flushing old data");
         emptyData(-1, empty_db_flags, replicationEmptyDbCallback);
-
-        /* functionsLibCtx is cleared when we call emptyData, reinitialize here. */
-        rdb_loading_ctx->functions_lib_ctx = functionsLibCtxGetCurrent();
     }
 
     if (rdb_loading_ctx->dbarray[0] == NULL) {
@@ -3824,8 +3474,6 @@ static int rdbLoadRioInternal(rio *rdb, int rdbflags, rdbSaveInfo *rsi, rdbLoadi
             fakeClient->db = db;
             sds err = NULL;
             int load_cmd_ret = loadCommandFromArgv(fakeClient, argv, argc, LOAD_CMD_SOURCE_INLINE_REPL, &err);
-            /* FUNCTION FLUSH and FUNCTION RESTORE FLUSH replace the current ctx. */
-            rdb_loading_ctx->functions_lib_ctx = functionsLibCtxGetCurrent();
             /* On an unknown or invalid command, stop the load. Skipping it
              * would leave this replica with different data than the primary. */
             if (load_cmd_ret != LOAD_CMD_OK) {
@@ -3918,8 +3566,6 @@ static int rdbLoadRioInternal(rio *rdb, int rdbflags, rdbSaveInfo *rsi, rdbLoadi
                 }
             } else if (!strcasecmp(objectGetVal(auxkey), "repl-offset")) {
                 if (rsi) rsi->repl_offset = strtoll(objectGetVal(auxval), NULL, 10);
-            } else if (!strcasecmp(objectGetVal(auxkey), "lua")) {
-                /* Won't load the script back in memory anymore. */
             } else if (!strcasecmp(objectGetVal(auxkey), "redis-ver")) {
                 serverLog(LL_NOTICE, "Loading RDB produced by Redis version %s", (char *)objectGetVal(auxval));
             } else if (!strcasecmp(objectGetVal(auxkey), "valkey-ver")) {
@@ -3966,79 +3612,6 @@ static int rdbLoadRioInternal(rio *rdb, int rdbflags, rdbSaveInfo *rsi, rdbLoadi
             decrRefCount(auxkey);
             decrRefCount(auxval);
             continue; /* Read type again. */
-        } else if (type == RDB_OPCODE_MODULE_AUX) {
-            /* Load module data that is not related to the server key space.
-             * Such data can be potentially be stored both before and after the
-             * RDB keys-values section. */
-            uint64_t moduleid = rdbLoadLen(rdb, NULL);
-            int when_opcode = rdbLoadLen(rdb, NULL);
-            int when = rdbLoadLen(rdb, NULL);
-            if (rioGetReadError(rdb)) goto eoferr;
-            if (when_opcode != RDB_MODULE_OPCODE_UINT) {
-                rdbReportReadError("bad when_opcode");
-                goto eoferr;
-            }
-            moduleType *mt = moduleTypeLookupModuleByID(moduleid);
-            char name[10];
-            moduleTypeNameByID(name, moduleid);
-
-            if (!rdbCheckMode && mt == NULL) {
-                /* Unknown module. */
-                serverLog(LL_WARNING, "The RDB file contains AUX module data I can't load: no matching module '%s'",
-                          name);
-                exit(1);
-            } else if (!rdbCheckMode && mt != NULL) {
-                if (!mt->aux_load) {
-                    /* Module doesn't support AUX. */
-                    serverLog(LL_WARNING,
-                              "The RDB file contains module AUX data, but the module '%s' doesn't seem to support it.",
-                              name);
-                    exit(1);
-                }
-
-                ValkeyModuleIO io;
-                moduleInitIOContext(&io, mt, rdb, NULL, -1);
-                /* Call the rdb_load method of the module providing the 10 bit
-                 * encoding version in the lower 10 bits of the module ID. */
-                int rc = mt->aux_load(&io, moduleid & 1023, when);
-                if (io.ctx) {
-                    moduleFreeContext(io.ctx);
-                    zfree(io.ctx);
-                }
-                if (rc != VALKEYMODULE_OK || io.error) {
-                    moduleTypeNameByID(name, moduleid);
-                    serverLog(LL_WARNING,
-                              "The RDB file contains module AUX data for the module type '%s', that the responsible "
-                              "module is not able to load. Check for modules log above for additional clues.",
-                              name);
-                    goto eoferr;
-                }
-                uint64_t eof = rdbLoadLen(rdb, NULL);
-                if (eof != RDB_MODULE_OPCODE_EOF) {
-                    serverLog(LL_WARNING,
-                              "The RDB file contains module AUX data for the module '%s' that is not terminated by the "
-                              "proper module value EOF marker",
-                              name);
-                    goto eoferr;
-                }
-                continue;
-            } else {
-                /* RDB check mode. */
-                robj *aux = rdbLoadCheckModuleValue(rdb, name);
-                decrRefCount(aux);
-                continue; /* Read next opcode. */
-            }
-        } else if (type == RDB_OPCODE_FUNCTION_PRE_GA) {
-            rdbReportCorruptRDB("Pre-release function format not supported.");
-            exit(1);
-        } else if (type == RDB_OPCODE_FUNCTION2) {
-            sds err = NULL;
-            if (rdbFunctionLoad(rdb, rdbver, rdb_loading_ctx->functions_lib_ctx, rdbflags, 0, &err) != C_OK) {
-                serverLog(LL_WARNING, "Failed loading library, %s", err);
-                sdsfree(err);
-                goto eoferr;
-            }
-            continue;
         }
 
         /* Resize the DB according to the RESIZEDB hint. */
@@ -4137,9 +3710,6 @@ static int rdbLoadRioInternal(rio *rdb, int rdbflags, rdbSaveInfo *rsi, rdbLoadi
 
             /* Set usage information (for eviction). */
             objectSetLRUOrLFU(val, lfu_freq, lru_idle);
-
-            /* call key space notification on key loaded for modules only */
-            moduleNotifyKeyspaceEvent(NOTIFY_LOADED, "loaded", &keyobj, db->id);
 
             /* Release key (sds), dictEntry stores a copy of it in embedded data */
             sdsfree(key);
@@ -4257,13 +3827,13 @@ int rdbLoad(char *filename, rdbSaveInfo *rsi, int rdbflags) {
 
     if (fstat(fileno(fp), &sb) == -1) sb.st_size = 0;
 
-    startLoadingFile(sb.st_size, filename, rdbflags);
+    startLoadingFile(sb.st_size, filename);
     rioInitWithFile(&rdb, fp);
 
     retval = rdbLoadRio(&rdb, rdbflags, rsi, filename);
 
     fclose(fp);
-    stopLoading(retval == RDB_OK);
+    stopLoading();
     /* Reclaim the cache backed by rdb */
     if (retval == RDB_OK && !(rdbflags & RDBFLAGS_KEEP_CACHE)) {
         /* TODO: maybe we could combine the fopen and open into one in the future */
@@ -4476,7 +4046,7 @@ int rdbSaveToReplicasSockets(int req, int rdbver, compressionAlgo compr, rdbSave
             /* Bytes actually written across all replica sockets: correct whether
              * or not compressed, and reported on both success and failure so a
              * mid-transfer failure still counts what went out. */
-            sendChildInfoGeneric(CHILD_INFO_TYPE_REPL_OUTPUT_BYTES, 0, rdb.io.connset.net_output_bytes, -1, "RDB");
+            sendChildInfoGeneric(CHILD_INFO_TYPE_REPL_OUTPUT_BYTES, 0, rdb.io.connset.net_output_bytes, "RDB");
             rioFreeConnset(&rdb);
         } else {
             rioFreeFd(&rdb);
@@ -4718,9 +4288,9 @@ ssize_t rdbSaveDbSizeHints(rio *rdb, serverDb *db, int include_importing) {
     return written;
 }
 
-/* Write the RDB header: magic string, aux fields, module aux (before RDB), and functions.
+/* Write the RDB header: magic string and aux fields.
  * Returns C_OK on success, C_ERR on error. */
-int rdbWriteHeader(rio *rdb, int req, int rdbver, int rdbflags, rdbSaveInfo *rsi) {
+int rdbWriteHeader(rio *rdb, int rdbver, int rdbflags, rdbSaveInfo *rsi) {
     char magic[10];
     if (server.rdb_checksum && !(rdb->flags & RIO_FLAG_SKIP_RDB_CHECKSUM)) {
         rdb->update_cksum = rioGenericUpdateChecksum;
@@ -4731,25 +4301,6 @@ int rdbWriteHeader(rio *rdb, int req, int rdbver, int rdbflags, rdbSaveInfo *rsi
     snprintf(magic, sizeof(magic), "%s%03d", magic_prefix, rdbver);
     if (rdbWriteRaw(rdb, magic, 9) == -1) return C_ERR;
     if (rdbSaveInfoAuxFields(rdb, rdbflags, rsi) == -1) return C_ERR;
-    if (!(req & REPLICA_REQ_RDB_EXCLUDE_DATA) && rdbSaveModulesAux(rdb, VALKEYMODULE_AUX_BEFORE_RDB) == -1) return C_ERR;
-    /* Save functions */
-    if (!(req & REPLICA_REQ_RDB_EXCLUDE_FUNCTIONS) && rdbSaveFunctions(rdb) == -1) return C_ERR;
-    return C_OK;
-}
-
-/* Write the RDB footer: module aux (after RDB), EOF opcode, and checksum.
- * Returns C_OK on success, C_ERR on error. */
-int rdbWriteFooter(rio *rdb, int req) {
-    if (rdbWriteModulesAuxAfter(rdb, req) == C_ERR) return C_ERR;
-    return rdbWriteEofAndChecksum(rdb);
-}
-
-/* Write the module AFTER_RDB aux fields (skipped when data is excluded). Module
- * callbacks run here, so this is main-thread only.
- * Returns C_OK on success, C_ERR on error. */
-int rdbWriteModulesAuxAfter(rio *rdb, int req) {
-    if (!(req & REPLICA_REQ_RDB_EXCLUDE_DATA) && rdbSaveModulesAux(rdb, VALKEYMODULE_AUX_AFTER_RDB) == -1)
-        return C_ERR;
     return C_OK;
 }
 
@@ -4801,7 +4352,7 @@ void rdbRecordEndMetrics(int bgsave_type, int status, time_t save_end) {
 
 /* Generates a DUMP-format representation of the object 'o', adding it to the
  * io stream pointed by 'rio'. This function can't fail. */
-void createDumpPayload(rio *payload, robj *o, robj *key, int dbid) {
+void createDumpPayload(rio *payload, robj *o) {
     unsigned char buf[2];
     uint64_t crc;
 
@@ -4811,7 +4362,7 @@ void createDumpPayload(rio *payload, robj *o, robj *key, int dbid) {
     int rdbtype = rdbGetObjectType(o, RDB_VERSION);
     serverAssert(rdbtype >= 0);
     serverAssert(rdbSaveType(payload, rdbtype));
-    serverAssert(rdbSaveObject(payload, o, key, dbid, rdbtype));
+    serverAssert(rdbSaveObject(payload, o, rdbtype));
 
     /* Write the footer, this is how it looks like:
      * ----------------+---------------------+---------------+
@@ -4871,7 +4422,7 @@ void dumpCommand(client *c) {
     }
 
     /* Create the DUMP encoded representation. */
-    createDumpPayload(&payload, o, c->argv[1], c->db->id);
+    createDumpPayload(&payload, o);
 
     /* Transfer to the client */
     addReplyBulkSds(c, payload.io.buffer.ptr);

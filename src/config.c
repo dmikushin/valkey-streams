@@ -34,8 +34,6 @@
 #include "hotkeys.h"
 #include "connection.h"
 #include "bio.h"
-#include "module.h"
-#include "eval.h"
 #include "lrulfu.h"
 #include "throttle_repl.h"
 
@@ -204,7 +202,6 @@ struct {
     {PROTECTED_CONFIG, "protected"},
     {DENY_LOADING_CONFIG, "deny-loading"},
     {ALIAS_CONFIG, "alias"},
-    {MODULE_CONFIG, "module"},
     {VOLATILE_CONFIG, "volatile"},
 };
 
@@ -319,7 +316,6 @@ struct standardConfig {
     typeInterface interface; /* The function pointers that define the type interface */
     typeData data;           /* The type specific data exposed used by the interface */
     configType type;         /* The type of config this is. */
-    void *privdata;          /* privdata for this config, for module configs this is a ModuleConfig struct */
 };
 
 static dict *configs = NULL; /* Runtime config values */
@@ -476,7 +472,6 @@ void loadServerConfigFromString(sds config) {
     deprecatedConfig deprecated_configs[] = {
         {"list-max-ziplist-entries", 2, 2},
         {"list-max-ziplist-value", 2, 2},
-        {"lua-replicate-commands", 2, 2},
         {"io-threads-do-reads", 2, 2},
         {"dynamic-hz", 2, 2},
         {"events-per-io-thread", 2, 2},
@@ -604,17 +599,6 @@ void loadServerConfigFromString(sds config) {
                 err = buf;
                 goto loaderr;
             }
-        } else if (!strcasecmp(argv[0], "loadmodule") && argc >= 2) {
-            moduleEnqueueLoadModule(argv[1], &argv[2], argc - 2);
-        } else if (strchr(argv[0], '.')) {
-            if (argc < 2) {
-                err = "Module config specified without value";
-                goto loaderr;
-            }
-            sds name = sdsdup(argv[0]);
-            sds val = sdsdup(argv[1]);
-            for (int i = 2; i < argc; i++) val = sdscatfmt(val, " %S", argv[i]);
-            if (!dictReplace(server.module_configs_queue, name, val)) sdsfree(name);
         } else {
             err = "Bad directive or wrong number of arguments";
             goto loaderr;
@@ -752,39 +736,10 @@ static int performInterfaceSet(standardConfig *config, sds value, const char **e
     return res;
 }
 
-/* Find the config by name and attempt to set it to value. */
-int performModuleConfigSetFromName(sds name, sds value, const char **err) {
-    standardConfig *config = lookupConfig(name);
-    if (!config || !(config->flags & MODULE_CONFIG)) {
-        *err = "Config name not found";
-        return 0;
-    }
-    return performInterfaceSet(config, value, err);
-}
-
-/* Find config by name and attempt to set it to its default value. */
-int performModuleConfigSetDefaultFromName(sds name, const char **err) {
-    standardConfig *config = lookupConfig(name);
-    serverAssert(config);
-    if (!(config->flags & MODULE_CONFIG)) {
-        *err = "Config name not found";
-        return 0;
-    }
-    switch (config->type) {
-    case BOOL_CONFIG: return setModuleBoolConfig(config->privdata, config->data.yesno.default_value, err);
-    case SDS_CONFIG: return setModuleStringConfig(config->privdata, config->data.sds.default_value, err);
-    case NUMERIC_CONFIG: return setModuleNumericConfig(config->privdata, config->data.numeric.default_value, err);
-    case ENUM_CONFIG: return setModuleEnumConfig(config->privdata, config->data.enumd.default_value, err);
-    default: serverPanic("Config type of module config is not allowed.");
-    }
-    return 0;
-}
-
 static void restoreBackupConfig(standardConfig **set_configs,
                                 sds *old_values,
                                 int count,
-                                apply_fn *apply_fns,
-                                list *module_configs) {
+                                apply_fn *apply_fns) {
     int i;
     const char *errstr = "unknown error";
     /* Set all backup values */
@@ -799,10 +754,6 @@ static void restoreBackupConfig(standardConfig **set_configs,
             if (!apply_fns[i](&errstr))
                 serverLog(LL_WARNING, "Failed applying restored failed CONFIG SET command: %s", errstr);
         }
-    }
-    if (module_configs) {
-        if (!moduleConfigApplyConfig(module_configs, &errstr, NULL))
-            serverLog(LL_WARNING, "Failed applying restored failed CONFIG SET command: %s", errstr);
     }
 }
 
@@ -869,8 +820,6 @@ void configSetCommand(client *c) {
     const char *invalid_arg_name = NULL;
     const char *err_arg_name = NULL;
     standardConfig **set_configs; /* TODO: make this a dict for better performance */
-    list *module_configs_apply;
-    const char **config_names;
     sds *new_values;
     sds *old_values = NULL;
     apply_fn *apply_fns; /* TODO: make this a set for better performance */
@@ -885,9 +834,7 @@ void configSetCommand(client *c) {
     }
     config_count = (c->argc - 2) / 2;
 
-    module_configs_apply = listCreate();
     set_configs = zcalloc(sizeof(standardConfig *) * config_count);
-    config_names = zcalloc(sizeof(char *) * config_count);
     new_values = zmalloc(sizeof(sds *) * config_count);
     old_values = zcalloc(sizeof(sds *) * config_count);
     apply_fns = zcalloc(sizeof(apply_fn) * config_count);
@@ -943,7 +890,6 @@ void configSetCommand(client *c) {
             }
         }
         set_configs[i] = config;
-        config_names[i] = config->name;
         new_values[i] = objectGetVal(c->argv[2 + i * 2 + 1]);
     }
 
@@ -956,14 +902,12 @@ void configSetCommand(client *c) {
     for (i = 0; i < config_count; i++) {
         int res = performInterfaceSet(set_configs[i], new_values[i], &errstr);
         if (!res) {
-            restoreBackupConfig(set_configs, old_values, i + 1, NULL, NULL);
+            restoreBackupConfig(set_configs, old_values, i + 1, NULL);
             err_arg_name = set_configs[i]->name;
             goto err;
         } else if (res == 1) {
             /* A new value was set, if this config has an apply function then store it for execution later */
-            if (set_configs[i]->flags & MODULE_CONFIG) {
-                addModuleConfigApply(module_configs_apply, set_configs[i]->privdata);
-            } else if (set_configs[i]->interface.apply) {
+            if (set_configs[i]->interface.apply) {
                 /* Check if this apply function is already stored */
                 int exists = 0;
                 for (j = 0; apply_fns[j] != NULL && j <= i; j++) {
@@ -988,20 +932,11 @@ void configSetCommand(client *c) {
                 LL_WARNING,
                 "Failed applying new configuration. Possibly related to new %s setting. Restoring previous settings.",
                 set_configs[config_map_fns[i]]->name);
-            restoreBackupConfig(set_configs, old_values, config_count, apply_fns, NULL);
+            restoreBackupConfig(set_configs, old_values, config_count, apply_fns);
             err_arg_name = set_configs[config_map_fns[i]]->name;
             goto err;
         }
     }
-    /* Apply all module configs that were set. */
-    if (!moduleConfigApplyConfig(module_configs_apply, &errstr, &err_arg_name)) {
-        serverLogRaw(LL_WARNING, "Failed applying new module configuration. Restoring previous settings.");
-        restoreBackupConfig(set_configs, old_values, config_count, apply_fns, module_configs_apply);
-        goto err;
-    }
-
-    ValkeyModuleConfigChangeV1 cc = {.num_changes = config_count, .config_names = config_names};
-    moduleFireServerEvent(VALKEYMODULE_EVENT_CONFIG, VALKEYMODULE_SUBEVENT_CONFIG_CHANGE, &cc);
     addReply(c, shared.ok);
     goto end;
 
@@ -1018,13 +953,11 @@ err:
     }
 end:
     zfree(set_configs);
-    zfree(config_names);
     zfree(new_values);
     for (i = 0; i < config_count; i++) sdsfree(old_values[i]);
     zfree(old_values);
     zfree(apply_fns);
     zfree(config_map_fns);
-    listRelease(module_configs_apply);
 }
 
 /* Used by configGetCommand */
@@ -1233,11 +1166,10 @@ struct rewriteConfigState *rewriteConfigReadOldFile(char *path) {
              /* The following is a list of config features that are only supported in
               * config file parsing and are not recognized by lookupConfig */
              strcasecmp(argv[0], "include") && strcasecmp(argv[0], "rename-command") && strcasecmp(argv[0], "user") &&
-             strcasecmp(argv[0], "role") && strcasecmp(argv[0], "loadmodule"))) {
+             strcasecmp(argv[0], "role"))) {
             /* The line is either unparsable for some reason, for
-             * instance it may have unbalanced quotes, may contain a
-             * config that doesn't exist anymore, for instance a module that got
-             * unloaded. Load it as a comment. */
+             * instance it may have unbalanced quotes, or may contain a
+             * config that doesn't exist anymore. Load it as a comment. */
             sds aux = sdsnew("# ??? ");
             aux = sdscatsds(aux, line);
             if (argv) sdsfreesplitres(argv, argc);
@@ -1647,28 +1579,6 @@ static void rewriteConfigSocketBindOption(standardConfig *config, const char *na
     rewriteConfigBindOption(config, name, state, server.bindaddr, server.bindaddr_count);
 }
 
-/* Rewrite the loadmodule option. */
-void rewriteConfigLoadmoduleOption(struct rewriteConfigState *state) {
-    if (listLength(modules) == 0) {
-        rewriteConfigMarkAsProcessed(state, "loadmodule");
-        return;
-    }
-
-    sds line;
-    listIter li;
-    listNode *ln;
-
-    listRewind(modules, &li);
-    while ((ln = listNext(&li)) != NULL) {
-        struct ValkeyModule *module = listNodeValue(ln);
-        if (module->is_static_module) continue;
-        line = moduleLoadQueueEntryToLoadmoduleOptionStr(module, "loadmodule");
-        rewriteConfigRewriteLine(state, "loadmodule", line, 1);
-    }
-    /* Mark "loadmodule" as processed in case no modules are loaded. */
-    rewriteConfigMarkAsProcessed(state, "loadmodule");
-}
-
 /* Glue together the configuration lines in the current configuration
  * rewrite state into a single string, stripping multiple empty lines. */
 sds rewriteConfigGetContentFromState(struct rewriteConfigState *state) {
@@ -1770,7 +1680,7 @@ int rewriteConfigOverwriteFile(char *configfile, sds content) {
 #if defined(_GNU_SOURCE) && !defined(__HAIKU__)
     fd = mkostemp(tmp_conffile, O_CLOEXEC);
 #else
-    /* There's a theoretical chance here to leak the FD if a module thread forks & execv in the middle */
+    /* There's a theoretical chance here to leak the FD if another thread forks & execv in the middle */
     fd = mkstemp(tmp_conffile);
 #endif
 
@@ -1845,7 +1755,6 @@ int rewriteConfig(char *path, int force_write) {
 
     rewriteConfigAclOption(state, "role", Roles);
     rewriteConfigAclOption(state, "user", Users);
-    rewriteConfigLoadmoduleOption(state);
 
     /* Step 3: remove all the orphaned lines in the old file, that is, lines
      * that were used by a config option and are no longer used, like in case
@@ -1899,11 +1808,8 @@ static int boolConfigSet(standardConfig *config, sds *argv, int argc, const char
         return 0;
     }
     if (config->data.yesno.is_valid_fn && !config->data.yesno.is_valid_fn(yn, err)) return 0;
-    int prev = config->flags & MODULE_CONFIG ? getModuleBoolConfig(config->privdata) : *(config->data.yesno.config);
+    int prev = *(config->data.yesno.config);
     if (prev != yn) {
-        if (config->flags & MODULE_CONFIG) {
-            return setModuleBoolConfig(config->privdata, yn, err);
-        }
         *(config->data.yesno.config) = yn;
         return 1;
     }
@@ -1911,14 +1817,11 @@ static int boolConfigSet(standardConfig *config, sds *argv, int argc, const char
 }
 
 static sds boolConfigGet(standardConfig *config) {
-    if (config->flags & MODULE_CONFIG) {
-        return sdsnew(getModuleBoolConfig(config->privdata) ? "yes" : "no");
-    }
     return sdsnew(*config->data.yesno.config ? "yes" : "no");
 }
 
 static void boolConfigRewrite(standardConfig *config, const char *name, struct rewriteConfigState *state) {
-    int val = config->flags & MODULE_CONFIG ? getModuleBoolConfig(config->privdata) : *(config->data.yesno.config);
+    int val = *(config->data.yesno.config);
     rewriteConfigYesNoOption(state, name, val, config->data.yesno.default_value);
 }
 
@@ -1973,29 +1876,21 @@ static int sdsConfigSet(standardConfig *config, sds *argv, int argc, const char 
     UNUSED(argc);
     if (config->data.sds.is_valid_fn && !config->data.sds.is_valid_fn(argv[0], err)) return 0;
 
-    sds prev = config->flags & MODULE_CONFIG ? getModuleStringConfig(config->privdata) : *config->data.sds.config;
+    sds prev = *config->data.sds.config;
     sds new = (config->data.string.convert_empty_to_null && (sdslen(argv[0]) == 0)) ? NULL : argv[0];
 
     /* if prev and new configuration are not equal, set the new one */
     if (new != prev && (new == NULL || prev == NULL || sdscmp(prev, new))) {
-        /* If MODULE_CONFIG flag is set, then free temporary prev getModuleStringConfig returned.
-         * Otherwise, free the actual previous config value the server held (Same action, different reasons) */
         sdsfree(prev);
-
-        if (config->flags & MODULE_CONFIG) {
-            return setModuleStringConfig(config->privdata, new, err);
-        }
         *config->data.sds.config = new != NULL ? sdsdup(new) : NULL;
         return 1;
     }
-    if (config->flags & MODULE_CONFIG && prev) sdsfree(prev);
     return (config->flags & VOLATILE_CONFIG) ? 1 : 2;
 }
 
 static sds sdsConfigGet(standardConfig *config) {
-    sds val = config->flags & MODULE_CONFIG ? getModuleStringConfig(config->privdata) : *config->data.sds.config;
+    sds val = *config->data.sds.config;
     if (val) {
-        if (config->flags & MODULE_CONFIG) return val;
         return sdsdup(val);
     } else {
         return sdsnew("");
@@ -2003,9 +1898,8 @@ static sds sdsConfigGet(standardConfig *config) {
 }
 
 static void sdsConfigRewrite(standardConfig *config, const char *name, struct rewriteConfigState *state) {
-    sds val = config->flags & MODULE_CONFIG ? getModuleStringConfig(config->privdata) : *config->data.sds.config;
+    sds val = *config->data.sds.config;
     rewriteConfigSdsOption(state, name, val, config->data.sds.default_value);
-    if ((val) && (config->flags & MODULE_CONFIG)) sdsfree(val);
 }
 
 
@@ -2065,9 +1959,8 @@ static int enumConfigSet(standardConfig *config, sds *argv, int argc, const char
         return 0;
     }
     if (config->data.enumd.is_valid_fn && !config->data.enumd.is_valid_fn(enumval, err)) return 0;
-    int prev = config->flags & MODULE_CONFIG ? getModuleEnumConfig(config->privdata) : *(config->data.enumd.config);
+    int prev = *(config->data.enumd.config);
     if (prev != enumval) {
-        if (config->flags & MODULE_CONFIG) return setModuleEnumConfig(config->privdata, enumval, err);
         *(config->data.enumd.config) = enumval;
         return 1;
     }
@@ -2075,13 +1968,13 @@ static int enumConfigSet(standardConfig *config, sds *argv, int argc, const char
 }
 
 static sds enumConfigGet(standardConfig *config) {
-    int val = config->flags & MODULE_CONFIG ? getModuleEnumConfig(config->privdata) : *(config->data.enumd.config);
+    int val = *(config->data.enumd.config);
     int bitflags = !!(config->flags & MULTI_ARG_CONFIG);
     return configEnumGetName(config->data.enumd.enum_value, val, bitflags);
 }
 
 static void enumConfigRewrite(standardConfig *config, const char *name, struct rewriteConfigState *state) {
-    int val = config->flags & MODULE_CONFIG ? getModuleEnumConfig(config->privdata) : *(config->data.enumd.config);
+    int val = *(config->data.enumd.config);
     rewriteConfigEnumOption(state, name, val, config);
 }
 
@@ -2100,7 +1993,7 @@ static void enumConfigRewrite(standardConfig *config, const char *name, struct r
 
 /* Gets a 'long long val' and sets it into the union, using a macro to get
  * compile time type check. */
-int setNumericType(standardConfig *config, long long val, const char **err) {
+int setNumericType(standardConfig *config, long long val) {
     if (config->data.numeric.numeric_type == NUMERIC_TYPE_INT) {
         *(config->data.numeric.config.i) = (int)val;
     } else if (config->data.numeric.numeric_type == NUMERIC_TYPE_UINT) {
@@ -2110,15 +2003,9 @@ int setNumericType(standardConfig *config, long long val, const char **err) {
     } else if (config->data.numeric.numeric_type == NUMERIC_TYPE_ULONG) {
         *(config->data.numeric.config.ul) = (unsigned long)val;
     } else if (config->data.numeric.numeric_type == NUMERIC_TYPE_LONG_LONG) {
-        if (config->flags & MODULE_CONFIG)
-            return setModuleNumericConfig(config->privdata, val, err);
-        else
-            *(config->data.numeric.config.ll) = (long long)val;
+        *(config->data.numeric.config.ll) = (long long)val;
     } else if (config->data.numeric.numeric_type == NUMERIC_TYPE_ULONG_LONG) {
-        if (config->flags & MODULE_CONFIG)
-            return setModuleUnsignedNumericConfig(config->privdata, (unsigned long long)val, err);
-        else
-            *(config->data.numeric.config.ull) = (unsigned long long)val;
+        *(config->data.numeric.config.ull) = (unsigned long long)val;
     } else if (config->data.numeric.numeric_type == NUMERIC_TYPE_SIZE_T) {
         *(config->data.numeric.config.st) = (size_t)val;
     } else if (config->data.numeric.numeric_type == NUMERIC_TYPE_SSIZE_T) {
@@ -2143,15 +2030,9 @@ int setNumericType(standardConfig *config, long long val, const char **err) {
     } else if (config->data.numeric.numeric_type == NUMERIC_TYPE_ULONG) {      \
         val = *(config->data.numeric.config.ul);                               \
     } else if (config->data.numeric.numeric_type == NUMERIC_TYPE_LONG_LONG) {  \
-        if (config->flags & MODULE_CONFIG)                                     \
-            val = getModuleNumericConfig(config->privdata);                    \
-        else                                                                   \
-            val = *(config->data.numeric.config.ll);                           \
+        val = *(config->data.numeric.config.ll);                               \
     } else if (config->data.numeric.numeric_type == NUMERIC_TYPE_ULONG_LONG) { \
-        if (config->flags & MODULE_CONFIG)                                     \
-            val = getModuleUnsignedNumericConfig(config->privdata);            \
-        else                                                                   \
-            val = *(config->data.numeric.config.ull);                          \
+        val = *(config->data.numeric.config.ull);                              \
     } else if (config->data.numeric.numeric_type == NUMERIC_TYPE_SIZE_T) {     \
         val = *(config->data.numeric.config.st);                               \
     } else if (config->data.numeric.numeric_type == NUMERIC_TYPE_SSIZE_T) {    \
@@ -2164,7 +2045,7 @@ int setNumericType(standardConfig *config, long long val, const char **err) {
 
 /* Numeric configs */
 static void numericConfigInit(standardConfig *config) {
-    setNumericType(config, config->data.numeric.default_value, NULL);
+    setNumericType(config, config->data.numeric.default_value);
 }
 
 static int numericBoundaryCheck(standardConfig *config, long long ll, const char **err) {
@@ -2278,7 +2159,7 @@ static int numericConfigSet(standardConfig *config, sds *argv, int argc, const c
 
     GET_NUMERIC_TYPE(prev)
     if (prev != ll) {
-        return setNumericType(config, ll, err);
+        return setNumericType(config, ll);
     }
 
     return (config->flags & VOLATILE_CONFIG) ? 1 : 2;
@@ -2434,16 +2315,6 @@ static int isValidForklessPolicy(int val, const char **err) {
         *err = "'prefer-forkless' can only be selected when the server was started with "
                "'forkless-infrastructure-enabled yes'";
         return 0;
-    }
-    return 1;
-}
-
-static int updateForklessPolicy(const char **err) {
-    UNUSED(err);
-    if (server.forkless_policy == FORKLESS_POLICY_PREFER_FORKLESS && !moduleAllModulesHandleForkless()) {
-        serverLog(LL_WARNING, "forkless-policy is 'prefer-forkless' but a loaded module does not declare "
-                              "VALKEYMODULE_OPTIONS_HANDLE_FORKLESS; forkless operations will fall "
-                              "back to fork.");
     }
     return 1;
 }
@@ -2638,9 +2509,6 @@ static int updateMaxmemory(const char **err) {
         }
         startEvictionTimeProc();
     }
-    /* maxmemory-scripts can be a percentage of maxmemory, in that case the
-     * scripts eviction limit changed together with maxmemory. */
-    if (server.maxmemory_scripts < 0) startScriptsEvictionTimeProc();
     return 1;
 }
 
@@ -2718,15 +2586,6 @@ static int updateOOMScoreAdj(const char **err) {
         return 0;
     }
 
-    return 1;
-}
-
-static int updateLuaEnableInsecureApi(const char **err) {
-    UNUSED(err);
-    if (server.lua_insecure_api_current != server.lua_enable_insecure_api) {
-        evalReset(server.lazyfree_lazy_user_flush ? 1 : 0);
-    }
-    server.lua_insecure_api_current = server.lua_enable_insecure_api;
     return 1;
 }
 
@@ -3234,12 +3093,6 @@ static int applyClientMaxMemoryUsage(const char **err) {
     return 1;
 }
 
-static int updateMaxmemoryScripts(const char **err) {
-    UNUSED(err);
-    startScriptsEvictionTimeProc();
-    return 1;
-}
-
 #define HASH_SEED_MAX_LEN 256
 static int isValidDbHashSeed(sds val, const char **err) {
     if (sdslen(val) > HASH_SEED_MAX_LEN) {
@@ -3295,7 +3148,6 @@ standardConfig static_configs[] = {
     createBoolConfig("extended-redis-compatibility", NULL, MODIFIABLE_CONFIG, server.extended_redis_compat, 0, NULL, updateExtendedRedisCompat),
     createBoolConfig("enable-debug-assert", NULL, IMMUTABLE_CONFIG | HIDDEN_CONFIG, server.enable_debug_assert, 0, NULL, NULL),
     createBoolConfig("hide-user-data-from-log", NULL, MODIFIABLE_CONFIG, server.hide_user_data_from_log, 1, NULL, NULL),
-    createBoolConfig("lua-enable-insecure-api", "lua-enable-deprecated-api", MODIFIABLE_CONFIG | HIDDEN_CONFIG | PROTECTED_CONFIG, server.lua_enable_insecure_api, 0, NULL, updateLuaEnableInsecureApi),
     createBoolConfig("import-mode", NULL, DEBUG_CONFIG | MODIFIABLE_CONFIG, server.import_mode, 0, NULL, NULL),
     createBoolConfig("io-threads-always-active", NULL, MODIFIABLE_CONFIG | HIDDEN_CONFIG, server.io_threads_always_active, 0, NULL, NULL),
 
@@ -3343,7 +3195,6 @@ standardConfig static_configs[] = {
     createEnumConfig("acl-pubsub-default", NULL, MODIFIABLE_CONFIG, acl_pubsub_default_enum, server.acl_pubsub_default, 0, NULL, NULL),
     createEnumConfig("enable-protected-configs", NULL, IMMUTABLE_CONFIG, protected_action_enum, server.enable_protected_configs, PROTECTED_ACTION_ALLOWED_NO, NULL, NULL),
     createEnumConfig("enable-debug-command", NULL, IMMUTABLE_CONFIG, protected_action_enum, server.enable_debug_cmd, PROTECTED_ACTION_ALLOWED_NO, NULL, NULL),
-    createEnumConfig("enable-module-command", NULL, IMMUTABLE_CONFIG, protected_action_enum, server.enable_module_cmd, PROTECTED_ACTION_ALLOWED_NO, NULL, NULL),
     createEnumConfig("propagation-error-behavior", NULL, MODIFIABLE_CONFIG, propagation_error_behavior_enum, server.propagation_error_behavior, PROPAGATION_ERR_BEHAVIOR_IGNORE, NULL, NULL),
     createEnumConfig("shutdown-on-sigint", NULL, MODIFIABLE_CONFIG | MULTI_ARG_CONFIG, shutdown_on_sig_enum, server.shutdown_on_sigint, 0, isValidShutdownOnSigFlags, NULL),
     createEnumConfig("shutdown-on-sigterm", NULL, MODIFIABLE_CONFIG | MULTI_ARG_CONFIG, shutdown_on_sig_enum, server.shutdown_on_sigterm, 0, isValidShutdownOnSigFlags, NULL),
@@ -3352,7 +3203,7 @@ standardConfig static_configs[] = {
     createEnumConfig("rdb-version-check", NULL, MODIFIABLE_CONFIG, rdb_version_check_enum, server.rdb_version_check, RDB_VERSION_CHECK_STRICT, NULL, NULL),
     createEnumConfig("rdbcompression", NULL, MODIFIABLE_CONFIG, rdb_compression_enum, server.rdb_compression, RDB_COMPRESSION_YES, isValidRdbCompression, NULL),
     createEnumConfig("repl-compression", NULL, MODIFIABLE_CONFIG, repl_compression_enum, server.repl_compression, REPL_COMPRESSION_NO, isValidReplCompression, NULL),
-    createEnumConfig("forkless-policy", NULL, MODIFIABLE_CONFIG, forkless_policy_enum, server.forkless_policy, FORKLESS_POLICY_REQUIRE_FORK, isValidForklessPolicy, updateForklessPolicy),
+    createEnumConfig("forkless-policy", NULL, MODIFIABLE_CONFIG, forkless_policy_enum, server.forkless_policy, FORKLESS_POLICY_REQUIRE_FORK, isValidForklessPolicy, NULL),
 
     /* Integer configs */
     createIntConfig("databases", NULL, IMMUTABLE_CONFIG, 1, INT_MAX, server.config_databases, 16, INTEGER_CONFIG, NULL, NULL),
@@ -3420,7 +3271,6 @@ standardConfig static_configs[] = {
     createULongConfig("acllog-max-len", NULL, MODIFIABLE_CONFIG, 0, LONG_MAX, server.acllog_max_len, 128, INTEGER_CONFIG, NULL, NULL),
 
     /* Long Long configs */
-    createLongLongConfig("busy-reply-threshold", "lua-time-limit", MODIFIABLE_CONFIG, 0, LONG_MAX, server.busy_reply_threshold, 5000, INTEGER_CONFIG, NULL, NULL), /* milliseconds */
     createLongLongConfig("commandlog-execution-slower-than", "slowlog-log-slower-than", MODIFIABLE_CONFIG, -1, LLONG_MAX, server.commandlog[COMMANDLOG_TYPE_SLOW].threshold, 10000, INTEGER_CONFIG, NULL, NULL),
     createLongLongConfig("commandlog-request-larger-than", NULL, MODIFIABLE_CONFIG, -1, LLONG_MAX, server.commandlog[COMMANDLOG_TYPE_LARGE_REQUEST].threshold, 1024 * 1024, MEMORY_CONFIG | SIGNED_MEMORY_CONFIG, NULL, NULL),
     createLongLongConfig("commandlog-reply-larger-than", NULL, MODIFIABLE_CONFIG, -1, LLONG_MAX, server.commandlog[COMMANDLOG_TYPE_LARGE_REPLY].threshold, 1024 * 1024, MEMORY_CONFIG | SIGNED_MEMORY_CONFIG, NULL, NULL),
@@ -3446,7 +3296,6 @@ standardConfig static_configs[] = {
     createSizeTConfig("tracking-table-max-keys", NULL, MODIFIABLE_CONFIG, 0, LONG_MAX, server.tracking_table_max_keys, 1000000, INTEGER_CONFIG, NULL, NULL),                                      /* Default: 1 million keys max. */
     createSizeTConfig("client-query-buffer-limit", NULL, DEBUG_CONFIG | MODIFIABLE_CONFIG, 1024 * 1024, LONG_MAX, server.client_max_querybuf_len, 1024 * 1024 * 1024, MEMORY_CONFIG, NULL, NULL), /* Default: 1GB max query buffer. */
     createSSizeTConfig("maxmemory-clients", NULL, MODIFIABLE_CONFIG, -100, SSIZE_MAX, server.maxmemory_clients, 0, MEMORY_CONFIG | PERCENT_CONFIG, NULL, applyClientMaxMemoryUsage),
-    createSSizeTConfig("maxmemory-scripts", NULL, MODIFIABLE_CONFIG, -100, SSIZE_MAX, server.maxmemory_scripts, 0, MEMORY_CONFIG | PERCENT_CONFIG, NULL, updateMaxmemoryScripts),
 
     /* Other configs */
     createTimeTConfig("repl-backlog-ttl", NULL, MODIFIABLE_CONFIG, 0, LONG_MAX, server.repl_backlog_time_limit, 60 * 60, INTEGER_CONFIG, NULL, NULL), /* Default: 1 hour */
@@ -3538,100 +3387,6 @@ void initConfigValues(void) {
             serverAssert(ret);
         }
     }
-}
-
-/* Remove a config by name from the configs dict. */
-void removeConfig(sds name) {
-    standardConfig *config = lookupConfig(name);
-    if (!config) return;
-    if (config->flags & MODULE_CONFIG) {
-        sdsfree((sds)config->name);
-        if (config->type == ENUM_CONFIG) {
-            configEnum *enumNode = config->data.enumd.enum_value;
-            while (enumNode->name != NULL) {
-                zfree(enumNode->name);
-                enumNode++;
-            }
-            zfree(config->data.enumd.enum_value);
-        } else if (config->type == SDS_CONFIG) {
-            if (config->data.sds.default_value) sdsfree((sds)config->data.sds.default_value);
-        }
-    }
-    dictDelete(configs, name);
-}
-
-/*-----------------------------------------------------------------------------
- * Module Config
- *----------------------------------------------------------------------------*/
-
-/* Create a bool/string/enum/numeric standardConfig for a module config in the configs dictionary */
-void addModuleBoolConfig(const char *module_name, const char *name, int flags, void *privdata, int default_val) {
-    sds config_name = sdscatfmt(sdsempty(), "%s.%s", module_name, name);
-    int config_dummy_address;
-    standardConfig module_config =
-        createBoolConfig(config_name, NULL, flags | MODULE_CONFIG, config_dummy_address, default_val, NULL, NULL);
-    module_config.data.yesno.config = NULL;
-    module_config.privdata = privdata;
-    registerConfigValue(config_name, &module_config, 0);
-}
-
-void addModuleStringConfig(const char *module_name, const char *name, int flags, void *privdata, sds default_val) {
-    sds config_name = sdscatfmt(sdsempty(), "%s.%s", module_name, name);
-    sds config_dummy_address;
-    standardConfig module_config =
-        createSDSConfig(config_name, NULL, flags | MODULE_CONFIG, 0, config_dummy_address, default_val, NULL, NULL);
-    module_config.data.sds.config = NULL;
-    module_config.privdata = privdata;
-    registerConfigValue(config_name, &module_config, 0);
-}
-
-void addModuleEnumConfig(const char *module_name,
-                         const char *name,
-                         int flags,
-                         void *privdata,
-                         int default_val,
-                         configEnum *enum_vals) {
-    sds config_name = sdscatfmt(sdsempty(), "%s.%s", module_name, name);
-    int config_dummy_address;
-    standardConfig module_config = createEnumConfig(config_name, NULL, flags | MODULE_CONFIG, enum_vals,
-                                                    config_dummy_address, default_val, NULL, NULL);
-    module_config.data.enumd.config = NULL;
-    module_config.privdata = privdata;
-    registerConfigValue(config_name, &module_config, 0);
-}
-
-void addModuleNumericConfig(const char *module_name,
-                            const char *name,
-                            int flags,
-                            void *privdata,
-                            long long default_val,
-                            int conf_flags,
-                            long long lower,
-                            long long upper) {
-    sds config_name = sdscatfmt(sdsempty(), "%s.%s", module_name, name);
-    long long config_dummy_address;
-    standardConfig module_config = createLongLongConfig(config_name, NULL, flags | MODULE_CONFIG, lower, upper,
-                                                        config_dummy_address, default_val, conf_flags, NULL, NULL);
-    module_config.data.numeric.config.ll = NULL;
-    module_config.privdata = privdata;
-    registerConfigValue(config_name, &module_config, 0);
-}
-
-void addModuleUnsignedNumericConfig(const char *module_name,
-                                    const char *name,
-                                    int flags,
-                                    void *privdata,
-                                    unsigned long long default_val,
-                                    int conf_flags,
-                                    unsigned long long lower,
-                                    unsigned long long upper) {
-    sds config_name = sdscatfmt(sdsempty(), "%s.%s", module_name, name);
-    unsigned long long config_dummy_address;
-    standardConfig module_config = createULongLongConfig(config_name, NULL, flags | MODULE_CONFIG, lower, upper,
-                                                         config_dummy_address, default_val, conf_flags, NULL, NULL);
-    module_config.data.numeric.config.ull = NULL;
-    module_config.privdata = privdata;
-    registerConfigValue(config_name, &module_config, 0);
 }
 
 /*-----------------------------------------------------------------------------

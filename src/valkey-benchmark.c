@@ -155,8 +155,6 @@ static struct config {
     _Atomic int is_updating_slots;
     _Atomic int slots_last_update;
     int enable_tracking;
-    int num_functions;
-    int num_keys_in_fcall;
     pthread_mutex_t liveclients_mutex;
     pthread_mutex_t is_updating_slots_mutex;
     int resp3; /* use RESP3 */
@@ -1963,10 +1961,6 @@ int parseOptions(int argc, char **argv) {
                 goto invalid;
         } else if (!strcmp(argv[i], "--enable-tracking")) {
             config.enable_tracking = 1;
-        } else if (!strcmp(argv[i], "--num-functions")) {
-            config.num_functions = atoi(argv[++i]);
-        } else if (!strcmp(argv[i], "--num-keys-in-fcall")) {
-            config.num_keys_in_fcall = atoi(argv[++i]);
         } else if (!strcmp(argv[i], "--dataset")) {
             if (lastarg) goto invalid;
             config.dataset_file = sdsnew(argv[++i]);
@@ -2192,12 +2186,6 @@ usage:
         "                    deterministically but their order of first use\n"
         "                    depends on thread scheduling.\n"
         "                    Default seed is based on time.\n"
-        " --num-functions <num>\n"
-        "                    Sets the number of functions present in the Lua lib that is\n"
-        "                    loaded when running the 'function_load' test. (default 10).\n"
-        " --num-keys-in-fcall <num>\n"
-        "                    Sets the number of keys passed to FCALL command when running\n"
-        "                    the 'fcall' test. (default 1)\n"
         " --dataset <file>   Path to CSV/TSV dataset file for field placeholder replacement.\n"
         "                    All fields auto-detected with natural content lengths.\n"
         " --maxdocs <num>    Maximum number of documents to load from dataset file.\n"
@@ -2331,46 +2319,6 @@ long long showThroughput(struct aeEventLoop *eventLoop, long long id, void *clie
     return SHOW_THROUGHPUT_INTERVAL;
 }
 
-char *generateFunctionScript(uint32_t num_functions, int with_keys) {
-    /* 64K buffer to hold script code */
-    const size_t buffer_len = 64 * 1024;
-    char *buffer = zmalloc(buffer_len);
-    memset(buffer, 0, buffer_len);
-
-    int written = snprintf(buffer, buffer_len, "#!lua name=benchlib\n");
-    while (num_functions > 0 && (buffer_len - written) > 0) {
-        assert(buffer_len - written > 0);
-        int n = 0;
-        if (with_keys) {
-            n = snprintf(buffer + written, buffer_len - written,
-                         "local function foo%u(keys, args)\nreturn keys[0]\nend\n",
-                         num_functions);
-        } else {
-            n = snprintf(buffer + written, buffer_len - written,
-                         "local function foo%u()\nreturn 0\nend\n",
-                         num_functions);
-        }
-
-        if (n < 0 || (size_t)n >= buffer_len - written) {
-            break;
-        }
-        written += n;
-
-        n = snprintf(buffer + written, buffer_len - written,
-                     "server.register_function('foo%u', foo%u)\n",
-                     num_functions,
-                     num_functions);
-        if (n < 0 || (size_t)n >= buffer_len - written) {
-            break;
-        }
-        written += n;
-
-        num_functions--;
-    }
-
-    return buffer;
-}
-
 /* Return true if the named test was selected using the -t command line
  * switch, or if all the tests are selected (no -t passed by user). */
 int test_is_selected(const char *name) {
@@ -2445,8 +2393,6 @@ int main(int argc, char **argv) {
     config.is_updating_slots = 0;
     config.slots_last_update = 0;
     config.enable_tracking = 0;
-    config.num_functions = 10;
-    config.num_keys_in_fcall = 1;
     config.resp3 = 0;
     config.dataset_file = NULL;
     config.max_documents = -1; /* -1 = unlimited */
@@ -2869,51 +2815,6 @@ int main(int argc, char **argv) {
         if (test_is_selected("xadd")) {
             len = valkeyFormatCommand(&cmd, "XADD mystream%s * myfield %s", tag, data);
             benchmark("XADD", cmd, len);
-            free(cmd);
-        }
-
-        if (test_is_selected("function_load")) {
-            char *script = generateFunctionScript(config.num_functions, 0);
-            len = valkeyFormatCommand(&cmd, "function load replace %s", script);
-            benchmark("FUNCTION LOAD", cmd, len);
-            zfree(script);
-            free(cmd);
-        }
-
-        if (test_is_selected("fcall")) {
-            char *script = generateFunctionScript(1, config.num_keys_in_fcall > 0);
-
-            valkeyContext *ctx = getValkeyContext(config.ct, config.conn_info.hostip, config.conn_info.hostport);
-            if (ctx == NULL) {
-                exit(1);
-            }
-
-            assert(ctx != NULL && ctx->err == 0);
-            void *reply = valkeyCommand(ctx, "FUNCTION LOAD REPLACE %s", script);
-
-            assert(reply != NULL);
-            freeReplyObject(reply);
-            valkeyFree(ctx);
-            zfree(script);
-
-            char **cmd_argv = zmalloc(sizeof(char *) * (config.num_keys_in_fcall + 3));
-            int ret = asprintf(&(cmd_argv[0]), "fcall");
-            UNUSED(ret);
-            ret = asprintf(&(cmd_argv[1]), "foo1");
-            UNUSED(ret);
-            ret = asprintf(&(cmd_argv[2]), "%d", config.num_keys_in_fcall);
-            UNUSED(ret);
-            for (int i = 0; i < config.num_keys_in_fcall; i++) {
-                ret = asprintf(&(cmd_argv[3 + i]), "key%d", i + 1);
-                UNUSED(ret);
-            }
-            len = valkeyFormatCommandArgv(&cmd, config.num_keys_in_fcall + 3, (const char **)cmd_argv, NULL);
-            for (int i = 0; i < config.num_keys_in_fcall + 3; i++) {
-                free(cmd_argv[i]);
-            }
-            zfree(cmd_argv);
-
-            benchmark("FCALL", cmd, len);
             free(cmd);
         }
 
