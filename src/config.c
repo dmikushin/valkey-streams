@@ -2750,65 +2750,6 @@ static int setConfigSocketBindOption(standardConfig *config, sds *argv, int argc
     return setConfigBindOption(config, argv, argc, err, server.bindaddr, &server.bindaddr_count);
 }
 
-static int setConfigRdmaBindOption(standardConfig *config, sds *argv, int argc, const char **err) {
-    UNUSED(config);
-    return setConfigBindOption(config, argv, argc, err, server.rdma_ctx_config.bindaddr, &server.rdma_ctx_config.bindaddr_count);
-}
-
-static sds getConfigRdmaBindOption(standardConfig *config) {
-    UNUSED(config);
-    return sdsjoin(server.rdma_ctx_config.bindaddr, server.rdma_ctx_config.bindaddr_count, " ");
-}
-
-static void rewriteConfigRdmaBindOption(standardConfig *config, const char *name, struct rewriteConfigState *state) {
-    UNUSED(config);
-
-    if (server.rdma_ctx_config.bindaddr_count) {
-        rewriteConfigBindOption(config, name, state, server.rdma_ctx_config.bindaddr,
-                                server.rdma_ctx_config.bindaddr_count);
-    }
-}
-
-static int applyRdmaBind(const char **err) {
-    connListener *rdma_listener = listenerByType(CONN_TYPE_RDMA);
-
-    if (!rdma_listener) {
-        *err = "No RDMA building support.";
-        return 0;
-    }
-
-    rdma_listener->bindaddr = server.rdma_ctx_config.bindaddr;
-    rdma_listener->bindaddr_count = server.rdma_ctx_config.bindaddr_count;
-    rdma_listener->port = server.rdma_ctx_config.port;
-    rdma_listener->ct = connectionByType(CONN_TYPE_RDMA);
-    if (changeListener(rdma_listener) == C_ERR) {
-        *err = "Failed to bind to specified addresses for RDMA.";
-        return 0;
-    }
-
-    return 1;
-}
-
-static int updateRdmaPort(const char **err) {
-    connListener *listener = listenerByType(CONN_TYPE_RDMA);
-
-    if (listener == NULL) {
-        *err = "No RDMA building support.";
-        return 0;
-    }
-
-    listener->bindaddr = server.rdma_ctx_config.bindaddr;
-    listener->bindaddr_count = server.rdma_ctx_config.bindaddr_count;
-    listener->port = server.rdma_ctx_config.port;
-    listener->ct = connectionByType(CONN_TYPE_RDMA);
-    if (changeListener(listener) == C_ERR) {
-        *err = "Unable to listen on this port for RDMA. Check server logs.";
-        return 0;
-    }
-
-    return 1;
-}
-
 static sds getConfigBindOption(standardConfig *config) {
     UNUSED(config);
     return sdsjoin(server.bindaddr, server.bindaddr_count, " ");
@@ -2967,9 +2908,6 @@ standardConfig static_configs[] = {
     createIntConfig("active-expire-effort", NULL, MODIFIABLE_CONFIG, 1, 10, server.active_expire_effort, 1, INTEGER_CONFIG, NULL, NULL), /* From 1 to 10. */
     createIntConfig("hz", NULL, MODIFIABLE_CONFIG, 0, INT_MAX, server.hz, CONFIG_DEFAULT_HZ, INTEGER_CONFIG, NULL, updateHZ),
     createIntConfig("watchdog-period", NULL, MODIFIABLE_CONFIG | HIDDEN_CONFIG, 0, INT_MAX, server.watchdog_period, 0, INTEGER_CONFIG, NULL, updateWatchdogPeriod),
-    createIntConfig("rdma-port", NULL, MODIFIABLE_CONFIG, 0, 65535, server.rdma_ctx_config.port, 0, INTEGER_CONFIG, NULL, updateRdmaPort),
-    createIntConfig("rdma-rx-size", NULL, IMMUTABLE_CONFIG, 64 * 1024, 16 * 1024 * 1024, server.rdma_ctx_config.rx_size, 1024 * 1024, INTEGER_CONFIG, NULL, NULL),
-    createIntConfig("rdma-completion-vector", NULL, IMMUTABLE_CONFIG, -1, 1024, server.rdma_ctx_config.completion_vector, -1, INTEGER_CONFIG, NULL, NULL),
 
     /* Unsigned int configs */
     createUIntConfig("maxclients", NULL, MODIFIABLE_CONFIG, 1, UINT_MAX, server.maxclients, 10000, INTEGER_CONFIG, NULL, updateMaxclients),
@@ -3016,9 +2954,6 @@ standardConfig static_configs[] = {
     createStringConfig("tls-cert-file", NULL, VOLATILE_CONFIG | MODIFIABLE_CONFIG, EMPTY_STRING_IS_NULL, server.tls_ctx_config.cert_file, NULL, NULL, applyTlsCfg),
     createStringConfig("tls-key-file", NULL, VOLATILE_CONFIG | MODIFIABLE_CONFIG, EMPTY_STRING_IS_NULL, server.tls_ctx_config.key_file, NULL, NULL, applyTlsCfg),
     createStringConfig("tls-key-file-pass", NULL, MODIFIABLE_CONFIG | SENSITIVE_CONFIG, EMPTY_STRING_IS_NULL, server.tls_ctx_config.key_file_pass, NULL, NULL, applyTlsCfg),
-    createStringConfig("tls-client-cert-file", NULL, VOLATILE_CONFIG | MODIFIABLE_CONFIG, EMPTY_STRING_IS_NULL, server.tls_ctx_config.client_cert_file, NULL, NULL, applyTlsCfg),
-    createStringConfig("tls-client-key-file", NULL, VOLATILE_CONFIG | MODIFIABLE_CONFIG, EMPTY_STRING_IS_NULL, server.tls_ctx_config.client_key_file, NULL, NULL, applyTlsCfg),
-    createStringConfig("tls-client-key-file-pass", NULL, MODIFIABLE_CONFIG | SENSITIVE_CONFIG, EMPTY_STRING_IS_NULL, server.tls_ctx_config.client_key_file_pass, NULL, NULL, applyTlsCfg),
     createStringConfig("tls-alt-cert-file", NULL, VOLATILE_CONFIG | MODIFIABLE_CONFIG, EMPTY_STRING_IS_NULL, server.tls_ctx_config.alt_cert_file, NULL, NULL, applyTlsCfg),
     createStringConfig("tls-alt-key-file", NULL, VOLATILE_CONFIG | MODIFIABLE_CONFIG, EMPTY_STRING_IS_NULL, server.tls_ctx_config.alt_key_file, NULL, NULL, applyTlsCfg),
     createStringConfig("tls-alt-key-file-pass", NULL, MODIFIABLE_CONFIG | SENSITIVE_CONFIG, EMPTY_STRING_IS_NULL, server.tls_ctx_config.alt_key_file_pass, NULL, NULL, applyTlsCfg),
@@ -3035,7 +2970,6 @@ standardConfig static_configs[] = {
     createSpecialConfig("client-output-buffer-limit", NULL, MODIFIABLE_CONFIG | MULTI_ARG_CONFIG, setConfigClientOutputBufferLimitOption, getConfigClientOutputBufferLimitOption, rewriteConfigClientOutputBufferLimitOption, NULL),
     createSpecialConfig("oom-score-adj-values", NULL, MODIFIABLE_CONFIG | MULTI_ARG_CONFIG, setConfigOOMScoreAdjValuesOption, getConfigOOMScoreAdjValuesOption, rewriteConfigOOMScoreAdjValuesOption, updateOOMScoreAdj),
     createSpecialConfig("bind", NULL, MODIFIABLE_CONFIG | MULTI_ARG_CONFIG, setConfigSocketBindOption, getConfigBindOption, rewriteConfigSocketBindOption, applyBind),
-    createSpecialConfig("rdma-bind", NULL, MODIFIABLE_CONFIG | MULTI_ARG_CONFIG, setConfigRdmaBindOption, getConfigRdmaBindOption, rewriteConfigRdmaBindOption, applyRdmaBind),
 
     /* NULL Terminator, this is dropped when we convert to the runtime array. */
     {NULL},

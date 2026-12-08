@@ -1951,11 +1951,9 @@ void initServerConfig(void) {
 
     server.tls_server_cert_expire_time = 0;
     server.tls_server_alt_cert_expire_time = 0;
-    server.tls_client_cert_expire_time = 0;
     server.tls_ca_cert_expire_time = 0;
     server.tls_server_cert_serial = NULL;
     server.tls_server_alt_cert_serial = NULL;
-    server.tls_client_cert_serial = NULL;
     server.tls_ca_cert_serial = NULL;
 
     resetServerSaveParams();
@@ -2605,17 +2603,6 @@ void initListeners(void) {
         listener->bindaddr_count = 1;
         listener->ct = ct;
         listener->priv = &server.unix_ctx_config; /* Unix socket specified */
-    }
-
-    if (server.rdma_ctx_config.port != 0) {
-        ct = connectionByType(CONN_TYPE_RDMA);
-        if (!ct) serverPanic("Failed finding connection listener of %s", getConnectionTypeName(CONN_TYPE_RDMA));
-        listener = &server.listeners[CONN_TYPE_RDMA];
-        listener->bindaddr = server.rdma_ctx_config.bindaddr;
-        listener->bindaddr_count = server.rdma_ctx_config.bindaddr_count;
-        listener->port = server.rdma_ctx_config.port;
-        listener->ct = ct;
-        listener->priv = &server.rdma_ctx_config;
     }
 
     /* create all the configured listener, and add handler to start to accept */
@@ -4800,11 +4787,6 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
             tls_server_alt_seconds_remaining = server.tls_server_alt_cert_expire_time - (long long)server.unixtime;
             if (tls_server_alt_seconds_remaining < 0) tls_server_alt_seconds_remaining = 0;
         }
-        long long tls_client_seconds_remaining = 0;
-        if (server.tls_client_cert_expire_time > 0) {
-            tls_client_seconds_remaining = server.tls_client_cert_expire_time - (long long)server.unixtime;
-            if (tls_client_seconds_remaining < 0) tls_client_seconds_remaining = 0;
-        }
         long long tls_ca_seconds_remaining = 0;
         if (server.tls_ca_cert_expire_time > 0) {
             tls_ca_seconds_remaining = server.tls_ca_cert_expire_time - (long long)server.unixtime;
@@ -4817,8 +4799,6 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                 "tls_server_cert_expires_in_seconds:%lld\r\n", tls_server_seconds_remaining,
                 "tls_server_alt_cert_serial:%s\r\n", server.tls_server_alt_cert_serial ? server.tls_server_alt_cert_serial : "none",
                 "tls_server_alt_cert_expires_in_seconds:%lld\r\n", tls_server_alt_seconds_remaining,
-                "tls_client_cert_serial:%s\r\n", server.tls_client_cert_serial ? server.tls_client_cert_serial : "none",
-                "tls_client_cert_expires_in_seconds:%lld\r\n", tls_client_seconds_remaining,
                 "tls_ca_cert_serial:%s\r\n", server.tls_ca_cert_serial ? server.tls_ca_cert_serial : "none",
                 "tls_ca_cert_expires_in_seconds:%lld\r\n", tls_ca_seconds_remaining));
     }

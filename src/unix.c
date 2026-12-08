@@ -173,7 +173,6 @@ static ConnectionType CT_Unix = {
     .closeListener = connUnixCloseListener,
 
     /* create/shutdown/close connection */
-    .conn_create = connCreateUnix,
     .conn_create_accepted = connCreateAcceptedUnix,
     .shutdown = connUnixShutdown,
     .close = connUnixClose,

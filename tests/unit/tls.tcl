@@ -106,27 +106,6 @@ start_server {tags {"tls"}} {
             r CONFIG SET tls-ciphers "DEFAULT"
         }
 
-        test {TLS: Verify tls-cert-file is also used as a client cert if none specified} {
-            set master [srv 0 client]
-            set master_host [srv 0 host]
-            set master_port [srv 0 port]
-
-            # Use a non-restricted client/server cert for the replica
-            set valkey_crt [format "%s/tests/tls/valkey.crt" [pwd]]
-            set valkey_key [format "%s/tests/tls/valkey.key" [pwd]]
-
-            start_server [list overrides [list tls-cert-file $valkey_crt tls-key-file $valkey_key] \
-                               omit [list tls-client-cert-file tls-client-key-file]] {
-                set replica [srv 0 client]
-                $replica replicaof $master_host $master_port
-                wait_for_condition 30 100 {
-                    [string match {*master_link_status:up*} [$replica info replication]]
-                } else {
-                    fail "Can't authenticate to master using just tls-cert-file!"
-                }
-            }
-        }
-
         test {TLS: basic dual certificates support} {
             # backup current certificates
             set orig_server_crt [lindex [r config get tls-cert-file] 1]
@@ -668,14 +647,14 @@ start_server {} {
             skip "TLS enabled"
         }
         set info [r info tls]
-        foreach field {tls_server_cert_serial tls_client_cert_serial tls_ca_cert_serial} {
+        foreach field {tls_server_cert_serial tls_ca_cert_serial} {
             set pattern [format {%s:([^\r\n]+)} $field]
             if {![regexp $pattern $info -> value]} {
                 fail "INFO tls missing $field"
             }
             assert_equal "none" $value
         }
-        foreach field {tls_server_cert_expires_in_seconds tls_client_cert_expires_in_seconds tls_ca_cert_expires_in_seconds} {
+        foreach field {tls_server_cert_expires_in_seconds tls_ca_cert_expires_in_seconds} {
             set pattern [format {%s:(-?[0-9]+)} $field]
             if {![regexp $pattern $info -> value]} {
                 fail "INFO tls missing $field"
@@ -693,9 +672,6 @@ start_server {tags {"tls"}} {
                 fail "INFO tls missing tls_server_cert_serial"
             }
             assert {$server_serial ne "none"}
-            set client_serial [getInfoProperty $info1 tls_client_cert_serial]
-            assert_not_equal $client_serial {}
-            assert {$client_serial ne "none"}
             if {![regexp {tls_ca_cert_serial:([^\r\n]+)} $info1 -> ca_serial]} {
                 fail "INFO tls missing tls_ca_cert_serial"
             }
@@ -704,7 +680,7 @@ start_server {tags {"tls"}} {
                 fail "INFO tls missing tls_server_cert_expires_in_seconds"
             }
             assert_morethan $expire1 0
-            foreach field {tls_client_cert_expires_in_seconds tls_ca_cert_expires_in_seconds} {
+            foreach field {tls_ca_cert_expires_in_seconds} {
                 set pattern [format {%s:(-?[0-9]+)} $field]
                 if {![regexp $pattern $info1 -> exp_value]} {
                     fail "INFO tls missing $field"
@@ -787,20 +763,6 @@ start_server {tags {"tls"}} {
             }
         }
 
-        test {TLS: INFO tls shows none for missing client cert} {
-            start_server [list overrides [list tls-auth-clients no] \
-                               omit [list tls-client-cert-file tls-client-key-file]] {
-                set info [r info tls]
-                set client_serial [getInfoProperty $info tls_client_cert_serial]
-                assert_not_equal $client_serial {}
-                assert_equal "none" $client_serial
-                if {![regexp {tls_client_cert_expires_in_seconds:(-?[0-9]+)} $info -> client_exp]} {
-                    fail "INFO tls missing tls_client_cert_expires_in_seconds"
-                }
-                assert_equal 0 $client_exp
-            }
-        }
-
         test {TLS: INFO tls clears expiration countdown when TLS disabled} {
             set host [srv 0 host]
             set tls_port [srv 0 port]
@@ -816,7 +778,6 @@ start_server {tags {"tls"}} {
             $plain_client CONFIG SET port $plain_port
 
             $plain_client CONFIG SET tls-port $tls_port
-            $plain_client CONFIG SET tls-replication yes
 
             wait_for_condition 50 100 {
                 [catch {set tls_client [valkey $host $tls_port 0 1]} err] == 0
@@ -832,22 +793,19 @@ start_server {tags {"tls"}} {
 
             $tls_client close
 
-            $plain_client CONFIG SET tls-replication no
             $plain_client CONFIG SET tls-port 0
 
             wait_for_condition 50 100 {
                 [regexp {tls_server_cert_serial:none} [$plain_client info tls]] &&
-                [regexp {tls_client_cert_serial:none} [$plain_client info tls]] &&
                 [regexp {tls_ca_cert_serial:none} [$plain_client info tls]] &&
                 [regexp {tls_server_cert_expires_in_seconds:0} [$plain_client info tls]] &&
-                [regexp {tls_client_cert_expires_in_seconds:0} [$plain_client info tls]] &&
                 [regexp {tls_ca_cert_expires_in_seconds:0} [$plain_client info tls]]
             } else {
                 fail "Timed out waiting for TLS to disable"
             }
 
             set info_disabled [$plain_client info tls]
-            foreach field {tls_server_cert_serial tls_client_cert_serial tls_ca_cert_serial} {
+            foreach field {tls_server_cert_serial tls_ca_cert_serial} {
                 set pattern [format {%s:([^\r\n]+)} $field]
                 if {![regexp $pattern $info_disabled -> serial_value]} {
                     fail "INFO tls missing $field (disabled)"
@@ -858,7 +816,7 @@ start_server {tags {"tls"}} {
                 fail "INFO tls missing tls_server_cert_expires_in_seconds (disabled)"
             }
             assert_equal 0 $expire_disabled
-            foreach field {tls_client_cert_expires_in_seconds tls_ca_cert_expires_in_seconds} {
+            foreach field {tls_ca_cert_expires_in_seconds} {
                 set pattern [format {%s:(-?[0-9]+)} $field]
                 if {![regexp $pattern $info_disabled -> exp_value]} {
                     fail "INFO tls missing $field (disabled)"
@@ -883,22 +841,18 @@ start_server {tags {"tls"}} {
             # Ensure the plaintext listener is active in case a prior test disabled it.
             $plain_client CONFIG SET port $plain_port
 
-            $plain_client CONFIG SET tls-replication no
             $plain_client CONFIG SET tls-port 0
 
             wait_for_condition 50 100 {
                 [regexp {tls_server_cert_serial:none} [$plain_client info tls]] &&
-                [regexp {tls_client_cert_serial:none} [$plain_client info tls]] &&
                 [regexp {tls_ca_cert_serial:none} [$plain_client info tls]] &&
                 [regexp {tls_server_cert_expires_in_seconds:0} [$plain_client info tls]] &&
-                [regexp {tls_client_cert_expires_in_seconds:0} [$plain_client info tls]] &&
                 [regexp {tls_ca_cert_expires_in_seconds:0} [$plain_client info tls]]
             } else {
                 fail "Timed out waiting for TLS to disable"
             }
 
             $plain_client CONFIG SET tls-port $tls_port
-            $plain_client CONFIG SET tls-replication yes
 
             wait_for_condition 50 100 {
                 [catch {set tls_client [valkey $host $tls_port 0 1]} err] == 0
@@ -907,7 +861,7 @@ start_server {tags {"tls"}} {
             }
 
             set info_reenabled [$tls_client info tls]
-            foreach field {tls_server_cert_serial tls_client_cert_serial tls_ca_cert_serial} {
+            foreach field {tls_server_cert_serial tls_ca_cert_serial} {
                 set pattern [format {%s:([^\r\n]+)} $field]
                 if {![regexp $pattern $info_reenabled -> serial_enabled]} {
                     fail "INFO tls missing $field after re-enable"
@@ -918,7 +872,7 @@ start_server {tags {"tls"}} {
                 fail "INFO tls missing tls_server_cert_expires_in_seconds (re-enabled)"
             }
             assert_morethan $expire_reenabled 0
-            foreach field {tls_client_cert_expires_in_seconds tls_ca_cert_expires_in_seconds} {
+            foreach field {tls_ca_cert_expires_in_seconds} {
                 set pattern [format {%s:(-?[0-9]+)} $field]
                 if {![regexp $pattern $info_reenabled -> exp_value]} {
                     fail "INFO tls missing $field (re-enabled)"

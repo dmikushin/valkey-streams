@@ -69,7 +69,6 @@
 #endif
 
 SSL_CTX *valkey_tls_ctx = NULL;
-SSL_CTX *valkey_tls_client_ctx = NULL;
 
 static int parseProtocolsConfig(const char *str) {
     int i, count = 0;
@@ -206,10 +205,6 @@ static void tlsCleanup(void) {
     if (valkey_tls_ctx) {
         SSL_CTX_free(valkey_tls_ctx);
         valkey_tls_ctx = NULL;
-    }
-    if (valkey_tls_client_ctx) {
-        SSL_CTX_free(valkey_tls_client_ctx);
-        valkey_tls_client_ctx = NULL;
     }
     tlsClearAllCertInfo();
     tlsClearServerCertInfo(&active_cert_info);
@@ -436,12 +431,6 @@ static void tlsRefreshServerCertInfo(void) {
                        &server.tls_server_alt_cert_expire_time, &server.tls_server_alt_cert_serial);
 }
 
-static void tlsRefreshClientCertInfo(void) {
-    if (tlsUpdateCertInfoFromCtx(valkey_tls_client_ctx, &server.tls_client_cert_expire_time, &server.tls_client_cert_serial) == C_ERR) {
-        tlsClearCertInfo(&server.tls_client_cert_expire_time, &server.tls_client_cert_serial);
-    }
-}
-
 static void tlsRefreshCACertInfo(void) {
     long long file_expiry = 0, dir_expiry = 0;
     sds file_serial = NULL, dir_serial = NULL;
@@ -475,7 +464,6 @@ static void tlsRefreshCACertInfo(void) {
 
 static void tlsRefreshAllCertInfo(void) {
     tlsRefreshServerCertInfo();
-    tlsRefreshClientCertInfo();
     tlsRefreshCACertInfo();
 }
 
@@ -494,17 +482,15 @@ static int tlsPasswordCallback(char *buf, int size, int rwflag, void *u) {
     return (int)pass_len;
 }
 
-/* Create a *base* SSL_CTX using the SSL configuration provided. The base context
- * includes everything that's common for both client-side and server-side connections.
- */
-static SSL_CTX *createSSLContext(serverTLSContextConfig *ctx_config, int protocols, int client, tlsServerCertInfo *out_info) {
-    const char *cert_file = client ? ctx_config->client_cert_file : ctx_config->cert_file;
-    const char *key_file = client ? ctx_config->client_key_file : ctx_config->key_file;
-    const char *key_file_pass = client ? ctx_config->client_key_file_pass : ctx_config->key_file_pass;
+/* Create a *base* SSL_CTX using the SSL configuration provided. */
+static SSL_CTX *createSSLContext(serverTLSContextConfig *ctx_config, int protocols, tlsServerCertInfo *out_info) {
+    const char *cert_file = ctx_config->cert_file;
+    const char *key_file = ctx_config->key_file;
+    const char *key_file_pass = ctx_config->key_file_pass;
 
-    const char *alt_cert_file = client ? NULL : ctx_config->alt_cert_file;
-    const char *alt_key_file = client ? NULL : ctx_config->alt_key_file;
-    const char *alt_key_file_pass = client ? NULL : ctx_config->alt_key_file_pass;
+    const char *alt_cert_file = ctx_config->alt_cert_file;
+    const char *alt_key_file = ctx_config->alt_key_file;
+    const char *alt_key_file_pass = ctx_config->alt_key_file_pass;
     char errbuf[256];
     SSL_CTX *ctx = NULL;
     EVP_PKEY *primary_pkey = NULL;
@@ -624,15 +610,12 @@ error:
 /* Helper function to create SSL contexts from config.
  * This does the CPU-intensive work of parsing certificates and creating SSL contexts.
  * Returns C_OK on success, C_ERR on failure.
- * On success, *ctx and *client_ctx are set (client_ctx may be NULL).
- * On failure, both are set to NULL. */
+ * On success, *ctx is set; on failure, it is set to NULL. */
 static int tlsCreateContexts(serverTLSContextConfig *ctx_config,
                              SSL_CTX **out_ctx,
-                             SSL_CTX **out_client_ctx,
                              tlsServerCertInfo *out_info) {
     char errbuf[256];
     SSL_CTX *ctx = NULL;
-    SSL_CTX *client_ctx = NULL;
 
     if (!ctx_config->cert_file) {
         serverLog(LL_WARNING, "No tls-cert-file configured!");
@@ -665,7 +648,7 @@ static int tlsCreateContexts(serverTLSContextConfig *ctx_config,
     if (protocols == -1) goto error;
 
     /* Create server side/general context */
-    ctx = createSSLContext(ctx_config, protocols, 0, out_info);
+    ctx = createSSLContext(ctx_config, protocols, out_info);
     if (!ctx) goto error;
 
     if (ctx_config->session_caching) {
@@ -744,22 +727,13 @@ static int tlsCreateContexts(serverTLSContextConfig *ctx_config,
 #endif
     }
 
-    /* If a client-side certificate is configured, create an explicit client context */
-    if (ctx_config->client_cert_file && ctx_config->client_key_file) {
-        client_ctx = createSSLContext(ctx_config, protocols, 1, NULL);
-        if (!client_ctx) goto error;
-    }
-
     *out_ctx = ctx;
-    *out_client_ctx = client_ctx;
     return C_OK;
 
 error:
     if (out_info) tlsClearServerCertInfo(out_info);
     if (ctx) SSL_CTX_free(ctx);
-    if (client_ctx) SSL_CTX_free(client_ctx);
     *out_ctx = NULL;
-    *out_client_ctx = NULL;
     return C_ERR;
 }
 
@@ -769,8 +743,6 @@ typedef struct {
     unsigned int cert_fingerprint_len;
     unsigned char alt_cert_fingerprint[EVP_MAX_MD_SIZE];
     unsigned int alt_cert_fingerprint_len;
-    unsigned char client_cert_fingerprint[EVP_MAX_MD_SIZE];
-    unsigned int client_cert_fingerprint_len;
     unsigned char ca_cert_fingerprint[EVP_MAX_MD_SIZE];
     unsigned int ca_cert_fingerprint_len;
     ino_t ca_cert_dir_inode;
@@ -779,15 +751,12 @@ typedef struct {
     time_t key_file_mtime;
     ino_t alt_key_file_inode;
     time_t alt_key_file_mtime;
-    ino_t client_key_file_inode;
-    time_t client_key_file_mtime;
 } tlsMaterialsMetadata;
 
-/* Pending TLS reload that holds both SSL contexts and their metadata.
+/* Pending TLS reload that holds the SSL context and its metadata.
  * Updated serially by BIO thread, applied atomically by main thread. */
 typedef struct {
     SSL_CTX *ctx;
-    SSL_CTX *client_ctx;
     tlsMaterialsMetadata metadata;
     tlsServerCertInfo cert_info;
 } tlsPendingReload;
@@ -830,7 +799,6 @@ static void captureMetadata(serverTLSContextConfig *ctx_config, tlsMaterialsMeta
     /* Certificate files: fingerprint-based detection */
     getCertFingerprint(ctx_config->cert_file, metadata->cert_fingerprint, &metadata->cert_fingerprint_len);
     getCertFingerprint(ctx_config->alt_cert_file, metadata->alt_cert_fingerprint, &metadata->alt_cert_fingerprint_len);
-    getCertFingerprint(ctx_config->client_cert_file, metadata->client_cert_fingerprint, &metadata->client_cert_fingerprint_len);
     getCertFingerprint(ctx_config->ca_cert_file, metadata->ca_cert_fingerprint, &metadata->ca_cert_fingerprint_len);
 
     /* Key files and CA dir: inode + mtime */
@@ -847,10 +815,6 @@ static void captureMetadata(serverTLSContextConfig *ctx_config, tlsMaterialsMeta
         metadata->alt_key_file_inode = st.st_ino;
         metadata->alt_key_file_mtime = st.st_mtime;
     }
-    if (ctx_config->client_key_file && stat(ctx_config->client_key_file, &st) == 0) {
-        metadata->client_key_file_inode = st.st_ino;
-        metadata->client_key_file_mtime = st.st_mtime;
-    }
 }
 
 /* Compare two metadata structures to detect changes. */
@@ -863,11 +827,6 @@ static int metadataChanged(const tlsMaterialsMetadata *old, const tlsMaterialsMe
 
     if (old->alt_cert_fingerprint_len != new->alt_cert_fingerprint_len ||
         (new->alt_cert_fingerprint_len > 0 && memcmp(old->alt_cert_fingerprint, new->alt_cert_fingerprint, new->alt_cert_fingerprint_len) != 0)) {
-        return 1;
-    }
-
-    if (old->client_cert_fingerprint_len != new->client_cert_fingerprint_len ||
-        (new->client_cert_fingerprint_len > 0 && memcmp(old->client_cert_fingerprint, new->client_cert_fingerprint, new->client_cert_fingerprint_len) != 0)) {
         return 1;
     }
 
@@ -884,9 +843,6 @@ static int metadataChanged(const tlsMaterialsMetadata *old, const tlsMaterialsMe
         return 1;
     }
     if (old->alt_key_file_inode != new->alt_key_file_inode || old->alt_key_file_mtime != new->alt_key_file_mtime) {
-        return 1;
-    }
-    if (old->client_key_file_inode != new->client_key_file_inode || old->client_key_file_mtime != new->client_key_file_mtime) {
         return 1;
     }
 
@@ -911,7 +867,6 @@ static pthread_mutex_t pending_reload_mutex = PTHREAD_MUTEX_INITIALIZER;
 static int tlsConfigure(void *priv, int reconfigure, bool background) {
     serverTLSContextConfig *ctx_config = (serverTLSContextConfig *)priv;
     SSL_CTX *ctx = NULL;
-    SSL_CTX *client_ctx = NULL;
 
     if (!reconfigure && valkey_tls_ctx) {
         return C_OK;
@@ -935,7 +890,7 @@ static int tlsConfigure(void *priv, int reconfigure, bool background) {
         serverLog(LL_NOTICE, "TLS materials changed, reloading in background");
 
         tlsServerCertInfo cert_info = {0};
-        if (tlsCreateContexts(ctx_config, &ctx, &client_ctx, &cert_info) == C_ERR) {
+        if (tlsCreateContexts(ctx_config, &ctx, &cert_info) == C_ERR) {
             serverLog(LL_WARNING, "Background TLS reload failed");
             return C_ERR;
         }
@@ -943,12 +898,10 @@ static int tlsConfigure(void *priv, int reconfigure, bool background) {
         pthread_mutex_lock(&pending_reload_mutex);
         if (pending_reload.ctx) {
             SSL_CTX_free(pending_reload.ctx);
-            SSL_CTX_free(pending_reload.client_ctx);
             tlsClearServerCertInfo(&pending_reload.cert_info);
             serverLog(LL_DEBUG, "Replacing previous pending TLS reload");
         }
         pending_reload.ctx = ctx;
-        pending_reload.client_ctx = client_ctx;
         pending_reload.metadata = new_metadata;
         pending_reload.cert_info = cert_info;
         pthread_mutex_unlock(&pending_reload_mutex);
@@ -956,14 +909,12 @@ static int tlsConfigure(void *priv, int reconfigure, bool background) {
         serverLog(LL_DEBUG, "Background TLS reload parsed TLS materials successfully");
     } else {
         tlsServerCertInfo cert_info = {0};
-        if (tlsCreateContexts(ctx_config, &ctx, &client_ctx, &cert_info) == C_ERR) {
+        if (tlsCreateContexts(ctx_config, &ctx, &cert_info) == C_ERR) {
             return C_ERR;
         }
 
         SSL_CTX_free(valkey_tls_ctx);
-        SSL_CTX_free(valkey_tls_client_ctx);
         valkey_tls_ctx = ctx;
-        valkey_tls_client_ctx = client_ctx;
         tlsClearServerCertInfo(&active_cert_info);
         active_cert_info = cert_info;
         captureMetadata(ctx_config, &active_metadata);
@@ -1000,7 +951,6 @@ void tlsApplyPendingReload(void) {
 
     if (!metadataChanged(&active_metadata, &pending_reload.metadata)) {
         SSL_CTX_free(pending_reload.ctx);
-        SSL_CTX_free(pending_reload.client_ctx);
         tlsClearServerCertInfo(&pending_reload.cert_info);
         memset(&pending_reload, 0, sizeof(pending_reload));
         pthread_mutex_unlock(&pending_reload_mutex);
@@ -1013,17 +963,14 @@ void tlsApplyPendingReload(void) {
     pthread_mutex_unlock(&pending_reload_mutex);
 
     SSL_CTX *old_ctx = valkey_tls_ctx;
-    SSL_CTX *old_client_ctx = valkey_tls_client_ctx;
 
     valkey_tls_ctx = local_pending.ctx;
-    valkey_tls_client_ctx = local_pending.client_ctx;
 
     active_metadata = local_pending.metadata;
     tlsClearServerCertInfo(&active_cert_info);
     active_cert_info = local_pending.cert_info;
 
     SSL_CTX_free(old_ctx);
-    SSL_CTX_free(old_client_ctx);
 
     tlsRefreshAllCertInfo();
 
@@ -1061,7 +1008,6 @@ static ConnectionType CT_TLS;
 
 #define TLS_CONN_FLAG_READ_WANT_WRITE (1 << 0)
 #define TLS_CONN_FLAG_WRITE_WANT_READ (1 << 1)
-#define TLS_CONN_FLAG_FD_SET (1 << 2)
 #define TLS_CONN_FLAG_POSTPONE_UPDATE_STATE (1 << 3)
 #define TLS_CONN_FLAG_HAS_PENDING (1 << 4)
 #define TLS_CONN_FLAG_ACCEPT_ERROR (1 << 5)
@@ -1087,9 +1033,8 @@ static void updateTLSError(tls_connection *conn) {
     ERR_error_string_n(ERR_get_error(), conn->ssl_error, 512);
 }
 
-static connection *createTLSConnection(int client_side) {
+static connection *createTLSConnection(void) {
     SSL_CTX *ctx = valkey_tls_ctx;
-    if (client_side && valkey_tls_client_ctx) ctx = valkey_tls_client_ctx;
     tls_connection *conn = zcalloc(sizeof(tls_connection));
     conn->c.type = &CT_TLS;
     conn->c.fd = -1;
@@ -1100,10 +1045,6 @@ static connection *createTLSConnection(int client_side) {
         conn->c.state = CONN_STATE_ERROR;
     }
     return (connection *)conn;
-}
-
-static connection *connCreateTLS(void) {
-    return createTLSConnection(1);
 }
 
 /* Create a new TLS connection that is already associated with
@@ -1117,7 +1058,7 @@ static connection *connCreateTLS(void) {
  */
 static connection *connCreateAcceptedTLS(int fd, void *priv) {
     int require_auth = *(int *)priv;
-    tls_connection *conn = (tls_connection *)createTLSConnection(0);
+    tls_connection *conn = (tls_connection *)createTLSConnection();
     conn->c.fd = fd;
     if (conn->c.state == CONN_STATE_ERROR) return (connection *)conn;
     conn->c.state = CONN_STATE_ACCEPTING;
@@ -1469,41 +1410,7 @@ static void TLSAccept(void *_conn) {
 }
 
 static void tlsHandleEvent(tls_connection *conn, int mask) {
-    int ret, conn_error;
-
     switch (conn->c.state) {
-    case CONN_STATE_CONNECTING:
-        conn_error = anetGetError(conn->c.fd);
-        if (conn_error) {
-            conn->c.last_errno = conn_error;
-            conn->c.state = CONN_STATE_ERROR;
-        } else {
-            ERR_clear_error();
-            if (!(conn->flags & TLS_CONN_FLAG_FD_SET)) {
-                SSL_set_fd(conn->ssl, conn->c.fd);
-                conn->flags |= TLS_CONN_FLAG_FD_SET;
-            }
-            ret = SSL_connect(conn->ssl);
-            if (ret <= 0) {
-                if (!handleSSLReturnCode(conn, ret)) {
-                    registerSSLEvent(conn);
-                    /* Avoid hitting UpdateSSLEvent, which knows nothing
-                     * of what SSL_connect() wants and instead looks at our
-                     * R/W handlers.
-                     */
-                    return;
-                }
-
-                /* If not handled, it's an error */
-                conn->c.state = CONN_STATE_ERROR;
-            } else {
-                conn->c.state = CONN_STATE_CONNECTED;
-            }
-        }
-
-        if (!callHandler((connection *)conn, conn->c.conn_handler)) return;
-        conn->c.conn_handler = NULL;
-        break;
     case CONN_STATE_ACCEPTING:
         if (connTLSAccept((connection *)conn, NULL) == C_ERR || conn->c.state != CONN_STATE_CONNECTED) return;
         break;
@@ -1874,7 +1781,6 @@ static ConnectionType CT_TLS = {
     .closeListener = connTLSCloseListener,
 
     /* create/shutdown/close connection */
-    .conn_create = connCreateTLS,
     .conn_create_accepted = connCreateAcceptedTLS,
     .shutdown = connTLSShutdown,
     .close = connTLSClose,
@@ -1940,6 +1846,5 @@ static void tlsClearCACertInfo(void) {
 static void tlsClearAllCertInfo(void) {
     tlsClearCertInfo(&server.tls_server_cert_expire_time, &server.tls_server_cert_serial);
     tlsClearCertInfo(&server.tls_server_alt_cert_expire_time, &server.tls_server_alt_cert_serial);
-    tlsClearCertInfo(&server.tls_client_cert_expire_time, &server.tls_client_cert_serial);
     tlsClearCACertInfo();
 }

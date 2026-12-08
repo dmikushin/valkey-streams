@@ -571,8 +571,6 @@ proc start_server {options {code undefined}} {
     if {$::tls} {
         dict set config "tls-cert-file" [format "%s/tests/tls/server.crt" [pwd]]
         dict set config "tls-key-file" [format "%s/tests/tls/server.key" [pwd]]
-        dict set config "tls-client-cert-file" [format "%s/tests/tls/client.crt" [pwd]]
-        dict set config "tls-client-key-file" [format "%s/tests/tls/client.key" [pwd]]
         dict set config "tls-dh-params-file" [format "%s/tests/tls/valkey.dh" [pwd]]
         dict set config "tls-ca-cert-file" [format "%s/tests/tls/ca.crt" [pwd]]
         dict set config "loglevel" "debug"
@@ -602,7 +600,6 @@ proc start_server {options {code undefined}} {
         set pport [find_available_port $::baseport $::portcount]
         dict set config "port" $pport
         dict set config "tls-port" $port
-        dict set config "tls-replication" "yes"
     } else {
         dict set config port $port
     }

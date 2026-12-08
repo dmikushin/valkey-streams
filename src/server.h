@@ -1064,9 +1064,6 @@ typedef struct serverTLSContextConfig {
     char *cert_file;            /* Server side and optionally client side cert file name */
     char *key_file;             /* Private key filename for cert_file */
     char *key_file_pass;        /* Optional password for key_file */
-    char *client_cert_file;     /* Certificate to use as a client; if none, use cert_file */
-    char *client_key_file;      /* Private key filename for client_cert_file */
-    char *client_key_file_pass; /* Optional password for client_key_file */
     char *alt_cert_file;        /* Alternate server side cert file name */
     char *alt_key_file;         /* Private key filename for alt_cert_file */
     char *alt_key_file_pass;    /* Optional password for alt_key_file */
@@ -1092,17 +1089,6 @@ typedef struct serverUnixContextConfig {
     char *group;       /* UNIX socket group */
     unsigned int perm; /* UNIX socket permission (see mode_t) */
 } serverUnixContextConfig;
-
-/*-----------------------------------------------------------------------------
- * RDMA Context Configuration
- *----------------------------------------------------------------------------*/
-typedef struct serverRdmaContextConfig {
-    char *bindaddr[CONFIG_BINDADDR_MAX];
-    int bindaddr_count;
-    int port;
-    int rx_size;
-    int completion_vector;
-} serverRdmaContextConfig;
 
 /*-----------------------------------------------------------------------------
  * AOF manifest definition
@@ -1513,14 +1499,11 @@ struct valkeyServer {
     serverTLSContextConfig tls_ctx_config;
     long long tls_server_cert_expire_time;
     long long tls_server_alt_cert_expire_time;
-    long long tls_client_cert_expire_time;
     long long tls_ca_cert_expire_time;
     sds tls_server_cert_serial;
     sds tls_server_alt_cert_serial;
-    sds tls_client_cert_serial;
     sds tls_ca_cert_serial;
     serverUnixContextConfig unix_ctx_config;
-    serverRdmaContextConfig rdma_ctx_config;
     /* cpu affinity */
     char *server_cpulist;         /* cpu affinity list of server main/io thread. */
     char *bio_cpulist;            /* cpu affinity list of bio thread. */
@@ -2018,11 +2001,10 @@ void waitForClientIO(client *c);
 void ioThreadReadQueryFromClient(client *c);
 void ioThreadWriteToClient(client *c);
 int canParseCommand(client *c);
-int processClientIOReadsDone(client *c);
+void processClientIOReadsDone(client *c);
 void processClientIOWriteDone(client *c);
 void releaseReplyReferences(client *c);
 void resetLastWrittenBuf(client *c);
-int clientConnPostponeMask(client *c);
 
 /* logreqres.c - logging of requests and responses */
 void reqresReset(client *c, int free_buf);

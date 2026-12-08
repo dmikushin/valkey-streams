@@ -993,33 +993,15 @@ int trySendAcceptToIOThreads(connection *conn) {
 static void handleReadJobs(client **read_jobs, int read_count) {
     server.stat_io_reads_pending -= read_count;
     serverAssert(server.stat_io_reads_pending >= 0);
-    uint64_t read_client_ids[JOB_BATCH_SIZE];
-    int id_count = 0;
     /* process each client */
     for (int i = 0; i < read_count; i++) {
-        client *c = read_jobs[i];
-        uint64_t id = c->id;
-        if (processClientIOReadsDone(c)) read_client_ids[id_count++] = id;
+        processClientIOReadsDone(read_jobs[i]);
     }
 
     /* Process commands in batch if we processed any reads */
     if (read_count) {
         server.stat_io_reads_processed += read_count;
         processClientsCommandsBatch();
-
-        /* Resume transport after draining pending input and command queue. */
-        for (int i = 0; i < id_count; i++) {
-            client *c = lookupClientByID(read_client_ids[i]);
-            if (!c || !c->conn) continue;
-
-            if (processPendingCommandAndInputBuffer(c) == C_ERR) continue;
-            beforeNextClient(c);
-
-            c = lookupClientByID(read_client_ids[i]);
-            if (!c || !c->conn) continue;
-            connSetPostponeUpdateState(c->conn, clientConnPostponeMask(c));
-            connUpdateState(c->conn);
-        }
     }
 }
 

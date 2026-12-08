@@ -112,6 +112,16 @@ static void testLevelTriggeredCallback(aeEventLoop *el, int fd, void *privdata, 
     }
 }
 
+/* A connection object not yet bound to a socket. The connection types only
+ * build accepted connections; fd -1 and state NONE make it a blank one.
+ * The TLS type reads its client-auth mode from priv. */
+static connection *createBlankConnection(ConnectionType *ct) {
+    int tls_auth_clients = 0;
+    connection *conn = connCreateAccepted(ct, -1, &tls_auth_clients);
+    conn->state = CONN_STATE_NONE;
+    return conn;
+}
+
 static void dummyConnectionHandler(struct connection *conn) {
     UNUSED(conn);
 }
@@ -186,7 +196,7 @@ TEST_F(SocketPrioritizationTest, DynamicPreemptionIntervalThreshold) {
 TEST_P(SocketPrioritizationConnTest, ConnectionPriorityMetadataAndHelpers) {
     ConnectionType *ct = connectionByType(GetParam());
     if (ct == NULL) return;
-    connection *conn = connCreate(ct);
+    connection *conn = createBlankConnection(ct);
     ASSERT_NE(conn, (connection *)NULL);
 
     /* Default priority should be normal (false) */
@@ -212,7 +222,7 @@ TEST_P(SocketPrioritizationConnTest, DynamicPriorityUpdateOnActiveConnection) {
     int read_fd = fds[0];
     int write_fd = fds[1];
 
-    connection *conn = connCreate(ct);
+    connection *conn = createBlankConnection(ct);
     ASSERT_NE(conn, (connection *)NULL);
     conn->fd = read_fd;
 
@@ -328,7 +338,7 @@ TEST_P(SocketPrioritizationConnTest, WriteHandlerPriorityPreemption) {
     fcntl(qos_pipe[0], F_SETFL, O_NONBLOCK);
     fcntl(qos_pipe[1], F_SETFL, O_NONBLOCK);
 
-    connection *qos_conn = connCreate(ct);
+    connection *qos_conn = createBlankConnection(ct);
     ASSERT_NE(qos_conn, (connection *)NULL);
     qos_conn->state = CONN_STATE_CONNECTED;
     qos_conn->fd = qos_pipe[1];
@@ -589,7 +599,7 @@ TEST_F(SocketPrioritizationTest, PostponedStateDynamicPriorityUpdate) {
     int fds[2];
     ASSERT_EQ(pipe(fds), 0);
 
-    connection *conn = connCreate(ct);
+    connection *conn = createBlankConnection(ct);
     ASSERT_NE(conn, (connection *)NULL);
     conn->fd = fds[0];
 
@@ -618,7 +628,7 @@ TEST_F(SocketPrioritizationTest, WriteBarrierPreservation) {
     int fds[2];
     ASSERT_EQ(pipe(fds), 0);
 
-    connection *conn = connCreate(ct);
+    connection *conn = createBlankConnection(ct);
     ASSERT_NE(conn, (connection *)NULL);
     conn->fd = fds[0];
 

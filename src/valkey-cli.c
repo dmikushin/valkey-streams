@@ -55,9 +55,6 @@
 #include <openssl/err.h>
 #include <valkey/tls.h>
 #endif
-#ifdef USE_RDMA
-#include <valkey/rdma.h>
-#endif
 #include "sds.h"
 #include "dict.h"
 #include "adlist.h"
@@ -2191,14 +2188,6 @@ static int parseOptions(int argc, char **argv) {
             config.sslconfig.ciphersuites = argv[++i];
 #endif
 #endif
-#ifdef USE_RDMA
-        } else if (!strcmp(argv[i], "--rdma")) {
-            if (valkeyInitiateRdma() != VALKEY_OK) {
-                fprintf(stderr, "Failed to initialize RDMA support from libvalkey\n");
-                exit(1);
-            }
-            config.ct = VALKEY_CONN_RDMA;
-#endif
         } else if (!strcmp(argv[i], "--mptcp")) {
             config.mptcp = 1;
         } else if (!strcmp(argv[i], "-v") || !strcmp(argv[i], "--version")) {
@@ -2298,11 +2287,6 @@ static void usage(int err) {
 #endif
 #endif
         "";
-    const char *rdma_usage =
-#ifdef USE_RDMA
-        "  --rdma             Establish a RDMA connection.\n"
-#endif
-        "";
 
 
     fprintf(target,
@@ -2346,7 +2330,6 @@ static void usage(int err) {
             "  -4                 Prefer IPv4 over IPv6 on DNS lookup.\n"
             "  -6                 Prefer IPv6 over IPv4 on DNS lookup.\n"
             "%s"
-            "%s"
             "  --mptcp            Enable an MPTCP connection.\n"
             "  --raw              Use raw formatting for replies (default when STDOUT is\n"
             "                     not a tty).\n"
@@ -2356,7 +2339,7 @@ static void usage(int err) {
             "  --json             Output in JSON format (default RESP3, use -2 if you want to use with RESP2).\n"
             "  --quoted-json      Same as --json, but produce ASCII-safe quoted strings, not Unicode.\n"
             "  --stat             Print rolling stats about server: mem, clients, ...\n",
-            version, tls_usage, rdma_usage);
+            version, tls_usage);
 
     fprintf(target,
             "  --latency          Enter a special mode continuously sampling latency.\n"

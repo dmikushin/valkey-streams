@@ -31,13 +31,6 @@ To build TLS support as Valkey built-in:
 
     % make BUILD_TLS=yes
 
-To build with experimental RDMA support you'll need RDMA development libraries
-(e.g. librdmacm-dev and libibverbs-dev on Debian/Ubuntu).
-
-To build RDMA support as Valkey built-in:
-
-    % make BUILD_RDMA=yes
-
 To build with systemd support, you'll need systemd development libraries (such
 as libsystemd-dev on Debian/Ubuntu or systemd-devel on CentOS) and run:
 
@@ -199,39 +192,6 @@ Use `valkey-cli` to connect to the Valkey server:
     --key ./tests/tls/valkey.key \
     --cacert ./tests/tls/ca.crt
 ```
-
-Specifying `--tls-replication yes` makes a replica connect to the primary.
-
-# Running Valkey with RDMA:
-
-Note that Valkey Over RDMA is an experimental feature.
-It may be changed or removed in any minor or major version.
-Currently, it is only supported on Linux.
-
-* RDMA built-in mode:
-    ```
-    ./src/valkey-server --protected-mode no \
-         --rdma-bind 192.168.122.100 --rdma-port 6379
-    ```
-
-It's possible to change bind address/port of RDMA by runtime command:
-
-    192.168.122.100:6379> CONFIG SET rdma-port 6380
-
-It's also possible to have both RDMA and TCP available, and there is no
-conflict of TCP(6379) and RDMA(6379), Ex:
-
-    % ./src/valkey-server --protected-mode no \
-         --rdma-bind 192.168.122.100 --rdma-port 6379 \
-         --port 6379
-
-Note that the network card (192.168.122.100 of this example) should support
-RDMA. To test a server supports RDMA or not:
-
-    % rdma res show (a new version iproute2 package)
-Or:
-
-    % ibv_devices
 
 
 # Playing with Valkey

@@ -364,19 +364,6 @@ ifeq ($(BUILD_TLS),yes)
 	FINAL_LIBS += ../deps/libvalkey/lib/libvalkey_tls.a $(LIBSSL_LIBS) $(LIBCRYPTO_LIBS)
 endif
 
-RDMA_LIBS=
-RDMA_PKGCONFIG := $(shell $(PKG_CONFIG) --exists librdmacm libibverbs && echo $$?)
-ifeq ($(RDMA_PKGCONFIG),0)
-	RDMA_LIBS=$(shell $(PKG_CONFIG) --libs librdmacm libibverbs)
-else
-	RDMA_LIBS=-lrdmacm -libverbs
-endif
-
-ifeq ($(BUILD_RDMA),yes)
-	FINAL_CFLAGS+=-DUSE_RDMA
-	FINAL_LIBS += ../deps/libvalkey/lib/libvalkey_rdma.a $(RDMA_LIBS)
-endif
-
 ifndef V
     define MAKE_INSTALL
         @printf '    %b %b\n' $(LINKCOLOR)INSTALL$(ENDCOLOR) $(BINCOLOR)$(1)$(ENDCOLOR) 1>&2
@@ -489,7 +476,6 @@ ENGINE_SERVER_OBJ = \
     object.o \
     rax.o \
     rdb.o \
-    rdma.o \
     release.o \
     rio.o \
     sds.o \
@@ -542,7 +528,7 @@ ENGINE_CHECK_RDB_NAME=$(ENGINE_NAME)-check-rdb$(PROG_SUFFIX)
 ENGINE_CHECK_AOF_NAME=$(ENGINE_NAME)-check-aof$(PROG_SUFFIX)
 ENGINE_LIB_NAME=lib$(ENGINE_NAME).a
 ENGINE_UNIT_GTESTS:=$(ENGINE_NAME)-unit-gtests$(PROG_SUFFIX)
-ALL_SOURCES=$(sort $(patsubst %.o,%.c,$(ENGINE_SERVER_OBJ) $(ENGINE_CLI_OBJ))))
+ALL_SOURCES=$(sort $(patsubst %.o,%.c,$(ENGINE_SERVER_OBJ) $(ENGINE_CLI_OBJ)))
 
 USE_LIBBACKTRACE?=no
 ifeq ($(USE_LIBBACKTRACE),yes)
@@ -583,7 +569,6 @@ persist-settings: distclean
 	echo MALLOC=$(MALLOC) >> .make-settings
 	echo BUILD_TLS=$(BUILD_TLS) >> .make-settings
 	echo OPENSSL_PREFIX=$(OPENSSL_PREFIX) >> .make-settings
-	echo BUILD_RDMA=$(BUILD_RDMA) >> .make-settings
 	echo BUILD_ZSTD=$(BUILD_ZSTD) >> .make-settings
 	echo ZSTD_PREFIX=$(ZSTD_PREFIX) >> .make-settings
 	echo USE_SYSTEMD=$(USE_SYSTEMD) >> .make-settings

@@ -190,17 +190,6 @@ static size_t clientReplyAllocSize(clientReplyBlock *block) {
     return sizeof(clientReplyBlock) + block->size;
 }
 
-/* Postpone mask from client input/command state. Hold READ only while parsed pipeline
- * commands are still in cmd_queue (must be consumed via processInputBuffer, not a new
- * parseInputBuffer). Do not use multibulklen or pending_command here: incomplete parses
- * and not-yet-run commands still need the read path (or processPendingCommandAndInputBuffer)
- * to make progress. */
-int clientConnPostponeMask(client *c) {
-    int mask = clientConnPostponeMaskFromIOState(c);
-    if (c->cmd_queue.off < c->cmd_queue.len) mask |= CONN_POSTPONE_READ;
-    return mask;
-}
-
 /* Client.reply list dup and free methods. */
 void *dupClientReplyValue(void *o) {
     size_t bufsize = clientReplyAllocSize((clientReplyBlock *)o);
@@ -2658,15 +2647,7 @@ void processClientIOWriteDone(client *c) {
 
     if (postWriteToClient(c) == C_ERR) return;
 
-    /* connUpdateState may sync-invoke handlers for some transports (e.g. RDMA)
-     * and free the client; only then re-fetch it by id after the update. */
-    int may_invoke_handlers = connUpdateStateMayInvokeHandlers(c->conn);
-    uint64_t id = c->id;
     connUpdateState(c->conn);
-    if (may_invoke_handlers) {
-        c = lookupClientByID(id);
-        if (!c || !c->conn) return;
-    }
 
     if (!clientHasPendingReplies(c)) return;
 
@@ -3223,11 +3204,6 @@ void parseInputBuffer(client *c) {
     /* The command queue must be emptied before parsing. */
     serverAssert(c->cmd_queue.len == 0);
 
-    /* Hold off transport read handlers for the duration of parsing (RDMA update_state
-     * may otherwise re-enter readQueryFromClient and corrupt cmd_queue). */
-    connection *conn = c->conn;
-    if (conn) connSetPostponeUpdateState(conn, clientConnPostponeMaskFromIOState(c) | CONN_POSTPONE_READ);
-
     /* Determine request type when unknown. */
     if (!c->reqtype) {
         if (c->querybuf[c->qb_pos] == '*') {
@@ -3244,11 +3220,6 @@ void parseInputBuffer(client *c) {
     } else {
         serverPanic("Unknown request type");
     }
-
-    /* Restore only IO-state postpone; do not hold READ for cmd_queue here.
-     * Pipeline commands are drained by processInputBuffer; leaving READ postponed
-     * without a later handleReadJobs/connUpdateState clear stalls RDMA rx. */
-    if (conn) connSetPostponeUpdateState(conn, clientConnPostponeMaskFromIOState(c));
 }
 
 /* Free unused memory in a client's queue of parsed commands. */
@@ -4886,8 +4857,7 @@ int postponeClientRead(client *c) {
     return (trySendReadToIOThreads(c) == C_OK);
 }
 
-/* Returns non-zero if connUpdateState must run again after processClientsCommandsBatch(). */
-int processClientIOReadsDone(client *c) {
+void processClientIOReadsDone(client *c) {
     serverAssert(c->io_read_state == CLIENT_COMPLETED_IO);
 
     if (ProcessingEventsWhileBlocked) {
@@ -4900,24 +4870,18 @@ int processClientIOReadsDone(client *c) {
     c->io_read_state = CLIENT_IDLE;
 
     /* Don't post-process-reads from clients that are going to be closed anyway. */
-    if (c->flag.close_asap) return 0;
+    if (c->flag.close_asap) return;
 
     /* If a client is protected, don't do anything,
      * that may trigger read/write error or recreate handler. */
-    if (c->flag.protected) return 0;
+    if (c->flag.protected) return;
 
     /* Save the current conn state, as connUpdateState may modify it */
     int in_accept_state = (connGetState(c->conn) == CONN_STATE_ACCEPTING);
-    int needs_post_read_update = 0;
 
-    /* Defer the post-batch update only when update_state may sync-invoke
-     * handlers. Always call update_state, including ACCEPTING. */
+    /* Always call update_state, including ACCEPTING. */
     if (c->conn) {
         int mask = 0;
-        if (!in_accept_state && connUpdateStateMayInvokeHandlers(c->conn)) {
-            mask = CONN_POSTPONE_READ;
-            needs_post_read_update = 1;
-        }
         /* An IO thread may still be writing, keep WRITE postponed until processClientIOWriteDone. */
         if (c->io_write_state != CLIENT_IDLE) mask |= CONN_POSTPONE_WRITE;
         connSetPostponeUpdateState(c->conn, mask);
@@ -4925,21 +4889,21 @@ int processClientIOReadsDone(client *c) {
     }
 
     /* In accept state, no client's data was read - stop here. */
-    if (in_accept_state) return 0;
+    if (in_accept_state) return;
 
     /* On read error - stop here. */
     if (handleReadResult(c) == C_ERR) {
-        return needs_post_read_update;
+        return;
     }
 
     if (!(c->read_flags & READ_FLAGS_DONT_PARSE)) {
         parseResult res = handleParseResults(c);
         /* On parse error - stop here. */
         if (res == PARSE_ERR) {
-            return needs_post_read_update;
+            return;
         } else if (res == PARSE_NEEDMORE) {
             beforeNextClient(c);
-            return needs_post_read_update;
+            return;
         }
     }
 
@@ -4956,7 +4920,6 @@ int processClientIOReadsDone(client *c) {
     if (ret == C_ERR) {
         if (processPendingCommandAndInputBuffer(c) == C_OK) beforeNextClient(c);
     }
-    return needs_post_read_update;
 }
 
 /* Returns the actual client eviction limit based on current configuration or

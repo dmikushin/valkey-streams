@@ -61,10 +61,6 @@ static ConnectionType CT_Socket;
  *
  * - For accepted connections, it exists as we do not model the listen/accept
  *   part; So caller calls connCreateSocket() followed by connAccept().
- * - For outgoing connections, the socket is created by the connection module
- *   itself; So caller calls connCreateSocket() followed by connConnect(),
- *   which registers a connect callback that fires on connected/error state
- *   (and after any transport level handshake was done).
  *
  * NOTE: An earlier version relied on connections being part of other structs
  * and not independently allocated. This could lead to further optimizations
@@ -249,21 +245,6 @@ static void connSocketEventHandler(struct aeEventLoop *el, int fd, void *clientD
     UNUSED(fd);
     connection *conn = clientData;
 
-    if (conn->state == CONN_STATE_CONNECTING && (mask & AE_WRITABLE) && conn->conn_handler) {
-        int conn_error = anetGetError(conn->fd);
-        if (conn_error) {
-            conn->last_errno = conn_error;
-            conn->state = CONN_STATE_ERROR;
-        } else {
-            conn->state = CONN_STATE_CONNECTED;
-        }
-
-        if (!conn->write_handler) aeDeleteFileEvent(el, conn->fd, AE_WRITABLE);
-
-        if (!callHandler(conn, conn->conn_handler)) return;
-        conn->conn_handler = NULL;
-    }
-
     /* Normally we execute the readable event first, and the writable
      * event later. This is useful as sometimes we may be able
      * to serve the reply of a query immediately after processing the
@@ -394,7 +375,6 @@ static ConnectionType CT_Socket = {
     .closeListener = connSocketCloseListener,
 
     /* create/shutdown/close connection */
-    .conn_create = connCreateSocket,
     .conn_create_accepted = connCreateAcceptedSocket,
     .shutdown = connSocketShutdown,
     .close = connSocketClose,

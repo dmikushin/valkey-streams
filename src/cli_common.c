@@ -46,9 +46,6 @@
 #include <openssl/err.h>
 #include <valkey/tls.h>
 #endif
-#ifdef USE_RDMA
-#include <valkey/rdma.h>
-#endif
 
 #define UNUSED(V) ((void)V)
 
@@ -413,14 +410,6 @@ valkeyContext *valkeyConnectWrapper(enum valkeyConnectionType ct, const char *ip
     case VALKEY_CONN_UNIX:
         VALKEY_OPTIONS_SET_UNIX(&options, ip_or_path);
         break;
-
-    case VALKEY_CONN_RDMA:
-#ifdef USE_RDMA
-        VALKEY_OPTIONS_SET_RDMA(&options, ip_or_path, port);
-        break;
-#else
-        assert(0); /* requesting RDMA connection without RDMA support??? */
-#endif
 
     default:
         assert(0); /* this should not happen */

@@ -55,7 +55,6 @@ typedef struct connListener connListener;
 
 typedef enum {
     CONN_STATE_NONE = 0,
-    CONN_STATE_CONNECTING,
     CONN_STATE_ACCEPTING,
     CONN_STATE_CONNECTED,
     CONN_STATE_CLOSED,
@@ -77,7 +76,6 @@ typedef enum {
     CONN_TYPE_SOCKET,
     CONN_TYPE_UNIX,
     CONN_TYPE_TLS,
-    CONN_TYPE_RDMA,
     CONN_TYPE_MAX,
 } ConnectionTypeId;
 
@@ -89,8 +87,6 @@ static inline const char *getConnectionTypeName(int type) {
         return "unix";
     case CONN_TYPE_TLS:
         return "tls";
-    case CONN_TYPE_RDMA:
-        return "rdma";
     default:
         return "invalid type";
     }
@@ -116,7 +112,6 @@ typedef struct ConnectionType {
     void (*closeListener)(connListener *listener);
 
     /* create/shutdown/close connection */
-    connection *(*conn_create)(void);
     connection *(*conn_create_accepted)(int fd, void *priv);
     void (*shutdown)(struct connection *conn);
     void (*close)(struct connection *conn);
@@ -141,10 +136,6 @@ typedef struct ConnectionType {
     void (*postpone_update_state)(struct connection *conn, int postpone_mask);
     /* Called by the main-thread */
     void (*update_state)(struct connection *conn);
-    /* 1 if update_state may synchronously invoke read/write handlers.
-     * When set, processClientIOReadsDone defers clearing postpone until after
-     * command batching; leave 0 for transports that do not need that. */
-    int sync_handlers_in_update_state;
 
     /* TLS specified methods */
     sds (*get_peer_cert)(struct connection *conn);
@@ -421,11 +412,6 @@ ConnectionType *connectionTypeTls(void);
 /* Fast path to get Unix connection type */
 ConnectionType *connectionTypeUnix(void);
 
-/* Create a connection of specified type */
-static inline connection *connCreate(ConnectionType *ct) {
-    return ct->conn_create();
-}
-
 /* Create an accepted connection of specified type.
  * priv is connection type specified argument */
 static inline connection *connCreateAccepted(ConnectionType *ct, int fd, void *priv) {
@@ -482,7 +468,6 @@ static inline int connGetAEPriorityFlag(const connection *conn) {
 int RedisRegisterConnectionTypeSocket(void);
 int RedisRegisterConnectionTypeUnix(void);
 int RedisRegisterConnectionTypeTLS(void);
-int RegisterConnectionTypeRdma(void);
 
 /* Return 1 if connection is using TLS protocol, 0 if otherwise. */
 static inline int connIsTLS(connection *conn) {
@@ -505,10 +490,6 @@ static inline void connSetPostponeUpdateState(connection *conn, int postpone_mas
             conn->type->postpone_update_state(conn, postpone_mask);
         }
     }
-}
-
-static inline int connUpdateStateMayInvokeHandlers(connection *conn) {
-    return conn && conn->type && conn->type->sync_handlers_in_update_state;
 }
 
 static inline int connIsIntegrityChecked(connection *conn) {

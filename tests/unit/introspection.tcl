@@ -928,10 +928,6 @@ start_server {tags {"introspection"}} {
             socket-mark-id
             req-res-logfile
             client-default-resp
-            rdma-completion-vector
-            rdma-rx-size
-            rdma-bind
-            rdma-port
             forkless-infrastructure-enabled
         }
 
@@ -943,8 +939,6 @@ start_server {tags {"introspection"}} {
                 tls-session-caching
                 tls-cert-file
                 tls-key-file
-                tls-client-cert-file
-                tls-client-key-file
                 tls-dh-params-file
                 tls-ca-cert-file
                 tls-ca-cert-dir
