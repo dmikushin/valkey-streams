@@ -248,7 +248,7 @@ tags {"aof external:skip logreqres:skip"} {
         }
     }
 
-    start_server {overrides {appendonly {yes} appendfsync always}} {
+    start_server {overrides {appendonly {yes} appendfsync always auto-aof-rewrite-percentage 0}} {
         test {AOF fsync always barrier issue} {
             set rd [valkey_deferring_client]
             # Set a sleep when aof is flushed, so that we have a chance to look
@@ -261,6 +261,9 @@ tags {"aof external:skip logreqres:skip"} {
             # in the same event loop cycle.
             # Since the socket buffers and timing are unpredictable, we fuzz this
             # test with slightly different sizes and sleeps a few times.
+            # Automatic AOF rewrite is disabled: the incr file grows past
+            # auto-aof-rewrite-min-size during the loop, and a rewrite starting
+            # between the two size samples sends the SET to a new incr file.
             for {set i 0} {$i < 10} {incr i} {
                 r debug aof-flush-sleep 0
                 r del x
