@@ -1358,7 +1358,6 @@ struct valkeyServer {
     clientBufferLimitsConfig client_obuf_limits[CLIENT_TYPE_COUNT];
     int extended_redis_compat;                 /* True if extended Redis OSS compatibility is enabled */
     int pause_cron;                            /* Don't run cron tasks (debug) */
-    int dict_resizing;                         /* Whether to allow main dict and expired dict to be resized (debug) */
     unsigned int max_new_tls_conns_per_cycle; /* The maximum number of tls connections that will be accepted during each
                                                     invocation of the event loop. */
     unsigned int max_new_conns_per_cycle;     /* The maximum number of tcp connections that will be accepted during each
@@ -2316,10 +2315,6 @@ void tlsResetCertInfo(void);
 void trackInstantaneousMetric(int metric, long long current_value, long long current_base, long long factor);
 long long getInstantaneousMetric(int metric);
 
-#define RESTART_SERVER_NONE 0
-#define RESTART_SERVER_GRACEFULLY (1 << 0)     /* Do proper shutdown. */
-#define RESTART_SERVER_CONFIG_REWRITE (1 << 1) /* CONFIG REWRITE before restart.*/
-int restartServer(client *c, int flags, mstime_t delay);
 
 /* kvstore wrappers */
 int dbExpand(serverDb *db, uint64_t db_size, int try_expand);

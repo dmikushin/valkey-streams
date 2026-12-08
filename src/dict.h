@@ -150,10 +150,6 @@ static inline double *dictGetDoubleValPtr(dictEntry *de) {
     return &de->v.d;
 }
 
-static inline size_t dictEntryMemUsage(dictEntry *de) {
-    return sizeof(*de);
-}
-
 static inline size_t dictMemUsage(const dict *d) {
     return hashtableMemUsage(d) + hashtableSize(d) * sizeof(dictEntry);
 }

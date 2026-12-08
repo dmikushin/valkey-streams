@@ -268,31 +268,6 @@ void mallctl_int(client *c, robj **argv, int argc) {
     addReplyErrorFormat(c, "%s", strerror(EINVAL));
 }
 
-void mallctl_string(client *c, robj **argv, int argc) {
-    int rret, wret;
-    char *old;
-    size_t sz = sizeof(old);
-    /* for strings, it seems we need to first get the old value, before overriding it. */
-    if ((rret = je_mallctl(objectGetVal(argv[0]), &old, &sz, NULL, 0))) {
-        /* return error unless this option is write only. */
-        if (!(rret == EPERM && argc > 1)) {
-            addReplyErrorFormat(c, "%s", strerror(rret));
-            return;
-        }
-    }
-    if (argc > 1) {
-        char *val = objectGetVal(argv[1]);
-        char **valref = &val;
-        if ((!strcmp(val, "VOID"))) valref = NULL, sz = 0;
-        wret = je_mallctl(objectGetVal(argv[0]), NULL, 0, valref, sz);
-    }
-    if (!rret)
-        addReplyBulkCString(c, old);
-    else if (wret)
-        addReplyErrorFormat(c, "%s", strerror(wret));
-    else
-        addReply(c, shared.ok);
-}
 #endif
 
 void debugCommand(client *c) {
@@ -305,17 +280,10 @@ void debugCommand(client *c) {
             "CONFIG-REWRITE-FORCE-ALL",
             "    Like CONFIG REWRITE but writes all configuration options, including",
             "    keywords not listed in original configuration file or default values.",
-            "CRASH-AND-RECOVER [<milliseconds>]",
-            "    Hard crash and restart after a <milliseconds> delay (default 0).",
             "DIGEST",
             "    Output a hex signature representing the current DB content.",
             "DIGEST-VALUE <key> [<key> ...]",
             "    Output a hex signature of the values of all the specified keys.",
-            "ERROR <string>",
-            "    Return a RESP protocol error with <string> as message. Useful for clients",
-            "    unit tests to simulate error replies.",
-            "LEAK <string>",
-            "    Create a memory leak of the input string.",
             "LOG <message>",
             "    Write <message> to the server log.",
             "HTSTATS <dbid> [full]",
@@ -325,17 +293,11 @@ void debugCommand(client *c) {
 #ifdef USE_JEMALLOC
             "MALLCTL <key> [<val>]",
             "    Get or set a malloc tuning integer.",
-            "MALLCTL-STR <key> [<val>]",
-            "    Get or set a malloc tuning string.",
 #endif
             "OBJECT <key> [fast]",
             "    Show low level info about `key` and associated value.",
             "    Some fields of the default behavior may be time consuming to fetch,",
             "    and `fast` can be passed to avoid fetching them.",
-            "OOM",
-            "    Crash the server simulating an out-of-memory error.",
-            "PANIC",
-            "    Crash the server simulating a panic.",
             "POPULATE <count> [<prefix>] [<size>]",
             "    Create <count> string keys named key:<num>. If <prefix> is specified then",
             "    it is used instead of the 'key' prefix. These are not propagated to",
@@ -357,10 +319,6 @@ void debugCommand(client *c) {
             "      existing RDB file.",
             "    * DEBUG RELOAD NOSAVE NOFLUSH MERGE: add the contents of an existing RDB",
             "      file to the database.",
-            "RESTART [<milliseconds>]",
-            "    Graceful restart: save config, db, restart after a <milliseconds> delay (default 0).",
-            "SDSLEN <key>",
-            "    Show low level SDS string info representing `key` and value.",
             "SEGFAULT",
             "    Crash the server with sigsegv.",
             "SET-ACTIVE-EXPIRE <0|1>",
@@ -368,15 +326,9 @@ void debugCommand(client *c) {
             "    accessed (otherwise the behavior). Setting it to 1 reenables back the",
             "    default.",
             "SET-SKIP-CHECKSUM-VALIDATION <0|1>",
-            "    Enables or disables checksum checks for RDB files and RESTORE's payload.",
+            "    Enables or disables checksum checks for RDB files.",
             "SLEEP <seconds>",
             "    Stop the server for <seconds>. Decimals allowed.",
-            "STRINGMATCH-TEST",
-            "    Run a fuzz tester against the stringmatchlen() function.",
-            "STRUCTSIZE",
-            "    Return the size of different core C structures.",
-            "CLIENT-EVICTION",
-            "    Show low level client eviction pools info (maxmemory-clients).",
             "PAUSE-CRON <0|1>",
             "    Stop periodic cron job processing.",
             "REPLYBUFFER PEAK-RESET-TIME <NEVER||RESET|time>",
@@ -385,10 +337,6 @@ void debugCommand(client *c) {
             "    In case RESET is provided the peak reset time will be restored to the default value",
             "REPLYBUFFER RESIZING <0|1>",
             "    Enable or disable the reply buffer resize cron job",
-            "DICT-RESIZING <0|1>",
-            "    Enable or disable the main dict and expire dict resizing.",
-            "HASHTABLE-CAN-ABORT-SHRINK <0|1>",
-            "    Enable or disable the hashtable shrink abort.",
             "CLIENT-ENFORCE-REPLY-LIST <0|1>",
             "    When set to 1, it enforces the use of the client reply list directly",
             "    and avoids using the client's static buffer.",
@@ -406,30 +354,10 @@ void debugCommand(client *c) {
          * and try to write there to trigger segmentation fault. */
         char *p = mmap(NULL, 4096, PROT_READ, MAP_PRIVATE | MAP_ANON, -1, 0);
         *p = 'x';
-    } else if (!strcasecmp(objectGetVal(c->argv[1]), "panic")) {
-        serverPanic("DEBUG PANIC called at Unix time %lld", (long long)time(NULL));
-    } else if (!strcasecmp(objectGetVal(c->argv[1]), "restart") || !strcasecmp(objectGetVal(c->argv[1]), "crash-and-recover")) {
-        long long delay = 0;
-        if (c->argc >= 3) {
-            if (getLongLongFromObjectOrReply(c, c->argv[2], &delay, NULL) != C_OK) return;
-            if (delay < 0) delay = 0;
-        }
-        int flags = !strcasecmp(objectGetVal(c->argv[1]), "restart")
-                        ? (RESTART_SERVER_GRACEFULLY | RESTART_SERVER_CONFIG_REWRITE)
-                        : RESTART_SERVER_NONE;
-        restartServer(c, flags, delay);
-        addReplyError(c, "failed to restart the server. Check server logs.");
-    } else if (!strcasecmp(objectGetVal(c->argv[1]), "oom")) {
-        void *ptr = zmalloc(SIZE_MAX / 2); /* Should trigger an out of memory. */
-        zfree(ptr);
-        addReply(c, shared.ok);
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "assert")) {
         serverAssertWithInfo(c, c->argv[0], 1 == 2);
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "log") && c->argc == 3) {
         serverLog(LL_WARNING, "DEBUG LOG: %s", (char *)objectGetVal(c->argv[2]));
-        addReply(c, shared.ok);
-    } else if (!strcasecmp(objectGetVal(c->argv[1]), "leak") && c->argc == 3) {
-        sdsdup(objectGetVal(c->argv[2]));
         addReply(c, shared.ok);
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "reload")) {
         if (server.loading) {
@@ -526,30 +454,6 @@ void debugCommand(client *c) {
         }
         addReplyStatusLength(c, s, sdslen(s));
         sdsfree(s);
-    } else if (!strcasecmp(objectGetVal(c->argv[1]), "sdslen") && c->argc == 3) {
-        robj *val;
-        sds key;
-
-        if ((val = dbFind(c->db, objectGetVal(c->argv[2]))) == NULL) {
-            addReplyErrorObject(c, shared.nokeyerr);
-            return;
-        }
-        key = objectGetKey(val);
-
-        if (val->type != OBJ_STRING || !sdsEncodedObject(val)) {
-            addReplyError(c, "Not an sds encoded string.");
-        } else {
-            /* Report the complete robj allocation size as the key's allocation
-             * size. Report 0 as allocation size for embedded values. */
-            size_t obj_alloc = zmalloc_usable_size(val);
-            size_t val_alloc = val->encoding == OBJ_ENCODING_RAW ? sdsAllocSize(objectGetVal(val)) : 0;
-            addReplyStatusFormat(c,
-                                 "key_sds_len:%lld key_sds_avail:%lld obj_alloc:%lld "
-                                 "val_sds_len:%lld val_sds_avail:%lld val_alloc:%lld",
-                                 (long long)sdslen(key), (long long)sdsavail(key), (long long)obj_alloc,
-                                 (long long)sdslen(objectGetVal(val)), (long long)sdsavail(objectGetVal(val)),
-                                 (long long)val_alloc);
-        }
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "populate") && c->argc >= 3 && c->argc <= 5) {
         long keys, j;
         robj *key, *val;
@@ -680,24 +584,6 @@ void debugCommand(client *c) {
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "aof-flush-sleep") && c->argc == 3) {
         server.aof_flush_sleep = atoi(objectGetVal(c->argv[2]));
         addReply(c, shared.ok);
-    } else if (!strcasecmp(objectGetVal(c->argv[1]), "error") && c->argc == 3) {
-        sds errstr = sdsnewlen("-", 1);
-
-        errstr = sdscatsds(errstr, objectGetVal(c->argv[2]));
-        errstr = sdsmapchars(errstr, "\n\r", "  ", 2); /* no newlines in errors. */
-        errstr = sdscatlen(errstr, "\r\n", 2);
-        addReplySds(c, errstr);
-    } else if (!strcasecmp(objectGetVal(c->argv[1]), "structsize") && c->argc == 2) {
-        sds sizes = sdsempty();
-        sizes = sdscatprintf(sizes, "bits:%d ", (sizeof(void *) == 8) ? 64 : 32);
-        sizes = sdscatprintf(sizes, "robj:%d ", (int)sizeof(robj));
-        sizes = sdscatprintf(sizes, "dictentry:%d ", (int)dictEntryMemUsage(NULL));
-        sizes = sdscatprintf(sizes, "sdshdr5:%d ", (int)sizeof(struct sdshdr5));
-        sizes = sdscatprintf(sizes, "sdshdr8:%d ", (int)sizeof(struct sdshdr8));
-        sizes = sdscatprintf(sizes, "sdshdr16:%d ", (int)sizeof(struct sdshdr16));
-        sizes = sdscatprintf(sizes, "sdshdr32:%d ", (int)sizeof(struct sdshdr32));
-        sizes = sdscatprintf(sizes, "sdshdr64:%d ", (int)sizeof(struct sdshdr64));
-        addReplyBulkSds(c, sizes);
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "htstats") && c->argc >= 3) {
         long dbid;
         sds stats = sdsempty();
@@ -731,43 +617,14 @@ void debugCommand(client *c) {
         addReplyVerbatim(c, stats, sdslen(stats), "txt");
 
         sdsfree(stats);
-    } else if (!strcasecmp(objectGetVal(c->argv[1]), "stringmatch-test") && c->argc == 2) {
-        stringmatchlen_fuzz_test();
-        addReplyStatus(c, "Apparently the server did not crash: test passed");
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "config-rewrite-force-all") && c->argc == 2) {
         if (rewriteConfig(server.configfile, 1) == -1)
             addReplyErrorFormat(c, "CONFIG-REWRITE-FORCE-ALL failed: %s", strerror(errno));
         else
             addReply(c, shared.ok);
-    } else if (!strcasecmp(objectGetVal(c->argv[1]), "client-eviction") && c->argc == 2) {
-        if (!server.client_mem_usage_buckets) {
-            addReplyError(c, "maxmemory-clients is disabled.");
-            return;
-        }
-        sds bucket_info = sdsempty();
-        for (int j = 0; j < CLIENT_MEM_USAGE_BUCKETS; j++) {
-            if (j == 0)
-                bucket_info = sdscatprintf(bucket_info, "bucket          0");
-            else
-                bucket_info =
-                    sdscatprintf(bucket_info, "bucket %10zu", (size_t)1 << (j - 1 + CLIENT_MEM_USAGE_BUCKET_MIN_LOG));
-            if (j == CLIENT_MEM_USAGE_BUCKETS - 1)
-                bucket_info = sdscatprintf(bucket_info, "+            : ");
-            else
-                bucket_info =
-                    sdscatprintf(bucket_info, " - %10zu: ", ((size_t)1 << (j + CLIENT_MEM_USAGE_BUCKET_MIN_LOG)) - 1);
-            bucket_info = sdscatprintf(bucket_info, "tot-mem: %10zu, clients: %lu\n",
-                                       server.client_mem_usage_buckets[j].mem_usage_sum,
-                                       server.client_mem_usage_buckets[j].clients->len);
-        }
-        addReplyVerbatim(c, bucket_info, sdslen(bucket_info), "txt");
-        sdsfree(bucket_info);
 #ifdef USE_JEMALLOC
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "mallctl") && c->argc >= 3) {
         mallctl_int(c, c->argv + 2, c->argc - 2);
-        return;
-    } else if (!strcasecmp(objectGetVal(c->argv[1]), "mallctl-str") && c->argc >= 3) {
-        mallctl_string(c, c->argv + 2, c->argc - 2);
         return;
 #endif
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "pause-cron") && c->argc == 3) {
@@ -788,13 +645,6 @@ void debugCommand(client *c) {
             addReplySubcommandSyntaxError(c);
             return;
         }
-        addReply(c, shared.ok);
-    } else if (!strcasecmp(objectGetVal(c->argv[1]), "dict-resizing") && c->argc == 3) {
-        server.dict_resizing = atoi(objectGetVal(c->argv[2]));
-        updateDictResizePolicy();
-        addReply(c, shared.ok);
-    } else if (!strcasecmp(objectGetVal(c->argv[1]), "hashtable-can-abort-shrink") && c->argc == 3) {
-        hashtableSetCanAbortShrink(atoi(objectGetVal(c->argv[2])));
         addReply(c, shared.ok);
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "client-enforce-reply-list") && c->argc == 3) {
         server.debug_client_enforce_reply_list = atoi(objectGetVal(c->argv[2]));

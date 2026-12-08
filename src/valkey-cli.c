@@ -1918,7 +1918,6 @@ static int cliSendCommand(int argc, char **argv, long repeat) {
     if (!strcasecmp(command, "info") ||
         (argc >= 2 && !strcasecmp(command, "debug") && !strcasecmp(argv[1], "htstats")) ||
         (argc >= 2 && !strcasecmp(command, "debug") && !strcasecmp(argv[1], "htstats-key")) ||
-        (argc >= 2 && !strcasecmp(command, "debug") && !strcasecmp(argv[1], "client-eviction")) ||
         (argc >= 2 && !strcasecmp(command, "client") &&
          (!strcasecmp(argv[1], "list") || !strcasecmp(argv[1], "info")))) {
         output_raw = 1;
