@@ -9,7 +9,6 @@ start_server {tags {"other"}} {
     test {Coverage: HELP commands} {
         assert_match "*OBJECT <subcommand> *" [r OBJECT HELP]
         assert_match "*MEMORY <subcommand> *" [r MEMORY HELP]
-        assert_match "*PUBSUB <subcommand> *" [r PUBSUB HELP]
         assert_match "*SLOWLOG <subcommand> *" [r SLOWLOG HELP]
         assert_match "*COMMANDLOG <subcommand> *" [r COMMANDLOG HELP]
         assert_match "*CLIENT <subcommand> *" [r CLIENT HELP]
@@ -459,14 +458,6 @@ start_server {tags {"other"}} {
         catch {r exec} err
         assert_match {*EXEC without MULTI*} $err
     } {} {needs:reset}
-
-    test {RESET clears Pub/Sub state} {
-        r subscribe channel-1
-        r reset
-
-        # confirm we're not subscribed by executing another command
-        r set key val
-    } {OK} {needs:reset}
 
     test {RESET clears authenticated state} {
         r acl setuser user1 on >secret +@all

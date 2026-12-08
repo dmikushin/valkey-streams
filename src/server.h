@@ -231,7 +231,6 @@ extern int configOOMScoreAdjValuesDefaults[CONFIG_OOM_COUNT];
 #define ACL_CATEGORY_WRITE (1ULL << 2)
 #define ACL_CATEGORY_STRING (1ULL << 7)
 #define ACL_CATEGORY_STREAM (1ULL << 11)
-#define ACL_CATEGORY_PUBSUB (1ULL << 12)
 #define ACL_CATEGORY_ADMIN (1ULL << 13)
 #define ACL_CATEGORY_FAST (1ULL << 14)
 #define ACL_CATEGORY_SLOW (1ULL << 15)
@@ -286,10 +285,6 @@ extern int configOOMScoreAdjValuesDefaults[CONFIG_OOM_COUNT];
 #define DB_FLAG_KEY_EVICTED (1ULL << 2)
 
 /* Channel flags share the same flag space as the key flags */
-#define CMD_CHANNEL_PATTERN (1ULL << 11)     /* The argument is a channel pattern */
-#define CMD_CHANNEL_SUBSCRIBE (1ULL << 12)   /* The command subscribes to channels */
-#define CMD_CHANNEL_UNSUBSCRIBE (1ULL << 13) /* The command unsubscribes to channels */
-#define CMD_CHANNEL_PUBLISH (1ULL << 14)     /* The command publishes to channels. */
 
 /* AOF states */
 #define AOF_OFF 0          /* AOF is off */
@@ -333,8 +328,7 @@ typedef enum blocking_type {
 /* Client classes for client limits, currently used only for
  * the max-client-output-buffer limit implementation. */
 #define CLIENT_TYPE_NORMAL 0 /* Normal req-reply clients + MONITORs */
-#define CLIENT_TYPE_PUBSUB 1 /* Clients subscribed to PubSub channels. */
-#define CLIENT_TYPE_COUNT 2  /* Total number of client types. */
+#define CLIENT_TYPE_COUNT 1  /* Total number of client types. */
 
 /* Type of commandlog */
 typedef enum {
@@ -501,16 +495,6 @@ typedef enum {
 
 /* Keyspace changes notification classes. Every class is associated with a
  * character for configuration purposes. */
-#define NOTIFY_KEYSPACE (1 << 0)   /* K */
-#define NOTIFY_KEYEVENT (1 << 1)   /* E */
-#define NOTIFY_GENERIC (1 << 2)    /* g */
-#define NOTIFY_STRING (1 << 3)     /* $ */
-#define NOTIFY_EXPIRED (1 << 8)    /* x */
-#define NOTIFY_EVICTED (1 << 9)    /* e */
-#define NOTIFY_STREAM (1 << 10)    /* t */
-#define NOTIFY_KEY_MISS (1 << 11)  /* m (Note: This one is excluded from NOTIFY_ALL on purpose) */
-#define NOTIFY_NEW (1 << 14)       /* n, new key notification */
-#define NOTIFY_ALL (NOTIFY_GENERIC | NOTIFY_STRING | NOTIFY_EXPIRED | NOTIFY_EVICTED | NOTIFY_STREAM) /* A flag */
 
 /* Using the following macro you can run code inside serverCron() with the
  * specified period, specified in milliseconds.
@@ -870,7 +854,6 @@ typedef struct ClientFlags {
     uint64_t unix_socket : 1;              /* Client connected via Unix domain socket */
     uint64_t dirty_exec : 1;               /* EXEC will fail for errors while queueing */
     uint64_t force_aof : 1;                /* Force AOF propagation of current cmd. */
-    uint64_t pubsub : 1;                   /* Client is in Pub/Sub mode. */
     uint64_t prevent_prop : 1;             /* Don't propagate to AOF. */
     uint64_t pending_write : 1;            /* Client has output to send but a write handler is yet not installed. */
     uint64_t pending_read : 1;             /* Client has output to send but a write handler is yet not installed. */
@@ -887,7 +870,6 @@ typedef struct ClientFlags {
     uint64_t deny_blocking : 1;            /* Indicate that the client should not be blocked. */
     uint64_t no_evict : 1;                 /* This client is protected against client memory eviction. */
     uint64_t no_touch : 1;                 /* This client will not touch LFU/LRU stats. */
-    uint64_t pushing : 1;                  /* This client is pushing notifications. */
     uint64_t reexecuting_command : 1;      /* The client is re-executing the command. */
     uint64_t processing_command : 1;       /* The client is inside processCommandAndResetClient(). */
     uint64_t authenticated : 1;            /* Indicate a client has successfully authenticated */
@@ -900,13 +882,6 @@ typedef struct ClientFlags {
  * If this fires, move a flag to a separate field or widen the limit. */
 static_assert(sizeof(ClientFlags) <= sizeof(uint64_t) * 2,
               "ClientFlags exceeds 128 bits; add a new word or remove a flag");
-
-typedef struct ClientPubSubData {
-    hashtable *pubsub_channels;      /* channels a client is interested in (SUBSCRIBE) */
-    hashtable *pubsub_patterns;      /* patterns a client is interested in (PSUBSCRIBE) */
-    hashtable *pubsubshard_channels; /* shard level channels a client is interested in (SSUBSCRIBE) */
-    size_t pubsub_object_mem;        /* Memory used by channel/pattern name robj objects. */
-} ClientPubSubData;
 
 /* Parser state and parse result of a command from a client's input buffer. */
 typedef struct parsedCommand {
@@ -958,7 +933,6 @@ typedef struct client {
     time_t last_interaction;          /* Time of the last interaction, used for timeout */
     serverDb *db;                     /* Pointer to currently SELECTed DB. */
     /* Client state structs. */
-    ClientPubSubData *pubsub_data;    /* Required for: pubsub commands. lazily initialized when first needed */
     multiState *mstate;               /* MULTI/EXEC state, lazily initialized when first needed */
     blockingState *bstate;            /* Blocking state, lazily initialized when first needed */
     /* Output buffer and reply handling */
@@ -994,7 +968,6 @@ typedef struct client {
      * however we need to remember what was the old contribution of each
      * client, and in which category the client was, in order to remove it
      * before adding it the new value. */
-    uint8_t last_memory_type;
     /* Statistics and metrics */
     unsigned long long net_input_bytes;           /* Total network input bytes read from this client. */
     unsigned long long net_input_bytes_curr_cmd;  /* Total network input bytes read for the* execution of this client's current command. */
@@ -1039,24 +1012,11 @@ static inline int clientConnPostponeMaskFromIOState(client *c) {
     return mask;
 }
 
-/* Get the class of a client, used in order to enforce limits to different
- * classes of clients.
- *
- * The function will return one of the following:
- * CLIENT_TYPE_NORMAL -> Normal client, including MONITOR
- * CLIENT_TYPE_PUBSUB -> Client subscribed to Pub/Sub channels
- */
-static inline int getClientType(client *c) {
-    if (c->flag.pubsub) return CLIENT_TYPE_PUBSUB;
-    return CLIENT_TYPE_NORMAL;
-}
-
 /* ACL information */
 typedef struct aclInfo {
     long long user_auth_failures;         /* Auth failure counts on user level */
     long long invalid_cmd_accesses;       /* Invalid command accesses that user doesn't have permission to */
     long long invalid_key_accesses;       /* Invalid key accesses that user doesn't have permission to */
-    long long invalid_channel_accesses;   /* Invalid channel accesses that user doesn't have permission to */
     long long acl_access_denied_tls_cert; /* TLS clients with cert not matching any existing user. */
     long long invalid_db_accesses;        /* Invalid database accesses that user doesn't have permission to */
 } aclInfo;
@@ -1408,7 +1368,7 @@ struct valkeyServer {
     _Atomic(size_t) stat_current_save_keys_total;       /* Number of keys when save started. */
     size_t stat_rdb_cow_bytes;                          /* Copy on write bytes during RDB saving. */
     size_t stat_aof_cow_bytes;                          /* Copy on write bytes during AOF rewrite. */
-    size_t stat_clients_type_memory[CLIENT_TYPE_COUNT]; /* Mem usage by type */
+    size_t stat_clients_memory; /* Memory used by clients */
     long long
         stat_unexpected_error_replies;                 /* Number of unexpected (aof-loading, replica to primary, etc.) error replies */
     long long stat_total_error_replies;                /* Total number of issued error replies ( command + rejected errors ) */
@@ -1609,7 +1569,6 @@ struct valkeyServer {
     list *unblocked_clients; /* list of clients to unblock before next loop */
     list *ready_keys;        /* List of readyList structures for XREAD & co */
     /* Client side caching. */
-    list *pending_push_messages;    /* pending publish or other push messages to flush */
     /* Stream node config, see valkey.conf for more information */
     size_t stream_node_max_bytes;
     long long stream_node_max_entries;
@@ -1622,13 +1581,6 @@ struct valkeyServer {
     mstime_t cmd_time_snapshot;   /* Time snapshot of the root execution nesting. */
     size_t blocking_op_nesting;   /* Nesting level of blocking operation, used to reset blocked_last_cron. */
     long long blocked_last_cron;  /* Indicate the mstime of the last time we did cron jobs from a blocking operation */
-    /* Pubsub */
-    kvstore *pubsub_channels;      /* Map channels to list of subscribed clients */
-    dict *pubsub_patterns;         /* A dict of pubsub_patterns */
-    int notify_keyspace_events;    /* Events to propagate via Pub/Sub. This is an
-                                      xor of NOTIFY_... flags. */
-    kvstore *pubsubshard_channels; /* Map shard channels in every slot to list of subscribed clients */
-    unsigned int pubsub_clients;   /* # of clients in Pub/Sub mode */
     unsigned int watching_clients; /* # of clients are watching keys */
     sds hash_seed;                                         /* Configurable DB hash seed */
     /* Lazy free */
@@ -1646,7 +1598,6 @@ struct valkeyServer {
     sds requirepass;              /* Remember the cleartext password set with
                                      the old "requirepass" directive for
                                      backward compatibility with Redis <= 5. */
-    int acl_pubsub_default;       /* Default ACL pub/sub channels flag */
     aclInfo acl_info;             /* ACL info */
     /* Assert & bug reporting */
     int watchdog_period; /* Software watchdog period in ms. 0 = off */
@@ -1832,7 +1783,6 @@ typedef struct {
 typedef enum {
     COMMAND_GROUP_GENERIC,
     COMMAND_GROUP_STRING,
-    COMMAND_GROUP_PUBSUB,
     COMMAND_GROUP_TRANSACTIONS,
     COMMAND_GROUP_CONNECTION,
     COMMAND_GROUP_SERVER,
@@ -1873,8 +1823,6 @@ typedef int *commandDbIdArgs(robj **argv, int argc, int *count);
  *
  * CMD_ADMIN:       Administrative command, like SAVE or SHUTDOWN.
  *
- * CMD_PUBSUB:      Pub/Sub related command.
- *
  * CMD_BLOCKING:    The command has the potential to block the client.
  *
  * CMD_LOADING:     Allow the command while loading the database.
@@ -1890,10 +1838,6 @@ typedef int *commandDbIdArgs(robj **argv, int argc, int *count);
  *
  * CMD_NO_AUTH:     Command doesn't require authentication
  *
- * CMD_MAY_REPLICATE:   Command is not a write but is blocked by CLIENT PAUSE WRITE
- *                      like one, e.g. PUBLISH. A command cannot be marked
- *                      both CMD_WRITE and CMD_MAY_REPLICATE.
- *
  * CMD_NO_MANDATORY_KEYS: This key arguments for this command are optional.
  *
  * CMD_PROTECTED: The command is a protected command, see enable-debug-command for more details.
@@ -1908,14 +1852,11 @@ typedef int *commandDbIdArgs(robj **argv, int argc, int *count);
  *
  * CMD_ALL_DBS: The command works with all databases.
  *
- * CMD_WRITE_FIRSTKEY_ONLY: The command must be CMD_WRITE.  It only modifies the first key.
- *                          Other keys are read-only.  Example: SUNIONSTORE
- *
  * The following additional flags are only used in order to put commands
  * in a specific ACL category. Commands can have multiple ACL categories.
  * See valkey.conf for the exact meaning of each.
  *
- * @keyspace, @read, @write, @string, @stream, @admin, @fast, @slow, @pubsub,
+ * @keyspace, @read, @write, @string, @stream, @admin, @fast, @slow,
  * @blocking, @dangerous, @connection, @transaction.
  *
  * Note that:
@@ -1924,9 +1865,8 @@ typedef int *commandDbIdArgs(robj **argv, int argc, int *count);
  * 2) The write flag implies the @write ACL category.
  * 3) The fast flag implies the @fast ACL category.
  * 4) The admin flag implies the @admin and @dangerous ACL category.
- * 5) The pub-sub flag implies the @pubsub ACL category.
- * 6) The lack of fast flag implies the @slow ACL category.
- * 7) The non obvious "keyspace" category includes the commands
+ * 5) The lack of fast flag implies the @slow ACL category.
+ * 6) The non obvious "keyspace" category includes the commands
  *    that interact with keys without having anything to do with
  *    specific data structures, such as: DEL, RENAME, MOVE, SELECT,
  *    TYPE, EXPIRE*, PEXPIRE*, TTL, PTTL, ...
@@ -2016,7 +1956,6 @@ extern dictType stringSetDictType;
 extern dictType externalStringType;
 extern dictType sdsHashDictType;
 extern hashtableType clientHashtableType;
-extern hashtableType kvstoreChannelHashtableType;
 extern dictType keylistDictType;
 
 /*-----------------------------------------------------------------------------
@@ -2025,7 +1964,6 @@ extern dictType keylistDictType;
 
 /* Command metadata */
 void populateCommandLegacyRangeSpec(struct serverCommand *c);
-void detectWriteFirstkeyOnlyCommand(struct serverCommand *c);
 
 /* Utils */
 mstime_t commandTimeSnapshot(void);
@@ -2091,7 +2029,6 @@ void *addReplyDeferredLen(client *c);
 void setDeferredArrayLen(client *c, void *node, long length);
 void setDeferredMapLen(client *c, void *node, long length);
 void setDeferredSetLen(client *c, void *node, long length);
-void setDeferredPushLen(client *c, void *node, long length);
 int processInputBuffer(client *c);
 void acceptCommonHandler(connection *conn, struct ClientFlags flags, char *ip);
 int validatePrioritySubnets(const char *subnets_str, const char **err);
@@ -2132,7 +2069,6 @@ void addReplyArrayLen(client *c, long length);
 void addReplyMapLen(client *c, long length);
 void addReplySetLen(client *c, long length);
 void addReplyAttributeLen(client *c, long length);
-void addReplyPushLen(client *c, long length);
 void addReplyHelp(client *c, const char **help);
 void addReplySubcommandSyntaxError(client *c);
 size_t getStringObjectSdsUsedMemory(robj *o);
@@ -2147,7 +2083,7 @@ client *createCachedResponseClient(int resp);
 void deleteCachedResponseClient(client *recording_client);
 sds aggregateClientOutputBuffer(client *c);
 sds catClientInfoShortString(sds s, client *client, int hide_user_data);
-sds getAllClientsInfoString(int type, int hide_user_data);
+sds getAllClientsInfoString(int hide_user_data);
 int clientSetName(client *c, robj *name, const char **err);
 bool clientCommandArgShouldBeRedacted(client *c, int arg_index);
 void rewriteClientCommandVector(client *c, int argc, ...);
@@ -2158,7 +2094,6 @@ size_t getClientOutputBufferMemoryUsage(client *c);
 size_t getClientMemoryUsage(client *c, size_t *output_buffer_mem_usage);
 int freeClientsInAsyncFreeQueue(void);
 int closeClientOnOutputBufferLimitReached(client *c, int async);
-int getClientType(client *c);
 int getClientTypeByName(char *name);
 char *getClientTypeName(int client_class);
 void evictClients(void);
@@ -2381,7 +2316,6 @@ void ACLInit(void);
 #define ACL_DENIED_CMD 2            /* Command execution denied */
 #define ACL_DENIED_KEY 3            /* Key access denied */
 #define ACL_DENIED_AUTH 4           /* Only used for ACL LOG entries. */
-#define ACL_DENIED_CHANNEL 5        /* Only used for pub/sub commands */
 #define ACL_INVALID_TLS_CERT_AUTH 6 /* Only used for TLS Auto-authentication */
 
 /* Context values for addACLLogEntry(). */
@@ -2519,26 +2453,8 @@ robj *dbFindExpires(serverDb *db, sds key);
 robj *dbFindExpiresWithDictIndex(serverDb *db, sds key, int dict_index);
 unsigned long long dbSize(serverDb *db);
 
-/* Pub / Sub */
-int pubsubUnsubscribeAllChannels(client *c, int notify);
-int pubsubUnsubscribeShardAllChannels(client *c, int notify);
-int pubsubUnsubscribeAllPatterns(client *c, int notify);
-int pubsubPublishMessage(robj *channel, robj *message, int sharded);
-void addReplyPubsubMessage(client *c, robj *channel, robj *msg, robj *message_bulk);
-int serverPubsubSubscriptionCount(void);
-int serverPubsubShardSubscriptionCount(void);
-size_t pubsubMemOverhead(client *c);
-void unmarkClientAsPubSub(client *c);
-int pubsubTotalSubscriptions(void);
-hashtable *getClientPubSubChannels(client *c);
-hashtable *getClientPubSubShardChannels(client *c);
-void initClientPubSubData(client *c);
-void freeClientPubSubData(client *c);
 
 /* Keyspace events notification */
-void notifyKeyspaceEvent(int type, char *event, robj *key, int dbid);
-int keyspaceEventsStringToFlags(char *classes);
-sds keyspaceEventsFlagsToString(int flags);
 
 /* Configuration */
 /* Configuration Flags */
@@ -2616,13 +2532,12 @@ robj *objectCommandLookupOrReply(client *c, robj *key, robj *reply);
 int objectSetLRUOrLFU(robj *val, long long lfu_freq, long long lru_idle_secs);
 #define LOOKUP_NONE 0
 #define LOOKUP_NOTOUCH (1 << 0)   /* Don't update LRU. */
-#define LOOKUP_NONOTIFY (1 << 1)  /* Don't trigger keyspace event on key misses. */
 #define LOOKUP_NOSTATS (1 << 2)   /* Don't update keyspace hits/misses counters. */
 #define LOOKUP_WRITE (1 << 3)     /* Delete expired keys even in replicas. */
 #define LOOKUP_NOEXPIRE (1 << 4)  /* Avoid deleting lazy expired keys. */
 #define LOOKUP_NOHOTKEYS (1 << 5) /* Don't feed hot-key detection (introspection). */
 #define LOOKUP_NOEFFECTS \
-    (LOOKUP_NONOTIFY | LOOKUP_NOSTATS | LOOKUP_NOTOUCH | LOOKUP_NOEXPIRE | LOOKUP_NOHOTKEYS) /* Avoid any effects from fetching the key */
+    (LOOKUP_NOSTATS | LOOKUP_NOTOUCH | LOOKUP_NOEXPIRE | LOOKUP_NOHOTKEYS) /* Avoid any effects from fetching the key */
 
 void dbAdd(serverDb *db, robj *key, robj **valref);
 int dbAddRDBLoad(serverDb *db, sds key, robj **valref);
@@ -2674,8 +2589,6 @@ int getKeysFromCommandWithSpecs(struct serverCommand *cmd,
 keyReference *getKeysPrepareResult(getKeysResult *result, int numkeys);
 int getKeysFromCommand(struct serverCommand *cmd, robj **argv, int argc, getKeysResult *result);
 int doesCommandHaveKeys(struct serverCommand *cmd);
-int getChannelsFromCommand(struct serverCommand *cmd, int argc, getKeysResult *result);
-int doesCommandHaveChannelsWithFlags(struct serverCommand *cmd, int flags);
 void getKeysFreeResult(getKeysResult *result);
 int msetexGetKeys(struct serverCommand *cmd, robj **argv, int argc, getKeysResult *result);
 int xreadGetKeys(struct serverCommand *cmd, robj **argv, int argc, getKeysResult *result);
@@ -2840,15 +2753,6 @@ void configResetStatCommand(client *c);
 void configRewriteCommand(client *c);
 void configHelpCommand(client *c);
 void configInfoCommand(client *c);
-void subscribeCommand(client *c);
-void unsubscribeCommand(client *c);
-void psubscribeCommand(client *c);
-void punsubscribeCommand(client *c);
-void publishCommand(client *c);
-void pubsubCommand(client *c);
-void spublishCommand(client *c);
-void ssubscribeCommand(client *c);
-void sunsubscribeCommand(client *c);
 void watchCommand(client *c);
 void unwatchCommand(client *c);
 void restoreCommand(client *c);

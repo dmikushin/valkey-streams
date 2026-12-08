@@ -332,7 +332,7 @@ tags {"aof external:skip logreqres:skip"} {
         append_to_aof [formatCommand exec]
     }
 
-    set acl_config_lines {user {default off} user {someuser on nopass ~* &* +@all}}
+    set acl_config_lines {user {default off} user {someuser on nopass ~* +@all}}
     start_server_aof_ex [list dir $server_path] [list wait_ready false config_lines $acl_config_lines] {
         test {AOF with MULTI/EXEC is fully loaded when the default user is disabled} {
             set c [valkey [srv host] [srv port] 0 $::tls]

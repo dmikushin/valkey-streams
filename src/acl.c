@@ -84,7 +84,6 @@ struct ACLCategoryItem {
     {"write", ACL_CATEGORY_WRITE},
     {"string", ACL_CATEGORY_STRING},
     {"stream", ACL_CATEGORY_STREAM},
-    {"pubsub", ACL_CATEGORY_PUBSUB},
     {"admin", ACL_CATEGORY_ADMIN},
     {"fast", ACL_CATEGORY_FAST},
     {"slow", ACL_CATEGORY_SLOW},
@@ -162,10 +161,6 @@ typedef struct {
     list *patterns;    /* A list of allowed key patterns. If this field is NULL
                           the user cannot mention any key in a command, unless
                           the flag ALLKEYS is set in the user. */
-    list *channels;    /* A list of allowed Pub/Sub channel patterns. If this
-                          field is NULL the user cannot mention any channel in a
-                          `PUBLISH` or [P][UNSUBSCRIBE] command, unless the flag
-                          ALLCHANNELS is set in the user. */
     sds command_rules; /* A string representation of the ordered categories and commands, this
                         * is used to regenerate the original ACL string for display. */
     intset *dbs;       /* Set of allowed database ids. If set is NULL or empty the user
@@ -182,9 +177,6 @@ static sds ACLDescribeSelector(aclSelector *selector);
 static aclSelector *aclCreateSelectorFromOpSet(const char *opset, size_t opsetlen);
 static sds *ACLMergeSelectorArguments(sds *argv, int argc, int *merged_argc, int *invalid_idx);
 static int ACLStringHasSpaces(const char *s, size_t len);
-static int ACLUserHasAllChannels(user *u);
-static list *ACLUserGetChannels(user *u);
-static int ACLShouldKillPubsubClient(client *c, list *upcoming);
 
 /* The length of the string representation of a hashed password. */
 #define HASH_PASSWORD_LEN (SHA256_BLOCK_SIZE * 2)
@@ -377,10 +369,9 @@ static sds sdsCatPatternString(sds base, keyPattern *pat) {
  * flags. The selector will be default have no permissions. */
 static aclSelector *ACLCreateSelector(int flags) {
     aclSelector *selector = zmalloc(sizeof(aclSelector));
-    selector->flags = flags | server.acl_pubsub_default;
+    selector->flags = flags;
     selector->flags |= SELECTOR_FLAG_ALLDBS;
     selector->patterns = listCreate();
-    selector->channels = listCreate();
     selector->dbs = intsetNew();
     selector->allowed_firstargs = NULL;
     selector->command_rules = sdsempty();
@@ -388,9 +379,6 @@ static aclSelector *ACLCreateSelector(int flags) {
     listSetMatchMethod(selector->patterns, ACLListMatchKeyPattern);
     listSetFreeMethod(selector->patterns, ACLListFreeKeyPattern);
     listSetDupMethod(selector->patterns, ACLListDupKeyPattern);
-    listSetMatchMethod(selector->channels, ACLListMatchSds);
-    listSetFreeMethod(selector->channels, sdsfreeVoid);
-    listSetDupMethod(selector->channels, ACLListDupSds);
     memset(selector->allowed_commands, 0, sizeof(selector->allowed_commands));
 
     return selector;
@@ -399,7 +387,6 @@ static aclSelector *ACLCreateSelector(int flags) {
 /* Cleanup the provided selector, including all interior structures. */
 static void ACLFreeSelector(aclSelector *selector) {
     listRelease(selector->patterns);
-    listRelease(selector->channels);
     intsetFree(selector->dbs);
     sdsfree(selector->command_rules);
     ACLResetFirstArgs(selector);
@@ -411,7 +398,6 @@ static aclSelector *ACLCopySelector(aclSelector *src) {
     aclSelector *dst = zmalloc(sizeof(aclSelector));
     dst->flags = src->flags;
     dst->patterns = listDup(src->patterns);
-    dst->channels = listDup(src->channels);
     dst->dbs = intsetDup(src->dbs);
     dst->command_rules = sdsdup(src->command_rules);
     memcpy(dst->allowed_commands, src->allowed_commands, sizeof(dst->allowed_commands));
@@ -736,33 +722,6 @@ static sds ACLStringSetRole(user *r, sds rolename, sds *argv, int argc) {
     list *old_selectors = r->selectors;
     r->selectors = listDup(tempr->selectors);
 
-    /* Kill pubsub clients of member users whose channel access was revoked.
-     * Since the role's selectors are already updated, the member's effective
-     * permissions reflect the new state. We build the new channel list from
-     * the member's effective permissions and check each client against it. */
-    if (pubsubTotalSubscriptions() > 0 && dictSize(r->members) > 0) {
-        dictIterator *mdi = dictGetIterator(r->members);
-        dictEntry *mde;
-        while ((mde = dictNext(mdi))) {
-            user *member = dictGetVal(mde);
-            if (ACLUserHasAllChannels(member)) continue;
-
-            list *upcoming = ACLUserGetChannels(member);
-            listIter cli;
-            listNode *cln;
-            listRewind(server.clients, &cli);
-            while ((cln = listNext(&cli))) {
-                client *c = listNodeValue(cln);
-                if (c->user != member) continue;
-                if (ACLShouldKillPubsubClient(c, upcoming)) {
-                    freeClientOrCloseLater(c, 0);
-                }
-            }
-            listRelease(upcoming);
-        }
-        dictReleaseIterator(mdi);
-    }
-
     listRelease(old_selectors);
 
     if (r->acl_string) {
@@ -1019,20 +978,6 @@ static sds ACLDescribeSelector(aclSelector *selector) {
         while ((ln = listNext(&li))) {
             keyPattern *thispat = (keyPattern *)listNodeValue(ln);
             res = sdsCatPatternString(res, thispat);
-            res = sdscatlen(res, " ", 1);
-        }
-    }
-
-    /* Pub/sub channel patterns. */
-    if (selector->flags & SELECTOR_FLAG_ALLCHANNELS) {
-        res = sdscatlen(res, "&* ", 3);
-    } else {
-        res = sdscatlen(res, "resetchannels ", 14);
-        listRewind(selector->channels, &li);
-        while ((ln = listNext(&li))) {
-            sds thispat = listNodeValue(ln);
-            res = sdscatlen(res, "&", 1);
-            res = sdscatsds(res, thispat);
             res = sdscatlen(res, " ", 1);
         }
     }
@@ -1360,12 +1305,6 @@ static aclSelector *aclCreateSelectorFromOpSet(const char *opset, size_t opsetle
  *              written to.
  * allkeys      Alias for ~*
  * resetkeys    Flush the list of allowed keys patterns.
- * &<pattern>   Add a pattern of channels that can be mentioned as part of
- *              Pub/Sub commands. For instance &* allows all the channels. The
- *              pattern is a glob-style pattern like the one of PSUBSCRIBE.
- *              It is possible to specify multiple patterns.
- * allchannels              Alias for &*
- * resetchannels            Flush the list of allowed channel patterns.
  * db=<dbid>    Sets the specified database id(s) as the databases the selector is allowed to access.
  *              May be used with `,` for adding multiple IDs (e.g "db=1,2,3").
  * alldbs       Allow access to all databases.
@@ -1378,12 +1317,6 @@ static int ACLSetSelector(aclSelector *selector, const char *op, size_t oplen) {
     } else if (!strcasecmp(op, "resetkeys")) {
         selector->flags &= ~SELECTOR_FLAG_ALLKEYS;
         listEmpty(selector->patterns);
-    } else if (!strcasecmp(op, "allchannels") || !strcasecmp(op, "&*")) {
-        selector->flags |= SELECTOR_FLAG_ALLCHANNELS;
-        listEmpty(selector->channels);
-    } else if (!strcasecmp(op, "resetchannels")) {
-        selector->flags &= ~SELECTOR_FLAG_ALLCHANNELS;
-        listEmpty(selector->channels);
     } else if (!strcasecmp(op, "alldbs")) {
         selector->flags |= SELECTOR_FLAG_ALLDBS;
         if (selector->dbs) {
@@ -1453,23 +1386,6 @@ static int ACLSetSelector(aclSelector *selector, const char *op, size_t oplen) {
             ACLKeyPatternFree(newpat);
         }
         selector->flags &= ~SELECTOR_FLAG_ALLKEYS;
-    } else if (op[0] == '&') {
-        if (selector->flags & SELECTOR_FLAG_ALLCHANNELS) {
-            errno = EISDIR;
-            return C_ERR;
-        }
-        if (ACLStringHasSpaces(op + 1, oplen - 1)) {
-            errno = EINVAL;
-            return C_ERR;
-        }
-        sds newpat = sdsnewlen(op + 1, oplen - 1);
-        listNode *ln = listSearchKey(selector->channels, newpat);
-        /* Avoid re-adding the same channel pattern multiple times. */
-        if (ln == NULL)
-            listAddNodeTail(selector->channels, newpat);
-        else
-            sdsfree(newpat);
-        selector->flags &= ~SELECTOR_FLAG_ALLCHANNELS;
     } else if (op[0] == '+' && op[1] != '@') {
         if (strrchr(op, '|') == NULL) {
             struct serverCommand *cmd = ACLLookupCommand(op + 1);
@@ -1586,8 +1502,8 @@ static int ACLSetSelector(aclSelector *selector, const char *op, size_t oplen) {
  *              "nopass" status. After "resetpass" the user has no associated
  *              passwords and there is no way to authenticate without adding
  *              some password (or setting it as "nopass" later).
- * reset        Performs the following actions: resetpass, resetkeys, resetchannels,
- *              allchannels (if acl-pubsub-default is set), alldbs (for backwards compatibility),
+ * reset        Performs the following actions: resetpass, resetkeys,
+ *              alldbs (for backwards compatibility),
  *              off, sanitize-payload, clearselectors, -@all, resetroles.
  *              The user returns to the same state it has immediately after its creation.
  * role=<name>  Replace the set of roles held by the user with the named ones.
@@ -1618,13 +1534,11 @@ static int ACLSetSelector(aclSelector *selector, const char *op, size_t oplen) {
  *
  * When an error is returned, errno is set to the following values:
  *
- * EINVAL: The specified opcode is not understood or the key/channel/db pattern is
+ * EINVAL: The specified opcode is not understood or the key/db pattern is
  *         invalid (contains non allowed characters).
  * ENOENT: The command name or command category provided with + or - is not
  *         known.
  * EEXIST: You are adding a key pattern after "*" was already added. This is
- *         almost surely an error on the user side.
- * EISDIR: You are adding a channel pattern after "*" was already added. This is
  *         almost surely an error on the user side.
  * ENODEV: The password you are trying to remove from the user does not exist.
  * EBADMSG: The hash you are trying to add is not a valid hash.
@@ -1733,9 +1647,6 @@ int ACLSetUser(user *u, const char *op, ssize_t oplen) {
     } else if (!strcasecmp(op, "reset")) {
         serverAssert(ACLSetUser(u, "resetpass", -1) == C_OK);
         serverAssert(ACLSetUser(u, "resetkeys", -1) == C_OK);
-        serverAssert(ACLSetUser(u, "resetchannels", -1) == C_OK);
-        if (server.acl_pubsub_default & SELECTOR_FLAG_ALLCHANNELS)
-            serverAssert(ACLSetUser(u, "allchannels", -1) == C_OK);
         /* Reset to `alldbs` for backwards compatibility */
         serverAssert(ACLSetUser(u, "alldbs", -1) == C_OK);
         serverAssert(ACLSetUser(u, "off", -1) == C_OK);
@@ -1769,11 +1680,6 @@ const char *ACLSetStringError(void) {
                  "'allkeys' flag) is not valid and does not have any "
                  "effect. Try 'resetkeys' to start with an empty "
                  "list of patterns";
-    else if (errno == EISDIR)
-        errmsg = "Adding a pattern after the * pattern (or the "
-                 "'allchannels' flag) is not valid and does not have any "
-                 "effect. Try 'resetchannels' to start with an empty "
-                 "list of channels";
     else if (errno == ENODEV)
         errmsg = "The password you are trying to remove from the user does "
                  "not exist";
@@ -1989,32 +1895,6 @@ static int ACLSelectorCheckKey(aclSelector *selector, const char *key, int keyle
     return ACL_DENIED_KEY;
 }
 
-/* Checks a channel against a provided list of channels. The is_pattern
- * argument should only be used when subscribing (not when publishing)
- * and controls whether the input channel is evaluated as a channel pattern
- * (like in PSUBSCRIBE) or a plain channel name (like in SUBSCRIBE).
- *
- * Note that a plain channel name like in PUBLISH or SUBSCRIBE can be
- * matched against ACL channel patterns, but the pattern provided in PSUBSCRIBE
- * can only be matched as a literal against an ACL pattern (using plain string compare). */
-static int ACLCheckChannelAgainstList(list *reference, const char *channel, int channellen, int is_pattern) {
-    listIter li;
-    listNode *ln;
-
-    listRewind(reference, &li);
-    while ((ln = listNext(&li))) {
-        sds pattern = listNodeValue(ln);
-        size_t plen = sdslen(pattern);
-        /* Channel patterns are matched literally against the channels in
-         * the list. Regular channels perform pattern matching. */
-        if ((is_pattern && !strcmp(pattern, channel)) ||
-            (!is_pattern && stringmatchlen(pattern, plen, channel, channellen, 0))) {
-            return ACL_OK;
-        }
-    }
-    return ACL_DENIED_CHANNEL;
-}
-
 /* Check if selector allows access to the specified database */
 static inline int ACLSelectorCanAccessDb(aclSelector *selector, long long dbid) {
     if (selector->flags & SELECTOR_FLAG_ALLDBS)
@@ -2053,10 +1933,10 @@ static inline int shouldRestrictCmd(struct serverCommand *cmd) {
  * ACLs associated with the specified selector.
  *
  * If the selector can execute the command ACL_OK is returned; otherwise,
- * ACL_DENIED_CMD, ACL_DENIED_KEY, ACL_DENIED_CHANNEL or ACL_DENIED_DB is returned: the first in case the
+ * ACL_DENIED_CMD, ACL_DENIED_KEY or ACL_DENIED_DB is returned: the first in case the
  * command cannot be executed because the selector is not allowed to run such
- * command, the second, third and fourth if the command is denied because the selector is trying
- * to access a key, channel or database that are not among the specified patterns. */
+ * command, the second and third if the command is denied because the selector is trying
+ * to access a key or database that are not among the specified patterns. */
 static int ACLSelectorCheckCmd(aclSelector *selector,
                                struct serverCommand *cmd,
                                robj **argv,
@@ -2147,29 +2027,6 @@ static int ACLSelectorCheckCmd(aclSelector *selector,
             }
         }
     }
-
-    /* Check if the user can execute commands explicitly touching the channels
-     * mentioned in the command arguments */
-    const int channel_flags = CMD_CHANNEL_PUBLISH | CMD_CHANNEL_SUBSCRIBE;
-    if (!(selector->flags & SELECTOR_FLAG_ALLCHANNELS) && doesCommandHaveChannelsWithFlags(cmd, channel_flags)) {
-        getKeysResult channels;
-        initGetKeysResult(&channels);
-        getChannelsFromCommand(cmd, argc, &channels);
-        keyReference *channelref = channels.keys;
-        for (int j = 0; j < channels.numkeys; j++) {
-            int idx = channelref[j].pos;
-            if (!(channelref[j].flags & channel_flags)) continue;
-            int is_pattern = channelref[j].flags & CMD_CHANNEL_PATTERN;
-            int ret =
-                ACLCheckChannelAgainstList(selector->channels, objectGetVal(argv[idx]), sdslen(objectGetVal(argv[idx])), is_pattern);
-            if (ret != ACL_OK) {
-                if (keyidxptr) *keyidxptr = channelref[j].pos;
-                getKeysFreeResult(&channels);
-                return ret;
-            }
-        }
-        getKeysFreeResult(&channels);
-    }
     return ACL_OK;
 }
 
@@ -2217,14 +2074,14 @@ static aclSelector *ACLSelectorIteratorNext(aclSelectorIterator *it) {
 /* Lower level API that checks if a specified user is able to execute a given command.
  *
  * If the command fails an ACL check, idxptr will be to set to the first argv entry that
- * causes the failure, either 0 if the command itself fails or the idx of the key/channel
+ * causes the failure, either 0 if the command itself fails or the idx of the key
  * that causes the failure */
 int ACLCheckAllUserCommandPerm(user *u, struct serverCommand *cmd, robj **argv, int argc, int dbid, int *idxptr) {
     /* If there is no associated user, the connection can run anything. */
     if (u == NULL) return ACL_OK;
 
     /* We have to pick a single error to log, the logic for picking is as follows:
-     * 1) Prefer higher priority errors: DB < CMD < KEY < CHANNEL
+     * 1) Prefer higher priority errors: DB < CMD < KEY
      * 2) For errors of the same type, return the last (highest index) argument that failed. */
     int relevant_error = ACL_DENIED_DB;
     int local_idxptr = 0, last_idx = 0;
@@ -2259,158 +2116,6 @@ int ACLCheckAllUserCommandPerm(user *u, struct serverCommand *cmd, robj **argv, 
 int ACLCheckAllPerm(client *c, int *idxptr) {
     int dbid = (c->flag.multi && c->cmd->proc != execCommand) ? c->mstate->transaction_db_id : c->db->id;
     return ACLCheckAllUserCommandPerm(c->user, c->cmd, c->argv, c->argc, dbid, idxptr);
-}
-
-/* Check if user has allchannels permission from own or role selectors. */
-static int ACLUserHasAllChannels(user *u) {
-    aclSelectorIterator it;
-    aclSelector *s;
-    ACLSelectorIteratorInit(&it, u);
-    while ((s = ACLSelectorIteratorNext(&it))) {
-        if (s->flags & SELECTOR_FLAG_ALLCHANNELS) {
-            return 1;
-        }
-    }
-    return 0;
-}
-
-/* Build a list of all channel patterns accessible by user (own + role selectors).
- * Caller must listRelease() the returned list. */
-static list *ACLUserGetChannels(user *u) {
-    list *channels = listCreate();
-    listIter lpi;
-    listNode *lpn;
-
-    aclSelectorIterator it;
-    aclSelector *s;
-    ACLSelectorIteratorInit(&it, u);
-    while ((s = ACLSelectorIteratorNext(&it))) {
-        listRewind(s->channels, &lpi);
-        while ((lpn = listNext(&lpi))) {
-            listAddNodeTail(channels, listNodeValue(lpn));
-        }
-    }
-    return channels;
-}
-
-static list *getUpcomingChannelList(user *new, user *original) {
-    listIter lpi;
-    listNode *lpn;
-
-    /* Optimization: if new user has allchannels, no kill needed. */
-    if (ACLUserHasAllChannels(new)) return NULL;
-
-    /* Build the list of channels the new user can access. */
-    list *upcoming = ACLUserGetChannels(new);
-
-    /* Walk the original user's own selectors and then those of each of its
-     * roles, since both grant channels to the user. */
-    int match = 1;
-    aclSelectorIterator it;
-    aclSelector *s;
-    ACLSelectorIteratorInit(&it, original);
-    while (match && (s = ACLSelectorIteratorNext(&it))) {
-        /* If any of the original selectors has the all-channels permission, but
-         * the new ones don't (this is checked earlier in this function), then the
-         * new list is not a strict superset of the original.  */
-        if (s->flags & SELECTOR_FLAG_ALLCHANNELS) {
-            match = 0;
-            break;
-        }
-        listRewind(s->channels, &lpi);
-        while ((lpn = listNext(&lpi))) {
-            if (!listSearchKey(upcoming, listNodeValue(lpn))) {
-                match = 0;
-                break;
-            }
-        }
-    }
-
-    if (match) {
-        /* All channels were matched, no need to kill clients. */
-        listRelease(upcoming);
-        return NULL;
-    }
-
-    return upcoming;
-}
-
-/* Check if the client should be killed because it is subscribed to channels that were
- * permitted in the past, are not in the `upcoming` channel list. */
-static int ACLShouldKillPubsubClient(client *c, list *upcoming) {
-    if (getClientType(c) == CLIENT_TYPE_PUBSUB) {
-        int kill = 0;
-
-        /* Check for pattern violations. */
-        hashtableIterator iter;
-        hashtableInitIterator(&iter, c->pubsub_data->pubsub_patterns, 0);
-        void *next;
-        while (!kill && hashtableNext(&iter, &next)) {
-            robj *o = next;
-            int res = ACLCheckChannelAgainstList(upcoming, objectGetVal(o), sdslen(objectGetVal(o)), 1);
-            kill = (res == ACL_DENIED_CHANNEL);
-        }
-        hashtableCleanupIterator(&iter);
-
-        /* Check for channel violations. */
-        if (!kill) {
-            /* Check for global channels violation. */
-            hashtableIterator iter;
-            hashtableInitIterator(&iter, c->pubsub_data->pubsub_channels, 0);
-            void *next;
-            while (!kill && hashtableNext(&iter, &next)) {
-                robj *o = next;
-                int res = ACLCheckChannelAgainstList(upcoming, objectGetVal(o), sdslen(objectGetVal(o)), 0);
-                kill = (res == ACL_DENIED_CHANNEL);
-            }
-            hashtableCleanupIterator(&iter);
-        }
-        if (!kill) {
-            /* Check for shard channels violation. */
-            hashtableIterator iter;
-            hashtableInitIterator(&iter, c->pubsub_data->pubsubshard_channels, 0);
-            void *next;
-            while (!kill && hashtableNext(&iter, &next)) {
-                robj *o = next;
-                int res = ACLCheckChannelAgainstList(upcoming, objectGetVal(o), sdslen(objectGetVal(o)), 0);
-                kill = (res == ACL_DENIED_CHANNEL);
-            }
-            hashtableCleanupIterator(&iter);
-        }
-
-        if (kill) {
-            return 1;
-        }
-    }
-    return 0;
-}
-
-/* Check if the user's existing pub/sub clients violate the ACL pub/sub
- * permissions specified via the upcoming argument, and kill them if so. */
-static void ACLKillPubsubClientsIfNeeded(user *new, user *original) {
-    /* Do nothing if there are no subscribers. */
-    if (pubsubTotalSubscriptions() == 0) return;
-
-    list *channels = getUpcomingChannelList(new, original);
-    /* If the new user's pubsub permissions are a strict superset of the original, return early. */
-    if (!channels) return;
-
-    listIter li;
-    listNode *ln;
-
-    /* Permissions have changed, so we need to iterate through all
-     * the clients and disconnect those that are no longer valid.
-     * Scan all connected clients to find the user's pub/subs. */
-    listRewind(server.clients, &li);
-    while ((ln = listNext(&li)) != NULL) {
-        client *c = listNodeValue(ln);
-        if (c->user != original) continue;
-        if (ACLShouldKillPubsubClient(c, channels)) {
-            freeClientOrCloseLater(c, 0);
-        }
-    }
-
-    listRelease(channels);
 }
 
 /* =============================================================================
@@ -2505,12 +2210,6 @@ sds ACLStringSetUser(user *u, sds username, sds *argv, int argc) {
             error = sdscatfmt(sdsempty(), "Error in ACL SETUSER modifier '%s': %s", (char *)acl_args[j], errmsg);
             goto cleanup;
         }
-    }
-
-    /* Existing pub/sub clients authenticated with the user may need to be
-     * disconnected if (some of) their channel permissions were revoked. */
-    if (u) {
-        ACLKillPubsubClientsIfNeeded(tempu, u);
     }
 
     /* Overwrite the user with the temporary user we modified above. */
@@ -3012,18 +2711,10 @@ static sds ACLLoadFromFile(const char *filename) {
             new_default = ACLCreateDefaultUser();
         }
 
-        /* The default user is special since after the copy its old and new rules are the same object. */
-        ACLKillPubsubClientsIfNeeded(new_default, DefaultUser);
         ACLCopyUser(DefaultUser, new_default);
         ACLFreeUser(new_default);
         raxInsert(Users, (unsigned char *)"default", 7, DefaultUser, NULL);
         raxRemove(old_users, (unsigned char *)"default", 7, NULL);
-
-        /* If there are some subscribers, we need to check if we need to drop some clients. */
-        rax *user_channels = NULL;
-        if (pubsubTotalSubscriptions() > 0) {
-            user_channels = raxNew();
-        }
 
         listIter li;
         listNode *ln;
@@ -3034,19 +2725,8 @@ static sds ACLLoadFromFile(const char *filename) {
             /* Some clients, e.g. the one from the primary to replica, don't have a user
              * associated with them. */
             if (!c->user) continue;
-            user *original = c->user;
-            list *channels = NULL;
             user *new_user = ACLGetUserByName(c->user->name, sdslen(c->user->name));
-            if (new_user && user_channels) {
-                if (!raxFind(user_channels, (unsigned char *)(new_user->name), sdslen(new_user->name),
-                             (void **)&channels)) {
-                    channels = getUpcomingChannelList(new_user, original);
-                    raxInsert(user_channels, (unsigned char *)(new_user->name), sdslen(new_user->name), channels, NULL);
-                }
-            }
-            /* When the new channel list is NULL, it means the new user's channel list is a superset of the old user's
-             * list. */
-            if (!new_user || (channels && ACLShouldKillPubsubClient(c, channels))) {
+            if (!new_user) {
                 clientSetUser(c, DefaultUser, 0);
                 freeClientOrCloseLater(c, 0);
                 continue;
@@ -3054,7 +2734,6 @@ static sds ACLLoadFromFile(const char *filename) {
             c->user = new_user;
         }
 
-        if (user_channels) raxFreeWithCallback(user_channels, listReleaseVoid);
         raxFreeWithCallback(old_users, ACLFreeUserVoid);
         ACLRemapSurvivingRoleMembers(old_roles);
         raxFreeWithCallback(old_roles, ACLFreeUserVoid);
@@ -3267,8 +2946,6 @@ static void ACLUpdateInfoMetrics(int reason) {
         server.acl_info.invalid_cmd_accesses++;
     } else if (reason == ACL_DENIED_KEY) {
         server.acl_info.invalid_key_accesses++;
-    } else if (reason == ACL_DENIED_CHANNEL) {
-        server.acl_info.invalid_channel_accesses++;
     } else if (reason == ACL_INVALID_TLS_CERT_AUTH) {
         server.acl_info.acl_access_denied_tls_cert++;
     } else if (reason == ACL_DENIED_DB) {
@@ -3293,9 +2970,8 @@ static void trimACLLogEntriesToMaxLen(void) {
  * the log entry instead of creating many entries for very similar ACL
  * rules issues.
  *
- * The argpos argument is used when the reason is ACL_DENIED_KEY, ACL_DENIED_DB or
- * ACL_DENIED_CHANNEL, since it allows the function to log the key, dbid or channel
- * name that caused the problem.
+ * The argpos argument is used when the reason is ACL_DENIED_KEY or ACL_DENIED_DB,
+ * since it allows the function to log the key or dbid that caused the problem.
  *
  * The last 2 arguments are a manual override to be used, instead of any of the automatic
  * ones which depend on the client and reason arguments (use NULL for default).
@@ -3327,7 +3003,6 @@ void addACLLogEntry(client *c, int reason, int context, int argpos, sds username
         switch (reason) {
         case ACL_DENIED_CMD: le->object = sdsdup(c->cmd->fullname); break;
         case ACL_DENIED_KEY: le->object = sdsdup(objectGetVal(c->argv[argpos])); break;
-        case ACL_DENIED_CHANNEL: le->object = sdsdup(objectGetVal(c->argv[argpos])); break;
         case ACL_DENIED_DB: le->object = argpos ? sdsdup(objectGetVal(c->argv[argpos])) : sdsdup(c->cmd->fullname); break;
         case ACL_DENIED_AUTH: le->object = sdsdup(objectGetVal(c->argv[0])); break;
         default: le->object = sdsempty();
@@ -3396,15 +3071,6 @@ sds getAclErrorMessage(int acl_res, user *user, struct serverCommand *cmd, sds e
         } else {
             return sdsnew("No permissions to access a key");
         }
-    case ACL_DENIED_CHANNEL:
-        if (verbose) {
-            return sdscatfmt(sdsempty(),
-                             "User %S has no permissions to access "
-                             "the '%S' channel",
-                             user->name, errored_val);
-        } else {
-            return sdsnew("No permissions to access a channel");
-        }
     case ACL_DENIED_DB:
         if (verbose) {
             return sdscatfmt(sdsempty(),
@@ -3444,7 +3110,7 @@ static void aclCatWithFlags(client *c, hashtable *commands, uint64_t cflag, int 
 /* Add the formatted response from a single selector to the ACL GETUSER
  * response. This function returns the number of fields added.
  *
- * Setting verbose to 1 means that the full qualifier for key and channel
+ * Setting verbose to 1 means that the full qualifier for key
  * permissions are shown.
  */
 static int aclAddReplySelectorDescription(client *c, aclSelector *s) {
@@ -3471,21 +3137,6 @@ static int aclAddReplySelectorDescription(client *c, aclSelector *s) {
         addReplyBulkSds(c, dsl);
     }
 
-    /* Pub/sub patterns */
-    addReplyBulkCString(c, "channels");
-    if (s->flags & SELECTOR_FLAG_ALLCHANNELS) {
-        addReplyBulkCBuffer(c, "&*", 2);
-    } else {
-        sds dsl = sdsempty();
-        listRewind(s->channels, &li);
-        while ((ln = listNext(&li))) {
-            sds thispat = listNodeValue(ln);
-            if (ln != listFirst(s->channels)) dsl = sdscat(dsl, " ");
-            dsl = sdscatfmt(dsl, "&%S", thispat);
-        }
-        addReplyBulkSds(c, dsl);
-    }
-
     /* Database permissions. */
     addReplyBulkCString(c, "databases");
     if (s->flags & SELECTOR_FLAG_ALLDBS) {
@@ -3506,7 +3157,7 @@ static int aclAddReplySelectorDescription(client *c, aclSelector *s) {
         addReplyBulkSds(c, dsl);
     }
 
-    return 4;
+    return 3;
 }
 
 /* ACL -- show and modify the configuration of ACL users.
@@ -3786,7 +3437,6 @@ void aclCommand(client *c) {
             switch (le->reason) {
             case ACL_DENIED_CMD: reasonstr = "command"; break;
             case ACL_DENIED_KEY: reasonstr = "key"; break;
-            case ACL_DENIED_CHANNEL: reasonstr = "channel"; break;
             case ACL_DENIED_AUTH: reasonstr = "auth"; break;
             case ACL_INVALID_TLS_CERT_AUTH: reasonstr = "tls-cert"; break;
             case ACL_DENIED_DB: reasonstr = "database"; break;
@@ -3873,7 +3523,7 @@ void aclCommand(client *c) {
         void *gfields = addReplyDeferredLen(c);
         int fields = 0;
 
-        /* Commands/keys/channels from root selector */
+        /* Commands/keys from root selector */
         aclSelector *root = listNodeValue(listFirst(r->selectors));
         fields += aclAddReplySelectorDescription(c, root);
 

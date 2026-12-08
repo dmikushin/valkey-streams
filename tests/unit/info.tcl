@@ -363,38 +363,6 @@ start_server {tags {"info" "external:skip" "debug_defrag:skip"}} {
             assert_equal [getInfoProperty $info client_output_buffer_limit_disconnections] {1}
         } {} {logreqres:skip} ;# same as obuf-limits.tcl, skip logreqres
 
-        test {clients: pubsub clients} {
-            set info [r info clients]
-            assert_equal [getInfoProperty $info pubsub_clients] {0}
-            set rd1 [valkey_deferring_client]
-            set rd2 [valkey_deferring_client]
-            # basic count
-            assert_equal {1} [ssubscribe $rd1 {chan1}]
-            assert_equal {1} [subscribe $rd2 {chan2}]
-            set info [r info clients]
-            assert_equal [getInfoProperty $info pubsub_clients] {2}
-            # unsubscribe nonexistent channel
-            assert_equal {1} [unsubscribe $rd2 {non-exist-chan}]
-            set info [r info clients]
-            assert_equal [getInfoProperty $info pubsub_clients] {2}
-            # count change when client unsubscribe all channels
-            assert_equal {0} [unsubscribe $rd2 {chan2}]
-            set info [r info clients]
-            assert_equal [getInfoProperty $info pubsub_clients] {1}
-            # non-pubsub clients should not be involved
-            assert_equal {0} [unsubscribe $rd2 {non-exist-chan}]
-            set info [r info clients]
-            assert_equal [getInfoProperty $info pubsub_clients] {1}
-            # close all clients
-            $rd1 close
-            $rd2 close
-            wait_for_condition 100 50 {
-                [getInfoProperty [r info clients] pubsub_clients] eq {0}
-            } else {
-                fail "pubsub clients did not clear"
-            }
-        }
-
         test {clients: watching clients} {
             set r2 [valkey_client]
             assert_equal [s watching_clients] 0
@@ -460,7 +428,7 @@ start_server {tags {"info" "external:skip" "debug_defrag:skip"}} {
 }
 
 start_server {tags {"info" "external:skip"}} {
-    test {memory: database and pubsub overhead and rehashing dict count} {
+    test {memory: database overhead and rehashing dict count} {
         r flushall
         set info_mem [r info memory]
         set mem_stats [r memory stats]

@@ -282,7 +282,7 @@ static int checkExecConditions(client *c) {
         if (condition == EXEC_CONDITION_IFEQ || condition == EXEC_CONDITION_IFNE) {
             value = c->argv[condition_index + 2];
         }
-        o = lookupKeyReadWithFlags(c->db, key, LOOKUP_NONOTIFY | LOOKUP_NOSTATS | LOOKUP_NOTOUCH);
+        o = lookupKeyReadWithFlags(c->db, key, LOOKUP_NOSTATS | LOOKUP_NOTOUCH);
 
         switch (condition) {
         case EXEC_CONDITION_IFEQ:
@@ -382,10 +382,6 @@ void execCommand(client *c) {
             switch (acl_retval) {
             case ACL_DENIED_CMD: reason = "no permission to execute the command or subcommand"; break;
             case ACL_DENIED_KEY: reason = "no permission to touch the specified keys"; break;
-            case ACL_DENIED_CHANNEL:
-                reason = "no permission to access one of the channels used "
-                         "as arguments";
-                break;
             default: reason = "no permission"; break;
             }
             addACLLogEntry(c, acl_retval, ACL_LOG_CTX_MULTI, acl_errpos, NULL, NULL);

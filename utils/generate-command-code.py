@@ -21,7 +21,6 @@ ARG_TYPES = {
 GROUPS = {
     "generic": "COMMAND_GROUP_GENERIC",
     "string": "COMMAND_GROUP_STRING",
-    "pubsub": "COMMAND_GROUP_PUBSUB",
     "transactions": "COMMAND_GROUP_TRANSACTIONS",
     "connection": "COMMAND_GROUP_CONNECTION",
     "server": "COMMAND_GROUP_SERVER",
@@ -93,11 +92,10 @@ def check_acl_categories(command):
     1. WRITE flag and WRITE category must match
     2. READONLY flag requires READ category
     3. ADMIN flag requires ADMIN and DANGEROUS categories
-    4. PUBSUB flag and PUBSUB category must match
-    5. FAST flag and FAST category must match
-    6. BLOCKING flag and BLOCKING category must match
-    7. Commands cannot be both FAST and SLOW
-    8. Commands without FAST category must have SLOW category
+    4. FAST flag and FAST category must match
+    5. BLOCKING flag and BLOCKING category must match
+    6. Commands cannot be both FAST and SLOW
+    7. Commands without FAST category must have SLOW category
     """
     command_flags = set(command.desc.get("command_flags", []))
     acl_categories = set(command.desc.get("acl_categories", []))
@@ -115,9 +113,6 @@ def check_acl_categories(command):
             errors.append("ADMIN flag requires ADMIN category")
         if "DANGEROUS" not in acl_categories:
             errors.append("ADMIN flag requires DANGEROUS category")
-    
-    if ("PUBSUB" in command_flags) != ("PUBSUB" in acl_categories):
-        errors.append("PUBSUB flag and PUBSUB category must match")
     
     if ("FAST" in command_flags) != ("FAST" in acl_categories):
         errors.append("FAST flag and FAST category must match")
@@ -799,7 +794,6 @@ with open("%s/%s.def" % (srcdir, commands_filename), "w") as f:
 const char *COMMAND_GROUP_STR[] = {
     "generic",
     "string",
-    "pubsub",
     "transactions",
     "connection",
     "server",

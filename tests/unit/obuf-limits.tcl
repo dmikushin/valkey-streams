@@ -12,44 +12,52 @@ start_server {tags {"obuf-limits external:skip logreqres:skip"}} {
         assert_match {*Invalid*client*class*} $e
         catch {r config set client-output-buffer-limit "master 10mb 10mb 60"} e
         assert_match {*Invalid*client*class*} $e
+        catch {r config set client-output-buffer-limit "pubsub 10mb 10mb 60"} e
+        assert_match {*Invalid*client*class*} $e
 
         catch {r config set client-output-buffer-limit "normal 10mbs 10mb 60"} e
         assert_match {*Error*hard*} $e
 
-        catch {r config set client-output-buffer-limit "pubsub 10mb 10mbs 60"} e
+        catch {r config set client-output-buffer-limit "normal 10mb 10mbs 60"} e
         assert_match {*Error*soft*} $e
 
-        catch {r config set client-output-buffer-limit "pubsub 10mb 10mb 60s"} e
+        catch {r config set client-output-buffer-limit "normal 10mb 10mb 60s"} e
         assert_match {*Error*soft_seconds*} $e
 
-        r config set client-output-buffer-limit "normal 1mb 2mb 60 pubsub 5mb 6mb 80"
+        r config set client-output-buffer-limit "normal 1mb 2mb 60"
         set res [lindex [r config get client-output-buffer-limit] 1]
-        assert_equal $res "normal 1048576 2097152 60 pubsub 5242880 6291456 80"
+        assert_equal $res "normal 1048576 2097152 60"
 
         # Set back to the original value.
         r config set client-output-buffer-limit $oldval
     }
 
+    # The client under test pipelines GETs and never reads the replies, so its
+    # output buffer grows. The client running the tests is of the same (normal)
+    # class: its replies stay far below the limits set here, and the limit is
+    # reset at the end of each test.
     test {Client output buffer hard limit is enforced} {
-        r config set client-output-buffer-limit {pubsub 100000 0 0}
+        r config set client-output-buffer-limit {normal 100000 0 0}
+        # The larger content size ensures that client.buf gets filled more quickly,
+        # allowing us to correctly observe the gradual increase of `omem`
+        r set obuf-val [string repeat bar 50]
         set rd1 [valkey_deferring_client]
 
-        $rd1 subscribe foo
-        set reply [$rd1 read]
-        assert {$reply eq "subscribe foo 1"}
+        $rd1 client setname test_client
+        assert_equal OK [$rd1 read]
 
         set omem 0
         while 1 {
-            # The larger content size ensures that client.buf gets filled more quickly,
-            # allowing us to correctly observe the gradual increase of `omem`
-            r publish foo [string repeat bar 50]
+            $rd1 get obuf-val
+            $rd1 flush
             set clients [split [r client list] "\r\n"]
-            set c [split [lindex $clients 1] " "]
+            set c [lsearch -inline $clients *name=test_client*]
             if {![regexp {omem=([0-9]+)} $c - omem]} break
             if {$omem > 200000} break
         }
         assert {$omem >= 70000 && $omem < 200000}
         $rd1 close
+        r config set client-output-buffer-limit {normal 0 0 0}
     }
     
     foreach {soft_limit_time wait_for_timeout} {3 yes
@@ -61,24 +69,22 @@ start_server {tags {"obuf-limits external:skip logreqres:skip"}} {
         }
 
         test $test_name {
-            r config set client-output-buffer-limit "pubsub 0 100000 $soft_limit_time"
+            r config set client-output-buffer-limit "normal 0 100000 $soft_limit_time"
             set soft_limit_time [expr $soft_limit_time*1000]
+            r set obuf-val [string repeat "x" 1000]
             set rd1 [valkey_deferring_client]
 
             $rd1 client setname test_client
             set reply [$rd1 read]
             assert {$reply eq "OK"}
 
-            $rd1 subscribe foo
-            set reply [$rd1 read]
-            assert {$reply eq "subscribe foo 1"}
-
             set omem 0
             set start_time 0
             set time_elapsed 0
             set last_under_limit_time [clock milliseconds]
             while 1 {
-                r publish foo [string repeat "x" 1000]
+                $rd1 get obuf-val
+                $rd1 flush
                 set clients [split [r client list] "\r\n"]
                 set c [lsearch -inline $clients *name=test_client*]
                 if {$start_time != 0} {
@@ -116,6 +122,7 @@ start_server {tags {"obuf-limits external:skip logreqres:skip"}} {
             }
 
             $rd1 close
+            r config set client-output-buffer-limit {normal 0 0 0}
         }
     }
 

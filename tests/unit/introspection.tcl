@@ -7,7 +7,7 @@ start_server {tags {"introspection"}} {
 
     test {CLIENT LIST} {
         r client list
-    } {id=* addr=*:* laddr=*:* fd=* name=* age=* idle=* flags=N db=* sub=0 psub=0 ssub=0 multi=-1 watch=0 qbuf=0 qbuf-free=* argv-mem=* multi-mem=0 rbs=* rbp=* obl=0 oll=0 omem=0 tot-mem=* events=r cmd=client|list user=* resp=* lib-name=* lib-ver=* tot-net-in=* tot-net-out=* tot-cmds=*}
+    } {id=* addr=*:* laddr=*:* fd=* name=* age=* idle=* flags=N db=* multi=-1 watch=0 qbuf=0 qbuf-free=* argv-mem=* multi-mem=0 rbs=* rbp=* obl=0 oll=0 omem=0 tot-mem=* events=r cmd=client|list user=* resp=* lib-name=* lib-ver=* tot-net-in=* tot-net-out=* tot-cmds=*}
 
     test {CLIENT LIST with IDs} {
         set myid [r client id]
@@ -17,7 +17,7 @@ start_server {tags {"introspection"}} {
 
     test {CLIENT INFO} {
         r client info
-    } {id=* addr=*:* laddr=*:* fd=* name=* age=* idle=* flags=N db=* sub=0 psub=0 ssub=0 multi=-1 watch=0 qbuf=0 qbuf-free=* argv-mem=* multi-mem=0 rbs=* rbp=* obl=0 oll=0 omem=0 tot-mem=* events=r cmd=client|info user=* resp=* lib-name=* lib-ver=* tot-net-in=* tot-net-out=* tot-cmds=*}
+    } {id=* addr=*:* laddr=*:* fd=* name=* age=* idle=* flags=N db=* multi=-1 watch=0 qbuf=0 qbuf-free=* argv-mem=* multi-mem=0 rbs=* rbp=* obl=0 oll=0 omem=0 tot-mem=* events=r cmd=client|info user=* resp=* lib-name=* lib-ver=* tot-net-in=* tot-net-out=* tot-cmds=*}
 
     test {Multiple clients WATCH same key} {
         set rd1 [valkey_client]
@@ -47,52 +47,6 @@ start_server {tags {"introspection"}} {
         $rd3 close
     }
 
-    foreach {subscribe unsubscribe publish check_registered} {
-        subscribe   unsubscribe   publish   {llength [r pubsub channels $channel]}
-        psubscribe  punsubscribe  publish   {r pubsub numpat}
-        ssubscribe  sunsubscribe  spublish  {llength [r pubsub shardchannels $channel]}
-    } {
-        test "Multiple clients $subscribe to same name" {
-            set rd1 [valkey_deferring_client]
-            set rd2 [valkey_deferring_client]
-            set rd3 [valkey_deferring_client]
-
-            # Subscribe to the same channel.
-            set channel "shared-channel"
-            $rd1 $subscribe $channel
-            $rd1 read
-            $rd2 $subscribe $channel
-            $rd2 read
-            $rd3 $subscribe $channel
-            $rd3 read
-
-            # The name is registered exactly once, no matter how many clients
-            # subscribe to it (all of them share the same robj).
-            assert_equal 1 [eval $check_registered]
-
-            # Every subscriber receives the published message. The delivery
-            # payload is the last element of the reply for all messages.
-            r $publish $channel hello
-            assert_equal hello [lindex [$rd1 read] end]
-            assert_equal hello [lindex [$rd2 read] end]
-            assert_equal hello [lindex [$rd3 read] end]
-
-            $rd1 $unsubscribe $channel
-            $rd1 read
-            $rd2 $unsubscribe $channel
-            $rd2 read
-            $rd3 $unsubscribe $channel
-            $rd3 read
-
-            # No subscriber left.
-            assert_equal 0 [eval $check_registered]
-
-            $rd1 close
-            $rd2 close
-            $rd3 close
-        }
-    }
-
     # Get client tot-mem excluding query buffer (qbuf + qbuf-free)
     proc get_client_mem_no_qbuf {info} {
         set tot [get_field_in_client_info $info "tot-mem"]
@@ -111,31 +65,6 @@ start_server {tags {"introspection"}} {
         r unwatch
         set mem3 [get_client_mem_no_qbuf [r client info]]
         assert_morethan_equal [expr $mem2 - $mem3] 10000
-    }
-
-    foreach {subscribe unsubscribe} {subscribe unsubscribe psubscribe punsubscribe ssubscribe sunsubscribe} {
-        test "CLIENT INFO tot-mem includes pubsub channel/pattern memory - $subscribe $unsubscribe" {
-            set rd [valkey_deferring_client]
-            $rd client id
-            set rd_id [$rd read]
-
-            set info1 [lsearch -inline [split [r client list] "\r\n"] "id=$rd_id *"]
-            set mem1 [get_client_mem_no_qbuf $info1]
-
-            $rd $subscribe [string repeat "x" 50000]
-            $rd read
-            set info2 [lsearch -inline [split [r client list] "\r\n"] "id=$rd_id *"]
-            set mem2 [get_client_mem_no_qbuf $info2]
-            assert_morethan_equal [expr $mem2 - $mem1] 10000
-
-            $rd $unsubscribe
-            $rd read
-            set info3 [lsearch -inline [split [r client list] "\r\n"] "id=$rd_id *"]
-            set mem3 [get_client_mem_no_qbuf $info3]
-            assert_morethan_equal [expr $mem2 - $mem3] 10000
-
-            $rd close
-        }
     }
 
     test {CLIENT LIST with ADDR filter} {
@@ -166,15 +95,6 @@ start_server {tags {"introspection"}} {
         }
     }
 
-    test {CLIENT LIST with TYPE filter} {
-        set cl [split [r client list type normal] "\r\n"]
-
-        foreach line $cl {
-            regexp {flags=([^ ]+)} $line _ flags
-            assert [regexp {.*N.*} $flags]
-        }
-    }
-
     test {CLIENT LIST with USER filter} {
         set client_info [r client info]
         regexp {user=([^ ]+)} $client_info match myuser
@@ -200,7 +120,7 @@ start_server {tags {"introspection"}} {
         assert_equal $found_self 1
     }
 
-    test {CLIENT LIST with multiple IDs and TYPE filter} {
+    test {CLIENT LIST with multiple IDs filter} {
         # Create multiple clients
         set c1 [valkey_client]
         set c2 [valkey_client]
@@ -211,10 +131,10 @@ start_server {tags {"introspection"}} {
         set id2 [$c2 client id]
         set id3 [$c3 client id]
 
-        # Filter by multiple IDs and TYPE
-        set cl [split [r client list id $id1 $id2 type normal] "\r\n"]
+        # Filter by multiple IDs
+        set cl [split [r client list id $id1 $id2] "\r\n"]
 
-        # Assert only c1 and c2 are present and match TYPE=N (NORMAL)
+        # Assert only c1 and c2 are present
         foreach line $cl {
             regexp {id=([0-9]+).*flags=([^ ]+)} $line _ client_id flags
             assert {[lsearch -exact "$id1 $id2" $client_id] != -1}
@@ -264,17 +184,6 @@ start_server {tags {"introspection"}} {
         assert_equal "N" [dict get $info flags]
     }
 
-    # Test CLIENT LIST with TYPE filter
-    test {CLIENT LIST with TYPE filter} {
-        set cl [split [r client list type normal] "\r\n"]
-        set line [lindex $cl 0]
-        set info [dict create]
-        foreach pair [split $line " "] {
-            lassign [split $pair "="] key val
-            dict set info $key $val
-        }
-        assert {[string match *N* [dict get $info flags]]}
-    }
 
     # Test CLIENT LIST with multiple filters
     test {CLIENT LIST with multiple filters} {
@@ -419,20 +328,6 @@ start_server {tags {"introspection"}} {
         catch {$c1 close}
     }
 
-    test {CLIENT KILL with TYPE filter} {
-        # Create a client
-        set c1 [valkey_client]
-
-        # Kill the client by type
-        r client kill type normal
-
-        # Assert the client was killed
-        assert_error "*I/O error*" {$c1 ping}
-
-        # Cleanup
-        catch {$c1 close}
-    }
-
     test {CLIENT KILL with multiple filters} {
         # Create two clients
         set c1 [valkey_client]
@@ -501,17 +396,6 @@ start_server {tags {"introspection"}} {
         catch {$c1 close}
     }
 
-    # Test CLIENT LIST with NOT-TYPE filter
-    test {CLIENT LIST with NOT-TYPE filter} {
-        r client setname mytestclient
-        set c1 [valkey_client]
-        $c1 client setname client1
-        $c1 subscribe x
-        set cl [r client list not-type pubsub not-type normal]
-        assert_match "*name=client1*" $cl
-        assert_no_match "*name=mytestclient*" $cl
-        catch {$c1 close}
-    }
 
     # Test CLIENT LIST with multiple negative filters
     test {CLIENT LIST with multiple negative filters} {
@@ -676,25 +560,6 @@ start_server {tags {"introspection"}} {
         assert_no_match "*name=killme-not-flags*" $cl
     }
 
-    test {CLIENT KILL with NOT-TYPE filter} {
-        r client setname "client-normal"
-        # Create a client
-        set c1 [valkey_client]
-        $c1 client setname "killme-not-type"
-        $c1 subscribe x
-
-        # Kill the client by not-type
-        r client kill not-type normal
-
-        # Assert the client was killed
-        assert_error "*I/O error*" {$c1 ping}
-        catch {$c1 close}
-
-        set cl [r client list]
-        assert_match "*name=client-normal*" $cl
-        assert_no_match "*name=killme-not-type*" $cl
-    }
-
     test {CLIENT KILL with multiple negative filters} {
         # Create two clients
         set c1 [valkey_client]
@@ -749,7 +614,6 @@ start_server {tags {"introspection"}} {
         assert_error "ERR *greater than 0*" {r client list id -1}
         assert_error "ERR *greater than 0*" {r client list id 0}
 
-        assert_error "ERR Unknown client type*" {r client list type wrong_type}
 
         assert_error "ERR No such user*" {r client list user wrong_user}
 
@@ -765,7 +629,6 @@ start_server {tags {"introspection"}} {
         assert_error "ERR *greater than 0*" {r client list not-id -1}
         assert_error "ERR *greater than 0*" {r client list not-id 0}
 
-        assert_error "ERR Unknown client type*" {r client list not-type wrong_type}
 
         assert_error "ERR No such user*" {r client list not-user wrong_user}
     }
@@ -835,7 +698,6 @@ start_server {tags {"introspection"}} {
         assert_error "ERR *greater than 0*" {r client kill id -1}
         assert_error "ERR *greater than 0*" {r client kill id 0}
 
-        assert_error "ERR Unknown client type*" {r client kill type wrong_type}
 
         assert_error "ERR No such user*" {r client kill user wrong_user}
 

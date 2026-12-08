@@ -59,13 +59,11 @@ static robj *dbFindWithDictIndex(serverDb *db, sds key, int dict_index);
  * 1. A key gets expired if it reached it's TTL.
  * 2. The key's last access time is updated.
  * 3. The global keys hits/misses stats are updated (reported in INFO).
- * 4. If keyspace notifications are enabled, a "keymiss" notification is fired.
  *
  * Flags change the behavior of this command:
  *
  *  LOOKUP_NONE (or zero): No special flags are passed.
  *  LOOKUP_NOTOUCH: Don't alter the last access time of the key.
- *  LOOKUP_NONOTIFY: Don't trigger keyspace event on key miss.
  *  LOOKUP_NOSTATS: Don't increment key hits/misses counters.
  *  LOOKUP_WRITE: Prepare the key for writing (delete expired keys, use
  *                separate keyspace stats and events (TODO)).
@@ -102,7 +100,6 @@ robj *lookupKey(serverDb *db, robj *key, int flags) {
         if (!(flags & (LOOKUP_NOSTATS | LOOKUP_WRITE))) server.stat_keyspace_hits++;
         /* TODO: Use separate hits stats for WRITE */
     } else {
-        if (!(flags & (LOOKUP_NONOTIFY | LOOKUP_WRITE))) notifyKeyspaceEvent(NOTIFY_KEY_MISS, "keymiss", key, db->id);
         if (!(flags & (LOOKUP_NOSTATS | LOOKUP_WRITE))) server.stat_keyspace_misses++;
         /* TODO: Use separate misses stats and notify event for WRITE */
     }
@@ -195,7 +192,6 @@ static void dbAddInternal(serverDb *db, robj *key, robj **valref, int update_if_
     initObjectLRUOrLFU(val);
     kvstoreHashtableAdd(db->keys, dict_index, val);
     signalKeyAsReady(db, key, val->type);
-    notifyKeyspaceEvent(NOTIFY_NEW, "new", key, db->id);
     *valref = val;
 }
 
@@ -713,7 +709,6 @@ void delGenericCommand(client *c, int lazy) {
         int deleted = lazy ? dbAsyncDelete(c->db, c->argv[j]) : dbSyncDelete(c->db, c->argv[j]);
         if (deleted) {
             signalModifiedKey(c->db, c->argv[j]);
-            notifyKeyspaceEvent(NOTIFY_GENERIC, "del", c->argv[j], c->db->id);
             server.dirty++;
             numdel++;
         }
@@ -1036,8 +1031,6 @@ void renameGenericCommand(client *c, int nx) {
     if (expire != -1) o = setExpire(c->db, c->argv[2], expire);
     signalModifiedKey(c->db, c->argv[1]);
     signalModifiedKey(c->db, c->argv[2]);
-    notifyKeyspaceEvent(NOTIFY_GENERIC, "rename_from", c->argv[1], c->db->id);
-    notifyKeyspaceEvent(NOTIFY_GENERIC, "rename_to", c->argv[2], c->db->id);
     server.dirty++;
     addReply(c, nx ? shared.cone : shared.ok);
 }
@@ -1116,8 +1109,6 @@ void moveCommand(client *c) {
     /* OK! key moved */
     signalModifiedKey(src, c->argv[1]);
     signalModifiedKey(dst, c->argv[1]);
-    notifyKeyspaceEvent(NOTIFY_GENERIC, "move_from", c->argv[1], src->id);
-    notifyKeyspaceEvent(NOTIFY_GENERIC, "move_to", c->argv[1], dst->id);
 
     server.dirty++;
     addReply(c, shared.cone);
@@ -1203,7 +1194,6 @@ void copyCommand(client *c) {
 
     /* OK! key copied */
     signalModifiedKey(dst, c->argv[2]);
-    notifyKeyspaceEvent(NOTIFY_GENERIC, "copy_to", c->argv[2], dst->id);
 
     server.dirty++;
     addReply(c, shared.cone);
@@ -1411,7 +1401,6 @@ void deleteExpiredKeyAndPropagateWithDictIndex(serverDb *db, robj *keyobj, int d
     latencyEndMonitor(expire_latency);
     latencyAddSampleIfNeeded("expire-del", expire_latency);
     latencyTraceIfNeeded(db, expire_del, expire_latency);
-    notifyKeyspaceEvent(NOTIFY_EXPIRED, "expired", keyobj, db->id);
     signalModifiedKey(db, keyobj);
     propagateDeletion(db, keyobj, server.lazyfree_lazy_expire);
     server.stat_expiredkeys++;
@@ -1428,7 +1417,6 @@ void deleteExpiredKeyFromOverwriteAndPropagate(client *c, robj *keyobj) {
     robj *aux = server.lazyfree_lazy_expire ? shared.unlink : shared.del;
     rewriteClientCommandVector(c, 2, aux, keyobj);
     signalModifiedKey(c->db, keyobj);
-    notifyKeyspaceEvent(NOTIFY_EXPIRED, "expired", keyobj, c->db->id);
     server.stat_expiredkeys++;
 }
 
@@ -1818,73 +1806,6 @@ int doesCommandHaveKeys(struct serverCommand *cmd) {
      * the proc is only used for slot routing, not for real key arguments. */
     if (cmd->getkeys_proc && cmd->key_specs_num > 0) return 0;
     return cmd->getkeys_proc != NULL;
-}
-
-/* A simplified channel spec table that contains all of the commands
- * and which channels they have and how they are accessed. */
-typedef struct ChannelSpecs {
-    serverCommandProc *proc; /* Command procedure to match against */
-    uint64_t flags;          /* CMD_CHANNEL_* flags for this command */
-    int start;               /* The initial position of the first channel */
-    int count;               /* The number of channels, or -1 if all remaining
-                              * arguments are channels. */
-} ChannelSpecs;
-
-ChannelSpecs commands_with_channels[] = {
-    {subscribeCommand, CMD_CHANNEL_SUBSCRIBE, 1, -1},
-    {ssubscribeCommand, CMD_CHANNEL_SUBSCRIBE, 1, -1},
-    {unsubscribeCommand, CMD_CHANNEL_UNSUBSCRIBE, 1, -1},
-    {sunsubscribeCommand, CMD_CHANNEL_UNSUBSCRIBE, 1, -1},
-    {psubscribeCommand, CMD_CHANNEL_PATTERN | CMD_CHANNEL_SUBSCRIBE, 1, -1},
-    {punsubscribeCommand, CMD_CHANNEL_PATTERN | CMD_CHANNEL_UNSUBSCRIBE, 1, -1},
-    {publishCommand, CMD_CHANNEL_PUBLISH, 1, 1},
-    {spublishCommand, CMD_CHANNEL_PUBLISH, 1, 1},
-    {NULL, 0} /* Terminator. */
-};
-
-/* Returns 1 if the command may access any channels matched by the flags
- * argument. */
-int doesCommandHaveChannelsWithFlags(struct serverCommand *cmd, int flags) {
-    for (ChannelSpecs *spec = commands_with_channels; spec->proc != NULL; spec += 1) {
-        if (cmd->proc == spec->proc) {
-            return !!(spec->flags & flags);
-        }
-    }
-    return 0;
-}
-
-/* Return all the arguments that are channels in the command passed via argc / argv.
- * This function behaves similar to getKeysFromCommandWithSpecs, but with channels
- * instead of keys.
- *
- * The command returns the positions of all the channel arguments inside the array,
- * so the actual return value is a heap allocated array of integers. The
- * length of the array is returned by reference into *numkeys.
- *
- * Along with the position, this command also returns the flags that are
- * associated with how the server will access the channel.
- *
- * 'cmd' must be point to the corresponding entry into the serverCommand
- * table, according to the command name in argv[0]. */
-int getChannelsFromCommand(struct serverCommand *cmd, int argc, getKeysResult *result) {
-    keyReference *keys;
-    /* Check the channel spec table */
-    for (ChannelSpecs *spec = commands_with_channels; spec != NULL; spec += 1) {
-        if (cmd->proc == spec->proc) {
-            int start = spec->start;
-            int stop = (spec->count == -1) ? argc : start + spec->count;
-            if (stop > argc) stop = argc;
-            int count = 0;
-            keys = getKeysPrepareResult(result, stop - start);
-            for (int i = start; i < stop; i++) {
-                keys[count].pos = i;
-                keys[count++].flags = spec->flags;
-            }
-            result->numkeys = count;
-            return count;
-        }
-    }
-    return 0;
 }
 
 /* The base case is to use the keys position as given in the command table

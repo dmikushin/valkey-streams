@@ -649,18 +649,13 @@ class BgIterationTest : public ::testing::Test {
 
         client *c = static_cast<client *>(zcalloc(sizeof(client)));
 
-        // Fictional commands with the keys at argv[1..]:
-        //  FIRSTKEYWRITE writes the 1st key and reads the others (CMD_WRITE | CMD_WRITE_FIRSTKEY_ONLY)
+        // Fictional command with the keys at argv[1..]:
         //  ALLKEYSWRITE (potentially) modifies all of its keys (CMD_WRITE)
         struct serverCommand *cmd = static_cast<struct serverCommand *>(zcalloc(sizeof(struct serverCommand)));
         cmd->fullname = sdsnew(cmdName);
         cmd->arity = -3;
-        if (strcmp(cmdName, "FIRSTKEYWRITE") == 0) {
-            cmd->flags = CMD_WRITE | CMD_WRITE_FIRSTKEY_ONLY;
-        } else {
-            assert(strcmp(cmdName, "ALLKEYSWRITE") == 0);
-            cmd->flags = CMD_WRITE;
-        }
+        assert(strcmp(cmdName, "ALLKEYSWRITE") == 0);
+        cmd->flags = CMD_WRITE;
         cmd->legacy_range_key_spec.begin_search_type = KSPEC_BS_INDEX;
         cmd->legacy_range_key_spec.bs.index.pos = 1; // firstkey
         cmd->legacy_range_key_spec.fk.range.lastkey = -1;
@@ -678,16 +673,6 @@ class BgIterationTest : public ::testing::Test {
         }
 
         return c;
-    }
-
-
-    client *getWrite2KeysClient(const char *cmdName, int dstItemNum, int srcItemNum) {
-        return getWriteMultiKeysClient(cmdName, dstItemNum, {srcItemNum});
-    }
-
-
-    client *getWrite3KeysClient(const char *cmdName, int dstItemNum, int src1ItemNum, int src2ItemNum) {
-        return getWriteMultiKeysClient(cmdName, dstItemNum, {src1ItemNum, src2ItemNum});
     }
 
 
@@ -748,41 +733,6 @@ class BgIterationTest : public ::testing::Test {
         c->argv = c->mstate->commands[cmdNum].argv;
         c->argv_len = c->mstate->commands[cmdNum].argv_len;
         c->cmd = c->realcmd = c->mstate->commands[cmdNum].cmd;
-    }
-
-
-    // A client with a fictional command:
-    //  SETGET <write_key> <value> <read_key>
-    //  - writes a value to the first key (making this CMD_WRITE | CMD_WRITE_FIRSTKEY_ONLY)
-    //  - reads a second key
-    client *getSetGetClient(int itemNum1, const char *value1, int itemNum2) {
-        // Fictional command which writes to 1st key and reads the 2nd
-        int db = getDbFromItemNum(itemNum1);
-        assert(db == getDbFromItemNum(itemNum2)); // (this would be a testcase error)
-
-        client *c = static_cast<client *>(zcalloc(sizeof(client)));
-        struct serverCommand *cmd = static_cast<struct serverCommand *>(zcalloc(sizeof(struct serverCommand)));
-
-        cmd->fullname = sdsnew("SETGET");
-        cmd->arity = 4;
-        cmd->flags = CMD_WRITE | CMD_WRITE_FIRSTKEY_ONLY;
-
-        cmd->legacy_range_key_spec.begin_search_type = KSPEC_BS_INDEX;
-        cmd->legacy_range_key_spec.bs.index.pos = 1; // firstkey
-        cmd->legacy_range_key_spec.fk.range.lastkey = -1;
-        cmd->legacy_range_key_spec.fk.range.keystep = 2;
-
-        c->cmd = cmd;
-        c->db = server.db[db];
-
-        c->argc = 4;
-        c->argv = static_cast<robj **>(zcalloc(sizeof(robj *) * c->argc));
-        c->argv[0] = createStringObjectFromCString(cmd->fullname);
-        c->argv[1] = createStringObjectFromCString(keyStr(itemNum1));
-        c->argv[2] = createStringObjectFromCString(value1);
-        c->argv[3] = createStringObjectFromCString(keyStr(itemNum2));
-
-        return c;
     }
 
 
@@ -1590,123 +1540,6 @@ TEST_F(BgIterationTest, modFutureItem_start_LargeItemOrClonePoolFull) {
 //  future keys, even in the inconsistent scenario.
 /////////////////////////////////////////////////////
 
-// Replication enabled, but NOT consistent.  In this case, if ANY of the keys have been iterated,
-//  ALL of the keys must be replicated so that the command can be processed properly on the replica.
-TEST_F(BgIterationTest, modPastFutureItem_eventual) {
-    bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
-                                                  iteratorCleanupFn, PRIVDATA);
-
-    // In this test, we need a past and future key IN THE SAME DB (they're used in the same command).
-    //  DB1 has lots of buckets.  After reading item 9,
-    //    8 will be past, 10 will be in queue, 11-15 will be future.
-    expectReadKeySequence(it, 0, 9);
-
-    // We're going to write to key 8 (past) and read from key 12 (future)
-    // Even though key 12 is for READ in this command, it must be expedited so that it exists before
-    //  the associated replication is sent.
-    c = getSetGetClient(8, "xxx", 12);
-    simulateBlockedWrite(c);
-
-    // Key 12 will be expedited, to the front, because there are no barrier items in the queue.
-
-    expectReadKey(it, 12); // expedited
-
-    expectReadKeyWithUnblock(it, 10, 12); // reading key 10 (was in queue already) unblocks 12
-
-    simulateUnblockedWriteWithModification(c);
-
-    // Continue...
-    expectReadKey(it, 11);
-    expectReadReplication(it, c);
-
-    expectReadKeySequence(it, 13, LAST_ITEM);
-    expectReadComplete(it);
-}
-
-// Replication enabled, but NOT consistent.  In this case, if ANY of the keys have been iterated,
-//  ALL of the keys must be replicated so that the command can be processed properly on the replica.
-// With a past and future item, the future item will be expedited.  But in this case, we will ensure
-//  that there's a barrier item (flushdb) in the queue preventing expedite to front of line.
-TEST_F(BgIterationTest, modPastFutureItemBarrier_eventual) {
-    bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
-                                                  iteratorCleanupFn, PRIVDATA);
-
-    // In this test, we need a past and future key IN THE SAME DB (they're used in the same command).
-    //  DB1 has lots of buckets.  After reading item 9,
-    //    8 will be past, 10 will be in queue, 11-15 will be future.
-    expectReadKeySequence(it, 0, 9);
-
-    // Insert a FLUSHDB (barrier item) into the queue.
-    simulateFlushDB(0);
-
-    // We're going to write to key 8 (past) and read from key 12 (future)
-    // Even though key 12 is for READ in this command, it must be expedited so that it exists before
-    //  the associated replication is sent.
-    c = getSetGetClient(8, "xxx", 12);
-    simulateBlockedWrite(c);
-
-    // Key 12 will be expedited, BUT NOT TO THE FRONT - because the FLUSHDB item is a barrier item
-
-    expectReadKey(it, 10);          // was already in queue
-    expectReadFlushDB(it, 0, true); // and now the flush (with replication)
-    expectReadKey(it, 12);          // and then the expedited key
-
-    expectReadKeyWithUnblock(it, 11, 12); // reading key 11 unblocks 12
-
-    simulateUnblockedWriteWithModification(c);
-
-    // Continue...
-    expectReadKey(it, 13);
-    expectReadReplication(it, c);
-
-    expectReadKeySequence(it, 14, LAST_ITEM);
-    expectReadComplete(it);
-}
-
-// Replication NOT enabled.  A read-only key doesn't need to be expedited, even if other keys have
-//  been processed already.  (This should work identically for both consistent/non-consistent.
-TEST_F(BgIterationTest, modPastFutureItem_start) {
-    bgIterator *it = bgIteratorCreateFullScanIter("iter1", BGITERATOR_CONSISTENCY_START, NULL,
-                                                  iteratorCleanupFn, PRIVDATA);
-
-    // In this test, we need a past and future key IN THE SAME DB (they're used in the same command).
-    //  DB1 has lots of buckets.  After reading item 9,
-    //    8 will be past, 10 will be in queue, 11-15 will be future.
-    expectReadKeySequence(it, 0, 9);
-
-    // We're going to write to key 8 (past) and read from key 12 (future)
-    // Since there's no replication, we don't have to worry about expediting 12.  The write will
-    //  proceed without blocking.
-    c = getSetGetClient(8, "xxx", 12);
-    simulateUnblockedWriteWithModification(c);
-
-    // Key 12 will not be expedited.  Remaining keys should be received in normal order.
-    expectReadKeySequence(it, 10, LAST_ITEM);
-    expectReadComplete(it);
-}
-
-
-TEST_F(BgIterationTest, modPastFutureItem) {
-    bgIterator *it = bgIteratorCreateFullScanIter("iter2", BGITERATOR_CONSISTENCY_NONE, NULL,
-                                                  iteratorCleanupFn, PRIVDATA);
-
-    // In this test, we need a past and future key IN THE SAME DB (they're used in the same command).
-    //  DB1 has lots of buckets.  After reading item 9,
-    //    8 will be past, 10 will be in queue, 11-15 will be future.
-    expectReadKeySequence(it, 0, 9);
-
-    // We're going to write to key 8 (past) and read from key 12 (future)
-    // Since there's no replication, we don't have to worry about expediting 12.  The write will
-    //  proceed without blocking.
-    c = getSetGetClient(8, "xxx", 12);
-    simulateUnblockedWriteWithModification(c);
-
-    // Key 9 will not be expedited.  Remaining keys should be received in normal order.
-    expectReadKeySequence(it, 10, LAST_ITEM);
-    expectReadComplete(it);
-}
-
-
 /////////////////////////////////////////////////////
 // TESTS RELATED TO MISSING ITEMS
 // Missing items are tricky.  A missing item might be logically located in the past or future, in
@@ -1981,43 +1814,6 @@ TEST_F(BgIterationTest, expireKeys_eventual_FutureKeyCreatedThenExpiredDuringSet
 }
 
 
-// In this test, a future key is expedited.  Then it is expired by normal expiration processing.
-// We expect to see replication of the delete, since it was early iterated.
-TEST_F(BgIterationTest, expireKeys_eventual_ExpeditedKeyExpired) {
-    bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
-                                                  iteratorCleanupFn, PRIVDATA);
-    expectReadKey(it, 0); // Also queues 1 & 2
-
-    // This will be blocked, and key 7 expedited
-    c = getWrite2KeysClient("FIRSTKEYWRITE", 0, 7);
-    simulateBlockedWrite(c, 2); // blocked on both 0 and 7
-
-    expectReadKeyWithUnblock(it, 7, 0); // 7 expedited to front (unblocks 0)
-    expectReadKeyWithUnblock(it, 1, 7); // 1 was already in queue (unblocks 7)
-
-    simulateUnblockedWriteWithModification(c);
-
-    // At this point,
-    //  * item 2 is still in the queue
-    //  * replication for the FIRSTKEYWRITE is queued
-    //  * item 7 is in an early iterated state
-
-    // Now expire key 7.  We expect we will see replication (since 7 has been expedited)
-    simulateExpiration(7);
-
-    // Check queue...
-    expectReadKey(it, 2);
-    expectReadReplication(it, c);
-    expectReadReplicationDel(it, 7);
-
-    // and the rest
-    expectReadKeySequence(it, 3, 6);
-    // 7 is missing (expired)
-    expectReadKeySequence(it, 8, LAST_ITEM);
-    expectReadComplete(it);
-}
-
-
 /////////////////////////////////////////////////////
 // THE REMAINING TESTS ARE GENERAL / UNCATEGORIZED
 /////////////////////////////////////////////////////
@@ -2116,228 +1912,6 @@ TEST_F(BgIterationTest, earlyTerminationFromMainAfterChildClose) {
 }
 
 
-// Edge case.  Executing a command (like FIRSTKEYWRITE) which REPLACES the first key and reads the
-//  second key.  In this case, bgIteration will get notified of the key deletion during execution of
-//  SETUNIONSTORE.  Given that both keys are in the future (not iterated yet), we'll allow the
-//  command to execute, unblocked.  We won't replicate as we'll pick up the key when we get to it.
-TEST_F(BgIterationTest, writeWith2Keys_eventual_keyDeletedDuringSetReplace) {
-    // Using DB1 so we have lots of buckets
-    bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
-                                                  iteratorCleanupFn, PRIVDATA);
-    expectReadKeySequence(it, 0, 8); // 9 is in queue
-
-    // Write command that has 2 keys. 1 existing key that we write to and 1 dependant future key.
-    c = getWrite2KeysClient("FIRSTKEYWRITE", 12, 13);
-
-    simulateUnblockedWrite_inCall(c);
-
-    // Now the call to keyDelete happens
-    sds sdskey = sdsnew(keyStr(12));
-    bgIteration_keyDelete(getDbFromItemNum(12), sdskey);
-    sdsfree(sdskey);
-    simpleDelItem(12); // So simulate the actual del
-
-    // Now the write will run, re-creating the item (which is still a future item)
-    const char *const newValueStr = "new value";
-    robj *newValueRobj = createStringObjectFromCString(newValueStr);
-    setKey(c->db, c->argv[1], &newValueRobj, SETKEY_ADD_OR_UPDATE);
-
-    // Finally, we are letting bgIteration know that the write command was executed
-    bgIteration_handleCommandReplication(getDbFromItemNum(12), c->cmd, c->argc, c->argv);
-    server.in_call--;
-
-    // Since the write command was not replicated, we expect all the keys to be read in the normal
-    //  order from the dictionary.
-    expectReadKeySequence(it, 9, 11);
-    expectReadKey(it, 12, newValueStr);
-    expectReadKeySequence(it, 13, LAST_ITEM);
-
-    expectReadComplete(it);
-}
-
-
-// Edge case.  When we have a new key which is created by a command, AND replication is enabled, we
-//  expect that we will replicate the command rather than serializing the key/value later.  As an
-//  example, consider FIRSTKEYWRITE A B.  We want to create A by replicating the command.  We don't
-//  want to have to process A as a key later on.  But in this case, we can't run the command until
-//  B has been sent.  We expect the command to be blocked while we send B.
-TEST_F(BgIterationTest, writeWith2Keys_eventual_setNewKey_DependantFuture) {
-    // Using DB1 so we have lots of buckets
-    simpleDelItem(12); // Deleting key 12 to then create it with a write command
-    bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
-                                                  iteratorCleanupFn, PRIVDATA);
-    expectReadKeySequence(it, 0, 8); // 9 is in queue
-
-    // Write command that has 2 keys. 1 new key and 1 dependant future key.
-    c = getWrite2KeysClient("FIRSTKEYWRITE", 12, 13);
-
-    // We are simulating a new key in the dict. This command should block on the dependant key.
-    // This adds key 13 in the queue since the command depends on it.
-    simulateBlockedWrite(c);
-
-    // Key 13 is processed out of order since the write depends on it.  It was expedited to the
-    //  front because there are no barrier events in the queue.
-    expectReadKey(it, 13);
-
-    // Key 9 was already in the queue.  Reading key 9 will unblock key 13, allowing us to write.
-    expectReadKey(it, 9);
-
-    // Now that key 13 was processed and released by the iterator, the write command can be executed.
-    simulateUnblockedWriteWithModification(c);
-
-    // Key 10 was queued when we read key 9
-    expectReadKey(it, 10);
-
-    // The replication of the write command was enqueued after key 11
-    expectReadReplication(it, c);
-
-    expectReadKey(it, 11);
-
-    // We shouldn't see key 12 - as that was processed via replication.
-    // We shouldn't see key 13 - as that was expedited earlier
-
-    // Now resuming processing of dict entries
-    expectReadKeySequence(it, 14, LAST_ITEM);
-
-    expectReadComplete(it);
-}
-
-
-// A new key is being created, but is dependent on another key which has already been processed.
-//  In this case, the command shouldn't be blocked.
-TEST_F(BgIterationTest, writeWith2Keys_eventual_setNewKey_DependantPast) {
-    // Using DB1 so we have lots of buckets
-    simpleDelItem(12); // Deleting key 12 to then create it with a write command
-    bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
-                                                  iteratorCleanupFn, PRIVDATA);
-
-    expectReadKeySequence(it, 0, 9); // 10 is in queue, done with 8
-
-    // Write command that has 2 keys. 1 new key and 1 dependant past key.
-    c = getWrite2KeysClient("FIRSTKEYWRITE", 12, 8);
-
-    // We are simulating a new key in the dict.
-    // This command should not block since the dependant key has already been processed.
-    simulateUnblockedWriteWithModification(c);
-
-    // Key 10 was put in the queue before the write
-    expectReadKey(it, 10);
-
-    expectReadReplication(it, c);
-
-    expectReadKey(it, 11);
-
-    // Key 12 should be missing - it was processed by replication
-
-    expectReadKeySequence(it, 13, LAST_ITEM);
-    expectReadComplete(it);
-}
-
-
-// A new key is being created, and has dependencies on 2 other keys - one already processed, one not.
-//  In this case, the command should be blocked so that the future key can be sent first.
-TEST_F(BgIterationTest, writeWith3Keys_eventual_setNewKey_1DependantPast1DependantFuture) {
-    // Using DB1 so we have lots of buckets
-    simpleDelItem(12); // Deleting key 12 to then create it with a write command
-    bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
-                                                  iteratorCleanupFn, PRIVDATA);
-
-    expectReadKeySequence(it, 0, 9); // 8 has been returned, 9 is active, 10 is in queue
-
-    // Write command that has 1 new key and 2 dependencies (past/future)
-    c = getWrite3KeysClient("FIRSTKEYWRITE", 12, 8, 13);
-
-    // The write should be blocked, so that item 13 can be processed.
-    simulateBlockedWrite(c);
-
-    expectReadKey(it, 13); // 13 was expedited to the front (no barrier events in queue)
-
-    EXPECT_CALL(mock, unblockClientsInUseOnKey(robjEqualsStr(keyStr(13)))).Times(1);
-    expectReadKey(it, 10); // 10 was already in queue (releases 13)
-
-    simulateUnblockedWriteWithModification(c);
-
-    expectReadKey(it, 11);
-
-    expectReadReplication(it, c);
-
-    expectReadKeySequence(it, 14, LAST_ITEM);
-    expectReadComplete(it);
-}
-
-
-// Test an edge case with the same (future) key being repeated in the command, like:
-//  FIRSTKEYWRITE A B B
-// In this test, A is a previously handled key, and B is a future key.  We expect the future key B to
-//  be expedited (once).
-TEST_F(BgIterationTest, writeWith3Keys_eventual_repeatedKey_1DependantPast1RepeatedFuture) {
-    // Using DB1 so we have lots of buckets
-    bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
-                                                  iteratorCleanupFn, PRIVDATA);
-
-    expectReadKeySequence(it, 0, 9); // We're done with 8, and 10 is in queue
-
-    // Write command that has 3 keys. 1 past key and 1 repeated key in the future.
-    c = getWrite3KeysClient("FIRSTKEYWRITE", 8, 12, 12);
-
-    // This command should block because 12 needs to be expedited.
-    simulateBlockedWrite(c);
-
-    expectReadKey(it, 12); // expedited to the front (no barrier events)
-
-    expectReadKey(it, 10); // was already in queue, releases 12 (unblocking the command)
-
-    // Now that key 12 was processed and released by the iterator, the write command can be executed.
-    simulateUnblockedWriteWithModification(c);
-
-    expectReadKey(it, 11); // was already in queue since reading key 10
-
-    expectReadReplication(it, c);
-
-    // Now resuming processing of dict entries.
-    expectReadKeySequence(it, 13, LAST_ITEM);
-    expectReadComplete(it);
-}
-
-
-/* Tests the replication of a write command that creates a new key and depends on a
- * future key which is duplicated in the command. */
-TEST_F(BgIterationTest, writeWith3Keys_eventual_repeatedKey_1newKey1RepeatedFuture) {
-    simpleDelItem(3); // Deleting key 3 to then create it with a write command
-    bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
-                                                  iteratorCleanupFn, PRIVDATA);
-    expectReadKey(it, 0);
-    // At this point, keys 1 & 2 are in queue.
-
-    // Write command that has 3 keys. 1 new key and 1 repeated key in the future.
-    c = getWrite3KeysClient("FIRSTKEYWRITE", 3, 5, 5);
-
-    // This command should block on key 5.
-    // This adds key 5 in the queue because:
-    // - the command depends on key 5 which hasn't been processed yet
-    // - the command creates a new key (key 3).
-    simulateBlockedWrite(c);
-
-    // Key 5 is expedited to the front because there are no barrier events in queue
-    expectReadKey(it, 5);
-
-    expectReadKey(it, 1); // was already in queue - releases the expedited key 5
-
-    // Now that key 5 was processed and released by the iterator, the write command can be executed.
-    simulateUnblockedWriteWithModification(c);
-
-    expectReadKey(it, 2); // was already in queue
-
-    expectReadReplication(it, c);
-
-    // Now resuming processing of dict entries.
-    expectReadKey(it, 4);
-    // Key 5 was handled earlier
-    expectReadKeySequence(it, 6, LAST_ITEM);
-    expectReadComplete(it);
-}
-
-
 /* A command modifying an in-progress key, but dependent on a future (repeated) key. */
 TEST_F(BgIterationTest, writeWith3Keys_start_repeatedKey_1DependantPast1RepeatedFuture) {
     bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_START, NULL,
@@ -2346,8 +1920,7 @@ TEST_F(BgIterationTest, writeWith3Keys_start_repeatedKey_1DependantPast1Repeated
     // At this point, keys 1 & 2 are in queue.
 
     // Write command that has 3 keys. 0 is in progress.  4 is still future.
-    // ALLKEYSWRITE is a multi-key command that (potentially) modifies all of its keys (ie is not
-    //  CMD_WRITE_FIRSTKEY_ONLY).
+    // ALLKEYSWRITE is a multi-key command that (potentially) modifies all of its keys.
     c = getWriteMultiKeysClient("ALLKEYSWRITE", 0, {4, 4, 0});
 
     // This command should block on 2 keys (0 and 4), since:
@@ -2388,8 +1961,7 @@ TEST_F(BgIterationTest, writeWith3Keys_repeatedKey_1repeatedNewKey) {
     // Now, 0,1,2 are in the past.  3 is being processed, and 4 is in queue.
 
     // Write command that has 3 keys. 1 new repeated key and 1 key in the past.
-    // ALLKEYSWRITE is a multi-key command that (potentially) modifies all of its keys (ie is not
-    //  CMD_WRITE_FIRSTKEY_ONLY).
+    // ALLKEYSWRITE is a multi-key command that (potentially) modifies all of its keys.
     c = getWriteMultiKeysClient("ALLKEYSWRITE", 6, {0, 6, 0});
 
     // The write command is not blocked since key 0 & 6 are not in use, and no consistency requirements

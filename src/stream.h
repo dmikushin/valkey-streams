@@ -108,7 +108,6 @@ struct client;
 
 /* Flags for streamCreateConsumer */
 #define SCC_DEFAULT 0
-#define SCC_NO_NOTIFY (1 << 0)  /* Do not notify key space if consumer created */
 #define SCC_NO_DIRTIFY (1 << 1) /* Do not dirty++ if consumer created */
 
 #define SCG_INVALID_ENTRIES_READ -1
@@ -137,7 +136,7 @@ void streamIteratorRemoveEntry(streamIterator *si, streamID *current);
 void streamIteratorStop(streamIterator *si);
 streamCG *streamLookupCG(stream *s, sds groupname);
 streamConsumer *streamLookupConsumer(streamCG *cg, sds name);
-streamConsumer *streamCreateConsumer(streamCG *cg, sds name, robj *key, int dbid, int flags);
+streamConsumer *streamCreateConsumer(streamCG *cg, sds name, int flags);
 streamCG *streamCreateCG(stream *s, char *name, size_t namelen, streamID *id, long long entries_read);
 streamNACK *streamCreateNACK(streamConsumer *consumer);
 void streamEncodeID(void *buf, streamID *id);

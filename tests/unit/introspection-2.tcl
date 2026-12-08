@@ -240,16 +240,6 @@ start_server {tags {"introspection"}} {
         assert_equal {{key1{t} {OW update}} {key2{t} {OW update}}} [r command getkeysandflags msetex 2 key1{t} val1 key2{t} val2 nx]
     }
 
-    test {COMMAND GETKEYS* NOT_KEY commands should report no key arguments} {
-        # Shard pub/sub - shard channel is NOT_KEY
-        assert_error {ERR The command has no key arguments} {r command getkeys ssubscribe mychannel}
-        assert_error {ERR The command has no key arguments} {r command getkeys sunsubscribe mychannel}
-        assert_error {ERR The command has no key arguments} {r command getkeys spublish mychannel mymessage}
-        assert_error {ERR The command has no key arguments} {r command getkeysandflags ssubscribe mychannel}
-        assert_error {ERR The command has no key arguments} {r command getkeysandflags sunsubscribe mychannel}
-        assert_error {ERR The command has no key arguments} {r command getkeysandflags spublish mychannel mymessage}
-    }
-
     test "COMMAND LIST syntax error" {
         assert_error "ERR syntax error*" {r command list bad_arg}
         assert_error "ERR syntax error*" {r command list filterby bad_arg}
@@ -358,7 +348,7 @@ start_server {tags {"introspection"}} {
         set type_groups [dict create string string stream stream]
         # Groups whose commands operate on the types above rather than adding one
         # of their own, plus the groups that are not about keys at all.
-        set typeless_groups {connection generic pubsub server transactions}
+        set typeless_groups {connection generic server transactions}
 
         set supported [fuzzy_traffic_commands_by_type]
         set uncovered {}

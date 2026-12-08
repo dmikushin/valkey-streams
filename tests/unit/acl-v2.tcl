@@ -25,7 +25,6 @@ start_server {tags {"acl external:skip"}} {
         set user [r ACL GETUSER "selector-default"]
         assert_equal 1 [llength [dict get $user selectors]]
         assert_equal "" [dict get [lindex [dict get $user selectors] 0] keys]
-        assert_equal "" [dict get [lindex [dict get $user selectors] 0] channels]
         assert_equal "-@all" [dict get [lindex [dict get $user selectors] 0] commands]
     }
 
@@ -44,7 +43,7 @@ start_server {tags {"acl external:skip"}} {
         catch {r ACL SETUSER selector-syntax on (this-is-invalid)} e
         assert_match "ERR Error in ACL SETUSER modifier '(*)*Syntax*" $e
 
-        catch {r ACL SETUSER selector-syntax on (&* &fail)} e
+        catch {r ACL SETUSER selector-syntax on (~* ~fail)} e
         assert_match "ERR Error in ACL SETUSER modifier '(*)*Adding a pattern after the*" $e
 
         catch {r ACL SETUSER selector-syntax on (+PING (+SELECT (+DEL} e
@@ -298,19 +297,17 @@ start_server {tags {"acl external:skip"}} {
     }
 
     test {Test ACL GETUSER response information} {
-        r ACL setuser selector-info -@all +get resetchannels &channel1 %R~foo1 %W~bar1 ~baz1
-        r ACL setuser selector-info (-@all +set resetchannels &channel2 %R~foo2 %W~bar2 ~baz2)
+        r ACL setuser selector-info -@all +get %R~foo1 %W~bar1 ~baz1
+        r ACL setuser selector-info (-@all +set %R~foo2 %W~bar2 ~baz2)
         set user [r ACL GETUSER "selector-info"]
 
         # Root selector
         assert_equal "%R~foo1 %W~bar1 ~baz1" [dict get $user keys]
-        assert_equal "&channel1" [dict get $user channels]
         assert_equal "-@all +get" [dict get $user commands]
 
         # Added selector
         set secondary_selector [lindex [dict get $user selectors] 0]
         assert_equal "%R~foo2 %W~bar2 ~baz2" [dict get $secondary_selector keys]
-        assert_equal "&channel2" [dict get $secondary_selector channels]
         assert_equal "-@all +set" [dict get $secondary_selector commands]
     }
 
@@ -359,7 +356,7 @@ start_server {tags {"acl external:skip"}} {
         set response [lindex [r ACL LIST] [lsearch [r ACL LIST] "user default*"]]
         assert_no_match "* alldbs *" $response
 
-        r ACL SETUSER user-list-alldbs on nopass -@all +get ~* &* alldbs
+        r ACL SETUSER user-list-alldbs on nopass -@all +get ~* alldbs
         set response [lindex [r ACL LIST] [lsearch [r ACL LIST] "user user-list-alldbs*"]]
         assert_no_match "* alldbs *" $response
 
@@ -375,15 +372,13 @@ start_server {tags {"acl external:skip"}} {
     }
 
     test {Test ACL list idempotency} {
-        r ACL SETUSER user-idempotency off -@all +get resetchannels &channel1 %R~foo1 %W~bar1 ~baz1 (-@all +set resetchannels &channel2 %R~foo2 %W~bar2 ~baz2)
+        r ACL SETUSER user-idempotency off -@all +get %R~foo1 %W~bar1 ~baz1 (-@all +set %R~foo2 %W~bar2 ~baz2)
         set response [lindex [r ACL LIST] [lsearch [r ACL LIST] "user user-idempotency*"]]
 
         assert_match "*-@all*+get*(*)*" $response
-        assert_match "*resetchannels*&channel1*(*)*" $response
         assert_match "*%R~foo1*%W~bar1*~baz1*(*)*" $response
 
         assert_match "*(*-@all*+set*)*" $response
-        assert_match "*(*resetchannels*&channel2*)*" $response
         assert_match "*(*%R~foo2*%W~bar2*~baz2*)*" $response
     }
 
@@ -459,18 +454,6 @@ start_server {tags {"acl external:skip"}} {
             assert_equal "OK" [r ACL DRYRUN command-test $command rw]
             assert_match {*has no permissions to access the 'nothing' key*} [r ACL DRYRUN command-test $command nothing]
         }
-    }
-
-    test {Test sharded channel permissions} {
-        r ACL setuser test-channels +@all resetchannels &channel
-        assert_equal "OK" [r ACL DRYRUN test-channels spublish channel foo]
-        assert_equal "OK" [r ACL DRYRUN test-channels ssubscribe channel]
-        assert_equal "OK" [r ACL DRYRUN test-channels sunsubscribe]
-        assert_equal "OK" [r ACL DRYRUN test-channels sunsubscribe channel]
-        assert_equal "OK" [r ACL DRYRUN test-channels sunsubscribe otherchannel]
-
-        assert_match {*has no permissions to access the 'otherchannel' channel*} [r ACL DRYRUN test-channels spublish otherchannel foo]
-        assert_match {*has no permissions to access the 'otherchannel' channel*} [r ACL DRYRUN test-channels ssubscribe otherchannel foo]
     }
 
     
@@ -1177,7 +1160,6 @@ start_server {tags {"acl external:skip"}} {
         set current_auth_failures [s acl_access_denied_auth]
         set current_invalid_cmd_accesses [s acl_access_denied_cmd]
         set current_invalid_key_accesses [s acl_access_denied_key]
-        set current_invalid_channel_accesses [s acl_access_denied_channel]
         set current_invalid_db_accesses [s acl_access_denied_db]
         
         r ACL SETUSER invaliddbuser on nopass +@all ~* db=0,1
@@ -1198,7 +1180,6 @@ start_server {tags {"acl external:skip"}} {
         assert {[s acl_access_denied_auth] eq $current_auth_failures}
         assert {[s acl_access_denied_cmd] eq $current_invalid_cmd_accesses}
         assert {[s acl_access_denied_key] eq $current_invalid_key_accesses}
-        assert {[s acl_access_denied_channel] eq $current_invalid_channel_accesses}
         assert {[s acl_access_denied_db] eq [expr $current_invalid_db_accesses + 3]}
         
         # Cleanup

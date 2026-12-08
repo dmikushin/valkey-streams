@@ -44,9 +44,6 @@
                                     "const": "generic"
                                 },
                                 {
-                                    "const": "pubsub"
-                                },
-                                {
                                     "const": "server"
                                 },
                                 {

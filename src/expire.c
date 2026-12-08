@@ -574,7 +574,6 @@ void expireGenericCommand(client *c, mstime_t basetime, int unit) {
     } else {
         obj = setExpire(c->db, key, when);
         signalModifiedKey(c->db, key);
-        notifyKeyspaceEvent(NOTIFY_GENERIC, "expire", key, c->db->id);
         server.dirty++;
         addReply(c, shared.cone);
         /* Propagate as PEXPIREAT millisecond-timestamp
@@ -663,7 +662,6 @@ void persistCommand(client *c) {
     if (lookupKeyWrite(c->db, c->argv[1])) {
         if (removeExpire(c->db, c->argv[1])) {
             signalModifiedKey(c->db, c->argv[1]);
-            notifyKeyspaceEvent(NOTIFY_GENERIC, "persist", c->argv[1], c->db->id);
             addReply(c, shared.cone);
             server.dirty++;
         } else {

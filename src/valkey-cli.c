@@ -48,7 +48,6 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <math.h>
-#include <termios.h>
 
 #include <valkey/valkey.h>
 #ifdef USE_OPENSSL
@@ -117,8 +116,6 @@ int spectrum_palette_mono[] = {0, 233, 234, 235, 237, 239, 241, 243, 245, 247, 2
 int *spectrum_palette;
 int spectrum_palette_size;
 
-static int orig_termios_saved = 0;
-static struct termios orig_termios; /* To restore terminal at exit.*/
 
 /* Dict Helpers */
 static uint64_t dictSdsHash(const void *key);
@@ -139,10 +136,7 @@ static struct config {
     int interactive;
     int shutdown;
     int monitor_mode;
-    int pubsub_mode;
-    int pubsub_unsharded_count; /* channels and patterns */
-    int pubsub_sharded_count;   /* shard channels */
-    int blocking_state_aborted; /* used to abort monitor_mode and pubsub_mode. */
+    int blocking_state_aborted; /* used to abort monitor_mode. */
     int latency_mode;
     int latency_dist_mode;
     int latency_history;
@@ -167,7 +161,6 @@ static struct config {
     int askpass;
     int quoted_input; /* Force input args to be treated as quoted strings */
     int output;       /* output mode, see OUTPUT_* defines */
-    int push_output;  /* Should we display spontaneous PUSH replies */
     sds mb_delim;
     sds cmd_delim;
     char prompt[128];
@@ -205,7 +198,6 @@ static long getLongInfoField(char *info, char *field);
  *--------------------------------------------------------------------------- */
 size_t valkey_strlcpy(char *dst, const char *src, size_t dsize);
 
-static void cliPushHandler(void *, void *);
 
 
 static void cliRefreshPrompt(void) {
@@ -223,8 +215,6 @@ static void cliRefreshPrompt(void) {
 
     /* Add TX if in transaction state*/
     if (config.in_multi) prompt = sdscatlen(prompt, "(TX)", 4);
-
-    if (config.pubsub_mode) prompt = sdscatfmt(prompt, "(subscribed mode)");
 
     /* Copy the prompt in the static buffer. */
     prompt = sdscatlen(prompt, "> ", 2);
@@ -1401,28 +1391,6 @@ static void freeHintsCallback(void *ptr) {
 }
 
 /*------------------------------------------------------------------------------
- * TTY manipulation
- *--------------------------------------------------------------------------- */
-
-/* Restore terminal if we've changed it. */
-void cliRestoreTTY(void) {
-    if (orig_termios_saved) tcsetattr(STDIN_FILENO, TCSANOW, &orig_termios);
-}
-
-/* Put the terminal in "press any key" mode */
-static void cliPressAnyKeyTTY(void) {
-    if (!isatty(STDIN_FILENO)) return;
-    if (!orig_termios_saved) {
-        if (tcgetattr(STDIN_FILENO, &orig_termios) == -1) return;
-        atexit(cliRestoreTTY);
-        orig_termios_saved = 1;
-    }
-    struct termios mode = orig_termios;
-    mode.c_lflag &= ~(ECHO | ICANON); /* echoing off, canonical off */
-    tcsetattr(STDIN_FILENO, TCSANOW, &mode);
-}
-
-/*------------------------------------------------------------------------------
  * Networking / parsing
  *--------------------------------------------------------------------------- */
 
@@ -1511,7 +1479,6 @@ static int cliSwitchProto(void) {
 static void resetConfig(void) {
     config.dbnum = 0;
     config.in_multi = 0;
-    config.pubsub_mode = 0;
 }
 
 /* Connect to the server. It is possible to pass certain flags to the function:
@@ -1569,39 +1536,12 @@ static int cliConnect(int flags) {
         if (cliSwitchProto() != VALKEY_OK) return VALKEY_ERR;
     }
 
-    /* Set a PUSH handler if configured to do so. */
-    if (config.push_output) {
-        valkeySetPushCallback(context, cliPushHandler);
-    }
-
     return VALKEY_OK;
 }
 
 static void cliPrintContextError(void) {
     if (context == NULL) return;
     fprintf(stderr, "Error: %s\n", context->errstr);
-}
-
-static int isInvalidateReply(valkeyReply *reply) {
-    return reply->type == VALKEY_REPLY_PUSH && reply->elements == 2 && reply->element[0]->type == VALKEY_REPLY_STRING &&
-           !strncmp(reply->element[0]->str, "invalidate", 10) && reply->element[1]->type == VALKEY_REPLY_ARRAY;
-}
-
-/* Special display handler for RESP3 'invalidate' messages.
- * This function does not validate the reply, so it should
- * already be confirmed correct */
-static sds cliFormatInvalidateTTY(valkeyReply *r) {
-    sds out = sdsnew("-> invalidate: ");
-
-    for (size_t i = 0; i < r->element[1]->elements; i++) {
-        valkeyReply *key = r->element[1]->element[i];
-        assert(key->type == VALKEY_REPLY_STRING);
-
-        out = sdscatfmt(out, "'%s'", key->str, key->len);
-        if (i < r->element[1]->elements - 1) out = sdscatlen(out, ", ", 2);
-    }
-
-    return sdscatlen(out, "\n", 1);
 }
 
 /* Returns non-zero if cliFormatReplyTTY renders the reply in multiple lines. */
@@ -1727,20 +1667,6 @@ static sds cliFormatReplyTTY(valkeyReply *r, char *prefix) {
     default: fprintf(stderr, "Unknown reply type: %d\n", r->type); exit(1);
     }
     return out;
-}
-
-/* Returns 1 if the reply is a pubsub pushed reply. */
-int isPubsubPush(valkeyReply *r) {
-    if (r == NULL || r->type != (config.current_resp3 ? VALKEY_REPLY_PUSH : VALKEY_REPLY_ARRAY) || r->elements < 3 ||
-        r->element[0]->type != VALKEY_REPLY_STRING) {
-        return 0;
-    }
-    char *str = r->element[0]->str;
-    size_t len = r->element[0]->len;
-    /* Check if it is [p|s][un]subscribe or [p|s]message, but even simpler, we
-     * just check that it ends with "message" or "subscribe". */
-    return ((len >= strlen("message") && !strcmp(str + len - strlen("message"), "message")) ||
-            (len >= strlen("subscribe") && !strcmp(str + len - strlen("subscribe"), "subscribe")));
 }
 
 int isColorTerm(void) {
@@ -1936,23 +1862,6 @@ static sds cliFormatReply(valkeyReply *reply, int mode, int verbatim) {
     return out;
 }
 
-/* Output any spontaneous PUSH reply we receive */
-static void cliPushHandler(void *privdata, void *reply) {
-    UNUSED(privdata);
-    sds out;
-
-    if (config.output == OUTPUT_STANDARD && isInvalidateReply(reply)) {
-        out = cliFormatInvalidateTTY(reply);
-    } else {
-        out = cliFormatReply(reply, config.output, 0);
-    }
-
-    fwrite(out, sdslen(out), 1, stdout);
-
-    freeReplyObject(reply);
-    sdsfree(out);
-}
-
 static int cliReadReply(int output_raw_strings) {
     void *_reply;
     valkeyReply *reply;
@@ -1975,7 +1884,6 @@ static int cliReadReply(int output_raw_strings) {
         if (config.blocking_state_aborted) {
             config.blocking_state_aborted = 0;
             config.monitor_mode = 0;
-            config.pubsub_mode = 0;
             return cliConnect(CC_FORCE);
         }
 
@@ -2013,100 +1921,6 @@ static int cliReadReply(int output_raw_strings) {
     return VALKEY_OK;
 }
 
-/* Helper method to handle pubsub subscription/unsubscription. */
-static void handlePubSubMode(valkeyReply *reply) {
-    char *cmd = reply->element[0]->str;
-    int count = reply->element[2]->integer;
-
-    /* Update counts based on the command type */
-    if (strcmp(cmd, "subscribe") == 0 || strcmp(cmd, "psubscribe") == 0 || strcmp(cmd, "unsubscribe") == 0 || strcmp(cmd, "punsubscribe") == 0) {
-        config.pubsub_unsharded_count = count;
-    } else if (strcmp(cmd, "ssubscribe") == 0 || strcmp(cmd, "sunsubscribe") == 0) {
-        config.pubsub_sharded_count = count;
-    }
-
-    /* Update pubsub mode based on the current counts */
-    if (config.pubsub_unsharded_count + config.pubsub_sharded_count == 0 && config.pubsub_mode) {
-        config.pubsub_mode = 0;
-        cliRefreshPrompt();
-    } else if (config.pubsub_unsharded_count + config.pubsub_sharded_count > 0 && !config.pubsub_mode) {
-        config.pubsub_mode = 1;
-        cliRefreshPrompt();
-    }
-}
-
-/* Simultaneously wait for pubsub messages from the server and input on stdin. */
-static void cliWaitForMessagesOrStdin(void) {
-    int show_info = config.output != OUTPUT_RAW && (isatty(STDOUT_FILENO) || getenv("FAKETTY"));
-    int use_color = show_info && isColorTerm();
-    cliPressAnyKeyTTY();
-    while (config.pubsub_mode) {
-        /* First check if there are any buffered replies. */
-        valkeyReply *reply;
-        do {
-            if (valkeyGetReplyFromReader(context, (void **)&reply) != VALKEY_OK) {
-                cliPrintContextError();
-                exit(1);
-            }
-            if (reply) {
-                sds out = cliFormatReply(reply, config.output, 0);
-                fwrite(out, sdslen(out), 1, stdout);
-                fflush(stdout);
-
-                if (isPubsubPush(reply)) {
-                    handlePubSubMode(reply);
-                }
-
-                sdsfree(out);
-                freeReplyObject(reply);
-            }
-        } while (reply);
-
-        /* Wait for input, either on the server socket or on stdin. */
-        struct timeval tv;
-        fd_set readfds;
-        FD_ZERO(&readfds);
-        FD_SET(context->fd, &readfds);
-        FD_SET(STDIN_FILENO, &readfds);
-        tv.tv_sec = 5;
-        tv.tv_usec = 0;
-        if (show_info) {
-            if (use_color) printf("\033[1;90m"); /* Bold, bright color. */
-            printf("Reading messages... (press Ctrl-C to quit or any key to type command)\r");
-            if (use_color) printf("\033[0m"); /* Reset color. */
-            fflush(stdout);
-        }
-        select(context->fd + 1, &readfds, NULL, NULL, &tv);
-        if (show_info) {
-            printf("\033[K"); /* Erase current line */
-            fflush(stdout);
-        }
-        if (config.blocking_state_aborted) {
-            /* Ctrl-C pressed */
-            config.blocking_state_aborted = 0;
-            config.pubsub_mode = 0;
-            printf("Closing current connection. Ready to reconnect to Valkey server... \n");
-            fflush(stdout);
-            if (cliConnect(CC_FORCE) != VALKEY_OK) {
-                cliPrintContextError();
-                exit(1);
-            }
-            break;
-        } else if (FD_ISSET(context->fd, &readfds)) {
-            /* Message from the server */
-            if (cliReadReply(0) != VALKEY_OK) {
-                cliPrintContextError();
-                exit(1);
-            }
-            fflush(stdout);
-        } else if (FD_ISSET(STDIN_FILENO, &readfds)) {
-            /* Any key pressed */
-            break;
-        }
-    }
-    cliRestoreTTY();
-}
-
 static int cliSendCommand(int argc, char **argv, long repeat) {
     char *command = argv[0];
     size_t *argvlen;
@@ -2133,10 +1947,6 @@ static int cliSendCommand(int argc, char **argv, long repeat) {
 
     if (!strcasecmp(command, "shutdown")) config.shutdown = 1;
     if (!strcasecmp(command, "monitor")) config.monitor_mode = 1;
-    int is_subscribe =
-        (!strcasecmp(command, "subscribe") || !strcasecmp(command, "psubscribe") || !strcasecmp(command, "ssubscribe"));
-    int is_unsubscribe = (!strcasecmp(command, "unsubscribe") || !strcasecmp(command, "punsubscribe") ||
-                          !strcasecmp(command, "sunsubscribe"));
 
     /* Set up argument length */
     argvlen = zmalloc(argc * sizeof(size_t));
@@ -2162,41 +1972,12 @@ static int cliSendCommand(int argc, char **argv, long repeat) {
             return VALKEY_OK;
         }
 
-        int num_expected_pubsub_push = 0;
-        if (is_subscribe || is_unsubscribe) {
-            /* When a push callback is set, valkeyGetReply (libvalkey) loops until
-             * an in-band message is received, but these commands are confirmed
-             * using push replies only. There is one push reply per channel if
-             * channels are specified; otherwise, at least one. */
-            num_expected_pubsub_push = argc > 1 ? argc - 1 : 1;
-            /* Unset our default PUSH handler so this works in RESP2/RESP3 */
-            valkeySetPushCallback(context, NULL);
-        }
-
-        /* Read response, possibly skipping pubsub/push messages. */
         while (1) {
             if (cliReadReply(output_raw) != VALKEY_OK) {
                 zfree(argvlen);
                 return VALKEY_ERR;
             }
             fflush(stdout);
-            if (config.pubsub_mode || num_expected_pubsub_push > 0) {
-                if (isPubsubPush(config.last_reply)) {
-                    handlePubSubMode(config.last_reply);
-
-                    if (num_expected_pubsub_push > 0 && !strcasecmp(config.last_reply->element[0]->str, command)) {
-                        /* This pushed message confirms the
-                         * [p|s][un]subscribe command. */
-                        if (--num_expected_pubsub_push > 0) {
-                            continue; /* We need more of these. */
-                        }
-                    } else {
-                        continue; /* Skip this pubsub message. */
-                    }
-                } else if (config.last_reply->type == VALKEY_REPLY_PUSH) {
-                    continue; /* Skip other push message. */
-                }
-            }
 
             /* Store database number when SELECT was successfully executed. */
             if (!strcasecmp(command, "select") && argc == 2 && config.last_cmd_type != VALKEY_REPLY_ERROR) {
@@ -2223,10 +2004,6 @@ static int cliSendCommand(int argc, char **argv, long repeat) {
                 config.dbnum = 0;
                 config.conn_info.input_dbnum = 0;
                 config.current_resp3 = 0;
-                if (config.pubsub_mode && config.push_output) {
-                    valkeySetPushCallback(context, cliPushHandler);
-                }
-                config.pubsub_mode = 0;
                 cliRefreshPrompt();
             } else if (!strcasecmp(command, "hello")) {
                 if (config.last_cmd_type == VALKEY_REPLY_MAP) {
@@ -2234,9 +2011,6 @@ static int cliSendCommand(int argc, char **argv, long repeat) {
                 } else if (config.last_cmd_type == VALKEY_REPLY_ARRAY) {
                     config.current_resp3 = 0;
                 }
-            } else if ((is_subscribe || is_unsubscribe) && !config.pubsub_mode) {
-                /* We didn't enter pubsub mode. Restore push callback. */
-                if (config.push_output) valkeySetPushCallback(context, cliPushHandler);
             }
 
             break;
@@ -2490,18 +2264,6 @@ static int parseOptions(int argc, char **argv) {
             config.resp2 = 1;
         } else if (!strcmp(argv[i], "-3")) {
             config.resp3 = 1;
-        } else if (!strcmp(argv[i], "--show-pushes") && !lastarg) {
-            char *argval = argv[++i];
-            if (!strncasecmp(argval, "n", 1)) {
-                config.push_output = 0;
-            } else if (!strncasecmp(argval, "y", 1)) {
-                config.push_output = 1;
-            } else {
-                fprintf(stderr,
-                        "Unknown --show-pushes value '%s' "
-                        "(valid: '[y]es', '[n]o')\n",
-                        argval);
-            }
         } else {
             if (argv[i][0] == '-') {
                 fprintf(stderr, "Unrecognized option or bad number of args for: '%s'\n", argv[i]);
@@ -2648,8 +2410,6 @@ static void usage(int err) {
             "  --csv              Output in CSV format.\n"
             "  --json             Output in JSON format (default RESP3, use -2 if you want to use with RESP2).\n"
             "  --quoted-json      Same as --json, but produce ASCII-safe quoted strings, not Unicode.\n"
-            "  --show-pushes <yn> Whether to print RESP3 PUSH messages.  Enabled by default when\n"
-            "                     STDOUT is a tty but can be overridden with --show-pushes no.\n"
             "  --stat             Print rolling stats about server: mem, clients, ...\n",
             version, tls_usage, rdma_usage);
 
@@ -2756,13 +2516,6 @@ void cliSetPreferences(char **argv, int argc, int interactive) {
         else {
             printf("%sunknown valkey-cli preference '%s'\n", interactive ? "" : ".valkeyclirc: ", argv[1]);
         }
-    } else if (!strcasecmp(argv[0], ":get") && argc >= 2) {
-        if (!strcasecmp(argv[1], "pubsub")) {
-            printf("%d\n", config.pubsub_mode);
-        } else {
-            printf("%sunknown valkey-cli get option '%s'\n", interactive ? "" : ".valkeyclirc: ", argv[1]);
-        }
-        fflush(stdout);
     } else {
         printf("%sunknown valkey-cli internal command '%s'\n", interactive ? "" : ".valkeyclirc: ", argv[0]);
     }
@@ -2876,10 +2629,6 @@ static void repl(void) {
         line = linenoise(context ? config.prompt : "not connected> ");
         if (line == NULL) {
             /* ^C, ^D or similar. */
-            if (config.pubsub_mode) {
-                config.pubsub_mode = 0;
-                if (cliConnect(CC_FORCE) == VALKEY_OK) continue;
-            }
             break;
         } else if (line[0] != '\0') {
             long repeat = 1;
@@ -2951,10 +2700,6 @@ static void repl(void) {
             sdsfreesplitres(argv, argc);
         }
 
-        if (config.pubsub_mode) {
-            cliWaitForMessagesOrStdin();
-        }
-
         /* linenoise() returns malloc-ed lines like readline() */
         linenoiseFree(line);
     }
@@ -2995,13 +2740,6 @@ static int noninteractive(int argc, char **argv) {
 
     retval = issueCommand(argc, sds_args);
     sdsfreesplitres(sds_args, argc);
-    while (config.pubsub_mode) {
-        if (cliReadReply(0) != VALKEY_OK) {
-            cliPrintContextError();
-            exit(1);
-        }
-        fflush(stdout);
-    }
     return retval == VALKEY_OK ? 0 : 1;
 }
 
@@ -4137,7 +3875,7 @@ unsigned long compute_something_fast(void) {
 static void sigIntHandler(int s) {
     UNUSED(s);
 
-    if (config.monitor_mode || config.pubsub_mode) {
+    if (config.monitor_mode) {
         close(context->fd);
         context->fd = VALKEY_INVALID_FD;
         config.blocking_state_aborted = 1;
@@ -4295,9 +4033,6 @@ int main(int argc, char **argv) {
     config.interactive = 0;
     config.shutdown = 0;
     config.monitor_mode = 0;
-    config.pubsub_mode = 0;
-    config.pubsub_unsharded_count = 0;
-    config.pubsub_sharded_count = 0;
     config.blocking_state_aborted = 0;
     config.latency_mode = 0;
     config.latency_dist_mode = 0;
@@ -4336,10 +4071,8 @@ int main(int argc, char **argv) {
 
     if (!isatty(fileno(stdout)) && (getenv("FAKETTY") == NULL)) {
         config.output = OUTPUT_RAW;
-        config.push_output = 0;
     } else {
         config.output = OUTPUT_STANDARD;
-        config.push_output = 1;
     }
     config.mb_delim = sdsnew("\n");
     config.cmd_delim = sdsnew("\n");

@@ -68,35 +68,6 @@
         },
         "arguments": [
             {
-                "token": "TYPE",
-                "name": "client-type",
-                "type": "oneof",
-                "optional": true,
-                "since": "5.0.0",
-                "arguments": [
-                    {
-                        "name": "normal",
-                        "type": "pure-token",
-                        "token": "normal"
-                    },
-                    {
-                        "name": "master",
-                        "type": "pure-token",
-                        "token": "master"
-                    },
-                    {
-                        "name": "replica",
-                        "type": "pure-token",
-                        "token": "replica"
-                    },
-                    {
-                        "name": "pubsub",
-                        "type": "pure-token",
-                        "token": "pubsub"
-                    }
-                ]
-            },
-            {
                 "name": "client-id",
                 "token": "ID",
                 "type": "integer",
@@ -208,35 +179,6 @@
                 "type": "string",
                 "optional": true,
                 "since": "9.0.0"
-            },
-            {
-                "token": "NOT-TYPE",
-                "name": "not-client-type",
-                "type": "oneof",
-                "optional": true,
-                "since": "9.0.0",
-                "arguments": [
-                    {
-                        "name": "normal",
-                        "type": "pure-token",
-                        "token": "normal"
-                    },
-                    {
-                        "name": "master",
-                        "type": "pure-token",
-                        "token": "master"
-                    },
-                    {
-                        "name": "replica",
-                        "type": "pure-token",
-                        "token": "replica"
-                    },
-                    {
-                        "name": "pubsub",
-                        "type": "pure-token",
-                        "token": "pubsub"
-                    }
-                ]
             },
             {
                 "name": "not-client-id",

@@ -88,20 +88,6 @@ start_server {tags {"pause network"}} {
         $rd close
     }
 
-    test "Test special commands are paused by RO" {
-        r client PAUSE 100000 WRITE
-
-        # Test that publish, which adds the message to the replication
-        # stream is blocked.
-        set rd2 [valkey_deferring_client]
-        $rd2 publish foo bar
-        wait_for_blocked_clients_count 1 50 100
-
-        r client unpause 
-        assert_match "0" [$rd2 read]
-        $rd2 close
-    }
-
     test "Test read/admin multi-execs are not blocked by pause RO" {
         r SET FOO BAR
         r client PAUSE 100000 WRITE

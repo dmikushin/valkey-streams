@@ -131,14 +131,12 @@ static int mapFlagType(const sds flagStr) {
         {CMD_READONLY, "readonly"},
         {CMD_DENYOOM, "denyoom"},
         {CMD_ADMIN, "admin"},
-        {CMD_PUBSUB, "pubsub"},
         {CMD_BLOCKING, "blocking"},
         {CMD_LOADING, "loading"},
         {CMD_SKIP_MONITOR, "skip_monitor"},
         {CMD_SKIP_COMMANDLOG, "skip_commandlog"},
         {CMD_FAST, "fast"},
         {CMD_NO_AUTH, "no_auth"},
-        {CMD_MAY_REPLICATE, "may_replicate"},
         {CMD_NO_MANDATORY_KEYS, "no_mandatory_keys"},
         {CMD_PROTECTED, "protected"},
         {CMD_NO_MULTI, "no_multi"},
@@ -147,9 +145,9 @@ static int mapFlagType(const sds flagStr) {
         {0, NULL}};
 
     /* Compile-time check: Ensure we have entries for all flags up to bit 28
-     * (bits 3, 6, 7, 10, 13, 17, 18, 21, 22, 23, 26 and 27 are unused). If this fails, new CMD_* flags
+     * (bits 3, 5, 6, 7, 10, 13, 16, 17, 18, 21, 22, 23, 26 and 27 are unused). If this fails, new CMD_* flags
      * were added to commands.h - update flagNames array above. */
-    _Static_assert(sizeof(flagNames) / sizeof(flagNames[0]) > 17,
+    _Static_assert(sizeof(flagNames) / sizeof(flagNames[0]) > 15,
                    "flagNames array missing entries - update mapFlagType when CMD_* flags are added to server.h");
 
     if (!flagStr) return 0;
@@ -316,7 +314,6 @@ static int isEnumConfig(const char *key) {
         "maxmemory-policy",
         "appendfsync",
         "oom-score-adj",
-        "acl-pubsub-default",
         "cluster-preferred-endpoint-type",
         "propagation-error-behavior",
         "shutdown-on-sigint",
@@ -340,7 +337,6 @@ static int isSpecialConfig(const char *key) {
         "save",
         "client-output-buffer-limit",
         "oom-score-adj-values",
-        "notify-keyspace-events",
         "bind",
         "rdma-bind",
         "latency-tracking-info-percentiles",
@@ -433,9 +429,6 @@ void generateRandomEnumValue(FuzzerCommand *cmd, ConfigEntry *entry, const char 
     } else if (strcasecmp(config_name, "oom-score-adj") == 0) {
         static const char *options[] = {"no", "yes", "relative", "absolute"};
         appendArg(cmd, sdsnew(options[rand() % 4]));
-    } else if (strcasecmp(config_name, "acl-pubsub-default") == 0) {
-        static const char *options[] = {"allchannels", "resetchannels"};
-        appendArg(cmd, sdsnew(options[rand() % 2]));
     } else if (strcasecmp(config_name, "propagation-error-behavior") == 0) {
         static const char *options[] = {"ignore", "panic"};
         appendArg(cmd, sdsnew(options[rand() % 2]));
@@ -465,31 +458,12 @@ void generateRandomSpecialValue(FuzzerCommand *cmd, ConfigEntry *entry, const ch
         appendArg(cmd, sdscatprintf(sdsempty(), "%d %d", seconds, changes));
     } else if (strcasecmp(config_name, "client-output-buffer-limit") == 0) {
         /* Format: <class> <hard limit> <soft limit> <soft seconds> */
-        static const char *classes[] = {"normal", "pubsub"};
-        const char *class = classes[rand() % 2];
+        const char *class = "normal";
         long hard_limit = (1 + rand() % 10) * 1024 * 1024; /* 1MB to 10MB */
         long soft_limit = hard_limit / 2;                  /* Half of hard limit */
         int soft_seconds = 10 + rand() % 50;               /* 10 to 60 seconds */
         appendArg(cmd, sdscatprintf(sdsempty(), "%s %ld %ld %d",
                                     class, hard_limit, soft_limit, soft_seconds));
-    } else if (strcasecmp(config_name, "notify-keyspace-events") == 0) {
-        /* Generate valid keyspace notification configuration */
-        static const char *options[] = {
-            "",   /* Empty string = notifications disabled */
-            "AK", /* All keyspace events for keys */
-            "AE", /* All keyspace events for events */
-            "K",  /* Keyspace events */
-            "E",  /* Key-event events */
-            "g",  /* Generic commands */
-            "l",  /* List commands */
-            "s",  /* Set commands */
-            "h",  /* Hash commands */
-            "z",  /* Sorted set commands */
-            "x",  /* Expired events */
-            "e",  /* Evicted events */
-            "KEA" /* Combination */
-        };
-        appendArg(cmd, sdsnew(options[rand() % 14]));
     } else if (strcasecmp(config_name, "oom-score-adj-values") == 0) {
         /* Format: <value> <value> <value> */
         int val1 = rand() % 1000;

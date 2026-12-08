@@ -1065,11 +1065,6 @@ static bool expediteKeysForCopy(bgIterator *it,
 /* There are several cases where a client must be blocked on write operations.  (Clients never need
  * to be blocked for read operations.)
  *
- * Note:  The CMD_WRITE_FIRSTKEY_ONLY flag allows us to identify commands where the first key is for
- *        write and the rest are for read.  This allows us to make the following optimizations:
- *   - For keys which are read only, there's no need to block if the key is in-use by an iterator
- *   - Without replication, there's no need to immediately queue read keys on a consistent iteration
- *
  * Iterator:  CONSISTENT = NO,  REPLICATION = NO
  *   - Block if any write-key is in use by an iterator
  *
@@ -1110,13 +1105,6 @@ static bool expediteKeysForWrite(bgIterator *it,
     /* If it's not in the iteration scope for the current iterator, then we don't need to do
      * anything with this command. */
     if (!it->keyset_iter->isKeyInScope(it->keyset_iter, key)) return false;
-
-    if ((cmd->flags & CMD_WRITE_FIRSTKEY_ONLY) &&
-        !(it->iteration_flags & BGITERATOR_FLAG_REPLICATION)) {
-        /* If this write command only modifies the 1st key, we don't need to expedite others
-         * unless replication enabled. */
-        numKeys = 1;
-    }
 
     if (cmd->proc == moveCommand) {
         // Special case for MOVE

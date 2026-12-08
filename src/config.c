@@ -124,11 +124,6 @@ configEnum oom_score_adj_enum[] = {
     {"absolute", OOM_SCORE_ADJ_ABSOLUTE},
     {NULL, 0}};
 
-configEnum acl_pubsub_default_enum[] = {
-    {"allchannels", SELECTOR_FLAG_ALLCHANNELS},
-    {"resetchannels", 0},
-    {NULL, 0}};
-
 configEnum protected_action_enum[] = {
     {"no", PROTECTED_ACTION_ALLOWED_NO},
     {"yes", PROTECTED_ACTION_ALLOWED_YES},
@@ -164,8 +159,7 @@ configEnum forkless_policy_enum[] = {{"require-fork", FORKLESS_POLICY_REQUIRE_FO
 
 /* Output buffer limits presets. */
 clientBufferLimitsConfig clientBufferLimitsDefaults[CLIENT_TYPE_COUNT] = {
-    {0, 0, 0},                              /* normal */
-    {1024 * 1024 * 32, 1024 * 1024 * 8, 60} /* pubsub */
+    {0, 0, 0} /* normal */
 };
 
 /* OOM Score defaults */
@@ -1438,22 +1432,6 @@ void rewriteConfigDirOption(standardConfig *config, const char *name, struct rew
         return; /* no rewrite on error. */
     }
     rewriteConfigStringOption(state, name, cwd, NULL);
-}
-
-/* Rewrite the notify-keyspace-events option. */
-void rewriteConfigNotifyKeyspaceEventsOption(standardConfig *config,
-                                             const char *name,
-                                             struct rewriteConfigState *state) {
-    UNUSED(config);
-    int force = server.notify_keyspace_events != 0;
-    sds line, flags;
-
-    flags = keyspaceEventsFlagsToString(server.notify_keyspace_events);
-    line = sdsnew(name);
-    line = sdscatlen(line, " ", 1);
-    line = sdscatrepr(line, flags, sdslen(flags));
-    sdsfree(flags);
-    rewriteConfigRewriteLine(state, name, line, force);
 }
 
 /* Rewrite the client-output-buffer-limit option. */
@@ -2779,26 +2757,6 @@ static sds getConfigOOMScoreAdjValuesOption(standardConfig *config) {
     return buf;
 }
 
-static int setConfigNotifyKeyspaceEventsOption(standardConfig *config, sds *argv, int argc, const char **err) {
-    UNUSED(config);
-    if (argc != 1) {
-        *err = "wrong number of arguments";
-        return 0;
-    }
-    int flags = keyspaceEventsStringToFlags(argv[0]);
-    if (flags == -1) {
-        *err = "Invalid event class character. Use 'Ag$lshzxeKEtmdnp'.";
-        return 0;
-    }
-    server.notify_keyspace_events = flags;
-    return 1;
-}
-
-static sds getConfigNotifyKeyspaceEventsOption(standardConfig *config) {
-    UNUSED(config);
-    return keyspaceEventsFlagsToString(server.notify_keyspace_events);
-}
-
 static int setConfigBindOption(standardConfig *config, sds *argv, int argc, const char **err, char **bindaddr, int *bindaddr_count) {
     UNUSED(config);
     int orig_bindaddr_count = *bindaddr_count;
@@ -3075,7 +3033,6 @@ standardConfig static_configs[] = {
     createEnumConfig("maxmemory-policy", NULL, MODIFIABLE_CONFIG, maxmemory_policy_enum, server.maxmemory_policy, MAXMEMORY_NO_EVICTION, NULL, NULL),
     createEnumConfig("appendfsync", NULL, MODIFIABLE_CONFIG, aof_fsync_enum, server.aof_fsync, AOF_FSYNC_EVERYSEC, NULL, NULL),
     createEnumConfig("oom-score-adj", NULL, MODIFIABLE_CONFIG, oom_score_adj_enum, server.oom_score_adj, OOM_SCORE_ADJ_NO, NULL, updateOOMScoreAdj),
-    createEnumConfig("acl-pubsub-default", NULL, MODIFIABLE_CONFIG, acl_pubsub_default_enum, server.acl_pubsub_default, 0, NULL, NULL),
     createEnumConfig("enable-protected-configs", NULL, IMMUTABLE_CONFIG, protected_action_enum, server.enable_protected_configs, PROTECTED_ACTION_ALLOWED_NO, NULL, NULL),
     createEnumConfig("enable-debug-command", NULL, IMMUTABLE_CONFIG, protected_action_enum, server.enable_debug_cmd, PROTECTED_ACTION_ALLOWED_NO, NULL, NULL),
     createEnumConfig("propagation-error-behavior", NULL, MODIFIABLE_CONFIG, propagation_error_behavior_enum, server.propagation_error_behavior, PROPAGATION_ERR_BEHAVIOR_IGNORE, NULL, NULL),
@@ -3192,7 +3149,6 @@ standardConfig static_configs[] = {
     createSpecialConfig("save", NULL, MODIFIABLE_CONFIG | MULTI_ARG_CONFIG, setConfigSaveOption, getConfigSaveOption, rewriteConfigSaveOption, NULL),
     createSpecialConfig("client-output-buffer-limit", NULL, MODIFIABLE_CONFIG | MULTI_ARG_CONFIG, setConfigClientOutputBufferLimitOption, getConfigClientOutputBufferLimitOption, rewriteConfigClientOutputBufferLimitOption, NULL),
     createSpecialConfig("oom-score-adj-values", NULL, MODIFIABLE_CONFIG | MULTI_ARG_CONFIG, setConfigOOMScoreAdjValuesOption, getConfigOOMScoreAdjValuesOption, rewriteConfigOOMScoreAdjValuesOption, updateOOMScoreAdj),
-    createSpecialConfig("notify-keyspace-events", NULL, MODIFIABLE_CONFIG, setConfigNotifyKeyspaceEventsOption, getConfigNotifyKeyspaceEventsOption, rewriteConfigNotifyKeyspaceEventsOption, NULL),
     createSpecialConfig("bind", NULL, MODIFIABLE_CONFIG | MULTI_ARG_CONFIG, setConfigSocketBindOption, getConfigBindOption, rewriteConfigSocketBindOption, applyBind),
     createSpecialConfig("rdma-bind", NULL, MODIFIABLE_CONFIG | MULTI_ARG_CONFIG, setConfigRdmaBindOption, getConfigRdmaBindOption, rewriteConfigRdmaBindOption, applyRdmaBind),
     createSpecialConfig("latency-tracking-info-percentiles", NULL, MODIFIABLE_CONFIG | MULTI_ARG_CONFIG, setConfigLatencyTrackingInfoPercentilesOutputOption, getConfigLatencyTrackingInfoPercentilesOutputOption, rewriteConfigLatencyTrackingInfoPercentilesOutputOption, NULL),

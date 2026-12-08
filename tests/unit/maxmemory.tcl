@@ -115,32 +115,6 @@ start_server {tags {"maxmemory external:skip"}} {
         }
 
         set clients {}
-        test "eviction due to output buffers of pubsub, client eviction: $client_eviction" {
-            init_test $client_eviction
-
-            for {set j 0} {$j < 20} {incr j} {
-                set rr [valkey_client]
-                lappend clients $rr
-            }
-
-            foreach rr $clients {
-                $rr subscribe bla
-            }
-
-            # Generate client output buffers via PUBLISH until we can observe some effect on 
-            # keys / client eviction, or we time out.
-            set bigstr [string repeat x 100000]
-            set t [clock seconds]
-            while {![check_eviction_test $client_eviction] && [expr [clock seconds] - $t] < 20} {
-                if {[catch { r publish bla $bigstr } err]} {
-                    if $::verbose {
-                        puts "Error publishing: $err"
-                    }
-                }
-            }
-
-            verify_eviction_test $client_eviction
-        }
         foreach rr $clients {
             $rr close
         }

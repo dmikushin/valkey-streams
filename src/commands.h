@@ -33,14 +33,12 @@ typedef enum {
 #define CMD_READONLY (1ULL << 1)
 #define CMD_DENYOOM (1ULL << 2)
 #define CMD_ADMIN (1ULL << 4)
-#define CMD_PUBSUB (1ULL << 5)
 #define CMD_BLOCKING (1ULL << 8) /* Has potential to block. */
 #define CMD_LOADING (1ULL << 9)
 #define CMD_SKIP_MONITOR (1ULL << 11)
 #define CMD_SKIP_COMMANDLOG (1ULL << 12)
 #define CMD_FAST (1ULL << 14)
 #define CMD_NO_AUTH (1ULL << 15)
-#define CMD_MAY_REPLICATE (1ULL << 16)
 #define CMD_NO_MANDATORY_KEYS (1ULL << 19)
 #define CMD_PROTECTED (1ULL << 20)
 #define CMD_NO_MULTI (1ULL << 24)
@@ -48,7 +46,6 @@ typedef enum {
                                        * Populated by populateCommandLegacyRangeSpec. */
 #define CMD_TOUCHES_ARBITRARY_KEYS (1ULL << 28)
 #define CMD_ALL_DBS (1ULL << 29)
-#define CMD_WRITE_FIRSTKEY_ONLY (1ULL << 30)
 /* Command flags. Please don't forget to add command flag documentation in struct
  * serverCommand in server.h file. */
 

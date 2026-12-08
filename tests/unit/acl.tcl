@@ -90,238 +90,7 @@ start_server {tags {"acl external:skip"}} {
         set e
     } {*NOPERM*key*}
 
-    test {By default, only default user is able to publish to any channel} {
-        r AUTH default pwd
-        r PUBLISH foo bar
-        r ACL setuser psuser on >pspass +acl +client +@pubsub
-        r AUTH psuser pspass
-        catch {r PUBLISH foo bar} e
-        set e
-    } {*NOPERM*channel*}
-
-    test {By default, only default user is not able to publish to any shard channel} {
-        r AUTH default pwd
-        r SPUBLISH foo bar
-        r AUTH psuser pspass
-        catch {r SPUBLISH foo bar} e
-        set e
-    } {*NOPERM*channel*}
-
-    test {By default, only default user is able to subscribe to any channel} {
-        set rd [valkey_deferring_client]
-        $rd AUTH default pwd
-        $rd read
-        $rd SUBSCRIBE foo
-        assert_match {subscribe foo 1} [$rd read]
-        $rd UNSUBSCRIBE
-        $rd read
-        $rd AUTH psuser pspass
-        $rd read
-        $rd SUBSCRIBE foo
-        catch {$rd read} e
-        $rd close
-        set e
-    } {*NOPERM*channel*}
-
-    test {By default, only default user is able to subscribe to any shard channel} {
-        set rd [valkey_deferring_client]
-        $rd AUTH default pwd
-        $rd read
-        $rd SSUBSCRIBE foo
-        assert_match {ssubscribe foo 1} [$rd read]
-        $rd SUNSUBSCRIBE
-        $rd read
-        $rd AUTH psuser pspass
-        $rd read
-        $rd SSUBSCRIBE foo
-        catch {$rd read} e
-        $rd close
-        set e
-    } {*NOPERM*channel*}
-
-    test {By default, only default user is able to subscribe to any pattern} {
-        set rd [valkey_deferring_client]
-        $rd AUTH default pwd
-        $rd read
-        $rd PSUBSCRIBE bar*
-        assert_match {psubscribe bar\* 1} [$rd read]
-        $rd PUNSUBSCRIBE
-        $rd read
-        $rd AUTH psuser pspass
-        $rd read
-        $rd PSUBSCRIBE bar*
-        catch {$rd read} e
-        $rd close
-        set e
-    } {*NOPERM*channel*}
-
-    test {It's possible to allow publishing to a subset of channels} {
-        r ACL setuser psuser resetchannels &foo:1 &bar:*
-        assert_equal {0} [r PUBLISH foo:1 somemessage]
-        assert_equal {0} [r PUBLISH bar:2 anothermessage]
-        catch {r PUBLISH zap:3 nosuchmessage} e
-        set e
-    } {*NOPERM*channel*}
-
-    test {It's possible to allow publishing to a subset of shard channels} {
-        r ACL setuser psuser resetchannels &foo:1 &bar:*
-        assert_equal {0} [r SPUBLISH foo:1 somemessage]
-        assert_equal {0} [r SPUBLISH bar:2 anothermessage]
-        catch {r SPUBLISH zap:3 nosuchmessage} e
-        set e
-    } {*NOPERM*channel*}
-
-    test {Validate subset of channels is prefixed with resetchannels flag} {
-        r ACL setuser hpuser on nopass resetchannels &foo +@all
-
-        # Verify resetchannels flag is prefixed before the channel name(s)
-        set users [r ACL LIST]
-        set curruser "hpuser"
-        foreach user [lshuffle $users] {
-            if {[string first $curruser $user] != -1} {
-                assert_equal {user hpuser on nopass resetchannels &foo +@all} $user
-            }
-        }
-
-        # authenticate as hpuser
-        r AUTH hpuser pass
-
-        assert_equal {0} [r PUBLISH foo bar]
-        catch {r PUBLISH bar game} e
-
-        # Falling back to psuser for the below tests
-        r AUTH psuser pspass
-        r ACL deluser hpuser
-        set e
-    } {*NOPERM*channel*}
-
-    test {In transaction queue publish/subscribe/psubscribe to unauthorized channel will fail} {
-        r ACL setuser psuser +multi +discard
-        r MULTI
-        assert_error {*NOPERM*channel*} {r PUBLISH notexits helloworld}
-        r DISCARD
-        r MULTI
-        assert_error {*NOPERM*channel*} {r SUBSCRIBE notexits foo:1}
-        r DISCARD
-        r MULTI
-        assert_error {*NOPERM*channel*} {r PSUBSCRIBE notexits:* bar:*}
-        r DISCARD
-    }
-
-    test {It's possible to allow subscribing to a subset of channels} {
-        set rd [valkey_deferring_client]
-        $rd AUTH psuser pspass
-        $rd read
-        $rd SUBSCRIBE foo:1
-        assert_match {subscribe foo:1 1} [$rd read]
-        $rd SUBSCRIBE bar:2
-        assert_match {subscribe bar:2 2} [$rd read]
-        $rd SUBSCRIBE zap:3
-        catch {$rd read} e
-        set e
-    } {*NOPERM*channel*}
-
-    test {It's possible to allow subscribing to a subset of shard channels} {
-        set rd [valkey_deferring_client]
-        $rd AUTH psuser pspass
-        $rd read
-        $rd SSUBSCRIBE foo:1
-        assert_match {ssubscribe foo:1 1} [$rd read]
-        $rd SSUBSCRIBE bar:2
-        assert_match {ssubscribe bar:2 2} [$rd read]
-        $rd SSUBSCRIBE zap:3
-        catch {$rd read} e
-        set e
-    } {*NOPERM*channel*}
-
-    test {It's possible to allow subscribing to a subset of channel patterns} {
-        set rd [valkey_deferring_client]
-        $rd AUTH psuser pspass
-        $rd read
-        $rd PSUBSCRIBE foo:1
-        assert_match {psubscribe foo:1 1} [$rd read]
-        $rd PSUBSCRIBE bar:*
-        assert_match {psubscribe bar:\* 2} [$rd read]
-        $rd PSUBSCRIBE bar:baz
-        catch {$rd read} e
-        set e
-    } {*NOPERM*channel*}
     
-    test {Subscribers are killed when revoked of channel permission} {
-        set rd [valkey_deferring_client]
-        r ACL setuser psuser resetchannels &foo:1
-        $rd AUTH psuser pspass
-        $rd read
-        $rd CLIENT SETNAME deathrow
-        $rd read
-        $rd SUBSCRIBE foo:1
-        $rd read
-        r ACL setuser psuser resetchannels
-        assert_no_match {*deathrow*} [r CLIENT LIST]
-        $rd close
-    } {0}
-
-    test {Subscribers are killed when revoked of channel permission} {
-        set rd [valkey_deferring_client]
-        r ACL setuser psuser resetchannels &foo:1
-        $rd AUTH psuser pspass
-        $rd read
-        $rd CLIENT SETNAME deathrow
-        $rd read
-        $rd SSUBSCRIBE foo:1
-        $rd read
-        r ACL setuser psuser resetchannels
-        assert_no_match {*deathrow*} [r CLIENT LIST]
-        $rd close
-    } {0}
-
-    test {Subscribers are killed when revoked of pattern permission} {
-        set rd [valkey_deferring_client]
-        r ACL setuser psuser resetchannels &bar:*
-        $rd AUTH psuser pspass
-        $rd read
-        $rd CLIENT SETNAME deathrow
-        $rd read
-        $rd PSUBSCRIBE bar:*
-        $rd read
-        r ACL setuser psuser resetchannels
-        assert_no_match {*deathrow*} [r CLIENT LIST]
-        $rd close
-    } {0}
-
-    test {Subscribers are killed when revoked of allchannels permission} {
-        set rd [valkey_deferring_client]
-        r ACL setuser psuser allchannels
-        $rd AUTH psuser pspass
-        $rd read
-        $rd CLIENT SETNAME deathrow
-        $rd read
-        $rd PSUBSCRIBE foo
-        $rd read
-        r ACL setuser psuser resetchannels
-        assert_no_match {*deathrow*} [r CLIENT LIST]
-        $rd close
-    } {0}
-
-    test {Subscribers are pardoned if literal permissions are retained and/or gaining allchannels} {
-        set rd [valkey_deferring_client]
-        r ACL setuser psuser resetchannels &foo:1 &bar:* &orders
-        $rd AUTH psuser pspass
-        $rd read
-        $rd CLIENT SETNAME pardoned
-        $rd read
-        $rd SUBSCRIBE foo:1
-        $rd read
-        $rd SSUBSCRIBE orders
-        $rd read
-        $rd PSUBSCRIBE bar:*
-        $rd read
-        r ACL setuser psuser resetchannels &foo:1 &bar:* &orders &baz:qaz &zoo:*
-        assert_match {*pardoned*} [r CLIENT LIST]
-        r ACL setuser psuser allchannels
-        assert_match {*pardoned*} [r CLIENT LIST]
-        $rd close
-    } {0}
 
     test {blocked command gets rejected when reprocessed after permission change} {
         r auth default ""
@@ -371,7 +140,7 @@ start_server {tags {"acl external:skip"}} {
         assert_match {+@all*-client*+client|setname*} $cmdstr
         r CLIENT ID; # Should not fail
         r CLIENT SETNAME foo ; # Should not fail
-        catch {r CLIENT KILL type master} e
+        catch {r CLIENT KILL skipme yes} e
         set e
     } {*NOPERM*client|kill*}
 
@@ -381,7 +150,7 @@ start_server {tags {"acl external:skip"}} {
         assert_equal {+@all -client|kill} $cmdstr
         r CLIENT ID; # Should not fail
         r CLIENT SETNAME foo ; # Should not fail
-        catch {r CLIENT KILL type master} e
+        catch {r CLIENT KILL skipme yes} e
         set e
     } {*NOPERM*client|kill*}
 
@@ -675,7 +444,6 @@ start_server {tags {"acl external:skip"}} {
         r ACL LOG RESET
         r ACL setuser antirez >foo on +set ~object:1234
         r ACL setuser antirez +multi +exec
-        r ACL setuser antirez resetchannels +publish
         r AUTH antirez foo
         assert_error "*NOPERM*get*" {r GET foo}
         r AUTH default ""
@@ -719,15 +487,6 @@ start_server {tags {"acl external:skip"}} {
         set entry [lindex [r ACL LOG] 0]
         assert {[dict get $entry reason] eq {key}}
         assert {[dict get $entry object] eq {somekeynotallowed}}
-    }
-
-    test {ACL LOG is able to log channel access violations and channel name} {
-        r AUTH antirez foo
-        catch {r PUBLISH somechannelnotallowed nullmsg}
-        r AUTH default ""
-        set entry [lindex [r ACL LOG] 0]
-        assert {[dict get $entry reason] eq {channel}}
-        assert {[dict get $entry object] eq {somechannelnotallowed}}
     }
 
     test {ACL LOG is able to log database access violations} {
@@ -916,7 +675,6 @@ start_server {tags {"acl external:skip"}} {
         set current_auth_failures [s acl_access_denied_auth]
         set current_invalid_cmd_accesses [s acl_access_denied_cmd]
         set current_invalid_key_accesses [s acl_access_denied_key]
-        set current_invalid_channel_accesses [s acl_access_denied_channel]
         assert_error "*WRONGPASS*" {r AUTH notrealuser 1233456} 
         assert {[s acl_access_denied_auth] eq [expr $current_auth_failures + 1]}
         assert_error "*WRONGPASS*" {r HELLO 3 AUTH notrealuser 1233456}
@@ -925,7 +683,6 @@ start_server {tags {"acl external:skip"}} {
         assert {[s acl_access_denied_auth] eq [expr $current_auth_failures + 3]}
         assert {[s acl_access_denied_cmd] eq $current_invalid_cmd_accesses}
         assert {[s acl_access_denied_key] eq $current_invalid_key_accesses}
-        assert {[s acl_access_denied_channel] eq $current_invalid_channel_accesses}
     }
 
     # If a user try to access an unauthorized command the metric increases
@@ -933,7 +690,6 @@ start_server {tags {"acl external:skip"}} {
         set current_auth_failures [s acl_access_denied_auth]
         set current_invalid_cmd_accesses [s acl_access_denied_cmd]
         set current_invalid_key_accesses [s acl_access_denied_key]
-        set current_invalid_channel_accesses [s acl_access_denied_channel]
         r ACL setuser invalidcmduser on >passwd nocommands
         r AUTH invalidcmduser passwd
         assert_error "*no permissions to run the * command*" {r acl list}
@@ -941,7 +697,6 @@ start_server {tags {"acl external:skip"}} {
         assert {[s acl_access_denied_auth] eq $current_auth_failures}
         assert {[s acl_access_denied_cmd] eq [expr $current_invalid_cmd_accesses + 1]}
         assert {[s acl_access_denied_key] eq $current_invalid_key_accesses}
-        assert {[s acl_access_denied_channel] eq $current_invalid_channel_accesses}
     }
 
     # If a user try to access an unauthorized key the metric increases
@@ -949,7 +704,6 @@ start_server {tags {"acl external:skip"}} {
         set current_auth_failures [s acl_access_denied_auth]
         set current_invalid_cmd_accesses [s acl_access_denied_cmd]
         set current_invalid_key_accesses [s acl_access_denied_key]
-        set current_invalid_channel_accesses [s acl_access_denied_channel]
         r ACL setuser invalidkeyuser on >passwd resetkeys allcommands
         r AUTH invalidkeyuser passwd
         assert_error "*NOPERM*key*" {r get x}
@@ -957,24 +711,7 @@ start_server {tags {"acl external:skip"}} {
         assert {[s acl_access_denied_auth] eq $current_auth_failures}
         assert {[s acl_access_denied_cmd] eq $current_invalid_cmd_accesses}
         assert {[s acl_access_denied_key] eq [expr $current_invalid_key_accesses + 1]}
-        assert {[s acl_access_denied_channel] eq $current_invalid_channel_accesses}
     }   
-
-    # If a user try to access an unauthorized channel the metric increases
-    test {ACL-Metrics invalid channels accesses} {
-        set current_auth_failures [s acl_access_denied_auth]
-        set current_invalid_cmd_accesses [s acl_access_denied_cmd]
-        set current_invalid_key_accesses [s acl_access_denied_key]
-        set current_invalid_channel_accesses [s acl_access_denied_channel]
-        r ACL setuser invalidchanneluser on >passwd resetchannels allcommands
-        r AUTH invalidkeyuser passwd
-        assert_error "*NOPERM*channel*" {r subscribe x}
-        r AUTH default ""
-        assert {[s acl_access_denied_auth] eq $current_auth_failures}
-        assert {[s acl_access_denied_cmd] eq $current_invalid_cmd_accesses}
-        assert {[s acl_access_denied_key] eq $current_invalid_key_accesses}
-        assert {[s acl_access_denied_channel] eq [expr $current_invalid_channel_accesses + 1]}
-    }
 
     test {ACL DIGEST returns a stable digest of a fixed size} {
         set digest [r ACL DIGEST]
@@ -1136,36 +873,10 @@ start_server {tags {"acl external:skip"}} {
 
 set server_path [tmpdir "server.acl"]
 exec cp -f tests/assets/user.acl $server_path
-start_server [list overrides [list "dir" $server_path "acl-pubsub-default" "allchannels" "aclfile" "user.acl"] tags [list "external:skip"]] {
-    # user alice on allcommands allkeys &* >alice
-    # user bob on -@all +@stream +acl ~set* &* >bob
-    # user default on nopass ~* &* +@all
-
-    test {default: load from include file, can access any channels} {
-        r SUBSCRIBE foo
-        r PSUBSCRIBE bar*
-        r UNSUBSCRIBE
-        r PUNSUBSCRIBE
-        r PUBLISH hello world
-    }
-
-    test {default: with config acl-pubsub-default allchannels after reset, can access any channels} {
-        r ACL setuser default reset on nopass ~* +@all
-        r SUBSCRIBE foo
-        r PSUBSCRIBE bar*
-        r UNSUBSCRIBE
-        r PUNSUBSCRIBE
-        r PUBLISH hello world
-    }
-
-    test {default: with config acl-pubsub-default resetchannels after reset, cannot access any channels} {
-        r CONFIG SET acl-pubsub-default resetchannels
-        r ACL setuser default reset on nopass ~* +@all
-        assert_error {*NOPERM*channel*} {r SUBSCRIBE foo}
-        assert_error {*NOPERM*channel*} {r PSUBSCRIBE bar*}
-        assert_error {*NOPERM*channel*} {r PUBLISH hello world}
-        r CONFIG SET acl-pubsub-default resetchannels
-    }
+start_server [list overrides [list "dir" $server_path "aclfile" "user.acl"] tags [list "external:skip"]] {
+    # user alice on allcommands allkeys >alice
+    # user bob on -@all +@stream +acl ~set* >bob
+    # user default on nopass ~* +@all
 
     test {Alice: can execute all command} {
         r AUTH alice alice
@@ -1181,61 +892,27 @@ start_server [list overrides [list "dir" $server_path "acl-pubsub-default" "allc
         set e
     } {*NOPERM*set*}
 
-    test {ACL LOAD only disconnects affected clients} {
-        reconnect
-        r ACL SETUSER doug on nopass resetchannels &test* +@all ~*
-
-        set rd1 [valkey_deferring_client]
-        set rd2 [valkey_deferring_client]
-
-        $rd1 AUTH alice alice
-        $rd1 read
-        $rd1 SUBSCRIBE test1
-        $rd1 read
-
-        $rd2 AUTH doug doug
-        $rd2 read
-        $rd2 SUBSCRIBE test1
-        $rd2 read
-
-        r ACL LOAD
-        r PUBLISH test1 test-message
-
-        # Permissions for 'alice' haven't changed, so they should still be connected
-        assert_match {*test-message*} [$rd1 read]
-
-        # 'doug' no longer has access to "test1" channel, so they should get disconnected
-        catch {$rd2 read} e
-        assert_match {*I/O error*} $e
-
-        $rd1 close
-        $rd2 close
-    }
-
     test {ACL LOAD disconnects clients of deleted users} {
         reconnect
-        r ACL SETUSER mortimer on >mortimer ~* &* +@all
+        r ACL SETUSER mortimer on >mortimer ~* +@all
 
         set rd1 [valkey_deferring_client]
         set rd2 [valkey_deferring_client]
 
         $rd1 AUTH alice alice
-        $rd1 read
-        $rd1 SUBSCRIBE test
         $rd1 read
 
         $rd2 AUTH mortimer mortimer
         $rd2 read
-        $rd2 SUBSCRIBE test
-        $rd2 read
 
         r ACL LOAD
-        r PUBLISH test test-message
 
         # Permissions for 'alice' haven't changed, so they should still be connected
-        assert_match {*test-message*} [$rd1 read]
+        $rd1 PING
+        assert_equal PONG [$rd1 read]
 
         # 'mortimer' has been deleted, so their client should get disconnected
+        $rd2 PING
         catch {$rd2 read} e
         assert_match {*I/O error*} $e
 
@@ -1245,7 +922,7 @@ start_server [list overrides [list "dir" $server_path "acl-pubsub-default" "allc
 
     test {ACL LOAD does not leave dangling user pointer on protected clients} {
         # Create a user that will be deleted on ACL LOAD
-        r ACL SETUSER tempuser on >temppass ~* &* +@all
+        r ACL SETUSER tempuser on >temppass ~* +@all
         r ACL SAVE
 
         # Connect as tempuser
@@ -1307,38 +984,10 @@ start_server [list overrides [list "dir" $server_path "acl-pubsub-default" "allc
         set e
     } {*NOPERM*set*}
 
-    test {ACL load and save with restricted channels} {
-        r AUTH alice alice
-        r ACL setuser harry on nopass resetchannels &test +@all ~*
-        r ACL save
-
-        r ACL load
-
-        # Clients should not be disconnected since permissions haven't changed
-
-        r AUTH harry anything
-        r publish test bar
-        catch {r publish test1 bar} e
-        r ACL deluser harry
-        set e
-    } {*NOPERM*channel*}
-
-    test {Validate a user can remove their own channel permissions} {
-        reconnect
-        r ACL SETUSER removed_channels on nopass +@all &test
-        
-        # Create a RESP3 client will attempt to close itself by removing it's channel permissions
-        set resp3 [valkey_client]
-        $resp3 HELLO 3
-        $resp3 AUTH removed_channels blank
-        $resp3 SUBSCRIBE test
-        $resp3 ACL SETUSER removed_channels resetchannels
-        $resp3 close
-    }
-
     test {ACL LOAD does not crash server if current user is removed from ACL file} {
         # Setup
-        r ACL setuser removed-user on >password +@all ~* &*
+        reconnect
+        r ACL setuser removed-user on >password +@all ~*
         r ACL save
         
         set rd [valkey_deferring_client]
@@ -1393,13 +1042,13 @@ start_server [list overrides [list "dir" $server_path "aclfile" "user.acl"] tags
         close $fd
     }
 
-    # The client running the tests is never disconnected by a reload, since it
-    # is not a pub/sub client.
+    # The client running the tests is never disconnected by a reload, since
+    # its user (default) is kept.
     test {ACL DIGEST is unchanged by an ACL LOAD of an equivalent file} {
         write_digest_acl_file $aclfile {
-            "user default on nopass ~* &* +@all"
-            "user alice on >alice ~key:* &chan:* +@all"
-            "user bob on >bob ~* &* +@all"
+            "user default on nopass ~* +@all"
+            "user alice on >alice ~key:* +@all"
+            "user bob on >bob ~* +@all"
         }
         r ACL LOAD
         set digest [r ACL DIGEST]
@@ -1408,9 +1057,9 @@ start_server [list overrides [list "dir" $server_path "aclfile" "user.acl"] tags
         # order and written with the aliases of those rules. Both files load
         # into the same state, which is what the digest reports.
         write_digest_acl_file $aclfile {
-            "user bob on >bob allkeys allchannels allcommands"
-            "user default on nopass allkeys allchannels allcommands"
-            "user alice on >alice ~key:* &chan:* allcommands"
+            "user bob on >bob allkeys allcommands"
+            "user default on nopass allkeys allcommands"
+            "user alice on >alice ~key:* allcommands"
         }
         r ACL LOAD
         assert_equal $digest [r ACL DIGEST]
@@ -1422,123 +1071,14 @@ start_server [list overrides [list "dir" $server_path "aclfile" "user.acl"] tags
         # A permission only edit: same users, same passwords, one command
         # taken away from bob.
         write_digest_acl_file $aclfile {
-            "user default on nopass ~* &* +@all"
-            "user alice on >alice ~key:* &chan:* +@all"
-            "user bob on >bob ~* &* +@all -get"
+            "user default on nopass ~* +@all"
+            "user alice on >alice ~key:* +@all"
+            "user bob on >bob ~* +@all -get"
         }
         r ACL LOAD
         assert {[r ACL DIGEST] ne $digest}
     }
 
-    test {ACL LOAD disconnects default user clients subscribed to revoked channels} {
-        write_digest_acl_file $aclfile {
-            "user default on nopass ~* &* +@all"
-            "user alice on >alice ~* &* +@all"
-        }
-        r ACL LOAD
-
-        set rd [valkey_deferring_client]
-        test_defer [list $rd close]
-        $rd SUBSCRIBE secret
-        $rd read
-
-        set rd_pattern [valkey_deferring_client]
-        test_defer [list $rd_pattern close]
-        $rd_pattern PSUBSCRIBE *
-        $rd_pattern read
-
-        set rd_public [valkey_deferring_client]
-        test_defer [list $rd_public close]
-        $rd_public SUBSCRIBE public
-        $rd_public read
-
-        write_digest_acl_file $aclfile {
-            "user default on nopass ~* resetchannels &public +@all"
-            "user alice on >alice ~* &* +@all"
-        }
-        r ACL LOAD
-
-        r AUTH alice alice
-        r PUBLISH secret test-message
-        catch {$rd read} e
-        assert_match {*I/O error*} $e
-        catch {$rd_pattern read} e
-        assert_match {*I/O error*} $e
-
-        # A subscription the new rules still allow survives the reload.
-        r PUBLISH public test-message
-        assert_equal {message public test-message} [$rd_public read]
-    }
-}
-
-set server_path [tmpdir "resetchannels.acl"]
-exec cp -f tests/assets/nodefaultuser.acl $server_path
-exec cp -f tests/assets/default.conf $server_path
-start_server [list overrides [list "dir" $server_path "aclfile" "nodefaultuser.acl"] tags [list "external:skip"]] {
-
-    test {Default user has access to all channels irrespective of flag} {
-        set channelinfo [dict get [r ACL getuser default] channels]
-        assert_equal "&*" $channelinfo
-        set channelinfo [dict get [r ACL getuser alice] channels]
-        assert_equal "" $channelinfo
-    }
-
-    test {Update acl-pubsub-default, existing users shouldn't get affected} {
-        set channelinfo [dict get [r ACL getuser default] channels]
-        assert_equal "&*" $channelinfo
-        r CONFIG set acl-pubsub-default allchannels
-        r ACL setuser mydefault
-        set channelinfo [dict get [r ACL getuser mydefault] channels]
-        assert_equal "&*" $channelinfo
-        r CONFIG set acl-pubsub-default resetchannels
-        set channelinfo [dict get [r ACL getuser mydefault] channels]
-        assert_equal "&*" $channelinfo
-    }
-
-    test {Single channel is valid} {
-        r ACL setuser onechannel &test
-        set channelinfo [dict get [r ACL getuser onechannel] channels]
-        assert_equal "&test" $channelinfo
-        r ACL deluser onechannel
-    }
-
-    test {Single channel is not valid with allchannels} {
-        r CONFIG set acl-pubsub-default allchannels
-        catch {r ACL setuser onechannel &test} err
-        r CONFIG set acl-pubsub-default resetchannels
-        set err
-    } {*start with an empty list of channels*}
-}
-
-set server_path [tmpdir "resetchannels.acl"]
-exec cp -f tests/assets/nodefaultuser.acl $server_path
-exec cp -f tests/assets/default.conf $server_path
-start_server [list overrides [list "dir" $server_path "acl-pubsub-default" "resetchannels" "aclfile" "nodefaultuser.acl"] tags [list "external:skip"]] {
-
-    test {Only default user has access to all channels irrespective of flag} {
-        set channelinfo [dict get [r ACL getuser default] channels]
-        assert_equal "&*" $channelinfo
-        set channelinfo [dict get [r ACL getuser alice] channels]
-        assert_equal "" $channelinfo
-    }
-}
-
-
-start_server {overrides {user "default on nopass ~* +@all"} tags {"external:skip"}} {
-    test {default: load from config file, without channel permission default user can't access any channels} {
-        catch {r SUBSCRIBE foo} e
-        set e
-    } {*NOPERM*channel*}
-}
-
-start_server {overrides {user "default on nopass ~* &* +@all"} tags {"external:skip"}} {
-    test {default: load from config file with all channels permissions} {
-        r SUBSCRIBE foo
-        r PSUBSCRIBE bar*
-        r UNSUBSCRIBE
-        r PUNSUBSCRIBE
-        r PUBLISH hello world
-    }
 }
 
 set server_path [tmpdir "duplicate.acl"]
@@ -1698,7 +1238,7 @@ start_server [list overrides [list "dir" $server_path "aclfile" "user.acl"] tags
 
     test "Test ACL LOAD works on primary" {
         exec cp -f tests/assets/user.acl $server_path
-        $primary ACL setuser harry on nopass resetchannels &test +@all ~*
+        $primary ACL setuser harry on nopass +@all ~*
         $primary ACL save
         $primary ACL load
         $primary AUTH harry anything

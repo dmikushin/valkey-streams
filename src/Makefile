@@ -506,9 +506,7 @@ ENGINE_SERVER_OBJ = \
     multi.o \
     mutexqueue.o \
     networking.o \
-    notify.o \
     object.o \
-    pubsub.o \
     rax.o \
     rdb.o \
     rdma.o \

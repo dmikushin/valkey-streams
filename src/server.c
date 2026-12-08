@@ -349,10 +349,6 @@ void dictListDestructor(void *val) {
     listRelease((list *)val);
 }
 
-void dictHashtableDestructor(void *val) {
-    hashtableRelease((hashtable *)val);
-}
-
 /* Returns 1 when keys match */
 int dictSdsKeyCompare(const void *key1, const void *key2) {
     size_t l1, l2;
@@ -533,14 +529,6 @@ void dictEntryDestructorObjectKeyListValue(void *entry) {
     zfree(de);
 }
 
-/* Entry destructor that frees object key, hashtable value, and the dictEntry itself */
-void dictEntryDestructorObjectKeyHashtableValue(void *entry) {
-    dictEntry *de = entry;
-    dictObjectDestructor(dictGetKey(de));
-    dictHashtableDestructor(dictGetVal(de));
-    zfree(de);
-}
-
 /* Entry destructor that frees SDS key and the dictEntry itself */
 void dictEntryDestructorSdsKey(void *entry) {
     dictEntry *de = entry;
@@ -665,44 +653,6 @@ dictType keylistDictType = {
     .hashFunction = dictObjHash,
     .keyCompare = dictObjKeyCompare,
     .entryDestructor = dictEntryDestructorObjectKeyListValue,
-};
-
-/* objToHashtableDictType has unencoded Objects as keys and
- * hashtables as values. It's used for PUBSUB command to track clients subscribing the patterns. */
-dictType objToHashtableDictType = {
-    .entryGetKey = dictEntryGetKey,
-    .hashFunction = dictObjHash,
-    .keyCompare = dictObjKeyCompare,
-    .entryDestructor = dictEntryDestructorObjectKeyHashtableValue,
-};
-
-/* Callback used for hash tables where the entries are dicts and the key
- * (channel name) is stored in each dict's metadata. */
-const void *hashtableChannelsGetKey(const void *entry) {
-    hashtable *ht = (hashtable *)entry;
-    return *((const void **)hashtableMetadata(ht));
-}
-
-void hashtableChannelsDestructor(void *entry) {
-    hashtable *ht = entry;
-    robj *channel = *((void **)hashtableMetadata(ht));
-    decrRefCount(channel);
-    hashtableRelease(ht);
-}
-
-/* Similar to objToHashtableDictType, but changed to hashtable and added some kvstore
- * callbacks, it's used for PUBSUB command to track clients subscribing the
- * channels. The elements are dicts where the keys are clients. The metadata in
- * each dict stores a pointer to the channel name. */
-hashtableType kvstoreChannelHashtableType = {
-    .entryGetKey = hashtableChannelsGetKey,
-    .hashFunction = dictObjHash,
-    .keyCompare = dictObjKeyCompare,
-    .entryDestructor = hashtableChannelsDestructor,
-    .rehashingStarted = kvstoreHashtableRehashingStarted,
-    .rehashingCompleted = kvstoreHashtableRehashingCompleted,
-    .trackMemUsage = kvstoreHashtableTrackMemUsage,
-    .getMetadataSize = kvstoreHashtableMetadataSize,
 };
 
 /* Dict for case-insensitive search using null terminated C strings.
@@ -975,8 +925,7 @@ static inline clientMemUsageBucket *getMemUsageBucket(size_t mem) {
  * server stats for client type.
  *
  * This method is called from the clientsCron to have updated
- * stats for non CLIENT_TYPE_NORMAL/PUBSUB clients to accurately
- * provide information around clients memory usage.
+ * stats to accurately provide information around clients memory usage.
  *
  * It is also used in updateClientMemUsageAndBucket to have latest
  * client memory usage information to place it into appropriate client memory
@@ -985,13 +934,11 @@ static inline clientMemUsageBucket *getMemUsageBucket(size_t mem) {
 void updateClientMemoryUsage(client *c) {
     serverAssert(c->conn);
     size_t mem = getClientMemoryUsage(c, NULL);
-    int type = getClientType(c);
     /* Now that we have the memory used by the client, remove the old
-     * value from the old category, and add it back. */
-    server.stat_clients_type_memory[c->last_memory_type] -= c->last_memory_usage;
-    server.stat_clients_type_memory[type] += mem;
-    /* Remember what we added and where, to remove it next time. */
-    c->last_memory_type = type;
+     * value and add the new one. */
+    server.stat_clients_memory -= c->last_memory_usage;
+    server.stat_clients_memory += mem;
+    /* Remember what we added, to remove it next time. */
     c->last_memory_usage = mem;
 }
 
@@ -1000,8 +947,7 @@ int clientEvictionAllowed(client *c) {
         return 0;
     }
     serverAssert(c->conn);
-    int type = getClientType(c);
-    return (type == CLIENT_TYPE_NORMAL || type == CLIENT_TYPE_PUBSUB);
+    return 1;
 }
 
 
@@ -1718,9 +1664,6 @@ void beforeSleep(struct aeEventLoop *eventLoop) {
         expire_cycle_time = activeExpireCycle(ACTIVE_EXPIRE_CYCLE_FAST);
     }
 
-    /* Pending push messages are flushed after each command, so when we get
-     * here, the list must be empty. */
-    serverAssert(listLength(server.pending_push_messages) == 0);
 
     /* Record time consumption of AOF writing. */
     monotime aof_start_time = getMonotonicUs();
@@ -2057,7 +2000,6 @@ void initServerConfig(void) {
     server.aof_last_incr_fsync_offset = 0;
     server.active_defrag_cpu_percent = 0;
     server.active_defrag_configuration_changed = 0;
-    server.notify_keyspace_events = 0;
     server.blocked_clients = 0;
     memset(server.blocked_clients_by_type, 0, sizeof(server.blocked_clients_by_type));
     server.shutdown_asap = 0;
@@ -2534,7 +2476,6 @@ void resetServerStats(void) {
     server.acl_info.invalid_cmd_accesses = 0;
     server.acl_info.invalid_key_accesses = 0;
     server.acl_info.user_auth_failures = 0;
-    server.acl_info.invalid_channel_accesses = 0;
     server.acl_info.acl_access_denied_tls_cert = 0;
     server.acl_info.invalid_db_accesses = 0;
     lazyfreeResetStats();
@@ -2612,7 +2553,6 @@ void initServer(void) {
     server.clients_timeout_table = raxNew();
     server.unblocked_clients = listCreate();
     server.ready_keys = listCreate();
-    server.pending_push_messages = listCreate();
     server.paused_actions = 0;
     memset(server.client_pause_per_purpose, 0, sizeof(server.client_pause_per_purpose));
     server.postponed_clients = listCreate();
@@ -2671,14 +2611,6 @@ void initServer(void) {
     createDatabaseIfNeeded(0); /* The default database should always exist */
 
     evictionPoolAlloc(); /* Initialize the LRU keys pool. */
-    /* Note that server.pubsub_channels was chosen to be a kvstore (with only one dict, which
-     * seems odd) just to make the code cleaner by making it be the same type as server.pubsubshard_channels
-     * (which has to be kvstore), see pubsubtype.serverPubSubChannels */
-    server.pubsub_channels = kvstoreCreate(&kvstoreChannelHashtableType, 0, KVSTORE_ALLOCATE_HASHTABLES_ON_DEMAND);
-    server.pubsub_patterns = dictCreate(&objToHashtableDictType);
-    server.pubsubshard_channels = kvstoreCreate(&kvstoreChannelHashtableType, 0,
-                                                KVSTORE_ALLOCATE_HASHTABLES_ON_DEMAND | KVSTORE_FREE_EMPTY_HASHTABLES);
-    server.pubsub_clients = 0;
     server.watching_clients = 0;
     server.cronloops = 0;
     server.in_exec = 0;
@@ -2709,7 +2641,7 @@ void initServer(void) {
     server.stat_current_save_keys_total = 0;
     server.stat_rdb_cow_bytes = 0;
     server.stat_aof_cow_bytes = 0;
-    for (int j = 0; j < CLIENT_TYPE_COUNT; j++) server.stat_clients_type_memory[j] = 0;
+    server.stat_clients_memory = 0;
     server.cron_malloc_stats.zmalloc_used = 0;
     server.cron_malloc_stats.process_rss = 0;
     server.cron_malloc_stats.allocator_allocated = 0;
@@ -2972,27 +2904,6 @@ void commandAddSubcommand(struct serverCommand *parent, struct serverCommand *su
     serverAssert(hashtableAdd(parent->subcommands_ht, subcommand));
 }
 
-/* Automatically set CMD_WRITE_FIRSTKEY_ONLY for write commands where the first
- * key is written, and other keys are read only. */
-void detectWriteFirstkeyOnlyCommand(struct serverCommand *c) {
-    c->flags &= ~CMD_WRITE_FIRSTKEY_ONLY; // Override if set elsewhere
-    if (!(c->flags & CMD_WRITE)) return;
-    if (c->key_specs_num < 2) return;
-    if (!(c->key_specs[0].flags & (CMD_KEY_OW | CMD_KEY_RW))) return;
-    if (c->key_specs[0].find_keys_type != KSPEC_FK_RANGE) return;
-    if (c->key_specs[0].fk.range.lastkey != 0) return;
-
-    bool write_first_key_only = true;
-    for (int i = 1; i < c->key_specs_num; i++) {
-        if (!(c->key_specs[i].flags & CMD_KEY_RO) || (c->key_specs[i].flags & (CMD_KEY_RW | CMD_KEY_OW | CMD_KEY_RM))) {
-            write_first_key_only = false;
-            break;
-        }
-    }
-
-    if (write_first_key_only) c->flags |= CMD_WRITE_FIRSTKEY_ONLY;
-}
-
 /* Recursively populate the command structure.
  *
  * On success, the function return C_OK. Otherwise, C_ERR is returned and we won't
@@ -3010,7 +2921,6 @@ int populateCommandStructure(struct serverCommand *c) {
     /* Handle the legacy range spec and the "movablekeys" flag (must be done after populating all key specs). */
     populateCommandLegacyRangeSpec(c);
 
-    detectWriteFirstkeyOnlyCommand(c);
 
     /* Assign the ID used for ACL. */
     c->id = ACLGetCommandID(c->fullname);
@@ -3266,7 +3176,7 @@ void alsoPropagate(int dbid, robj **argv, int argc) {
  * command implementation in order to to force the propagation of a
  * specific command execution into AOF. */
 void forceCommandPropagation(client *c) {
-    serverAssert(c->cmd->flags & (CMD_WRITE | CMD_MAY_REPLICATE));
+    serverAssert(c->cmd->flags & CMD_WRITE);
     c->flag.force_aof = 1;
 }
 
@@ -3625,23 +3535,11 @@ void rejectCommandFormat(client *c, const char *fmt, ...) {
 void afterCommand(client *c) {
     UNUSED(c);
 
-    /* Combined pending-work gate for command-completion tail work.
-     * This gate exists purely so the
-     * overwhelmingly common "nothing pending" case (e.g. after a plain
-     * GET, or after each sub-command of a MULTI/EXEC) short-
-     * circuits before paying for any of the calls below.
-     *
-     * Unlike the shared hasPostExecutionUnitPendingWork() conditions, the
-     * unlikely() hint here is safe: this is the single call site reached
+    /* The unlikely() hint is safe here: this is the single call site reached
      * from a plain top-level command, where "nothing pending" genuinely
      * dominates. */
-    if (server.execution_nesting == 0 &&
-        unlikely(hasPostExecutionUnitPendingWork() || listLength(server.pending_push_messages))) {
+    if (server.execution_nesting == 0 && unlikely(hasPostExecutionUnitPendingWork())) {
         postExecutionUnitOperations();
-
-        /* Flush pending push messages. Not interleaved with
-         * transaction response since we're already outside nesting here. */
-        listJoin(c->reply, server.pending_push_messages);
     }
 }
 
@@ -3806,7 +3704,6 @@ int processCommand(client *c) {
     int is_write_command = (combined_flags & CMD_WRITE);
     int is_denyoom_command = (combined_flags & CMD_DENYOOM);
     int is_denyloading_command = (combined_inv_flags & CMD_LOADING);
-    int is_may_replicate_command = (combined_flags & (CMD_WRITE | CMD_MAY_REPLICATE));
 
     if (c->flag.multi && c->cmd->flags & CMD_NO_MULTI) {
         sds nomulti_err =
@@ -3858,21 +3755,6 @@ int processCommand(client *c) {
         return C_OK;
     }
 
-    /* Only allow a subset of commands in the context of Pub/Sub if the
-     * connection is in RESP2 mode. With RESP3 there are no limits. */
-    if ((c->flag.pubsub && c->resp == 2) && c->cmd->proc != pingCommand && c->cmd->proc != subscribeCommand &&
-        c->cmd->proc != ssubscribeCommand && c->cmd->proc != unsubscribeCommand &&
-        c->cmd->proc != sunsubscribeCommand && c->cmd->proc != psubscribeCommand &&
-        c->cmd->proc != punsubscribeCommand && c->cmd->proc != quitCommand && c->cmd->proc != resetCommand) {
-        sds pubsub_err = sdscatprintf(sdsempty(),
-                                      "Can't execute '%s': only (P|S)SUBSCRIBE / "
-                                      "(P|S)UNSUBSCRIBE / PING / QUIT / RESET are allowed in this context",
-                                      c->cmd->fullname);
-        sdsmapchars(pubsub_err, "\r\n", "  ", 2);
-        rejectCommandSds(c, pubsub_err);
-        return C_OK;
-    }
-
     /* Loading DB? Return an error if the command has not the
      * CMD_LOADING flag. */
     if (server.loading && is_denyloading_command) {
@@ -3883,7 +3765,7 @@ int processCommand(client *c) {
     /* Prevent a MONITOR client from sending commands that access the keyspace.
      * The main objective here is to prevent abuse of client pause check
      * from which MONITOR clients are exempt. */
-    if (c->flag.monitor && (is_may_replicate_command || is_write_command || is_read_command)) {
+    if (c->flag.monitor && (is_write_command || is_read_command)) {
         sds monitor_err = sdsnew("MONITOR client can't interact with the keyspace");
         rejectCommandSds(c, monitor_err);
         return C_OK;
@@ -3892,7 +3774,7 @@ int processCommand(client *c) {
     /* If the server is paused, block the client until the pause has ended.
      * MONITOR clients are never paused. */
     if (!c->flag.monitor &&
-        ((isPausedActions(PAUSE_ACTION_CLIENT_ALL)) || ((isPausedActions(PAUSE_ACTION_CLIENT_WRITE)) && is_may_replicate_command))) {
+        ((isPausedActions(PAUSE_ACTION_CLIENT_ALL)) || ((isPausedActions(PAUSE_ACTION_CLIENT_WRITE)) && is_write_command))) {
         blockPostponeClient(c);
         return C_OK;
     }
@@ -4131,19 +4013,10 @@ void pingCommand(client *c) {
         return;
     }
 
-    if (c->flag.pubsub && c->resp == 2) {
-        addReply(c, shared.mbulkhdr[2]);
-        addReplyBulkCBuffer(c, "pong", 4);
-        if (c->argc == 1)
-            addReplyBulkCBuffer(c, "", 0);
-        else
-            addReplyBulk(c, c->argv[1]);
-    } else {
-        if (c->argc == 1)
-            addReply(c, shared.pong);
-        else
-            addReplyBulk(c, c->argv[1]);
-    }
+    if (c->argc == 1)
+        addReply(c, shared.pong);
+    else
+        addReplyBulk(c, c->argv[1]);
 }
 
 void echoCommand(client *c) {
@@ -4183,14 +4056,12 @@ void addReplyFlagsForCommand(client *c, struct serverCommand *cmd) {
                                   {CMD_READONLY, "readonly"},
                                   {CMD_DENYOOM, "denyoom"},
                                   {CMD_ADMIN, "admin"},
-                                  {CMD_PUBSUB, "pubsub"},
                                   {CMD_BLOCKING, "blocking"},
                                   {CMD_LOADING, "loading"},
                                   {CMD_SKIP_MONITOR, "skip_monitor"},
                                   {CMD_SKIP_COMMANDLOG, "skip_commandlog"},
                                   {CMD_FAST, "fast"},
                                   {CMD_NO_AUTH, "no_auth"},
-                                  /* {CMD_MAY_REPLICATE,     "may_replicate"},, Hidden on purpose */
                                   {CMD_NO_MANDATORY_KEYS, "no_mandatory_keys"},
                                   /* {CMD_PROTECTED,         "protected"}, Hidden on purpose */
                                   {CMD_NO_MULTI, "no_multi"},
@@ -4978,11 +4849,10 @@ sds genValkeyInfoStringACLStats(sds info) {
                         "acl_access_denied_auth:%lld\r\n"
                         "acl_access_denied_cmd:%lld\r\n"
                         "acl_access_denied_key:%lld\r\n"
-                        "acl_access_denied_channel:%lld\r\n"
                         "acl_access_denied_tls_cert:%lld\r\n"
                         "acl_access_denied_db:%lld\r\n",
                         server.acl_info.user_auth_failures, server.acl_info.invalid_cmd_accesses,
-                        server.acl_info.invalid_key_accesses, server.acl_info.invalid_channel_accesses,
+                        server.acl_info.invalid_key_accesses,
                         server.acl_info.acl_access_denied_tls_cert, server.acl_info.invalid_db_accesses);
     return info;
 }
@@ -5235,7 +5105,6 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                 "client_recent_max_input_buffer:%zu\r\n", maxin,
                 "client_recent_max_output_buffer:%zu\r\n", maxout,
                 "blocked_clients:%d\r\n", server.blocked_clients,
-                "pubsub_clients:%d\r\n", server.pubsub_clients,
                 "watching_clients:%d\r\n", server.watching_clients,
                 "clients_in_timeout_table:%llu\r\n", (unsigned long long)raxSize(server.clients_timeout_table),
                 "total_watched_keys:%lu\r\n", watched_keys,
@@ -5456,9 +5325,6 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                 "current_eviction_exceeded_time:%lld\r\n", current_eviction_exceeded_time / 1000,
                 "keyspace_hits:%lld\r\n", server.stat_keyspace_hits,
                 "keyspace_misses:%lld\r\n", server.stat_keyspace_misses,
-                "pubsub_channels:%llu\r\n", kvstoreSize(server.pubsub_channels),
-                "pubsub_patterns:%zu\r\n", dictSize(server.pubsub_patterns),
-                "pubsubshard_channels:%llu\r\n", kvstoreSize(server.pubsubshard_channels),
                 "latest_fork_usec:%lld\r\n", server.stat_fork_time,
                 "total_forks:%lld\r\n", server.stat_total_forks,
                 "active_defrag_hits:%lld\r\n", server.stat_active_defrag_hits,

@@ -2147,15 +2147,12 @@ void xaddCommand(client *c) {
     }
     sds replyid = createStreamIDString(&id);
 
-    notifyKeyspaceEvent(NOTIFY_STREAM, "xadd", c->argv[1], c->db->id);
     server.dirty++;
     addReplyBulkCBuffer(c, replyid, sdslen(replyid));
 
     /* Trim if needed. */
     if (parsed_args.trim_strategy != TRIM_STRATEGY_NONE) {
-        if (streamTrim(s, &parsed_args)) {
-            notifyKeyspaceEvent(NOTIFY_STREAM, "xtrim", c->argv[1], c->db->id);
-        }
+        streamTrim(s, &parsed_args);
         if (parsed_args.approx_trim) {
             /* In case our trimming was limited (by LIMIT or by ~) we must
              * re-write the relevant trim argument to make sure there will be
@@ -2464,8 +2461,7 @@ void xreadCommand(client *c) {
             }
             consumer = streamLookupConsumer(groups[i], objectGetVal(consumername));
             if (consumer == NULL) {
-                consumer = streamCreateConsumer(groups[i], objectGetVal(consumername), c->argv[streams_arg + i], c->db->id,
-                                                SCC_DEFAULT);
+                consumer = streamCreateConsumer(groups[i], objectGetVal(consumername), SCC_DEFAULT);
                 if (noack) streamPropagateConsumerCreation(c, spi.keyname, spi.groupname, consumer->name);
                 modified_stream = 1;
             }
@@ -2646,11 +2642,10 @@ streamCG *streamLookupCG(stream *s, sds groupname) {
 
 /* Create a consumer with the specified name in the group 'cg' and return.
  * If the consumer exists, return NULL. As a side effect, when the consumer
- * is successfully created, the key space will be notified and dirty++ unless
- * the SCC_NO_NOTIFY or SCC_NO_DIRTIFY flags is specified. */
-streamConsumer *streamCreateConsumer(streamCG *cg, sds name, robj *key, int dbid, int flags) {
+ * is successfully created, dirty++ unless the SCC_NO_DIRTIFY flag is
+ * specified. */
+streamConsumer *streamCreateConsumer(streamCG *cg, sds name, int flags) {
     if (cg == NULL) return NULL;
-    int notify = !(flags & SCC_NO_NOTIFY);
     int dirty = !(flags & SCC_NO_DIRTIFY);
     streamConsumer *consumer = zmalloc(sizeof(*consumer));
     int success = raxTryInsert(cg->consumers, (unsigned char *)name, sdslen(name), consumer, NULL);
@@ -2663,7 +2658,6 @@ streamConsumer *streamCreateConsumer(streamCG *cg, sds name, robj *key, int dbid
     consumer->active_time = -1;
     consumer->seen_time = commandTimeSnapshot();
     if (dirty) server.dirty++;
-    if (notify) notifyKeyspaceEvent(NOTIFY_STREAM, "xgroup-createconsumer", key, dbid);
     return consumer;
 }
 
@@ -2810,7 +2804,6 @@ void xgroupCommand(client *c) {
         if (cg) {
             signalModifiedKey(c->db, c->argv[2]);
             server.dirty++;
-            notifyKeyspaceEvent(NOTIFY_STREAM, "xgroup-create", c->argv[2], c->db->id);
             addReply(c, shared.ok);
         } else {
             addReplyError(c, "-BUSYGROUP Consumer Group name already exists");
@@ -2826,7 +2819,6 @@ void xgroupCommand(client *c) {
         cg->entries_read = entries_read;
         signalModifiedKey(c->db, c->argv[2]);
         server.dirty++;
-        notifyKeyspaceEvent(NOTIFY_STREAM, "xgroup-setid", c->argv[2], c->db->id);
         addReply(c, shared.ok);
     } else if (!strcasecmp(opt, "DESTROY") && c->argc == 4) {
         if (cg) {
@@ -2834,7 +2826,6 @@ void xgroupCommand(client *c) {
             streamFreeCG(cg);
             signalModifiedKey(c->db, c->argv[2]);
             server.dirty++;
-            notifyKeyspaceEvent(NOTIFY_STREAM, "xgroup-destroy", c->argv[2], c->db->id);
             addReply(c, shared.cone);
             /* We want to unblock any XREADGROUP consumers with -NOGROUP. */
             signalKeyAsReady(c->db, c->argv[2], OBJ_STREAM);
@@ -2842,7 +2833,7 @@ void xgroupCommand(client *c) {
             addReply(c, shared.czero);
         }
     } else if (!strcasecmp(opt, "CREATECONSUMER") && c->argc == 5) {
-        streamConsumer *created = streamCreateConsumer(cg, objectGetVal(c->argv[4]), c->argv[2], c->db->id, SCC_DEFAULT);
+        streamConsumer *created = streamCreateConsumer(cg, objectGetVal(c->argv[4]), SCC_DEFAULT);
         if (created) signalModifiedKey(c->db, c->argv[2]);
         addReplyLongLong(c, created ? 1 : 0);
     } else if (!strcasecmp(opt, "DELCONSUMER") && c->argc == 5) {
@@ -2855,7 +2846,6 @@ void xgroupCommand(client *c) {
             streamDelConsumer(cg, consumer);
             signalModifiedKey(c->db, c->argv[2]);
             server.dirty++;
-            notifyKeyspaceEvent(NOTIFY_STREAM, "xgroup-delconsumer", c->argv[2], c->db->id);
         }
         addReplyLongLong(c, pending);
     } else {
@@ -2932,7 +2922,6 @@ void xsetidCommand(client *c) {
     if (!streamIDEqZero(&max_xdel_id)) s->max_deleted_entry_id = max_xdel_id;
     signalModifiedKey(c->db, c->argv[1]);
     server.dirty++;
-    notifyKeyspaceEvent(NOTIFY_STREAM, "xsetid", c->argv[1], c->db->id);
     addReply(c, shared.ok);
 }
 
@@ -3337,7 +3326,7 @@ void xclaimCommand(client *c) {
     /* Do the actual claiming. */
     streamConsumer *consumer = streamLookupConsumer(group, objectGetVal(c->argv[3]));
     if (consumer == NULL) {
-        consumer = streamCreateConsumer(group, objectGetVal(c->argv[3]), c->argv[1], c->db->id, SCC_DEFAULT);
+        consumer = streamCreateConsumer(group, objectGetVal(c->argv[3]), SCC_DEFAULT);
         modified = 1;
     }
     consumer->seen_time = commandTimeSnapshot();
@@ -3522,7 +3511,7 @@ void xautoclaimCommand(client *c) {
     /* Do the actual claiming. */
     streamConsumer *consumer = streamLookupConsumer(group, objectGetVal(c->argv[3]));
     if (consumer == NULL) {
-        consumer = streamCreateConsumer(group, objectGetVal(c->argv[3]), c->argv[1], c->db->id, SCC_DEFAULT);
+        consumer = streamCreateConsumer(group, objectGetVal(c->argv[3]), SCC_DEFAULT);
         modified = 1;
     }
     consumer->seen_time = commandTimeSnapshot();
@@ -3934,8 +3923,6 @@ sync:
         signalModifiedKey(c->db, c->argv[1]);
         server.dirty += deleted + acked;
     }
-    if (deleted) notifyKeyspaceEvent(NOTIFY_STREAM, "xdel", c->argv[1], c->db->id);
-
     /* --- Propagation ----------------------------------------------------- *
      * XDELEX/XACKDEL are rewritten as XACK + XDEL primitives so that
      * pre-9.2 replicas can apply them.  XDEL propagates as itself. */
@@ -4026,7 +4013,6 @@ void xtrimCommand(client *c) {
     /* Perform the trimming. */
     int64_t deleted = streamTrim(s, &parsed_args);
     if (deleted) {
-        notifyKeyspaceEvent(NOTIFY_STREAM, "xtrim", c->argv[1], c->db->id);
         if (parsed_args.approx_trim) {
             /* In case our trimming was limited (by LIMIT or by ~) we must
              * re-write the relevant trim argument to make sure there will be

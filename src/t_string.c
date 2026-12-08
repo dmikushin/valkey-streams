@@ -158,7 +158,6 @@ void setGenericCommand(client *c,
     incrRefCount(val);
 
     server.dirty++;
-    notifyKeyspaceEvent(NOTIFY_STRING, "set", key, c->db->id);
 
     if (expire) {
         /* Propagate as SET Key Value PXAT millisecond-timestamp if there is
@@ -176,7 +175,6 @@ void setGenericCommand(client *c,
             }
             decrRefCount(milliseconds_obj);
         }
-        notifyKeyspaceEvent(NOTIFY_GENERIC, "expire", key, c->db->id);
     }
 
     if (!(flags & ARGS_SET_GET)) {
@@ -316,7 +314,6 @@ void delexGenericCommand(client *c, int flag, robj *compare_value) {
     /* Propagate as DEL command */
     rewriteClientCommandVector(c, 2, shared.del, c->argv[1]);
     signalModifiedKey(c->db, c->argv[1]);
-    notifyKeyspaceEvent(NOTIFY_GENERIC, "del", c->argv[1], c->db->id);
     server.dirty++;
     addReply(c, shared.cone);
 }
@@ -400,13 +397,11 @@ void getexCommand(client *c) {
         rewriteClientCommandVector(c, 3, shared.pexpireat, c->argv[1], milliseconds_obj);
         decrRefCount(milliseconds_obj);
         signalModifiedKey(c->db, c->argv[1]);
-        notifyKeyspaceEvent(NOTIFY_GENERIC, "expire", c->argv[1], c->db->id);
         server.dirty++;
     } else if (flags & ARGS_PERSIST) {
         if (removeExpire(c->db, c->argv[1])) {
             signalModifiedKey(c->db, c->argv[1]);
             rewriteClientCommandVector(c, 2, shared.persist, c->argv[1]);
-            notifyKeyspaceEvent(NOTIFY_GENERIC, "persist", c->argv[1], c->db->id);
             server.dirty++;
         }
     }
@@ -418,7 +413,6 @@ void getdelCommand(client *c) {
         /* Propagate as DEL command */
         rewriteClientCommandVector(c, 2, shared.del, c->argv[1]);
         signalModifiedKey(c->db, c->argv[1]);
-        notifyKeyspaceEvent(NOTIFY_GENERIC, "del", c->argv[1], c->db->id);
         server.dirty++;
     }
 }
@@ -430,7 +424,6 @@ void getsetCommand(client *c) {
     setKey(c->db, c->argv[1], &val, 0);
     incrRefCount(val);
     c->argv[2] = val;
-    notifyKeyspaceEvent(NOTIFY_STRING, "set", c->argv[1], c->db->id);
     server.dirty++;
 
     /* Propagate as SET command */
@@ -489,7 +482,6 @@ void setrangeCommand(client *c) {
     objectSetVal(o, sdsgrowzero(objectGetVal(o), offset + sdslen(value)));
     memcpy((char *)objectGetVal(o) + offset, value, sdslen(value));
     signalModifiedKey(c->db, c->argv[1]);
-    notifyKeyspaceEvent(NOTIFY_STRING, "setrange", c->argv[1], c->db->id);
     server.dirty++;
     addReplyLongLong(c, sdslen(objectGetVal(o)));
 }
@@ -579,7 +571,6 @@ void msetGenericCommand(client *c, int nx) {
         setKey(c->db, c->argv[j], &val, setkey_flags);
         incrRefCount(val);
         c->argv[j + 1] = val;
-        notifyKeyspaceEvent(NOTIFY_STRING, "set", c->argv[j], c->db->id);
         /* In MSETNX, It could be that we're overriding the same key, we can't be sure it doesn't exist. */
         if (nx)
             setkey_flags = SETKEY_ADD_OR_UPDATE;
@@ -668,8 +659,6 @@ void msetexCommand(client *c) {
         incrRefCount(val);
         c->argv[j + 1] = val;
         server.dirty++;
-        notifyKeyspaceEvent(NOTIFY_STRING, "set", key, c->db->id);
-        if (expire) notifyKeyspaceEvent(NOTIFY_GENERIC, "expire", key, c->db->id);
     }
 
     /* Propagate as MSETEX numkeys key value PXAT millisecond-timestamp if there is
@@ -729,7 +718,6 @@ void incrDecrCommand(client *c, long long incr) {
         }
     }
     signalModifiedKey(c->db, c->argv[1]);
-    notifyKeyspaceEvent(NOTIFY_STRING, "incrby", c->argv[1], c->db->id);
     server.dirty++;
     addReplyLongLong(c, value);
 }
@@ -782,7 +770,6 @@ void incrbyfloatCommand(client *c) {
     else
         dbAdd(c->db, c->argv[1], &new);
     signalModifiedKey(c->db, c->argv[1]);
-    notifyKeyspaceEvent(NOTIFY_STRING, "incrbyfloat", c->argv[1], c->db->id);
     server.dirty++;
     addReplyBulk(c, new);
 
@@ -1031,7 +1018,6 @@ void increxCommand(client *c) {
     }
 
     signalModifiedKey(c->db, c->argv[1]);
-    notifyKeyspaceEvent(NOTIFY_STRING, use_float ? "incrbyfloat" : "incrby", c->argv[1], c->db->id);
     server.dirty++;
 
     if (apply_expire) {
@@ -1039,11 +1025,8 @@ void increxCommand(client *c) {
         robj *milliseconds_obj = createStringObjectFromLongLong(milliseconds);
         rewriteClientCommandVector(c, 5, shared.set, c->argv[1], new, shared.pxat, milliseconds_obj);
         decrRefCount(milliseconds_obj);
-        notifyKeyspaceEvent(NOTIFY_GENERIC, "expire", c->argv[1], c->db->id);
     } else if (flags & ARGS_PERSIST) {
-        if (removeExpire(c->db, c->argv[1])) {
-            notifyKeyspaceEvent(NOTIFY_GENERIC, "persist", c->argv[1], c->db->id);
-        }
+        removeExpire(c->db, c->argv[1]);
         rewriteClientCommandVector(c, 3, shared.set, c->argv[1], new);
     } else {
         rewriteClientCommandVector(c, 4, shared.set, c->argv[1], new, shared.keepttl);
@@ -1088,7 +1071,6 @@ void appendCommand(client *c) {
         totlen = sdslen(objectGetVal(o));
     }
     signalModifiedKey(c->db, c->argv[1]);
-    notifyKeyspaceEvent(NOTIFY_STRING, "append", c->argv[1], c->db->id);
     server.dirty++;
     addReplyLongLong(c, totlen);
 }

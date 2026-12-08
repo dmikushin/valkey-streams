@@ -65,9 +65,6 @@ typedef struct {
     /* Filtering clients by authentication user. If NULL, no user-based filtering is applied. */
     user *user;
     user *not_user;
-    /* Client type to filter. If set to -1, no type filtering is applied. */
-    int type;
-    int not_type;
     /* Boolean flag to determine if the current client (`me`) should be filtered. 1 means "skip me", 0 means otherwise. */
     int skipme;
     /* Client name to filter. If NULL, no name filtering is applied. */
@@ -262,32 +259,12 @@ int authRequired(client *c) {
     return auth_required;
 }
 
-/* The subscribe / unsubscribe command family has a push as a reply,
- * or in other words, it responds with a push (or several of them
- * depending on how many arguments it got), and has no reply. */
-int cmdHasPushAsReply(struct serverCommand *cmd) {
-    if (!cmd) return 0;
-    return cmd->proc == subscribeCommand || cmd->proc == unsubscribeCommand || cmd->proc == psubscribeCommand ||
-           cmd->proc == punsubscribeCommand || cmd->proc == ssubscribeCommand || cmd->proc == sunsubscribeCommand;
-}
-
-/* Publish-to-self push must wait until after the command reply. */
-static int shouldDeferPushMessage(client *c) {
-    return c->flag.pushing && c == server.current_client && server.executing_client &&
-           !cmdHasPushAsReply(server.executing_client->cmd);
-}
-
 /* Decides if copy avoidance is preferred according to client type, number of I/O threads, object size
  * Maybe called with NULL obj for evaluation with no regard to object size
  * Copy avoidance can be allowed only for regular Valkey clients
  * that use _writeToClient handler to write replies to client connection */
 static int isCopyAvoidPreferred(client *c, robj *obj) {
     if (c->flag.fake) return 0;
-    /* Skip copy avoidance when push bytes would be deferred into pending_push_messages. */
-    if (shouldDeferPushMessage(c)) return 0;
-
-    int type = getClientType(c);
-    if (type != CLIENT_TYPE_NORMAL && type != CLIENT_TYPE_PUBSUB) return 0;
 
     if (obj) {
         if (obj->encoding != OBJ_ENCODING_RAW) return 0;
@@ -368,7 +345,6 @@ client *createClient(connection *conn) {
     listSetFreeMethod(c->reply, freeClientReplyValue);
     listSetDupMethod(c->reply, dupClientReplyValue);
     c->bstate = NULL;
-    c->pubsub_data = NULL;
     c->mstate = NULL;
     c->peerid = NULL;
     c->sockname = NULL;
@@ -378,7 +354,6 @@ client *createClient(connection *conn) {
     c->cur_tid = 0;
     c->nwritten = 0;
     c->last_memory_usage = 0;
-    c->last_memory_type = CLIENT_TYPE_NORMAL;
     listInitNode(&c->clients_pending_write_node, c);
     c->mem_usage_bucket = NULL;
     c->mem_usage_bucket_node = NULL;
@@ -457,9 +432,8 @@ int prepareClientToWrite(client *c) {
     /* If CLIENT_CLOSE_ASAP flag is set, we need not write anything. */
     if (c->flag.close_asap) return C_ERR;
 
-    /* CLIENT REPLY OFF / SKIP handling: don't send replies.
-     * CLIENT_PUSHING handling: disables the reply silencing flags. */
-    if ((c->flag.reply_off || c->flag.reply_skip) && !c->flag.pushing) return C_ERR;
+    /* CLIENT REPLY OFF / SKIP handling: don't send replies. */
+    if (c->flag.reply_off || c->flag.reply_skip) return C_ERR;
 
     /* Skip the fake client, such as the fake client for AOF loading.
      * But CLIENT_ID_CACHED_RESPONSE is allowed since it is a fake client
@@ -692,15 +666,6 @@ void _addReplyToBufferOrList(client *c, const char *s, size_t len) {
      * buffer offset (see function comment) */
     reqresSaveClientReplyOffset(c);
 
-    /* If we're processing a push message into the current client (i.e. executing PUBLISH
-     * to a channel which we are subscribed to, then we wanna postpone that message to be added
-     * after the command's reply (specifically important during multi-exec). the exception is
-     * the SUBSCRIBE command family, which (currently) have a push message instead of a proper reply.
-     * The check for executing_client also avoids affecting push messages that are part of eviction. */
-    if (shouldDeferPushMessage(c)) {
-        _addReplyProtoToList(c, server.pending_push_messages, s, len);
-        return;
-    }
     size_t reply_len = _addReplyToBuffer(c, s, len);
     if (len > reply_len) {
         /* Content spilled to reply list. Clear c->last_header to prevent
@@ -1145,11 +1110,6 @@ void setDeferredSetLen(client *c, void *node, long length) {
     setDeferredAggregateLen(c, node, length, prefix);
 }
 
-void setDeferredPushLen(client *c, void *node, long length) {
-    serverAssert(c->resp >= 3);
-    setDeferredAggregateLen(c, node, length, '>');
-}
-
 /* Add a double as a bulk reply */
 void addReplyDouble(client *c, double d) {
     if (c->resp == 3) {
@@ -1280,12 +1240,6 @@ void addReplySetLen(client *c, long length) {
 void addReplyAttributeLen(client *c, long length) {
     serverAssert(c->resp >= 3);
     addReplyAggregateLen(c, length, '|');
-}
-
-void addReplyPushLen(client *c, long length) {
-    serverAssert(c->resp >= 3);
-    serverAssertWithInfo(c, NULL, c->flag.pushing);
-    addReplyAggregateLen(c, length, '>');
 }
 
 void addReplyNull(client *c) {
@@ -1835,7 +1789,6 @@ void clearClientConnectionState(client *c) {
 
     clientSetDefaultAuth(c);
     discardTransaction(c);
-    freeClientPubSubData(c);
 
     if (c->name) {
         decrRefCount(c->name);
@@ -1888,7 +1841,6 @@ int freeClient(client *c) {
     if (c->flag.blocked) unblockClient(c, 0);
 
     freeClientBlockingState(c);
-    freeClientPubSubData(c);
 
     /* Free data structures. */
     releaseReplyReferences(c);
@@ -1910,7 +1862,7 @@ int freeClient(client *c) {
         /* A client is only ever accounted while it has a live connection,
          * see updateClientMemoryUsage() for details. */
         debugServerAssert(c->conn);
-        server.stat_clients_type_memory[c->last_memory_type] -= c->last_memory_usage;
+        server.stat_clients_memory -= c->last_memory_usage;
     }
 
     /* Unlink the client: this will close the socket, remove the I/O
@@ -3827,7 +3779,6 @@ sds catClientInfoString(sds s, client *client, int hide_user_data) {
 
     p = flags;
     if (client->flag.monitor) *p++ = 'O';
-    if (client->flag.pubsub) *p++ = 'P';
     if (client->flag.multi) *p++ = 'x';
     if (client->flag.blocked) *p++ = 'b';
     if (client->flag.dirty_cas) *p++ = 'd';
@@ -3864,9 +3815,6 @@ sds catClientInfoString(sds s, client *client, int hide_user_data) {
             " idle=%I", (long long)(server.unixtime - client->last_interaction),
             " flags=%s", flags,
             " db=%i", client->db->id,
-            " sub=%i", client->pubsub_data ? (int)hashtableSize(client->pubsub_data->pubsub_channels) : 0,
-            " psub=%i", client->pubsub_data ? (int)hashtableSize(client->pubsub_data->pubsub_patterns) : 0,
-            " ssub=%i", client->pubsub_data ? (int)hashtableSize(client->pubsub_data->pubsubshard_channels) : 0,
             " multi=%i", client->mstate ? client->mstate->count : -1,
             " watch=%i", client->mstate ? (int)listLength(&client->mstate->watched_keys) : 0,
             " qbuf=%U", client->querybuf ? (unsigned long long)sdslen(client->querybuf) : 0,
@@ -3914,7 +3862,7 @@ sds catClientInfoShortString(sds s, client *client, int hide_user_data) {
     return ret;
 }
 
-sds getAllClientsInfoString(int type, int hide_user_data) {
+sds getAllClientsInfoString(int hide_user_data) {
     listNode *ln;
     listIter li;
     client *client;
@@ -3923,7 +3871,6 @@ sds getAllClientsInfoString(int type, int hide_user_data) {
     listRewind(server.clients, &li);
     while ((ln = listNext(&li)) != NULL) {
         client = listNodeValue(ln);
-        if (type != -1 && getClientType(client) != type) continue;
         o = catClientInfoString(o, client, hide_user_data);
         o = sdscatlen(o, "\n", 1);
     }
@@ -4111,20 +4058,6 @@ static int parseClientFiltersOrReply(client *c, int index, clientFilter *filter)
             }
 
             filter->max_age = maxage;
-            index += 2;
-        } else if (!strcasecmp(objectGetVal(c->argv[index]), "type") && moreargs) {
-            filter->type = getClientTypeByName(objectGetVal(c->argv[index + 1]));
-            if (filter->type == -1) {
-                addReplyErrorFormat(c, "Unknown client type '%s'", (char *)objectGetVal(c->argv[index + 1]));
-                return C_ERR;
-            }
-            index += 2;
-        } else if (!strcasecmp(objectGetVal(c->argv[index]), "not-type") && moreargs) {
-            filter->not_type = getClientTypeByName(objectGetVal(c->argv[index + 1]));
-            if (filter->not_type == -1) {
-                addReplyErrorFormat(c, "Unknown client type '%s'", (char *)objectGetVal(c->argv[index + 1]));
-                return C_ERR;
-            }
             index += 2;
         } else if (!strcasecmp(objectGetVal(c->argv[index]), "addr") && moreargs) {
             filter->addr = objectGetVal(c->argv[index + 1]);
@@ -4320,7 +4253,6 @@ static int clientMatchesFilter(client *client, clientFilter *client_filter) {
     /* Check each filter condition and return false if the client does not match. */
     if (client_filter->addr && strcmp(getClientPeerId(client), client_filter->addr) != 0) return 0;
     if (client_filter->laddr && strcmp(getClientSockname(client), client_filter->laddr) != 0) return 0;
-    if (client_filter->type != -1 && getClientType(client) != client_filter->type) return 0;
     if (client_filter->ids && !intsetFind(client_filter->ids, client->id)) return 0;
     if (client_filter->user && client->user != client_filter->user) return 0;
     if (client_filter->skipme && client == server.current_client) return 0;
@@ -4340,7 +4272,6 @@ static int clientMatchesFilter(client *client, clientFilter *client_filter) {
     /* Check each negative filter condition and return false if the client matches. */
     if (client_filter->not_addr && strcmp(getClientPeerId(client), client_filter->not_addr) == 0) return 0;
     if (client_filter->not_laddr && strcmp(getClientSockname(client), client_filter->not_laddr) == 0) return 0;
-    if (client_filter->not_type != -1 && getClientType(client) == client_filter->not_type) return 0;
     if (client_filter->not_ids && intsetFind(client_filter->not_ids, client->id)) return 0;
     if (client_filter->not_user && client->user == client_filter->not_user) return 0;
     if (client_filter->not_flags && clientMatchesFlagFilter(client, client_filter->not_flags) != 0) return 0;
@@ -4386,9 +4317,6 @@ static int clientMatchesFlagFilter(client *c, sds flag_filter) {
         case 'O': /* client in MONITOR mode */
             if (!c->flag.monitor) return 0;
             break;
-        case 'P': /* client is a Pub/Sub subscriber */
-            if (!c->flag.pubsub) return 0;
-            break;
         case 'x': /* client is in a MULTI/EXEC context */
             if (!c->flag.multi) return 0;
             break;
@@ -4423,7 +4351,7 @@ static int clientMatchesFlagFilter(client *c, sds flag_filter) {
             if (!connIsPriority(c->conn)) return 0;
             break;
         case 'N': /* Check for no flags */
-            if (c->flag.monitor || c->flag.pubsub ||
+            if (c->flag.monitor ||
                 c->flag.multi || c->flag.blocked ||
                 c->flag.dirty_cas || c->flag.close_after_reply ||
                 c->flag.unblocked || c->flag.close_asap ||
@@ -4460,8 +4388,6 @@ void clientHelpCommand(client *c) {
         "      Kill connections made from the specified address.",
         "    * LADDR (<ip:port>|<unixsocket>:0)",
         "      Kill connections made to the specified local address.",
-        "    * TYPE (NORMAL|PUBSUB)",
-        "      Kill connections by type.",
         "    * USER <username>",
         "      Kill connections authenticated by <username>.",
         "    * SKIPME (YES|NO)",
@@ -4486,8 +4412,6 @@ void clientHelpCommand(client *c) {
         "      Kill connections made from the specified ip.",
         "LIST [options ...]",
         "    Return information about client connections. Options:",
-        "    * TYPE (NORMAL|PUBSUB)",
-        "      Return clients of specified type.",
         "    * USER <username>",
         "      Return clients authenticated by <username>.",
         "    * ADDR <ip:port>",
@@ -4552,13 +4476,10 @@ void clientInfoCommand(client *c) {
 }
 
 void clientListCommand(client *c) {
-    int type = -1;
     sds response = NULL;
 
     if (c->argc > 3) {
         clientFilter filter = {0};
-        filter.type = -1;
-        filter.not_type = -1;
         filter.db_number = -1;
         filter.not_db_number = -1;
 
@@ -4575,7 +4496,7 @@ void clientListCommand(client *c) {
         return;
     }
 
-    if (!response) response = getAllClientsInfoString(type, 0);
+    if (!response) response = getAllClientsInfoString(0);
     addReplyVerbatim(c, response, sdslen(response), "txt");
     sdsfree(response);
 }
@@ -4620,8 +4541,6 @@ void clientKillCommand(client *c) {
     listIter li;
 
     clientFilter client_filter = {0};
-    client_filter.type = -1;
-    client_filter.not_type = -1;
     client_filter.db_number = -1;
     client_filter.not_db_number = -1;
     client_filter.skipme = 1;
@@ -5128,17 +5047,12 @@ size_t getClientMemoryUsage(client *c, size_t *output_buffer_mem_usage) {
     /* Add memory overhead of multi. */
     mem += multiStateMemOverhead(c);
 
-    /* Add memory overhead of pubsub channels and patterns. */
-    mem += pubsubMemOverhead(c);
-
     return mem;
 }
 
 int getClientTypeByName(char *name) {
     if (!strcasecmp(name, "normal"))
         return CLIENT_TYPE_NORMAL;
-    else if (!strcasecmp(name, "pubsub"))
-        return CLIENT_TYPE_PUBSUB;
     else
         return -1;
 }
@@ -5146,7 +5060,6 @@ int getClientTypeByName(char *name) {
 char *getClientTypeName(int client_class) {
     switch (client_class) {
     case CLIENT_TYPE_NORMAL: return "normal";
-    case CLIENT_TYPE_PUBSUB: return "pubsub";
     default: return NULL;
     }
 }
@@ -5158,7 +5071,7 @@ char *getClientTypeName(int client_class) {
  * Return value: non-zero if the client reached the soft or the hard limit.
  *               Otherwise, zero is returned. */
 int checkClientOutputBufferLimits(client *c) {
-    int soft = 0, hard = 0, class;
+    int soft = 0, hard = 0;
     unsigned long used_mem = getClientOutputBufferMemoryUsage(c);
 
     /* For unauthenticated clients which were also never authenticated before the output buffer is limited to prevent
@@ -5166,12 +5079,9 @@ int checkClientOutputBufferLimits(client *c) {
     if (used_mem > REPLY_BUFFER_SIZE_UNAUTHENTICATED_CLIENT && authRequired(c) && !clientEverAuthenticated(c))
         return 1;
 
-    class = getClientType(c);
-
-    size_t hard_limit_bytes = server.client_obuf_limits[class].hard_limit_bytes;
-    size_t soft_limit_bytes = server.client_obuf_limits[class].soft_limit_bytes;
-    if (server.client_obuf_limits[class].hard_limit_bytes && used_mem >= hard_limit_bytes) hard = 1;
-    if (server.client_obuf_limits[class].soft_limit_bytes && used_mem >= soft_limit_bytes) soft = 1;
+    clientBufferLimitsConfig *limits = &server.client_obuf_limits[CLIENT_TYPE_NORMAL];
+    if (limits->hard_limit_bytes && used_mem >= limits->hard_limit_bytes) hard = 1;
+    if (limits->soft_limit_bytes && used_mem >= limits->soft_limit_bytes) soft = 1;
 
     /* We need to check if the soft limit is reached continuously for the
      * specified amount of seconds. */
@@ -5182,7 +5092,7 @@ int checkClientOutputBufferLimits(client *c) {
         } else {
             time_t elapsed = server.unixtime - c->obuf_soft_limit_reached_time;
 
-            if (elapsed <= server.client_obuf_limits[class].soft_limit_seconds) {
+            if (elapsed <= limits->soft_limit_seconds) {
                 soft = 0; /* The client still did not reached the max number of
                              seconds for the soft limit to be considered
                              reached. */
@@ -5509,9 +5419,7 @@ void evictClients(void) {
     /* Variable to track memory of clients marked for close but not yet freed */
     size_t pending_freed = 0;
 
-    while (server.stat_clients_type_memory[CLIENT_TYPE_NORMAL] +
-               server.stat_clients_type_memory[CLIENT_TYPE_PUBSUB] >
-           client_eviction_limit + pending_freed) {
+    while (server.stat_clients_memory > client_eviction_limit + pending_freed) {
         listNode *ln = listNext(&bucket_iter);
         if (ln) {
             client *c = ln->value;

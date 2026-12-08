@@ -133,17 +133,6 @@ typedef struct {
 } defragKeysCtx;
 static_assert(offsetof(defragKeysCtx, kvstate) == 0, "defragStageKvstoreHelper requires this");
 
-// Private data for pubsub kvstores
-typedef hashtable *(*getClientChannelsFn)(client *);
-typedef struct {
-    getClientChannelsFn fn;
-} getClientChannelsFnWrapper;
-
-typedef struct {
-    kvstoreIterState kvstate;
-    getClientChannelsFn getPubSubChannels;
-} defragPubSubCtx;
-static_assert(offsetof(defragPubSubCtx, kvstate) == 0, "defragStageKvstoreHelper requires this");
 
 
 /* When scanning a main kvstore, large elements are queued for later handling rather than
@@ -449,40 +438,6 @@ static void dbKeysScanCallback(void *privdata, void *elemref) {
     server.stat_active_defrag_scanned++;
 }
 
-/* Defrag scan callback for a pubsub channels hashtable. */
-static void defragPubsubScanCallback(void *privdata, void *elemref) {
-    defragPubSubCtx *ctx = privdata;
-    void **clients_ref = (void **)elemref;
-    hashtable *newclients, *clients = *clients_ref;
-    robj *newchannel, *channel = *(robj **)hashtableMetadata(clients);
-
-    /* Try to defrag the channel name. */
-    serverAssert(channel->refcount == (int)hashtableSize(clients) + 1);
-    newchannel = activeDefragStringOb(channel);
-    if (newchannel) {
-        *(robj **)hashtableMetadata(clients) = newchannel;
-
-        /* The channel name is shared by the client's pubsub(shard) and server's
-         * pubsub(shard), after defragging the channel name, we need to update
-         * the reference in the clients' dictionary. */
-        hashtableIterator iter;
-        hashtableInitIterator(&iter, clients, 0);
-        void *c;
-        while (hashtableNext(&iter, &c)) {
-            hashtable *client_channels = ctx->getPubSubChannels(c);
-            bool replaced = hashtableReplaceReallocatedEntry(client_channels, channel, newchannel);
-            serverAssert(replaced);
-        }
-        hashtableCleanupIterator(&iter);
-    }
-
-    /* Try to defrag the dictionary of clients that is stored as the value part. */
-    if ((newclients = hashtableDefragTables(clients, activeDefragAlloc)))
-        *clients_ref = newclients;
-
-    server.stat_active_defrag_scanned++;
-}
-
 /* returns 0 more work may or may not be needed (see non-zero cursor),
  * and 1 if time is up and more work is needed. */
 static int defragLaterItem(robj *ob, unsigned long *cursor, monotime endtime) {
@@ -646,15 +601,6 @@ static doneStatus defragStageExpiresKvstore(monotime endtime, void *target, void
                                     scanHashtableCallbackCountScanned, NULL, NULL);
 }
 
-
-static doneStatus defragStagePubsubKvstore(monotime endtime, void *target, void *privdata) {
-    // target is server.pubsub_channels or server.pubsubshard_channels
-    getClientChannelsFnWrapper *fnWrapper = privdata;
-    defragPubSubCtx ctx;
-    ctx.getPubSubChannels = fnWrapper->fn;
-    return defragStageKvstoreHelper(endtime, (kvstore *)target,
-                                    defragPubsubScanCallback, NULL, &ctx);
-}
 
 
 
@@ -898,11 +844,6 @@ static void beginDefragCycle(void) {
         addDefragStage(defragStageDbKeys, (void *)(uintptr_t)dbid, NULL);
         addDefragStage(defragStageExpiresKvstore, (void *)(uintptr_t)dbid, NULL);
     }
-
-    static getClientChannelsFnWrapper getClientPubSubChannelsFn = {getClientPubSubChannels};
-    static getClientChannelsFnWrapper getClientPubSubShardChannelsFn = {getClientPubSubShardChannels};
-    addDefragStage(defragStagePubsubKvstore, server.pubsub_channels, &getClientPubSubChannelsFn);
-    addDefragStage(defragStagePubsubKvstore, server.pubsubshard_channels, &getClientPubSubShardChannelsFn);
 
     defrag.current_stage = NULL;
     defrag.start_cycle = getMonotonicUs();

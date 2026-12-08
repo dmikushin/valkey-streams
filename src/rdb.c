@@ -1603,7 +1603,7 @@ robj *rdbLoadObject(int rdbtype, rio *rdb, int *error) {
                     decrRefCount(o);
                     return NULL;
                 }
-                streamConsumer *consumer = streamCreateConsumer(cgroup, cname, NULL, 0, SCC_NO_NOTIFY | SCC_NO_DIRTIFY);
+                streamConsumer *consumer = streamCreateConsumer(cgroup, cname, SCC_NO_DIRTIFY);
                 sdsfree(cname);
                 if (!consumer) {
                     rdbReportCorruptRDB("Duplicate stream consumer detected.");
@@ -2629,7 +2629,6 @@ void restoreCommand(client *c) {
             robj *aux = server.lazyfree_lazy_server_del ? shared.unlink : shared.del;
             rewriteClientCommandVector(c, 2, aux, key);
             signalModifiedKey(c->db, key);
-            notifyKeyspaceEvent(NOTIFY_GENERIC, "del", key, c->db->id);
             server.dirty++;
         }
         decrRefCount(obj);
@@ -2651,7 +2650,6 @@ void restoreCommand(client *c) {
     }
     objectSetLRUOrLFU(obj, lfu_freq, lru_idle);
     signalModifiedKey(c->db, key);
-    notifyKeyspaceEvent(NOTIFY_GENERIC, "restore", key, c->db->id);
     addReply(c, shared.ok);
     server.dirty++;
 }

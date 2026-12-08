@@ -588,32 +588,6 @@ start_server {tags {"string"}} {
         close_propagation_stream $repl
     } {} {needs:repl}
 
-    test {MSETEX keyspace notifications} {
-        r config set notify-keyspace-events KEA
-        r del key1{t} key2{t}
-
-        set rd [valkey_deferring_client]
-        assert_equal {1 2} [psubscribe $rd {__keyspace@* __keyevent@*}]
-
-        # Should receive set and expire events for each key
-        r msetex 2 key1{t} val1 key2{t} val2 ex 100
-
-        # key1 notifications
-        assert_match "pmessage __keyspace@* __keyspace@*__:key1{t} set" [$rd read]
-        assert_match "pmessage __keyevent@* __keyevent@*__:set key1{t}" [$rd read]
-        assert_match "pmessage __keyspace@* __keyspace@*__:key1{t} expire" [$rd read]
-        assert_match "pmessage __keyevent@* __keyevent@*__:expire key1{t}" [$rd read]
-
-        # key2 notifications
-        assert_match "pmessage __keyspace@* __keyspace@*__:key2{t} set" [$rd read]
-        assert_match "pmessage __keyevent@* __keyevent@*__:set key2{t}" [$rd read]
-        assert_match "pmessage __keyspace@* __keyspace@*__:key2{t} expire" [$rd read]
-        assert_match "pmessage __keyevent@* __keyevent@*__:expire key2{t}" [$rd read]
-
-        $rd close
-        r config set notify-keyspace-events ""
-    }
-
     test "STRLEN against non-existing key" {
         assert_equal 0 [r strlen notakey]
     }

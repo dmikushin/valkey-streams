@@ -408,27 +408,6 @@ start_server {tags {"keyspace"}} {
         assert_error "ERR syntax error*" {r move move-replace-key 10 replace extra}
     } {} {singledb:skip}
 
-    test {MOVE REPLACE emits move keyspace notifications} {
-        r config set notify-keyspace-events KEg
-        r select 10
-        r del move-replace-notify
-        r set move-replace-notify "dst"
-        r select 9
-        r del move-replace-notify
-        r set move-replace-notify "src"
-
-        set rd1 [valkey_deferring_client]
-        assert_equal {1} [psubscribe $rd1 *]
-        assert_equal 1 [r move move-replace-notify 10 replace]
-        assert_equal "pmessage * __keyspace@9__:move-replace-notify move_from" [$rd1 read]
-        assert_equal "pmessage * __keyevent@9__:move_from move-replace-notify" [$rd1 read]
-        assert_equal "pmessage * __keyspace@10__:move-replace-notify move_to" [$rd1 read]
-        assert_equal "pmessage * __keyevent@10__:move_to move-replace-notify" [$rd1 read]
-        $rd1 close
-        r config set notify-keyspace-events {}
-        r select 9
-    } {OK} {singledb:skip}
-
     test {MOVE REPLACE invalidates WATCH on destination key} {
         r select 10
         r del move-replace-watch

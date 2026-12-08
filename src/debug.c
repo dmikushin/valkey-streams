@@ -342,7 +342,7 @@ void debugCommand(client *c) {
             "    the AOF.",
             "PROTOCOL <type>",
             "    Reply with a test value of the specified type. <type> can be: string,",
-            "    integer, double, bignum, null, array, set, map, attrib, push, verbatim,",
+            "    integer, double, bignum, null, array, set, map, attrib, verbatim,",
             "    true, false.",
             "RELOAD [option ...]",
             "    Save the RDB on disk and reload it back to memory. Valid <option> values:",
@@ -617,7 +617,7 @@ void debugCommand(client *c) {
         }
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "protocol") && c->argc == 3) {
         /* DEBUG PROTOCOL [string|integer|double|bignum|null|array|set|map|
-         *                 attrib|push|verbatim|true|false] */
+         *                 attrib|verbatim|true|false] */
         char *name = objectGetVal(c->argv[2]);
         if (!strcasecmp(name, "string")) {
             addReplyBulkCString(c, "Hello World");
@@ -652,21 +652,6 @@ void debugCommand(client *c) {
             /* Attributes are not real replies, so a well formed reply should
              * also have a normal reply type after the attribute. */
             addReplyBulkCString(c, "Some real reply following the attribute");
-        } else if (!strcasecmp(name, "push")) {
-            if (c->resp < 3) {
-                addReplyError(c, "RESP2 is not supported by this command");
-                return;
-            }
-            struct ClientFlags old_flags = c->flag;
-            c->flag.pushing = 1;
-            addReplyPushLen(c, 2);
-            addReplyBulkCString(c, "server-cpu-usage");
-            addReplyLongLong(c, 42);
-            if (!old_flags.pushing) c->flag.pushing = 0;
-            /* Push replies are not synchronous replies, so we emit also a
-             * normal reply in order for blocking clients just discarding the
-             * push reply, to actually consume the reply and continue. */
-            addReplyBulkCString(c, "Some real reply following the push reply");
         } else if (!strcasecmp(name, "true")) {
             addReplyBool(c, 1);
         } else if (!strcasecmp(name, "false")) {
@@ -675,7 +660,7 @@ void debugCommand(client *c) {
             addReplyVerbatim(c, "This is a verbatim\nstring", 25, "txt");
         } else {
             addReplyError(c, "Wrong protocol type name. Please use one of the following: "
-                             "string|integer|double|bignum|null|array|set|map|attrib|push|verbatim|true|false");
+                             "string|integer|double|bignum|null|array|set|map|attrib|verbatim|true|false");
         }
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "sleep") && c->argc == 3) {
         double dtime = valkey_strtod_sds(objectGetVal(c->argv[2]), NULL);
@@ -1825,7 +1810,7 @@ void logServerInfo(void) {
     infostring = genValkeyInfoString(section_dict, all, everything);
     serverLogRaw(LL_WARNING | LL_RAW, infostring);
     serverLogRaw(LL_WARNING | LL_RAW, "\n------ CLIENT LIST OUTPUT ------\n");
-    clients = getAllClientsInfoString(-1, server.hide_user_data_from_log);
+    clients = getAllClientsInfoString(server.hide_user_data_from_log);
     serverLogRaw(LL_WARNING | LL_RAW, clients);
     sdsfree(infostring);
     sdsfree(clients);
