@@ -271,7 +271,7 @@ static int tlsGetX509Expiry(X509 *cert, long long *expiry) {
 }
 
 void tlsResetCertInfo(void) {
-    if (server.tls_port || server.tls_replication) {
+    if (server.tls_port) {
         tlsRefreshAllCertInfo();
         return;
     }
@@ -425,7 +425,7 @@ static void tlsPublishCertInfo(long long src_expiry, sds src_serial, long long *
 }
 
 static void tlsRefreshServerCertInfo(void) {
-    if (!(server.tls_port || server.tls_replication) || !valkey_tls_ctx) {
+    if (!server.tls_port || !valkey_tls_ctx) {
         tlsClearCertInfo(&server.tls_server_cert_expire_time, &server.tls_server_cert_serial);
         tlsClearCertInfo(&server.tls_server_alt_cert_expire_time, &server.tls_server_alt_cert_serial);
         return;
@@ -654,10 +654,10 @@ static int tlsCreateContexts(serverTLSContextConfig *ctx_config,
         goto error;
     }
 
-    if (((server.tls_auth_clients != TLS_CLIENT_AUTH_NO) || server.tls_replication) &&
+    if (server.tls_auth_clients != TLS_CLIENT_AUTH_NO &&
         !ctx_config->ca_cert_file && !ctx_config->ca_cert_dir) {
-        serverLog(LL_WARNING, "Either tls-ca-cert-file or tls-ca-cert-dir must be specified when tls-cluster, "
-                              "tls-replication or tls-auth-clients are enabled!");
+        serverLog(LL_WARNING, "Either tls-ca-cert-file or tls-ca-cert-dir must be specified when "
+                              "tls-auth-clients is enabled!");
         goto error;
     }
 
@@ -1659,33 +1659,6 @@ static int connTLSAccept(connection *_conn, ConnectionCallbackFunc accept_handle
     return TLSHandleAcceptResult(conn, call_handler_on_error);
 }
 
-static int connTLSConnect(connection *conn_,
-                          const char *addr,
-                          int port,
-                          const char *src_addr,
-                          int multipath,
-                          ConnectionCallbackFunc connect_handler) {
-    tls_connection *conn = (tls_connection *)conn_;
-    unsigned char addr_buf[sizeof(struct in6_addr)];
-
-    if (conn->c.state != CONN_STATE_NONE) return C_ERR;
-    if (addr == NULL) return C_ERR;
-    ERR_clear_error();
-
-    /* Check whether addr is an IP address, if not, use the value for Server Name Indication */
-    if (inet_pton(AF_INET, addr, addr_buf) != 1 && inet_pton(AF_INET6, addr, addr_buf) != 1) {
-        SSL_set_tlsext_host_name(conn->ssl, addr);
-    }
-
-    /* Initiate Socket connection first */
-    if (connectionTypeTcp()->connect(conn_, addr, port, src_addr, multipath, connect_handler) == C_ERR) return C_ERR;
-
-    /* Return now, once the socket is connected we'll initiate
-     * TLS connection from the event handler.
-     */
-    return C_OK;
-}
-
 static int connTLSWrite(connection *conn_, const void *data, size_t data_len) {
     tls_connection *conn = (tls_connection *)conn_;
     int ret;
@@ -1811,123 +1784,6 @@ static int connTLSSetReadHandler(connection *conn, ConnectionCallbackFunc func) 
     return C_OK;
 }
 
-static int isBlocking(tls_connection *conn) {
-    return anetIsBlock(NULL, conn->c.fd);
-}
-
-static void setBlockingTimeout(tls_connection *conn, long long timeout) {
-    anetBlock(NULL, conn->c.fd);
-    anetSendTimeout(NULL, conn->c.fd, timeout);
-    anetRecvTimeout(NULL, conn->c.fd, timeout);
-}
-
-static void unsetBlockingTimeout(tls_connection *conn) {
-    anetNonBlock(NULL, conn->c.fd);
-    anetSendTimeout(NULL, conn->c.fd, 0);
-    anetRecvTimeout(NULL, conn->c.fd, 0);
-}
-
-static int connTLSBlockingConnect(connection *conn_, const char *addr, int port, long long timeout) {
-    tls_connection *conn = (tls_connection *)conn_;
-    int ret;
-
-    if (conn->c.state != CONN_STATE_NONE) return C_ERR;
-
-    /* Initiate socket blocking connect first */
-    if (connectionTypeTcp()->blocking_connect(conn_, addr, port, timeout) == C_ERR) return C_ERR;
-
-    /* Initiate TLS connection now.  We set up a send/recv timeout on the socket,
-     * which means the specified timeout will not be enforced accurately. */
-    SSL_set_fd(conn->ssl, conn->c.fd);
-    setBlockingTimeout(conn, timeout);
-    ERR_clear_error();
-    if ((ret = SSL_connect(conn->ssl)) <= 0) {
-        conn->c.state = CONN_STATE_ERROR;
-        return C_ERR;
-    }
-    unsetBlockingTimeout(conn);
-
-    conn->c.state = CONN_STATE_CONNECTED;
-    return C_OK;
-}
-
-static ssize_t connTLSSyncWrite(connection *conn_, char *ptr, ssize_t size, long long timeout) {
-    tls_connection *conn = (tls_connection *)conn_;
-    int blocking = isBlocking(conn);
-    setBlockingTimeout(conn, timeout);
-    SSL_clear_mode(conn->ssl, SSL_MODE_ENABLE_PARTIAL_WRITE);
-    ERR_clear_error();
-    int ret = SSL_write(conn->ssl, ptr, size);
-    ret = updateStateAfterSSLIO(conn, ret, 0);
-    SSL_set_mode(conn->ssl, SSL_MODE_ENABLE_PARTIAL_WRITE);
-    if (!blocking) {
-        unsetBlockingTimeout(conn);
-    }
-
-    if (ret < 0) {
-        conn->c.last_errno = errno;
-    }
-    return ret;
-}
-
-static ssize_t connTLSSyncRead(connection *conn_, char *ptr, ssize_t size, long long timeout) {
-    tls_connection *conn = (tls_connection *)conn_;
-    int blocking = isBlocking(conn);
-    setBlockingTimeout(conn, timeout);
-    ERR_clear_error();
-    int ret = SSL_read(conn->ssl, ptr, size);
-    updateSSLPendingFlag(conn);
-    ret = updateStateAfterSSLIO(conn, ret, 0);
-    if (!blocking) {
-        unsetBlockingTimeout(conn);
-    }
-
-    if (ret < 0) {
-        conn->c.last_errno = errno;
-    }
-    return ret;
-}
-
-static ssize_t connTLSSyncReadLine(connection *conn_, char *ptr, ssize_t size, long long timeout) {
-    tls_connection *conn = (tls_connection *)conn_;
-    ssize_t nread = 0;
-
-    int blocking = isBlocking(conn);
-    setBlockingTimeout(conn, timeout);
-
-    size--;
-    while (size) {
-        char c;
-
-        ERR_clear_error();
-        int ret = SSL_read(conn->ssl, &c, 1);
-        updateSSLPendingFlag(conn);
-        ret = updateStateAfterSSLIO(conn, ret, 0);
-        if (ret <= 0) {
-            nread = -1;
-            goto exit;
-        }
-        if (c == '\n') {
-            *ptr = '\0';
-            if (nread && *(ptr - 1) == '\r') *(ptr - 1) = '\0';
-            goto exit;
-        } else {
-            *ptr++ = c;
-            *ptr = '\0';
-            nread++;
-        }
-        size--;
-    }
-exit:
-    if (!blocking) {
-        unsetBlockingTimeout(conn);
-    }
-    if (nread < 0) {
-        conn->c.last_errno = errno;
-    }
-    return nread;
-}
-
 static int connTLSGetType(void) {
     return CONN_TYPE_TLS;
 }
@@ -2024,8 +1880,6 @@ static ConnectionType CT_TLS = {
     .close = connTLSClose,
 
     /* connect & accept */
-    .connect = connTLSConnect,
-    .blocking_connect = connTLSBlockingConnect,
     .accept = connTLSAccept,
 
     /* IO */
@@ -2035,9 +1889,6 @@ static ConnectionType CT_TLS = {
     .set_write_handler = connTLSSetWriteHandler,
     .set_read_handler = connTLSSetReadHandler,
     .get_last_error = connTLSGetLastError,
-    .sync_write = connTLSSyncWrite,
-    .sync_read = connTLSSyncRead,
-    .sync_readline = connTLSSyncReadLine,
 
     /* pending data */
     .has_pending_data = tlsHasPendingData,
@@ -2063,7 +1914,7 @@ int RedisRegisterConnectionTypeTLS(void) {
 static void tlsClearAllCertInfo(void);
 
 void tlsResetCertInfo(void) {
-    if (server.tls_port || server.tls_replication) return;
+    if (server.tls_port) return;
     tlsClearAllCertInfo();
 }
 

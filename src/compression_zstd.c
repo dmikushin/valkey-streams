@@ -187,15 +187,6 @@ ssize_t compressionZstdDecompressFeed(streamDecompressor *sd,
     return (ssize_t)out_buf.pos;
 }
 
-int compressionZstdDecompressorReset(streamDecompressor *sd) {
-    assert(sd->ctx != NULL);
-    size_t ret = ZSTD_DCtx_reset((ZSTD_DCtx *)sd->ctx, ZSTD_reset_session_only);
-    if (ZSTD_isError(ret)) return C_ERR;
-    sd->frame_done = false;
-    sd->input_hint = ZSTD_FRAMEHEADERSIZE_MIN(ZSTD_f_zstd1);
-    return C_OK;
-}
-
 #else
 
 int compressionZstdCompressorInit(streamCompressor *sc) {
@@ -249,11 +240,6 @@ ssize_t compressionZstdDecompressFeed(streamDecompressor *sd,
     UNUSED(input_len);
     UNUSED(input_consumed);
     serverPanic("Zstandard support is not compiled in");
-}
-
-int compressionZstdDecompressorReset(streamDecompressor *sd) {
-    UNUSED(sd);
-    return C_ERR;
 }
 
 #endif

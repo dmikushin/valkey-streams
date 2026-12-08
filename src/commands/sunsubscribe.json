@@ -8,8 +8,7 @@
         "function": "sunsubscribeCommand",
         "command_flags": [
             "PUBSUB",
-            "LOADING",
-            "STALE"
+            "LOADING"
         ],
         "arguments": [
             {

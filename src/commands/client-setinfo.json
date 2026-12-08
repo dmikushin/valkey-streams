@@ -8,8 +8,7 @@
         "container": "CLIENT",
         "function": "clientSetinfoCommand",
         "command_flags": [
-            "LOADING",
-            "STALE"
+            "LOADING"
         ],
         "command_tips": [
             "REQUEST_POLICY:ALL_NODES",

@@ -8,8 +8,7 @@
         "container": "OBJECT",
         "function": "objectCommand",
         "command_flags": [
-            "LOADING",
-            "STALE"
+            "LOADING"
         ],
         "acl_categories": [
             "KEYSPACE",

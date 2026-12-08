@@ -984,48 +984,39 @@ if {$::numclients > [llength $filtered_tests] && $::total_loops == 1} {
     set ::numclients [llength $filtered_tests]
 }
 
-proc attach_to_replication_stream_on_connection {conn} {
-    r config set repl-ping-replica-period 3600
-    if {$::tls} {
-        set s [::tls::socket [srv $conn "host"] [srv $conn "port"]]
+# The propagation stream is the sequence of commands the server propagates
+# after executing a command (rewritten, wrapped in MULTI/EXEC, with implicit
+# deletions of expired or evicted keys). The server only propagates to the AOF,
+# so we observe the stream by tailing the current incremental AOF file.
+#
+# attach_to_propagation_stream enables the AOF (with fsync on every write, so
+# the command is in the file once its reply was received), starts a new
+# incremental AOF file and returns a channel positioned at its end.
+# close_propagation_stream restores the previous AOF configuration.
+proc attach_to_propagation_stream {} {
+    set prev_appendonly [lindex [r config get appendonly] 1]
+    set prev_appendfsync [lindex [r config get appendfsync] 1]
+    r config set appendfsync always
+    if {$prev_appendonly eq "no"} {
+        r config set appendonly yes
     } else {
-        set s [socket [srv $conn "host"] [srv $conn "port"]]
+        r bgrewriteaof
     }
-    fconfigure $s -translation binary
-    puts -nonewline $s "SYNC\r\n"
-    flush $s
+    waitForBgrewriteaof r
 
-    # Get the count
-    while 1 {
-        set count [gets $s]
-        set prefix [string range $count 0 0]
-        if {$prefix ne {}} break; # Newlines are allowed as PINGs.
-    }
-    if {$prefix ne {$}} {
-        error "attach_to_replication_stream error. Received '$count' as count."
-    }
-    set count [string range $count 1 end]
-
-    # Consume the bulk payload
-    while {$count} {
-        set buf [read $s $count]
-        set count [expr {$count-[string length $buf]}]
-    }
-    return $s
+    set fp [open [get_last_incr_aof_path r] r]
+    fconfigure $fp -translation binary
+    seek $fp 0 end
+    set ::propagation_stream_restore($fp) [list $prev_appendonly $prev_appendfsync]
+    return $fp
 }
 
-proc attach_to_replication_stream {} {
-    return [attach_to_replication_stream_on_connection 0]
-}
-
-proc read_from_replication_stream {s} {
-    fconfigure $s -blocking 0
+proc read_from_propagation_stream {s} {
     set attempt 0
     while {[gets $s count] == -1} {
         if {[incr attempt] == 10} return ""
         after 100
     }
-    fconfigure $s -blocking 1
     set count [string range $count 1 end]
 
     # Return a list of arguments for the command.
@@ -1039,21 +1030,14 @@ proc read_from_replication_stream {s} {
     return $res
 }
 
-proc assert_replication_stream {s patterns} {
+proc assert_propagation_stream {s patterns} {
     set errors 0
     set values_list {}
     set patterns_list {}
     for {set j 0} {$j < [llength $patterns]} {incr j} {
         set pattern [lindex $patterns $j]
         lappend patterns_list $pattern
-        set value [read_from_replication_stream $s]
-        # Skip pings that can appear depending on timing. The primary sends
-        # pings at regular intervals when the replication stream is idle, and
-        # a ping is sent immediately when the first replica comes online, to
-        # bump the replication offset to non-zero.
-        while {$value eq "ping"} {
-            set value [read_from_replication_stream $s]
-        }
+        set value [read_from_propagation_stream $s]
         lappend values_list $value
         if {![string match $pattern $value]} { incr errors }
     }
@@ -1061,13 +1045,16 @@ proc assert_replication_stream {s patterns} {
     if {$errors == 0} { return }
 
     set context [info frame -1]
-    close_replication_stream $s ;# for fast exit
+    close_propagation_stream $s ;# for fast exit
     assert_match $patterns_list $values_list "" $context
 }
 
-proc close_replication_stream {s} {
+proc close_propagation_stream {s} {
     close $s
-    r config set repl-ping-replica-period 10
+    lassign $::propagation_stream_restore($s) prev_appendonly prev_appendfsync
+    unset ::propagation_stream_restore($s)
+    r config set appendonly $prev_appendonly
+    r config set appendfsync $prev_appendfsync
     return
 }
 

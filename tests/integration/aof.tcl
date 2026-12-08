@@ -534,21 +534,6 @@ tags {"aof external:skip logreqres:skip"} {
         assert_match {*aborting*} $e
     }
 
-    test {AOF writes are processed in read-only replicas} {
-        create_aof_manifest $aof_dirpath $aof_manifest_file {
-            append_to_manifest "file appendonly.aof.1.incr.aof seq 1 type i\n"
-        }
-        create_aof $aof_dirpath $aof_file {
-            append_to_aof [formatCommand select $db]
-            append_to_aof [formatCommand set foo 100]
-            append_to_aof [formatCommand incr foo]
-            append_to_aof [formatCommand incr foo]
-        }
-        start_server [list overrides [list dir $server_path appendonly yes replica-read-only yes replicaof "127.0.0.1 0"]] {
-            assert_equal [r get foo] 102
-        }
-    }
-
     test {Test valkey-check-aof for old style resp AOF} {
         create_aof $aof_dirpath $aof_file {
             append_to_aof [formatCommand set foo hello]

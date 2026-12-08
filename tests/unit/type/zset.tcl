@@ -1753,7 +1753,7 @@ start_server {tags {"zset"}} {
     }
 
     test "ZMPOP propagate as pop with count command to replica" {
-        set repl [attach_to_replication_stream]
+        set repl [attach_to_propagation_stream]
 
         # ZMPOP min/max propagate as ZPOPMIN/ZPOPMAX with count
         r zadd myzset{t} 1 one 2 two 3 three
@@ -1779,7 +1779,7 @@ start_server {tags {"zset"}} {
         r zmpop 2 myzset{t} myzset2{t} min count 10
         r zmpop 2 myzset{t} myzset2{t} max count 10
 
-        assert_replication_stream $repl {
+        assert_propagation_stream $repl {
             {select *}
             {zadd myzset{t} 1 one 2 two 3 three}
             {zpopmin myzset{t} 1}
@@ -1793,7 +1793,7 @@ start_server {tags {"zset"}} {
             {zpopmin myzset{t} 3}
             {zpopmax myzset2{t} 3}
         }
-        close_replication_stream $repl
+        close_propagation_stream $repl
     } {} {needs:repl}
 
     foreach resp {3 2} {
@@ -2768,7 +2768,7 @@ start_server {tags {"zset"}} {
 
     test "BZMPOP propagate as pop with count command to replica" {
         set rd [valkey_deferring_client]
-        set repl [attach_to_replication_stream]
+        set repl [attach_to_propagation_stream]
 
         # BZMPOP without being blocked.
         r zadd myzset{t} 1 one 2 two 3 three
@@ -2794,7 +2794,7 @@ start_server {tags {"zset"}} {
 
         $rd close
 
-        assert_replication_stream $repl {
+        assert_propagation_stream $repl {
             {select *}
             {zadd myzset{t} 1 one 2 two 3 three}
             {zadd myzset2{t} 4 four 5 five 6 six}
@@ -2809,7 +2809,7 @@ start_server {tags {"zset"}} {
             {zpopmax myzset2{t} 3}
             {set foo{t} bar}
         }
-        close_replication_stream $repl
+        close_propagation_stream $repl
     } {} {needs:repl}
 
     test "BZMPOP should not blocks on non key arguments - #10762" {

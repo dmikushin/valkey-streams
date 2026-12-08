@@ -18,12 +18,12 @@ start_server {tags {"other"}} {
     }
 
     test {CONFIG INFO with config name - enum type} {
-        set result [r CONFIG INFO repl-diskless-load]
+        set result [r CONFIG INFO appendfsync]
         assert_equal [llength $result] 1
         set info [lindex $result 0]
-        assert_equal [dict get $info name] "repl-diskless-load"
+        assert_equal [dict get $info name] "appendfsync"
         assert_equal [dict get $info type] "enum"
-        assert_match "*disabled*" [dict get $info values]
+        assert_match "*everysec*" [dict get $info values]
     }
 
     test {CONFIG INFO with config name - numeric type} {
@@ -110,16 +110,16 @@ start_server {tags {"other"}} {
     }
 
     test {CONFIG INFO alias for config with alias} {
-        set result [r CONFIG INFO replicaof]
+        set result [r CONFIG INFO commandlog-slow-execution-max-len]
         set info [lindex $result 0]
-        assert_equal [dict get $info alias] "slaveof"
+        assert_equal [dict get $info alias] "slowlog-max-len"
     }
 
     test {CONFIG INFO looking up by alias name includes alias flag and points back to primary name} {
-        set result [r CONFIG INFO slaveof]
+        set result [r CONFIG INFO slowlog-max-len]
         set info [lindex $result 0]
-        assert_equal [dict get $info name] "slaveof"
-        assert_equal [dict get $info alias] "replicaof"
+        assert_equal [dict get $info name] "slowlog-max-len"
+        assert_equal [dict get $info alias] "commandlog-slow-execution-max-len"
         assert {[lsearch [dict get $info flags] "alias"] >= 0}
     }
 

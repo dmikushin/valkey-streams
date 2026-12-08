@@ -8,7 +8,6 @@
         "function": "timeCommand",
         "command_flags": [
             "LOADING",
-            "STALE",
             "FAST"
         ],
         "command_tips": [

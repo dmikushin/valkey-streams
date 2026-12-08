@@ -9,8 +9,7 @@
         "function": "clientUnpauseCommand",
         "command_flags": [
             "ADMIN",
-            "LOADING",
-            "STALE"
+            "LOADING"
         ],
         "acl_categories": [
             "ADMIN",

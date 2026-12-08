@@ -8,7 +8,6 @@
         "function": "unwatchCommand",
         "command_flags": [
             "LOADING",
-            "STALE",
             "FAST"
         ],
         "acl_categories": [

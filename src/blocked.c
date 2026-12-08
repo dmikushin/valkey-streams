@@ -1,4 +1,4 @@
-/* blocked.c - generic support for blocking operations like BLPOP & WAIT.
+/* blocked.c - generic support for blocking operations like BLPOP & XREADGROUP.
  *
  * Copyright (c) 2009-2012, Redis Ltd.
  * All rights reserved.
@@ -83,9 +83,6 @@ void initClientBlockingState(client *c) {
     c->bstate->timeout = 0;
     c->bstate->unblock_on_nokey = 0;
     c->bstate->keys = dictCreate(&objectKeyHeapPointerValueDictType);
-    c->bstate->numreplicas = 0;
-    c->bstate->numlocal = 0;
-    c->bstate->reploffset = 0;
     c->bstate->generic_blocked_list_node = NULL;
 }
 
@@ -100,9 +97,6 @@ void freeClientBlockingState(client *c) {
  * flag is set client query buffer is not longer processed, but accumulated,
  * and will be processed when the client is unblocked. */
 void blockClient(client *c, int btype) {
-    /* Replicated clients should never be blocked unless pause or blocked in use. */
-    serverAssert(!(isReplicatedClient(c) && btype != BLOCKED_POSTPONE && btype != BLOCKED_INUSE));
-
     initClientBlockingState(c);
 
     c->flag.blocked = 1;
@@ -160,8 +154,6 @@ void processUnblockedClients(void) {
         listDelNode(server.unblocked_clients, ln);
         serverAssert(!c->flag.blocked);
         c->flag.unblocked = 0;
-        serverAssert(!c->flag.throttled);
-
 
         if (c->conn && !connHasReadHandler(c->conn)) {
             if (connSetReadHandler(c->conn, readQueryFromClient) == C_ERR) {
@@ -222,16 +214,10 @@ void unblockClient(client *c, int queue_for_reprocessing) {
     case BLOCKED_STREAM:
         unblockClientWaitingData(c);
         break;
-    case BLOCKED_WAIT:
-        unblockClientWaitingReplicas(c);
-        break;
     case BLOCKED_POSTPONE:
         serverAssert(c->bstate->postponed_list_node);
         listDelNode(server.postponed_clients, c->bstate->postponed_list_node);
         c->bstate->postponed_list_node = NULL;
-        break;
-    case BLOCKED_SHUTDOWN:
-        /* No special cleanup. */
         break;
     case BLOCKED_INUSE:
         unlinkBlockInUseClient(c);
@@ -240,9 +226,8 @@ void unblockClient(client *c, int queue_for_reprocessing) {
         serverPanic("Unknown btype in unblockClient().");
     }
 
-    /* Reset the client for a new query, unless the client has pending command to process
-     * or in case a shutdown operation was canceled and we are still in the processCommand sequence  */
-    if (!c->flag.pending_command && c->bstate->btype != BLOCKED_SHUTDOWN) {
+    /* Reset the client for a new query, unless the client has pending command to process */
+    if (!c->flag.pending_command) {
         /* Clients that are not blocked on keys are not reprocessed so we must
          * call reqresAppendResponse here (for clients blocked on key,
          * unblockClientOnKey is called, which eventually calls processCommand,
@@ -267,8 +252,7 @@ void unblockClient(client *c, int queue_for_reprocessing) {
 int blockedClientMayTimeout(client *c) {
     if (c->bstate->btype == BLOCKED_LIST ||
         c->bstate->btype == BLOCKED_ZSET ||
-        c->bstate->btype == BLOCKED_STREAM ||
-        c->bstate->btype == BLOCKED_WAIT) {
+        c->bstate->btype == BLOCKED_STREAM) {
         return 1;
     }
     return 0;
@@ -281,75 +265,8 @@ void replyToBlockedClientTimedOut(client *c) {
     if (c->bstate->btype == BLOCKED_LIST || c->bstate->btype == BLOCKED_ZSET || c->bstate->btype == BLOCKED_STREAM) {
         addReplyNullArray(c);
         updateStatsOnUnblock(c, 0, 0, 0);
-    } else if (c->bstate->btype == BLOCKED_WAIT) {
-        if (c->cmd->proc == waitCommand) {
-            addReplyLongLong(c, replicationCountAcksByOffset(c->bstate->reploffset));
-        } else if (c->cmd->proc == waitaofCommand) {
-            addReplyArrayLen(c, 2);
-            addReplyLongLong(c, server.fsynced_reploff >= c->bstate->reploffset);
-            addReplyLongLong(c, replicationCountAOFAcksByOffset(c->bstate->reploffset));
-        } else {
-            serverPanic("Unknown wait command %s in replyToBlockedClientTimedOut().", c->cmd->declared_name);
-        }
     } else {
         serverPanic("Unknown btype in replyToBlockedClientTimedOut().");
-    }
-}
-
-/* If one or more clients are blocked on the SHUTDOWN command, this function
- * sends them an error reply and unblocks them. */
-void replyToClientsBlockedOnShutdown(void) {
-    if (server.blocked_clients_by_type[BLOCKED_SHUTDOWN] == 0) return;
-    listNode *ln;
-    listIter li;
-    listRewind(server.clients, &li);
-    while ((ln = listNext(&li))) {
-        client *c = listNodeValue(ln);
-        if (c->flag.blocked && c->bstate->btype == BLOCKED_SHUTDOWN) {
-            addReplyError(c, "Errors trying to SHUTDOWN. Check logs.");
-            unblockClient(c, 1);
-        }
-    }
-}
-
-/* Mass-unblock clients because something changed in the instance that makes
- * blocking no longer safe. For example clients blocked in list operations
- * in an instance which turns from primary to replica is unsafe, so this function
- * is called when a primary turns into a replica.
- *
- * The semantics are as follows:
- * - Send a -REDIRECT when the client has redirect capability.
- * - Otherwise, send a -UNBLOCKED error to the client while disconnecting it at the same time. */
-void disconnectOrRedirectAllBlockedClients(void) {
-    listNode *ln;
-    listIter li;
-
-    listRewind(server.clients, &li);
-    while ((ln = listNext(&li))) {
-        client *c = listNodeValue(ln);
-
-        if (c->flag.blocked) {
-            /* POSTPONEd clients are an exception, when they'll be unblocked, the
-             * command processing will start from scratch, and the command will
-             * be either executed or rejected. (unlike LIST blocked clients for
-             * which the command is already in progress in a way. */
-            if (c->bstate->btype == BLOCKED_POSTPONE) continue;
-
-            /* BLOCKED_INUSE clients will reprocess their command when unblocked
-             * by the caller. Sending error replies here would be incorrect. */
-            if (c->bstate->btype == BLOCKED_INUSE) continue;
-
-            if (clientSupportStandAloneRedirect(c) && (c->bstate->btype == BLOCKED_LIST || c->bstate->btype == BLOCKED_ZSET ||
-                                                       c->bstate->btype == BLOCKED_STREAM)) {
-                /* Client has redirect capability and blocked on keys */
-                addReplyErrorSds(c, sdscatprintf(sdsempty(), "-REDIRECT %s:%d", server.primary_host, server.primary_port));
-                unblockClientOnError(c, NULL);
-            } else {
-                unblockClientOnError(c, "-UNBLOCKED force unblock from blocking operation, "
-                                        "instance state changed (master -> replica?)");
-                c->flag.close_after_reply = 1;
-            }
-        }
     }
 }
 
@@ -648,22 +565,6 @@ static void handleClientsBlockedOnKey(readyList *rl) {
     }
 }
 
-/* block a client for replica acknowledgement */
-void blockClientForReplicaAck(client *c, mstime_t timeout, long long offset, int numreplicas, int numlocal) {
-    initClientBlockingState(c);
-    c->bstate->timeout = timeout;
-    c->bstate->reploffset = offset;
-    c->bstate->numreplicas = numreplicas;
-    c->bstate->numlocal = numlocal;
-    listAddNodeHead(server.clients_waiting_acks, c);
-    /* Note that we remember the linked list node where the client is stored,
-     * this way removing the client in unblockClientWaitingReplicas() will not
-     * require a linear scan, but just a constant time operation. */
-    serverAssert(c->bstate->client_waiting_acks_list_node == NULL);
-    c->bstate->client_waiting_acks_list_node = listFirst(server.clients_waiting_acks);
-    blockClient(c, BLOCKED_WAIT);
-}
-
 /* Postpone client from executing a command. For example the server might be busy
  * requesting to avoid processing clients commands which will be processed later
  * when the it is ready to accept them. */
@@ -675,13 +576,6 @@ void blockPostponeClient(client *c) {
     serverAssert(c->bstate->postponed_list_node == NULL);
     c->bstate->postponed_list_node = listLast(server.postponed_clients);
     serverAssert(c->flag.pending_command == 1);
-}
-
-/* Block client due to shutdown command */
-void blockClientShutdown(client *c) {
-    initClientBlockingState(c);
-    c->bstate->timeout = 0;
-    blockClient(c, BLOCKED_SHUTDOWN);
 }
 
 /* Unblock a client once a specific key became available for it.
@@ -851,7 +745,6 @@ void blockClientInUseOnKeys(client *c, int num_keys, robj *keys[]) {
     serverAssert(!c->flag.blocked && !c->flag.unblocked);
     serverAssert(c->flag.pending_command == 1);
     serverAssert(num_keys > 0);
-    serverAssert(!c->flag.replica);
 
     if (!inuse_key_to_clients) inuse_key_to_clients = hashtableCreate(&keyToClientsHashtableType);
 
@@ -946,10 +839,6 @@ static void unlinkBlockInUseClient(client *c) {
 void blockedBeforeSleep(void) {
     /* Handle precise timeouts of blocked clients. */
     handleBlockedClientsTimeout();
-
-    /* Unblock all the clients blocked for synchronous replication
-     * in WAIT or WAITAOF. */
-    if (listLength(server.clients_waiting_acks)) processClientsWaitingReplicas();
 
     /* Try to process blocked clients every once in while.
      *

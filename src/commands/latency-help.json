@@ -8,8 +8,7 @@
         "container": "LATENCY",
         "function": "latencyCommand",
         "command_flags": [
-            "LOADING",
-            "STALE"
+            "LOADING"
         ],
         "reply_schema": {
             "type": "array",

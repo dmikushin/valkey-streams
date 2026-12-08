@@ -815,7 +815,7 @@ start_server {tags {"hashexpire"}} {
 
     test {HSETEX is not replicating validation arguments} {
         r flushall
-        set repl [attach_to_replication_stream]
+        set repl [attach_to_propagation_stream]
         set exp [get_longer_then_long_expire_value PXAT]
 
         r HSETEX myhash NX PXAT $exp FIELDS 1 f1 v1
@@ -827,7 +827,7 @@ start_server {tags {"hashexpire"}} {
         r HSETEX myhash2 fnx PXAT $exp FIELDS 1 f2 v2
         r HSETEX myhash2 fxx PXAT $exp FIELDS 1 f2 v2
 
-        assert_replication_stream $repl [subst {
+        assert_propagation_stream $repl [subst {
             {select *}
             {hsetex myhash PXAT $exp FIELDS 1 f1 v1}
             {hsetex myhash PXAT $exp FIELDS 1 f1 v1}
@@ -838,7 +838,7 @@ start_server {tags {"hashexpire"}} {
             {hsetex myhash2 PXAT $exp FIELDS 1 f2 v2}
             {hsetex myhash2 PXAT $exp FIELDS 1 f2 v2}
         }]
-        close_replication_stream $repl
+        close_propagation_stream $repl
     }
 
     ###### Test EXPIRE #############
@@ -5299,10 +5299,10 @@ start_server {tags {"hashexpire needs:debug external:skip"}} {
             {HEXPIREAT past time} "hexpireat myhash 1 FIELDS 2 expired live" "hdel myhash live"] {
             test "$name does not propagate the expired field - $encoding" {
                 setup_expired_field_stream $encoding
-                set repl [attach_to_replication_stream]
+                set repl [attach_to_propagation_stream]
                 r {*}$cmd
-                assert_replication_stream $repl [list {select *} $expected]
-                close_replication_stream $repl
+                assert_propagation_stream $repl [list {select *} $expected]
+                close_propagation_stream $repl
             }
         }
 
@@ -5313,11 +5313,11 @@ start_server {tags {"hashexpire needs:debug external:skip"}} {
             HEXPIREAT "hexpireat myhash $exat XX GT FIELDS 2 expired missing"] {
             test "$name that changes no field propagates nothing - $encoding" {
                 setup_expired_field_stream $encoding
-                set repl [attach_to_replication_stream]
+                set repl [attach_to_propagation_stream]
                 r {*}$cmd
                 r set marker 1
-                assert_replication_stream $repl {{select *} {set marker 1}}
-                close_replication_stream $repl
+                assert_propagation_stream $repl {{select *} {set marker 1}}
+                close_propagation_stream $repl
             }
         }
     }

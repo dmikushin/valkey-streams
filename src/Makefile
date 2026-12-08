@@ -521,10 +521,8 @@ ENGINE_SERVER_OBJ = \
     quicklist.o \
     rax.o \
     rdb.o \
-    rdb_transcoder.o \
     rdma.o \
     release.o \
-    replication.o \
     rio.o \
     sds.o \
     server.o \
@@ -537,7 +535,6 @@ ENGINE_SERVER_OBJ = \
     sort.o \
     sparkline.o \
     strl.o \
-    syncio.o \
     syscheck.o \
     t_hash.o \
     t_list.o \
@@ -560,11 +557,7 @@ ENGINE_SERVER_OBJ = \
     ziplist.o \
     zipmap.o \
     zmalloc.o \
-    queues.o \
-    throttle_token_bucket.o \
-    stat_calc.o \
-    throttle_repl.o \
-    throttle.o
+    queues.o
 ENGINE_SERVER_OBJ+=$(ENGINE_TRACE_OBJ)
 ENGINE_CLI_NAME=$(ENGINE_NAME)-cli$(PROG_SUFFIX)
 ENGINE_CLI_OBJ = \

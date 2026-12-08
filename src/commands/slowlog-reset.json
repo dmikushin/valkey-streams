@@ -9,8 +9,7 @@
         "function": "slowlogCommand",
         "command_flags": [
             "ADMIN",
-            "LOADING",
-            "STALE"
+            "LOADING"
         ],
         "command_tips": [
             "REQUEST_POLICY:ALL_NODES",

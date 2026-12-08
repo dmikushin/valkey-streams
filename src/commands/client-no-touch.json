@@ -8,8 +8,7 @@
         "container": "CLIENT",
         "function": "clientNoTouchCommand",
         "command_flags": [
-            "LOADING",
-            "STALE"
+            "LOADING"
         ],
         "acl_categories": [
             "CONNECTION",

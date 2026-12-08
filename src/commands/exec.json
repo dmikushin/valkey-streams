@@ -15,8 +15,7 @@
         ],
         "command_flags": [
             "LOADING",
-            "NO_MANDATORY_KEYS",
-            "STALE"
+            "NO_MANDATORY_KEYS"
         ],
         "acl_categories": [
             "SLOW",

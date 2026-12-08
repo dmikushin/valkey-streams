@@ -1142,7 +1142,7 @@ foreach {pop} {BLPOP BLMPOP_LEFT} {
     } {k hello} {singledb:skip}
 
     test {SWAPDB wants to wake blocked client, but the key already expired} {
-        set repl [attach_to_replication_stream]
+        set repl [attach_to_propagation_stream]
         r flushall
         r debug set-active-expire 0
         r select 1
@@ -1171,7 +1171,7 @@ foreach {pop} {BLPOP BLMPOP_LEFT} {
         $rd exists k
         r set somekey2 someval2
         
-        assert_replication_stream $repl {
+        assert_propagation_stream $repl {
             {select *}
             {flushall}
             {select 1}
@@ -1184,14 +1184,14 @@ foreach {pop} {BLPOP BLMPOP_LEFT} {
             {select 1}
             {set somekey2 someval2}
         }
-        close_replication_stream $repl
+        close_propagation_stream $repl
         r debug set-active-expire 1
         # Restore server and client state
         r select 9
     } {OK} {singledb:skip needs:debug}
 
     test {MULTI + LPUSH + EXPIRE + DEBUG SLEEP on blocked client, key already expired} {
-        set repl [attach_to_replication_stream]
+        set repl [attach_to_propagation_stream]
         r flushall
         r debug set-active-expire 0
 
@@ -1218,7 +1218,7 @@ foreach {pop} {BLPOP BLMPOP_LEFT} {
         # in order to verify it was expired on the replication stream.
         $rd exists k
         assert_equal {0} [$rd read]
-        assert_replication_stream $repl {
+        assert_propagation_stream $repl {
             {select *}
             {flushall}
             {multi}
@@ -1227,7 +1227,7 @@ foreach {pop} {BLPOP BLMPOP_LEFT} {
             {exec}
             {unlink k}
         }
-        close_replication_stream $repl
+        close_propagation_stream $repl
         # Restore server and client state
         r debug set-active-expire 1
         r select 9
@@ -1406,7 +1406,7 @@ foreach {pop} {BLPOP BLMPOP_LEFT} {
 
     test {BLMPOP propagate as pop with count command to replica} {
         set rd [valkey_deferring_client]
-        set repl [attach_to_replication_stream]
+        set repl [attach_to_propagation_stream]
 
         # BLMPOP without being blocked.
         r lpush mylist{t} a b c
@@ -1432,7 +1432,7 @@ foreach {pop} {BLPOP BLMPOP_LEFT} {
 
         $rd close
 
-        assert_replication_stream $repl {
+        assert_propagation_stream $repl {
             {select *}
             {lpush mylist{t} a b c}
             {rpush mylist2{t} 1 2 3}
@@ -1447,7 +1447,7 @@ foreach {pop} {BLPOP BLMPOP_LEFT} {
             {rpop mylist2{t} 3}
             {set foo{t} bar}
         }
-        close_replication_stream $repl
+        close_propagation_stream $repl
     } {} {needs:repl}
 
     test {LPUSHX, RPUSHX - generic} {
@@ -1857,7 +1857,7 @@ foreach {type large} [array get largevalue] {
 }
 
     test {LMPOP propagate as pop with count command to replica} {
-        set repl [attach_to_replication_stream]
+        set repl [attach_to_propagation_stream]
 
         # left/right propagate as lpop/rpop with count
         r lpush mylist{t} a b c
@@ -1883,7 +1883,7 @@ foreach {type large} [array get largevalue] {
         r lmpop 2 mylist{t} mylist2{t} left count 10
         r lmpop 2 mylist{t} mylist2{t} right count 10
 
-        assert_replication_stream $repl {
+        assert_propagation_stream $repl {
             {select *}
             {lpush mylist{t} a b c}
             {lpop mylist{t} 1}
@@ -1897,7 +1897,7 @@ foreach {type large} [array get largevalue] {
             {lpop mylist{t} 3}
             {rpop mylist2{t} 3}
         }
-        close_replication_stream $repl
+        close_propagation_stream $repl
     } {} {needs:repl}
 
     foreach {type large} [array get largevalue] {
@@ -2398,7 +2398,7 @@ foreach {pop} {BLPOP BLMPOP_RIGHT} {
 
     test {Command being unblocked cause another command to get unblocked execution order test} {
         r del src{t} dst{t} key1{t} key2{t} key3{t}
-        set repl [attach_to_replication_stream]
+        set repl [attach_to_propagation_stream]
 
         set rd1 [valkey_deferring_client]
         set rd2 [valkey_deferring_client]
@@ -2426,7 +2426,7 @@ foreach {pop} {BLPOP BLMPOP_RIGHT} {
         # If a command being unblocked causes another command to get unblocked, like a BLMOVE would do,
         # then the new unblocked command will get processed right away rather than wait for later.
         # If the set command occurs between two lmove commands, the results are not as expected.
-        assert_replication_stream $repl {
+        assert_propagation_stream $repl {
             {select *}
             {set key1{t} value1}
             {lpush src{t} dummy}
@@ -2440,7 +2440,7 @@ foreach {pop} {BLPOP BLMPOP_RIGHT} {
         $rd2 close
         $rd3 close
 
-        close_replication_stream $repl
+        close_propagation_stream $repl
     } {} {needs:repl}
 
     test "Blocking timeout following PAUSE should honor the timeout" {

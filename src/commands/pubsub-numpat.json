@@ -9,8 +9,7 @@
         "function": "pubsubCommand",
         "command_flags": [
             "PUBSUB",
-            "LOADING",
-            "STALE"
+            "LOADING"
         ],
         "reply_schema": {
             "description": "The number of patterns all the clients are subscribed to.",

@@ -17,15 +17,13 @@
 #define IO_SPSC_QUEUE_SIZE 4096
 
 /* QoS Swim Lanes for I/O threads
- * High priority queues: reserved for critical internal communication such as
- * replication streams
+ * High priority queues: reserved for connections from priority-subnets
  * Normal priority queues: used for normal client connections
  */
 typedef enum {
     /* Normal priority jobs - used for normal client connections */
     JOB_PRIORITY_NORMAL = 0,
-    /* High priority jobs - used for critical internal communication such as
-     * replication streams */
+    /* High priority jobs - used for connections from priority-subnets */
     JOB_PRIORITY_HIGH,
     /* Number of priority levels */
     JOB_PRIORITY_COUNT
@@ -677,19 +675,12 @@ int trySendReadToIOThreads(client *c) {
      * before we try to offload another read; do not treat it like PENDING_IO. */
     if (c->io_read_state == CLIENT_COMPLETED_IO) return C_ERR;
     if (c->io_write_state == CLIENT_PENDING_IO) return C_OK;
-    /* For simplicity, don't offload replica clients reads as read traffic from replica is negligible */
-    if (getClientType(c) == CLIENT_TYPE_REPLICA) return C_ERR;
-    /* Keep the primary link on the main thread: readQueryFromClient drains multiple
-     * full reads per event before serving other clients, and the IO-thread read path
-     * does not decode the replication stream. */
-    if (c->flag.primary) return C_ERR;
     /* For simplicity let the main-thread handle the blocked clients */
     if (c->flag.blocked || c->flag.unblocked) return C_ERR;
     if (c->flag.close_asap) return C_ERR;
 
     c->read_flags = canParseCommand(c) ? 0 : READ_FLAGS_DONT_PARSE;
     c->read_flags |= authRequired(c) ? READ_FLAGS_AUTH_REQUIRED : 0;
-    c->read_flags |= isReplicatedClient(c) ? READ_FLAGS_REPLICATED : 0;
 
     c->io_read_state = CLIENT_PENDING_IO;
     connSetPostponeUpdateState(c->conn, clientConnPostponeMaskFromIOState(c));
@@ -719,33 +710,24 @@ int trySendWriteToIOThreads(client *c) {
     if (c->io_read_state == CLIENT_PENDING_IO) return C_ERR;
     /* Nothing to write */
     if (!clientHasPendingReplies(c)) return C_ERR;
-    /* For simplicity, avoid offloading non-online replicas */
-    if (getClientType(c) == CLIENT_TYPE_REPLICA && c->repl_data->repl_state != REPLICA_STATE_ONLINE) return C_ERR;
 
-    int is_replica = getClientType(c) == CLIENT_TYPE_REPLICA;
     clientReplyBlock *block = NULL;
-    if (is_replica) {
-        c->io_last_reply_block = listLast(server.repl_buffer_blocks);
-        replBufBlock *o = listNodeValue(c->io_last_reply_block);
-        c->io_last_bufpos = o->used;
+    /* Save the last block of the reply list to io_last_reply_block and the used
+     * position to io_last_bufpos. The I/O thread will write only up to
+     * io_last_bufpos, regardless of the c->bufpos value. This is to prevent I/O
+     * threads from reading data that might be invalid in their local CPU cache. */
+    c->io_last_reply_block = listLast(c->reply);
+    if (c->io_last_reply_block) {
+        block = (clientReplyBlock *)listNodeValue(c->io_last_reply_block);
+        c->io_last_bufpos = block->used;
     } else {
-        /* Save the last block of the reply list to io_last_reply_block and the used
-         * position to io_last_bufpos. The I/O thread will write only up to
-         * io_last_bufpos, regardless of the c->bufpos value. This is to prevent I/O
-         * threads from reading data that might be invalid in their local CPU cache. */
-        c->io_last_reply_block = listLast(c->reply);
-        if (c->io_last_reply_block) {
-            block = (clientReplyBlock *)listNodeValue(c->io_last_reply_block);
-            c->io_last_bufpos = block->used;
-        } else {
-            c->io_last_bufpos = (size_t)c->bufpos;
-        }
+        c->io_last_bufpos = (size_t)c->bufpos;
     }
 
-    serverAssert(c->bufpos > 0 || c->io_last_bufpos > 0 || is_replica);
+    serverAssert(c->bufpos > 0 || c->io_last_bufpos > 0);
 
     /* The main-thread will update the client state after the I/O thread completes the write. */
-    c->write_flags = is_replica ? WRITE_FLAGS_IS_REPLICA : 0;
+    c->write_flags = 0;
     c->io_write_state = CLIENT_PENDING_IO;
     connSetPostponeUpdateState(c->conn, clientConnPostponeMaskFromIOState(c));
     void *job = tagJob(c, JOB_REQ_WRITE_CLIENT);
@@ -761,12 +743,10 @@ int trySendWriteToIOThreads(client *c) {
     }
     /* Force new header after successful enqueue so the main thread doesn't
      * extend a header the I/O thread is currently reading. */
-    if (!is_replica) {
-        if (block) {
-            if (block->flag.buf_encoded) block->last_header = NULL;
-        } else {
-            if (c->flag.buf_encoded) c->last_header = NULL;
-        }
+    if (block) {
+        if (block->flag.buf_encoded) block->last_header = NULL;
+    } else {
+        if (c->flag.buf_encoded) c->last_header = NULL;
     }
     if (c->flag.pending_write) {
         listUnlinkNode(server.clients_pending_write, &c->clients_pending_write_node);

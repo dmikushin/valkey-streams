@@ -7,7 +7,6 @@
         "arity": 1,
         "function": "bgrewriteaofCommand",
         "command_flags": [
-            "NO_ASYNC_LOADING",
             "ADMIN"
         ],
         "reply_schema": {

@@ -198,28 +198,28 @@ start_server {tags {"string"}} {
     }
 
     test {GETDEL propagate as DEL command to replica} {
-        set repl [attach_to_replication_stream]
+        set repl [attach_to_propagation_stream]
         r set foo bar
         r getdel foo
-        assert_replication_stream $repl {
+        assert_propagation_stream $repl {
             {select *}
             {set foo bar}
             {del foo}
         }
-        close_replication_stream $repl
+        close_propagation_stream $repl
     } {} {needs:repl}
 
     test {GETEX without argument does not propagate to replica} {
-        set repl [attach_to_replication_stream]
+        set repl [attach_to_propagation_stream]
         r set foo bar
         r getex foo
         r del foo
-        assert_replication_stream $repl {
+        assert_propagation_stream $repl {
             {select *}
             {set foo bar}
             {del foo}
         }
-        close_replication_stream $repl
+        close_propagation_stream $repl
     } {} {needs:repl}
 
     test {MGET} {
@@ -364,20 +364,20 @@ start_server {tags {"string"}} {
         assert_equal 1 [r msetex 1 key1{t} val1 exat [expr [clock seconds] - 100]]
         assert_equal 1 [r msetex 1 key2{t} val2 pxat [expr [clock milliseconds] - 100000]]
 
-        set repl [attach_to_replication_stream]
+        set repl [attach_to_propagation_stream]
 
         assert_equal 2 [r dbsize]
         assert_equal 0 [r exists key1{t} key2{t}]
         assert_equal 0 [r dbsize]
 
-        assert_replication_stream $repl {
+        assert_propagation_stream $repl {
             {multi}
             {select *}
             {unlink *}
             {unlink *}
             {exec}
         }
-        close_replication_stream $repl
+        close_propagation_stream $repl
 
         assert_equal {OK} [r debug set-active-expire 1]
     } {} {needs:debug needs:repl}
@@ -391,7 +391,7 @@ start_server {tags {"string"}} {
         r msetex 1 key3{t} val3 exat [expr [clock seconds] - 1]
         r msetex 1 key4{t} val4 pxat [expr [clock milliseconds] - 1]
 
-        set repl [attach_to_replication_stream]
+        set repl [attach_to_propagation_stream]
 
         wait_for_condition 5 1000 {
             [r exists key1{t}] eq 0 &&
@@ -402,14 +402,14 @@ start_server {tags {"string"}} {
             fail "Keys did not expire"
         }
 
-        assert_replication_stream $repl {
+        assert_propagation_stream $repl {
             {select *}
             {unlink *}
             {unlink *}
             {unlink *}
             {unlink *}
         }
-        close_replication_stream $repl
+        close_propagation_stream $repl
 
         assert_equal {OK} [r debug set-active-expire 1]
     } {} {needs:debug needs:repl}
@@ -424,7 +424,7 @@ start_server {tags {"string"}} {
         r msetex 1 key3{t} val3 exat [expr [clock seconds] - 1]
         r msetex 1 key4{t} val4 pxat [expr [clock milliseconds] - 1]
 
-        set repl [attach_to_replication_stream]
+        set repl [attach_to_propagation_stream]
         r debug set-active-expire 1
 
         wait_for_condition 5 1000 {
@@ -433,14 +433,14 @@ start_server {tags {"string"}} {
             fail "Keys did not expire"
         }
 
-        assert_replication_stream $repl {
+        assert_propagation_stream $repl {
             {select *}
             {unlink *}
             {unlink *}
             {unlink *}
             {unlink *}
         }
-        close_replication_stream $repl
+        close_propagation_stream $repl
     } {} {needs:debug needs:repl}
 
     test {MSETEX with KEEPTTL option - retain the time to live associated with the keys} {
@@ -570,14 +570,14 @@ start_server {tags {"string"}} {
 
     test {MSETEX propagate as MSETEX with PXAT to replica} {
         r del key1{t} key2{t} key3{t} key4{t} key5{t} key6{t} key7{t} key8{t}
-        set repl [attach_to_replication_stream]
+        set repl [attach_to_propagation_stream]
         r msetex 2 key1{t} val1 key2{t} val2
         assert_equal 0 [r msetex 2 key1{t} val1 key2{t} val2 nx]
         r msetex 2 key1{t} val1 key2{t} val2 ex 100
         r msetex 2 key3{t} val3 key4{t} val4 exat [expr [clock seconds] + 100]
         r msetex 2 key5{t} val5 key6{t} val6 px 100000
         r msetex 2 key7{t} val7 key8{t} val8 pxat [expr [clock milliseconds] + 100000]
-        assert_replication_stream $repl {
+        assert_propagation_stream $repl {
             {select *}
             {msetex 2 key1{t} val1 key2{t} val2}
             {msetex 2 key1{t} val1 key2{t} val2 PXAT *}
@@ -585,7 +585,7 @@ start_server {tags {"string"}} {
             {msetex 2 key5{t} val5 key6{t} val6 PXAT *}
             {msetex 2 key7{t} val7 key8{t} val8 pxat *}
         }
-        close_replication_stream $repl
+        close_propagation_stream $repl
     } {} {needs:repl}
 
     test {MSETEX keyspace notifications} {
@@ -1044,7 +1044,7 @@ if {[string match {*jemalloc*} [s mem_allocator]]} {
 
     test "SET EXAT / PXAT Expiration time is expired" {
         r debug set-active-expire 0
-        set repl [attach_to_replication_stream]
+        set repl [attach_to_propagation_stream]
 
         # Key exists.
         r set foo bar
@@ -1062,7 +1062,7 @@ if {[string match {*jemalloc*} [s mem_allocator]]} {
         assert_error {ERR no such key} {r debug object foo}
 
         r incr foo
-        assert_replication_stream $repl {
+        assert_propagation_stream $repl {
            {select *}
            {set foo bar}
            {unlink foo}
@@ -1072,7 +1072,7 @@ if {[string match {*jemalloc*} [s mem_allocator]]} {
         }
 
         r debug set-active-expire 1
-        close_replication_stream $repl
+        close_propagation_stream $repl
     } {} {needs:debug needs:repl}
 
     test {Extended SET using multiple options at once} {
@@ -1162,15 +1162,15 @@ if {[string match {*jemalloc*} [s mem_allocator]]} {
     }
 
     test {DELIFEQ propagate as DEL command to replica} {
-        set repl [attach_to_replication_stream]
+        set repl [attach_to_propagation_stream]
         r set foo bar
         r delifeq foo bar
-        assert_replication_stream $repl {
+        assert_propagation_stream $repl {
             {select *}
             {set foo bar}
             {del foo}
         }
-        close_replication_stream $repl
+        close_propagation_stream $repl
     } {} {needs:repl}
 
     # DELEX tests

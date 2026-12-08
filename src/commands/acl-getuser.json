@@ -27,8 +27,7 @@
         ],
         "command_flags": [
             "ADMIN",
-            "LOADING",
-            "STALE"
+            "LOADING"
         ],
         "arguments": [
             {

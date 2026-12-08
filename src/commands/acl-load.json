@@ -9,8 +9,7 @@
         "function": "aclCommand",
         "command_flags": [
             "ADMIN",
-            "LOADING",
-            "STALE"
+            "LOADING"
         ],
         "reply_schema": {
             "const": "OK"

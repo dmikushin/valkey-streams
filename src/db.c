@@ -68,27 +68,17 @@ static robj *dbFindWithDictIndex(serverDb *db, sds key, int dict_index);
  *  LOOKUP_NOTOUCH: Don't alter the last access time of the key.
  *  LOOKUP_NONOTIFY: Don't trigger keyspace event on key miss.
  *  LOOKUP_NOSTATS: Don't increment key hits/misses counters.
- *  LOOKUP_WRITE: Prepare the key for writing (delete expired keys even on
- *                replicas, use separate keyspace stats and events (TODO)).
+ *  LOOKUP_WRITE: Prepare the key for writing (delete expired keys, use
+ *                separate keyspace stats and events (TODO)).
  *  LOOKUP_NOEXPIRE: Perform expiration check, but avoid deleting the key,
  *                   so that we don't have to propagate the deletion.
- *
- * Note: this function also returns NULL if the key is logically expired but
- * still existing, in case this is a replica and the LOOKUP_WRITE is not set.
- * Even if the key expiry is primary-driven, we can correctly report a key is
- * expired on replicas even if the primary is lagging expiring our key via DELs
- * in the replication link. */
+ */
 robj *lookupKey(serverDb *db, robj *key, int flags) {
     int dict_index = 0;
     robj *val = dbFindWithDictIndex(db, objectGetVal(key), dict_index);
     if (val) {
-        /* Forcing deletion of expired keys on a replica makes the replica
-         * inconsistent with the primary. We forbid it on readonly replicas, but
-         * we have to allow it on writable replicas to make write commands
-         * behave consistently. */
-        int is_ro_replica = server.primary_host && server.repl_replica_ro;
         int expire_flags = 0;
-        if (flags & LOOKUP_WRITE && !is_ro_replica) expire_flags |= EXPIRE_FORCE_DELETE_EXPIRED;
+        if (flags & LOOKUP_WRITE) expire_flags |= EXPIRE_FORCE_DELETE_EXPIRED;
         if (flags & LOOKUP_NOEXPIRE) expire_flags |= EXPIRE_AVOID_DELETE_EXPIRED;
         if (expireIfNeededWithDictIndex(db, key, val, expire_flags, dict_index) != KEY_VALID) {
             /* The key is no longer valid. */
@@ -408,10 +398,10 @@ robj *dbRandomKey(serverDb *db) {
         sds key = objectGetKey(valkey);
         robj *keyobj = createStringObject(key, sdslen(key));
         if (objectIsExpired(valkey)) {
-            if (allvolatile && (server.primary_host || server.import_mode || isPausedActions(PAUSE_ACTION_EXPIRE)) && --maxtries == 0) {
+            if (allvolatile && (server.import_mode || isPausedActions(PAUSE_ACTION_EXPIRE)) && --maxtries == 0) {
                 /* If the DB is composed only of keys with an expire set,
                  * it could happen that all the keys are already logically
-                 * expired in the replica, so the function cannot stop because
+                 * expired but not deleted, so the function cannot stop because
                  * expireIfNeeded() is false, nor it can stop because
                  * dictGetFairRandomKey() returns NULL (there are keys to return).
                  * To prevent the infinite loop we do some tries, but if there
@@ -554,13 +544,13 @@ void resetDbExpiryState(serverDb *db) {
     memset(db->expiry, 0, sizeof(db->expiry));
 }
 
-/* Remove all keys from the database(s) structure. The dbarray argument
- * may not be the server main DBs (could be a temporary DB).
+/* Remove all keys from the database(s) structure.
  *
  * The dbnum can be -1 if all the DBs should be emptied, or the specified
  * DB index if we want to empty only a single database.
  * The function returns the number of keys removed from the database(s). */
-long long emptyDbStructure(serverDb **dbarray, int dbnum, int async, void(callback)(hashtable *)) {
+long long emptyDbStructure(int dbnum, int async) {
+    serverDb **dbarray = server.db;
     long long removed = 0;
     int startdb, enddb;
 
@@ -578,9 +568,9 @@ long long emptyDbStructure(serverDb **dbarray, int dbnum, int async, void(callba
         if (async) {
             emptyDbAsync(dbarray[j]);
         } else {
-            kvstoreEmpty(dbarray[j]->keys, callback);
-            kvstoreEmpty(dbarray[j]->expires, callback);
-            kvstoreEmpty(dbarray[j]->keys_with_volatile_items, callback);
+            kvstoreEmpty(dbarray[j]->keys, NULL);
+            kvstoreEmpty(dbarray[j]->expires, NULL);
+            kvstoreEmpty(dbarray[j]->keys_with_volatile_items, NULL);
         }
         /* Because all keys of database are removed, reset average ttl. */
         resetDbExpiryState(dbarray[j]);
@@ -589,9 +579,7 @@ long long emptyDbStructure(serverDb **dbarray, int dbnum, int async, void(callba
     return removed;
 }
 
-/* Remove all keys from all the databases in a
- * server. If callback is given the function is called from
- * time to time to signal that work is in progress.
+/* Remove all keys from all the databases in a server.
  *
  * The dbnum can be -1 if all the DBs should be flushed, or the specified
  * DB number if we want to flush only a single database number.
@@ -603,7 +591,7 @@ long long emptyDbStructure(serverDb **dbarray, int dbnum, int async, void(callba
  * On success the function returns the number of keys removed from the
  * database(s). Otherwise, -1 is returned in the specific case the
  * DB number is out of range, and errno is set to EINVAL. */
-long long emptyData(int dbnum, int flags, void(callback)(hashtable *)) {
+long long emptyData(int dbnum, int flags) {
     int async = (flags & EMPTYDB_ASYNC);
     long long removed = 0;
 
@@ -621,7 +609,7 @@ long long emptyData(int dbnum, int flags, void(callback)(hashtable *)) {
     signalFlushedDb(dbnum, async);
 
     /* Empty the database structure. */
-    removed = emptyDbStructure(server.db, dbnum, async, callback);
+    removed = emptyDbStructure(dbnum, async);
 
     if (hotkeysEnabled()) {
         if (dbnum == -1)
@@ -630,36 +618,7 @@ long long emptyData(int dbnum, int flags, void(callback)(hashtable *)) {
             hotkeysPurgeDb(dbnum);
     }
 
-    if (dbnum == -1) flushReplicaKeysWithExpireList(async);
-
     return removed;
-}
-
-/* Discard tempDb array. It's always async. */
-void discardTempDb(serverDb **tempDb) {
-    /* Release temp DBs. */
-    emptyDbStructure(tempDb, -1, 1, NULL);
-    for (int i = 0; i < server.dbnum; i++) {
-        if (tempDb[i]) {
-            kvstoreRelease(tempDb[i]->keys);
-            kvstoreRelease(tempDb[i]->expires);
-            kvstoreRelease(tempDb[i]->keys_with_volatile_items);
-
-            /* These are expected to be empty on temporary databases */
-            serverAssert(dictSize(tempDb[i]->blocking_keys) == 0);
-            serverAssert(dictSize(tempDb[i]->blocking_keys_unblock_on_nokey) == 0);
-            serverAssert(dictSize(tempDb[i]->ready_keys) == 0);
-            serverAssert(dictSize(tempDb[i]->watched_keys) == 0);
-
-            dictRelease(tempDb[i]->blocking_keys);
-            dictRelease(tempDb[i]->blocking_keys_unblock_on_nokey);
-            dictRelease(tempDb[i]->ready_keys);
-            dictRelease(tempDb[i]->watched_keys);
-            zfree(tempDb[i]);
-            tempDb[i] = NULL;
-        }
-    }
-    zfree(tempDb);
 }
 
 int selectDb(client *c, int id) {
@@ -711,10 +670,6 @@ void signalFlushedDb(int dbid, int async) {
     }
 
     trackingInvalidateKeysOnFlush(async);
-
-    /* Changes in this method may take place in swapMainDbWithTempDb as well,
-     * where we execute similar calls, but with subtle differences as it's
-     * not simply flushing db. */
 }
 
 /*-----------------------------------------------------------------------------
@@ -752,13 +707,11 @@ int parseFlushCommandFlagsOrReply(client *c, int *flags) {
 
 /* Flushes the whole server data set. */
 void flushAllDataAndResetRDB(int flags) {
-    server.dirty += emptyData(-1, flags, NULL);
+    server.dirty += emptyData(-1, flags);
     if (isForkBgsaveInProgress()) killRDBChild();
     if (isForklessSaveInProgress()) forklessSaveCancel();
     if (server.saveparamslen > 0) {
-        rdbSaveInfo rsi, *rsiptr;
-        rsiptr = rdbPopulateSaveInfo(&rsi);
-        rdbSave(REPLICA_REQ_NONE, server.rdb_filename, rsiptr, RDBFLAGS_NONE);
+        rdbSave(server.rdb_filename, RDBFLAGS_NONE);
     }
 
 #if defined(USE_JEMALLOC)
@@ -777,11 +730,11 @@ void flushdbCommand(client *c) {
 
     if (parseFlushCommandFlagsOrReply(c, &flags) == C_ERR) return;
 
-    server.dirty += emptyData(c->db->id, flags, NULL);
+    server.dirty += emptyData(c->db->id, flags);
 
     /* Without the forceCommandPropagation, when DB was already empty,
-     * FLUSHDB will neither be replicated nor put into the AOF. */
-    forceCommandPropagation(c, PROPAGATE_REPL | PROPAGATE_AOF);
+     * FLUSHDB will not be put into the AOF. */
+    forceCommandPropagation(c);
 
     addReply(c, shared.ok);
 
@@ -803,8 +756,8 @@ void flushallCommand(client *c) {
     flushAllDataAndResetRDB(flags);
 
     /* Without the forceCommandPropagation, when DBs were already empty,
-     * FLUSHALL will neither be replicated nor put into the AOF. */
-    forceCommandPropagation(c, PROPAGATE_REPL | PROPAGATE_AOF);
+     * FLUSHALL will not be put into the AOF. */
+    forceCommandPropagation(c);
 
     addReply(c, shared.ok);
 }
@@ -1297,51 +1250,29 @@ void typeCommand(client *c) {
     addReplyStatus(c, getObjectTypeName(o));
 }
 
-/* SHUTDOWN [[NOSAVE | SAVE] [NOW] [FORCE] [SAFE] [FAILOVER] | ABORT] */
+/* SHUTDOWN [NOSAVE | SAVE] [FORCE] */
 void shutdownCommand(client *c) {
     int flags = SHUTDOWN_NOFLAGS;
-    int abort = 0;
     for (int i = 1; i < c->argc; i++) {
         if (!strcasecmp(objectGetVal(c->argv[i]), "nosave")) {
             flags |= SHUTDOWN_NOSAVE;
         } else if (!strcasecmp(objectGetVal(c->argv[i]), "save")) {
             flags |= SHUTDOWN_SAVE;
-        } else if (!strcasecmp(objectGetVal(c->argv[i]), "now")) {
-            flags |= SHUTDOWN_NOW;
         } else if (!strcasecmp(objectGetVal(c->argv[i]), "force")) {
             flags |= SHUTDOWN_FORCE;
-        } else if (!strcasecmp(objectGetVal(c->argv[i]), "abort")) {
-            abort = 1;
         } else {
             addReplyErrorObject(c, shared.syntaxerr);
             return;
         }
     }
-    if ((abort && flags != SHUTDOWN_NOFLAGS) || (flags & SHUTDOWN_NOSAVE && flags & SHUTDOWN_SAVE)) {
+    if (flags & SHUTDOWN_NOSAVE && flags & SHUTDOWN_SAVE) {
         /* Illegal combo. */
         addReplyErrorObject(c, shared.syntaxerr);
         return;
     }
 
-    if (abort) {
-        if (abortShutdown() == C_OK)
-            addReply(c, shared.ok);
-        else
-            addReplyError(c, "No shutdown in progress.");
-        return;
-    }
-
-    if (!(flags & SHUTDOWN_NOW) && c->flag.deny_blocking) {
-        addReplyError(c, "SHUTDOWN without NOW or ABORT isn't allowed for DENY BLOCKING client");
-        return;
-    }
-
-    /* Clear pending_command to avoid re-execution. */
-    c->flag.pending_command = 0;
-    blockClientShutdown(c);
     if (prepareForShutdown(c, flags) == C_OK) exit(0);
-    /* If we're here, then shutdown is ongoing (the client is still blocked) or
-     * failed (the client has received an error). */
+    addReplyError(c, "Errors trying to SHUTDOWN. Check logs.");
 }
 
 void renameGenericCommand(client *c, int nx) {
@@ -1374,7 +1305,7 @@ void renameGenericCommand(client *c, int nx) {
     }
     dbDelete(c->db, c->argv[1]);
     dbAdd(c->db, c->argv[2], &o);
-    if (expire != -1) o = setExpire(c, c->db, c->argv[2], expire);
+    if (expire != -1) o = setExpire(c->db, c->argv[2], expire);
     signalModifiedKey(c, c->db, c->argv[1]);
     signalModifiedKey(c, c->db, c->argv[2]);
     notifyKeyspaceEvent(NOTIFY_GENERIC, "rename_from", c->argv[1], c->db->id);
@@ -1452,7 +1383,7 @@ void moveCommand(client *c) {
     dbDelete(src, c->argv[1]); /* ref counter = 1 */
 
     setKey(c, dst, c->argv[1], &o, set_key_flags);
-    if (expire != -1) o = setExpire(c, dst, c->argv[1], expire);
+    if (expire != -1) o = setExpire(dst, c->argv[1], expire);
 
     /* OK! key moved */
     signalModifiedKey(c, src, c->argv[1]);
@@ -1545,7 +1476,7 @@ void copyCommand(client *c) {
     }
 
     dbAdd(dst, newkey, &newobj);
-    if (expire != -1) newobj = setExpire(c, dst, newkey, expire);
+    if (expire != -1) newobj = setExpire(dst, newkey, expire);
 
     /* OK! key copied */
     signalModifiedKey(c, dst, c->argv[2]);
@@ -1664,58 +1595,6 @@ int dbSwapDatabases(int id1, int id2) {
     return C_OK;
 }
 
-/* Logically, this discards (flushes) the old main database, and apply the newly loaded
- * database (temp) as the main (active) database, the actual freeing of old database
- * (which will now be placed in the temp one) is done later. */
-void swapMainDbWithTempDb(serverDb **tempDb) {
-    /* The old main DB stops being the active keyspace here. Synchronously tear
-     * down any background iterators (e.g. a forkless save) borrowing live
-     * references into it, before the old keyspace is handed off to be freed. */
-    bgIteration_flushall();
-
-    for (int i = 0; i < server.dbnum; i++) {
-        if (tempDb[i] == NULL && server.db[i] == NULL) continue;
-        if (tempDb[i] == NULL) tempDb[i] = createDatabase(i);
-        if (server.db[i] == NULL) server.db[i] = createDatabase(i);
-        serverDb aux = *server.db[i];
-        serverDb *activedb = server.db[i], *newdb = tempDb[i];
-
-        /* Swapping databases should make transaction fail if there is any
-         * client watching keys. */
-        touchAllWatchedKeysInDb(activedb, newdb);
-
-        /* Try to unblock any XREADGROUP clients if the key no longer exists. */
-        scanDatabaseForDeletedKeys(activedb, newdb);
-
-        /* Swap hash tables. Note that we don't swap blocking_keys,
-         * ready_keys and watched_keys, since clients
-         * remain in the same DB they were. */
-        activedb->keys = newdb->keys;
-        activedb->expires = newdb->expires;
-        activedb->keys_with_volatile_items = newdb->keys_with_volatile_items;
-        copyDbExpiry(activedb, newdb);
-
-        newdb->keys = aux.keys;
-        newdb->expires = aux.expires;
-        newdb->keys_with_volatile_items = aux.keys_with_volatile_items;
-        copyDbExpiry(newdb, &aux);
-
-        /* Now we need to handle clients blocked on lists: as an effect
-         * of swapping the two DBs, a client that was waiting for list
-         * X in a given DB, may now actually be unblocked if X happens
-         * to exist in the new version of the DB, after the swap.
-         *
-         * However normally we only do this check for efficiency reasons
-         * in dbAdd() when a list is created. So here we need to rescan
-         * the list of clients blocked on lists and signal lists as ready
-         * if needed. */
-        scanDatabaseForReadyKeys(activedb);
-    }
-
-    trackingInvalidateKeysOnFlush(1);
-    flushReplicaKeysWithExpireList(1);
-}
-
 /* SWAPDB db1 db2 */
 void swapdbCommand(client *c) {
     int id1, id2;
@@ -1752,14 +1631,12 @@ int removeExpire(serverDb *db, robj *key) {
     return 0;
 }
 
-/* Set an expire to the specified key. If the expire is set in the context
- * of a user calling a command 'c' is the client; otherwise 'c' is set
- * to NULL. The 'when' parameter is the absolute unix time in milliseconds
+/* Set an expire to the specified key. The 'when' parameter is the absolute unix time in milliseconds
  * after which the key will no longer be considered valid.
  *
  * This function may reallocate the value. The new allocation is returned and
  * the old object's reference counter is decremented and possibly freed. */
-robj *setExpire(client *c, serverDb *db, robj *key, long long when) {
+robj *setExpire(serverDb *db, robj *key, long long when) {
     /* TODO: Add val as a parameter to this function, to avoid looking it up. */
     robj *val;
 
@@ -1795,8 +1672,6 @@ robj *setExpire(client *c, serverDb *db, robj *key, long long when) {
         serverAssert(added);
     }
 
-    int writable_replica = server.primary_host && server.repl_replica_ro == 0;
-    if (c && writable_replica && !c->flag.primary) rememberReplicaKeyWithExpire(db, key);
     return val;
 }
 
@@ -1851,13 +1726,13 @@ void deleteExpiredKeyFromOverwriteAndPropagate(client *c, robj *keyobj) {
     server.stat_expiredkeys++;
 }
 
-/* Propagate an implicit key deletion into replicas and the AOF file.
- * When a key was deleted in the primary by eviction, expiration or a similar
+/* Propagate an implicit key deletion into the AOF file.
+ * When a key was deleted by eviction, expiration or a similar
  * mechanism a DEL/UNLINK operation for this key is sent
- * to all the replicas and the AOF file if enabled.
+ * to the AOF file if enabled.
  *
- * This way the key deletion is centralized in one place, and since both
- * AOF and the replication link guarantee operation ordering, everything
+ * This way the key deletion is centralized in one place, and since the
+ * AOF guarantees operation ordering, everything
  * will be consistent even if we allow write operations against deleted
  * keys.
  *
@@ -1876,12 +1751,12 @@ void propagateDeletion(serverDb *db, robj *key, int lazy) {
     argv[0] = lazy ? shared.unlink : shared.del;
     argv[1] = key;
 
-    alsoPropagate(db->id, argv, 2, PROPAGATE_AOF | PROPAGATE_REPL);
+    alsoPropagate(db->id, argv, 2);
 }
 
 #define EXPIRE_BULK_LIMIT ((size_t)1024) /* Maximum number of fields to active-expire (per replicated HDEL command */
 
-/* Propagate HDEL commands for deleted hash fields to AOF and replicas.
+/* Propagate HDEL commands for deleted hash fields to AOF.
  *
  * This function builds and propagates a single HDEL command with multiple fields
  * for the given hash object `o`. It constructs the command using the field names, and sends it via alsoPropagate().
@@ -1899,7 +1774,7 @@ int propagateFieldsDeletion(serverDb *db, robj *o, size_t n_fields, robj *fields
         argv[argc++] = fields[i];
     }
 
-    alsoPropagate(db->id, argv, argc, PROPAGATE_AOF | PROPAGATE_REPL);
+    alsoPropagate(db->id, argv, argc);
     for (int i = 0; i < argc; i++) {
         decrRefCount(argv[i]);
     }
@@ -1967,7 +1842,7 @@ static int objectIsExpired(robj *val) {
     /* Don't expire anything while loading. It will be done later. */
     if (server.loading) return 0;
     if (!timestampIsExpired(objectGetExpire(val))) return 0;
-    if (server.primary_host == NULL && server.import_mode) {
+    if (server.import_mode) {
         if (server.current_client && server.current_client->flag.import_source) return 0;
     }
     return 1;
@@ -1985,7 +1860,7 @@ static int keyIsExpiredWithDictIndex(serverDb *db, robj *key, int dict_index) {
     if (!keyIsExpiredWithDictIndexImpl(db, key, dict_index)) return 0;
 
     /* See expireIfNeededWithDictIndex for more details. */
-    if (server.primary_host == NULL && server.import_mode) {
+    if (server.import_mode) {
         if (server.current_client && server.current_client->flag.import_source) return 0;
     }
     return 1;
@@ -2029,23 +1904,9 @@ static keyStatus expireIfNeededWithDictIndex(serverDb *db, robj *key, robj *val,
  * it still exists in the database. The main way this function is called
  * is via lookupKey*() family of functions.
  *
- * The behavior of the function depends on the replication role of the
- * instance, because by default replicas do not delete expired keys. They
- * wait for DELs from the primary for consistency matters. However even
- * replicas will try to have a coherent return value for the function,
- * so that read commands executed in the replica side will be able to
- * behave like if the key is expired even if still present (because the
- * primary has yet to propagate the DEL).
- *
- * In primary as a side effect of finding a key which is expired, such
- * key will be evicted from the database. Also this may trigger the
- * propagation of a DEL/UNLINK command in AOF / replication stream.
- *
- * On replicas, this function does not delete expired keys by default, but
- * it still returns KEY_EXPIRED if the key is logically expired. To force deletion
- * of logically expired keys even on replicas, use the EXPIRE_FORCE_DELETE_EXPIRED
- * flag. Note though that if the current client is executing
- * replicated commands from the primary, keys are never considered expired.
+ * As a side effect of finding a key which is expired, such key will be
+ * evicted from the database. Also this may trigger the propagation of a
+ * DEL/UNLINK command in AOF.
  *
  * On the other hand, if you just want expiration check, but need to avoid
  * the actual key deletion and propagation of the deletion, use the

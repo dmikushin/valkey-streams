@@ -26,19 +26,13 @@ if {$system_name eq {linux}} {
             set base [get_oom_score_adj]
 
             # Enable oom-score-adj, check defaults
-            r config set oom-score-adj-values "10 20 30"
+            r config set oom-score-adj-values "10 30"
             r config set oom-score-adj yes
 
             assert {[get_oom_score_adj] == [expr $base + 10]}
 
             # Modify current class
-            r config set oom-score-adj-values "15 20 30"
-            assert {[get_oom_score_adj] == [expr $base + 15]}
-
-            # Check replica class
-            r replicaof localhost 1
-            assert {[get_oom_score_adj] == [expr $base + 20]}
-            r replicaof no one
+            r config set oom-score-adj-values "15 30"
             assert {[get_oom_score_adj] == [expr $base + 15]}
 
             # Check child process
@@ -67,7 +61,7 @@ if {$system_name eq {linux}} {
             test {CONFIG SET oom-score-adj handles configuration failures} {
                 # Bad config
                 r config set oom-score-adj no
-                r config set oom-score-adj-values "-1000 -1000 -1000"
+                r config set oom-score-adj-values "-1000 -1000"
 
                 # Make sure it fails
                 catch {r config set oom-score-adj yes} e
@@ -77,15 +71,15 @@ if {$system_name eq {linux}} {
                 assert {[r config get oom-score-adj] == "oom-score-adj no"}
 
                 # Fix config
-                r config set oom-score-adj-values "0 100 100"
+                r config set oom-score-adj-values "0 100"
                 r config set oom-score-adj yes
 
                 # Make sure it fails
-                catch {r config set oom-score-adj-values "-1000 -1000 -1000"} e
+                catch {r config set oom-score-adj-values "-1000 -1000"} e
                 assert_match {*Failed*} $e
 
                 # Make sure previous values remain
-                assert {[r config get oom-score-adj-values] == {oom-score-adj-values {0 100 100}}}
+                assert {[r config get oom-score-adj-values] == {oom-score-adj-values {0 100}}}
             }
         } else {
             # Restore the original oom_score_adj value
@@ -105,7 +99,7 @@ if {$system_name eq {linux}} {
             set_oom_score_adj $other_val2
             assert_equal [get_oom_score_adj] $other_val2
 
-            r config set oom-score-adj-values "$other_val1 $other_val1 $other_val1"
+            r config set oom-score-adj-values "$other_val1 $other_val1"
             
             assert_equal [get_oom_score_adj] $other_val2
         }
@@ -116,7 +110,7 @@ if {$system_name eq {linux}} {
             set_oom_score_adj $custom_oom
             assert_equal [get_oom_score_adj] $custom_oom
 
-            r config set oom-score-adj-values "9 9 9" oom-score-adj yes
+            r config set oom-score-adj-values "9 9" oom-score-adj yes
             assert_equal [get_oom_score_adj] [expr 9+$custom_oom]
 
             r config set oom-score-adj no
@@ -128,17 +122,17 @@ if {$system_name eq {linux}} {
             set base_oom [get_oom_score_adj]
 
             set custom_oom 9
-            r config set oom-score-adj-values "$custom_oom $custom_oom $custom_oom" oom-score-adj relative
+            r config set oom-score-adj-values "$custom_oom $custom_oom" oom-score-adj relative
             assert_equal [get_oom_score_adj] [expr $base_oom+$custom_oom]
 
             set custom_oom [expr [get_oom_score_adj] + 1]
-            r config set oom-score-adj-values "$custom_oom $custom_oom $custom_oom" oom-score-adj absolute
+            r config set oom-score-adj-values "$custom_oom $custom_oom" oom-score-adj absolute
             assert_equal [get_oom_score_adj] $custom_oom
         }
 
         test {CONFIG SET out-of-range oom score} {
-            assert_error {ERR *must be between -2000 and 2000*} {r config set oom-score-adj-values "-2001 -2001 -2001"} 
-            assert_error {ERR *must be between -2000 and 2000*} {r config set oom-score-adj-values "2001 2001 2001"} 
+            assert_error {ERR *must be between -2000 and 2000*} {r config set oom-score-adj-values "-2001 -2001"} 
+            assert_error {ERR *must be between -2000 and 2000*} {r config set oom-score-adj-values "2001 2001"} 
         }
     }
 }

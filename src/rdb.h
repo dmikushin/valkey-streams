@@ -54,12 +54,6 @@ typedef enum {
     LOAD_CMD_ERR          /* Failed: other. */
 } loadCommandResult;
 
-/* Where loadCommandFromArgv() commands come from */
-typedef enum {
-    LOAD_CMD_SOURCE_AOF,        /* Replaying an AOF. */
-    LOAD_CMD_SOURCE_INLINE_REPL /* Replaying inline replication commands from an RDB. */
-} loadCommandSource;
-
 /* The current RDB version. When the format changes in a way that is no longer
  * backward compatible this number gets incremented.
  *
@@ -166,8 +160,6 @@ enum RdbType {
 
 /* Special RDB opcodes (saved/loaded with rdbSaveType/rdbLoadType).
  * These are special RDB types, but they start from 255 and grow down. */
-#define RDB_OPCODE_UPDATE 242          /* Inline replication command during forkless sync. \
-                                        * Followed by a RESP-encoded command name and arguments. */
 #define RDB_OPCODE_IDLE 248            /* LRU idle time. */
 #define RDB_OPCODE_FREQ 249            /* LFU frequency. */
 #define RDB_OPCODE_AUX 250             /* RDB aux field. */
@@ -186,9 +178,7 @@ enum RdbType {
 /* flags on the purpose of rdb save or load */
 #define RDBFLAGS_NONE 0                 /* No special RDB loading or saving. */
 #define RDBFLAGS_AOF_PREAMBLE (1 << 0)  /* Load/save the RDB as AOF preamble. */
-#define RDBFLAGS_REPLICATION (1 << 1)   /* Load/save for SYNC. */
 #define RDBFLAGS_ALLOW_DUP (1 << 2)     /* Allow duplicated keys when loading.*/
-#define RDBFLAGS_FEED_REPL (1 << 3)     /* Feed replication stream when loading.*/
 #define RDBFLAGS_KEEP_CACHE (1 << 4)    /* Don't reclaim cache after rdb file is generated */
 #define RDBFLAGS_EMPTY_DATA (1 << 5)    /* Flush the database after validating magic and rdb version*/
 #define RDBFLAGS_FORKLESS_SAVE (1 << 6) /* Save is performed by forkless save (background thread). */
@@ -215,17 +205,16 @@ uint64_t rdbLoadLen(rio *rdb, int *isencoded);
 int rdbLoadLenByRef(rio *rdb, int *isencoded, uint64_t *lenptr);
 int rdbGetObjectType(robj *o, int rdbver);
 int rdbLoadObjectType(rio *rdb);
-int rdbLoad(char *filename, rdbSaveInfo *rsi, int rdbflags);
-int rdbSaveBackground(int req, char *filename, rdbSaveInfo *rsi, int rdbflags);
+int rdbLoad(char *filename, int rdbflags);
+int rdbSaveBackground(char *filename, int rdbflags);
 int rdbStartBgsave(int bgsave_type);
 int resolveBgsaveType(void);
-int rdbSaveToReplicasSockets(int req, int rdbver, compressionAlgo compr, rdbSaveInfo *rsi);
 void rdbRemoveTempFile(pid_t childpid, int from_signal);
 compressionAlgo rdbCompressionAlgorithm(rdb_compression_mode mode);
-int rdbSave(int req, char *filename, rdbSaveInfo *rsi, int rdbflags);
+int rdbSave(char *filename, int rdbflags);
 ssize_t rdbSaveObject(rio *rdb, robj *o, unsigned char type);
 size_t rdbSavedObjectLen(robj *o);
-robj *rdbLoadObject(int rdbtype, rio *rdb, sds key, int dbid, int *error, int rdbflags, mstime_t now);
+robj *rdbLoadObject(int rdbtype, rio *rdb, int *error, int rdbflags, mstime_t now);
 void backgroundSaveDoneHandler(int exitcode, int bysignal);
 int rdbSaveKeyValuePair(rio *rdb, robj *key, robj *val, long long expiretime, int dbid, int rdbver);
 robj *rdbLoadStringObject(rio *rdb);
@@ -234,12 +223,7 @@ ssize_t rdbSaveRawString(rio *rdb, unsigned char *s, size_t len);
 void *rdbGenericLoadStringObject(rio *rdb, int flags, size_t *lenptr);
 int rdbSaveBinaryDoubleValue(rio *rdb, double val);
 int rdbLoadBinaryDoubleValue(rio *rdb, double *val);
-int rdbLoadRio(rio *rdb, int rdbflags, rdbSaveInfo *rsi, const char *filename);
-int rdbLoadRioWithLoadingCtx(rio *rdb,
-                             int rdbflags,
-                             rdbSaveInfo *rsi,
-                             rdbLoadingCtx *rdb_loading_ctx,
-                             const char *filename);
+int rdbLoadRio(rio *rdb, int rdbflags, const char *filename);
 bool rdbRioHasCorruptCompressedInput(rio *rdb);
 bool rdbRioHasInternalStreamReaderError(rio *rdb);
 void rdbReportCorruptCompressedStream(const char *source);
@@ -259,19 +243,14 @@ rdbStreamReaderInitResult rdbInitStreamReader(rio *rdb,
                                               bool skip_codec_checksum_validation,
                                               compressionAlgo *algo);
 void rdbFreeStreamReader(rio *rdb, streamReader *reader);
-int rdbSaveRio(compressionAlgo compression_algo, int req, int rdbver, rio *rdb, int *error, int rdbflags, rdbSaveInfo *rsi);
-int rdbSaveInfoAuxFields(rio *rdb, int rdbflags, rdbSaveInfo *rsi);
-int rdbSaveInfoReplAuxFields(rio *rdb, rdbSaveInfo *rsi);
+int rdbSaveRio(compressionAlgo compression_algo, int rdbver, rio *rdb, int *error, int rdbflags);
+int rdbSaveInfoAuxFields(rio *rdb, int rdbflags);
 ssize_t rdbSaveAuxFieldStrStr(rio *rdb, char *key, char *val);
 ssize_t rdbSaveAuxFieldStrInt(rio *rdb, char *key, long long val);
-rdbSaveInfo *rdbPopulateSaveInfo(rdbSaveInfo *rsi);
-void replicationEmptyDbCallback(hashtable *ht);
 ssize_t rdbSaveDbSizeHints(rio *rdb, serverDb *db, int include_importing);
-int rdbWriteHeader(rio *rdb, int rdbver, int rdbflags, rdbSaveInfo *rsi);
+int rdbWriteHeader(rio *rdb, int rdbver, int rdbflags);
 int rdbWriteEofAndChecksum(rio *rdb);
-int rdbWriteEofMarkStart(rio *rdb, char *eofmark);
-int rdbWriteEofMarkEnd(rio *rdb, const char *eofmark);
-void rdbRecordStartMetrics(int bgsave_type, int write_target);
+void rdbRecordStartMetrics(int bgsave_type);
 void rdbRecordEndMetrics(int bgsave_type, int status, time_t save_end);
 void rdbClearSaveState(time_t save_end);
 
@@ -282,6 +261,6 @@ respParseResult parseRespCommandFromReader(size_t (*read_fn)(void *ctx, void *bu
                                            int *argc_out,
                                            robj ***argv_out);
 struct client *createAOFClient(void);
-loadCommandResult loadCommandFromArgv(client *fakeClient, robj **argv, int argc, loadCommandSource source, sds *err);
+loadCommandResult loadCommandFromArgv(client *fakeClient, robj **argv, int argc, sds *err);
 
 #endif

@@ -8,8 +8,7 @@
         "container": "CLIENT",
         "function": "clientCachingCommand",
         "command_flags": [
-            "LOADING",
-            "STALE"
+            "LOADING"
         ],
         "acl_categories": [
             "CONNECTION",

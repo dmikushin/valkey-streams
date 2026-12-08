@@ -212,39 +212,6 @@ proc wait_for_sync {r {maxtries 50} {delay 100}} {
     }
 }
 
-proc wait_replica_online r {
-    wait_for_condition 50 100 {
-        [string match "*slave0:*,state=online*" [$r info replication]]
-    } else {
-        fail "replica didn't online in time"
-    }
-}
-
-proc check_replica_acked_ofs {primary replica_host replica_port} {
-    set infostr [$primary info replication]
-    set master_repl_offset [getInfoProperty $infostr master_repl_offset]
-    if {[regexp -lineanchor "^slave\\d+:ip=$replica_host,port=$replica_port,state=online,offset=(\\d+).*\r\n" $infostr _ offset]} {
-        if {$master_repl_offset == $offset} {
-            return 1
-        }
-        return 0
-    }
-    return 0
-}
-
-proc wait_replica_acked_ofs {primary replica replica_host replica_port} {
-    $primary config set repl-ping-replica-period 3600
-    $replica config set hz 500
-    wait_for_condition 1000 50 {
-        [check_replica_acked_ofs $primary $replica_host $replica_port] eq 1
-    } else {
-        puts "INFO REPLICATION: [$primary info replication]"
-        fail "replica $replica_host:$replica_port acked offset didn't match in time"
-    }
-    $primary config set repl-ping-replica-period 10
-    $replica config set hz 10
-}
-
 proc wait_for_ofs_sync {r1 r2 {maxtries 50} {delay 100}} {
     wait_for_condition $maxtries $delay {
         [status $r1 master_repl_offset] eq [status $r2 master_repl_offset]
@@ -686,15 +653,6 @@ proc start_write_load {host port seconds} {
     set tclsh [info nameofexecutable]
     set db [expr {$::singledb ? 0 : 9}]
     exec $tclsh tests/helpers/gen_write_load.tcl $host $port $seconds $::tls $db "" &
-}
-
-# Execute a background process writing only one key for the specified number
-# of seconds to the specified Redis instance. This load handler is useful for
-# tests which requires heavy replication stream but no memory load. 
-proc start_one_key_write_load {host port seconds key} {
-    set tclsh [info nameofexecutable]
-    set db [expr {$::singledb ? 0 : 9}]
-    exec $tclsh tests/helpers/gen_write_load.tcl $host $port $seconds $::tls $db $key &
 }
 
 # Stop a process generating write load executed with start_write_load.

@@ -154,8 +154,6 @@ start_server {tags {"commandlog"} overrides {commandlog-execution-slower-than 10
         r config set commandlog-execution-slower-than 0
         r commandlog reset slow
         catch {r acl setuser "slowlog test user" +get +set} _
-        r config set primaryuser ""
-        r config set primaryauth ""
         r config set requirepass ""
         r config set tls-key-file-pass ""
         r config set tls-client-key-file-pass ""
@@ -168,11 +166,9 @@ start_server {tags {"commandlog"} overrides {commandlog-execution-slower-than 10
 
         # Make sure normal configs work, but the two sensitive
         # commands are omitted or redacted
-        assert_equal 11 [llength $slowlog_resp]
-        assert_equal {commandlog reset slow} [lindex [lindex $slowlog_resp 10] 3]
-        assert_equal {acl setuser (redacted) (redacted) (redacted)} [lindex [lindex $slowlog_resp 9] 3]
-        assert_equal {config set primaryuser (redacted)} [lindex [lindex $slowlog_resp 8] 3]
-        assert_equal {config set primaryauth (redacted)} [lindex [lindex $slowlog_resp 7] 3]
+        assert_equal 9 [llength $slowlog_resp]
+        assert_equal {commandlog reset slow} [lindex [lindex $slowlog_resp 8] 3]
+        assert_equal {acl setuser (redacted) (redacted) (redacted)} [lindex [lindex $slowlog_resp 7] 3]
         assert_equal {config set requirepass (redacted)} [lindex [lindex $slowlog_resp 6] 3]
         assert_equal {config set tls-key-file-pass (redacted)} [lindex [lindex $slowlog_resp 5] 3]
         assert_equal {config set tls-client-key-file-pass (redacted)} [lindex [lindex $slowlog_resp 4] 3]

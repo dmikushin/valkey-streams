@@ -8,8 +8,7 @@
         "function": "hotkeysGetCommand",
         "command_flags": [
             "ADMIN",
-            "LOADING",
-            "STALE"
+            "LOADING"
         ],
         "acl_categories": [
             "ADMIN",

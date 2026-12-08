@@ -78,8 +78,7 @@ static unsigned int bio_job_to_worker[] = {
     [BIO_AOF_FSYNC] = 1,
     [BIO_CLOSE_AOF] = 1,
     [BIO_LAZY_FREE] = 2,
-    [BIO_RDB_SAVE] = 3,
-    [BIO_TLS_RELOAD] = 4, /* only used when BUILD_TLS=yes */
+    [BIO_TLS_RELOAD] = 3, /* only used when BUILD_TLS=yes */
 };
 
 typedef struct {
@@ -92,7 +91,6 @@ static bio_worker_data bio_workers[] = {
     {"bio_close_file"},
     {"bio_aof"},
     {"bio_lazy_free"},
-    {"bio_rdb_save"},
     {"bio_tls_reload"}, /* only used when BUILD_TLS=yes */
 };
 static const bio_worker_data *const bio_worker_end = bio_workers + (sizeof bio_workers / sizeof *bio_workers);
@@ -118,7 +116,6 @@ typedef union bio_job {
     struct {
         int type;
         int fd;                          /* Fd for file based background jobs */
-        long long offset;                /* A job-specific offset, if applicable */
         unsigned need_fsync : 1;         /* A flag to indicate that a fsync is required before
                                           * the file is closed. */
         unsigned need_reclaim_cache : 1; /* A flag to indicate that reclaim cache is required before
@@ -130,13 +127,6 @@ typedef union bio_job {
         lazy_free_fn *free_fn; /* Function that will free the provided arguments */
         void *free_args[];     /* List of arguments to be passed to the free function */
     } free_args;
-
-    struct {
-        int type;
-        connection *conn;            /* Connection to download the RDB from */
-        int is_dual_channel;         /* Single vs dual channel */
-        compressionAlgo target_algo; /* Target on-disk codec, resolved when the job was created */
-    } save_to_disk_args;
 
     struct {
         int type;
@@ -208,31 +198,49 @@ void bioCreateCloseJob(int fd, int need_fsync, int need_reclaim_cache) {
     bioSubmitJob(BIO_CLOSE_FILE, job);
 }
 
-void bioCreateCloseAofJob(int fd, long long offset, int need_reclaim_cache) {
+/* Plain unlink() can block for quite some time in order to actually apply
+ * the file deletion to the filesystem. This call removes the file in a
+ * background thread instead. We actually just do close() in the thread,
+ * by using the fact that if there is another instance of the same file open,
+ * the foreground unlink() will only remove the fs name, and deleting the
+ * file's storage space will only happen once the last reference is lost. */
+int bg_unlink(const char *filename) {
+    int fd = open(filename, O_RDONLY | O_NONBLOCK);
+    if (fd == -1) {
+        /* Can't open the file? Fall back to unlinking in the main thread. */
+        return unlink(filename);
+    } else {
+        /* The following unlink() removes the name but doesn't free the
+         * file contents because a process still has it open. */
+        int retval = unlink(filename);
+        if (retval == -1) {
+            /* If we got an unlink error, we just return it, closing the
+             * new reference we have to the file. */
+            int old_errno = errno;
+            close(fd); /* This would overwrite our errno. So we saved it. */
+            errno = old_errno;
+            return -1;
+        }
+        bioCreateCloseJob(fd, 0, 0);
+        return 0; /* Success. */
+    }
+}
+
+void bioCreateCloseAofJob(int fd, int need_reclaim_cache) {
     bio_job *job = allocBioJob(0);
     job->fd_args.fd = fd;
-    job->fd_args.offset = offset;
     job->fd_args.need_fsync = 1;
     job->fd_args.need_reclaim_cache = need_reclaim_cache;
 
     bioSubmitJob(BIO_CLOSE_AOF, job);
 }
 
-void bioCreateFsyncJob(int fd, long long offset, int need_reclaim_cache) {
+void bioCreateFsyncJob(int fd, int need_reclaim_cache) {
     bio_job *job = allocBioJob(0);
     job->fd_args.fd = fd;
-    job->fd_args.offset = offset;
     job->fd_args.need_reclaim_cache = need_reclaim_cache;
 
     bioSubmitJob(BIO_AOF_FSYNC, job);
-}
-
-void bioCreateSaveRDBToDiskJob(connection *conn, int is_dual_channel, compressionAlgo target_algo) {
-    bio_job *job = allocBioJob(0);
-    job->save_to_disk_args.conn = conn;
-    job->save_to_disk_args.is_dual_channel = is_dual_channel;
-    job->save_to_disk_args.target_algo = target_algo;
-    bioSubmitJob(BIO_RDB_SAVE, job);
 }
 
 void bioCreateTlsReloadJob(void) {
@@ -290,7 +298,6 @@ void *bioProcessBackgroundJobs(void *arg) {
                 }
             } else {
                 atomic_store_explicit(&server.aof_bio_fsync_status, C_OK, memory_order_relaxed);
-                atomic_store_explicit(&server.fsynced_reploff_pending, job->fd_args.offset, memory_order_relaxed);
             }
 
             if (job->fd_args.need_reclaim_cache) {
@@ -301,9 +308,6 @@ void *bioProcessBackgroundJobs(void *arg) {
             if (job_type == BIO_CLOSE_AOF) close(job->fd_args.fd);
         } else if (job_type == BIO_LAZY_FREE) {
             job->free_args.free_fn(job->free_args.free_args);
-        } else if (job_type == BIO_RDB_SAVE) {
-            replicaReceiveRDBFromPrimaryToDisk(job->save_to_disk_args.conn, job->save_to_disk_args.is_dual_channel,
-                                               job->save_to_disk_args.target_algo);
         } else if (job_type == BIO_TLS_RELOAD) {
 #ifdef USE_OPENSSL
             tlsConfigureAsync();
@@ -321,13 +325,6 @@ void *bioProcessBackgroundJobs(void *arg) {
 /* Return the number of pending jobs of the specified type. */
 unsigned long bioPendingJobsOfType(int type) {
     return atomic_load(&bio_jobs_counter[type]);
-}
-
-/* Wait for the job queue of the worker for jobs of specified type to become empty. */
-void bioDrainWorker(int type) {
-    while (bioPendingJobsOfType(type) > 0) {
-        usleep(100);
-    }
 }
 
 /* Kill the running bio threads in an unclean way. This function should be
@@ -349,6 +346,3 @@ void bioKillThreads(void) {
     }
 }
 
-int inBioThread(void) {
-    return bio_worker_num != 0;
-}

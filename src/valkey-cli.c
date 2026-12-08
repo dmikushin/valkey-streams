@@ -148,17 +148,14 @@ static struct config {
     int latency_history;
     int lru_test_mode;
     long long lru_test_sample_size;
-    int replica_mode;
     int pipe_mode;
     int pipe_timeout;
-    int getrdb_mode;
     int stat_mode;
     int scan_mode;
     int count;
     int intrinsic_latency_mode;
     int intrinsic_latency_duration;
     sds pattern;
-    char *rdb_filename;
     int bigkeys;
     int memkeys;
     unsigned memkeys_samples;
@@ -198,7 +195,6 @@ static struct pref {
 
 static volatile sig_atomic_t force_cancel_loop = 0;
 static void usage(int err);
-static void replicaMode(int send_sync);
 static int cliConnect(int flags);
 
 static char *getInfoField(char *info, char *field);
@@ -2141,7 +2137,6 @@ static int cliSendCommand(int argc, char **argv, long repeat) {
         (!strcasecmp(command, "subscribe") || !strcasecmp(command, "psubscribe") || !strcasecmp(command, "ssubscribe"));
     int is_unsubscribe = (!strcasecmp(command, "unsubscribe") || !strcasecmp(command, "punsubscribe") ||
                           !strcasecmp(command, "sunsubscribe"));
-    if (!strcasecmp(command, "sync") || !strcasecmp(command, "psync")) config.replica_mode = 1;
 
     /* Set up argument length */
     argvlen = zmalloc(argc * sizeof(size_t));
@@ -2176,14 +2171,6 @@ static int cliSendCommand(int argc, char **argv, long repeat) {
             num_expected_pubsub_push = argc > 1 ? argc - 1 : 1;
             /* Unset our default PUSH handler so this works in RESP2/RESP3 */
             valkeySetPushCallback(context, NULL);
-        }
-
-        if (config.replica_mode) {
-            printf("Entering replica output mode...  (press Ctrl-C to quit)\n");
-            replicaMode(0);
-            config.replica_mode = 0;
-            zfree(argvlen);
-            return VALKEY_ERR; /* Error = replicaMode lost connection to primary */
         }
 
         /* Read response, possibly skipping pubsub/push messages. */
@@ -2402,8 +2389,6 @@ static int parseOptions(int argc, char **argv) {
         } else if (!strcmp(argv[i], "--lru-test") && !lastarg) {
             config.lru_test_mode = 1;
             config.lru_test_sample_size = strtoll(argv[++i], NULL, 10);
-        } else if (!strcmp(argv[i], "--slave") || !strcmp(argv[i], "--replica")) {
-            config.replica_mode = 1;
         } else if (!strcmp(argv[i], "--stat")) {
             config.stat_mode = 1;
         } else if (!strcmp(argv[i], "--scan")) {
@@ -2423,9 +2408,6 @@ static int parseOptions(int argc, char **argv) {
         } else if (!strcmp(argv[i], "--intrinsic-latency") && !lastarg) {
             config.intrinsic_latency_mode = 1;
             config.intrinsic_latency_duration = atoi(argv[++i]);
-        } else if (!strcmp(argv[i], "--rdb") && !lastarg) {
-            config.getrdb_mode = 1;
-            config.rdb_filename = argv[++i];
         } else if (!strcmp(argv[i], "--pipe")) {
             config.pipe_mode = 1;
         } else if (!strcmp(argv[i], "--pipe-timeout") && !lastarg) {
@@ -2684,9 +2666,6 @@ static void usage(int err) {
             "  --latency-dist     Shows latency as a spectrum, requires xterm 256 colors.\n"
             "                     Default time interval is 1 sec. Change it using -i.\n"
             "  --lru-test <keys>  Simulate a cache workload with an 80-20 distribution.\n"
-            "  --replica          Simulate a replica showing commands received from the primaries.\n"
-            "  --rdb <filename>   Transfer an RDB dump from remote server to local file.\n"
-            "                     Use filename of \"-\" to write to stdout.\n"
             "  --pipe             Transfer raw RESP protocol from stdin to server.\n"
             "  --pipe-timeout <n> In --pipe mode, abort with error if after sending all data.\n"
             "                     no reply is received within <n> seconds.\n"
@@ -3238,284 +3217,6 @@ static void latencyDistMode(void) {
         }
         usleep(LATENCY_SAMPLE_RATE * 1000);
     }
-}
-
-/*------------------------------------------------------------------------------
- * Replica mode
- *--------------------------------------------------------------------------- */
-
-#define RDB_EOF_MARK_SIZE 40
-
-int sendReplconf(const char *arg1, const char *arg2) {
-    int res = 1;
-    fprintf(stderr, "sending REPLCONF %s %s\n", arg1, arg2);
-    valkeyReply *reply = valkeyCommand(context, "REPLCONF %s %s", arg1, arg2);
-
-    /* Handle any error conditions */
-    if (reply == NULL) {
-        fprintf(stderr, "\nI/O error\n");
-        exit(1);
-    } else if (reply->type == VALKEY_REPLY_ERROR) {
-        /* non fatal, old versions may not support it */
-        fprintf(stderr, "REPLCONF %s error: %s\n", arg1, reply->str);
-        res = 0;
-    }
-    freeReplyObject(reply);
-    return res;
-}
-
-void sendCapa(void) {
-    sendReplconf("capa", "eof");
-}
-
-void sendRdbOnly(void) {
-    sendReplconf("rdb-only", "1");
-}
-
-/* Read raw bytes through a valkeyContext. The read operation is not greedy
- * and may not fill the buffer entirely.
- */
-static ssize_t readConn(valkeyContext *c, char *buf, size_t len) {
-    return c->funcs->read(c, buf, len);
-}
-
-/* Sends SYNC and reads the number of bytes in the payload. Used both by
- * replicaMode() and getRDB().
- *
- * send_sync if 1 means we will explicitly send SYNC command. If 0 means
- * we will not send SYNC command, will send the command that in c->obuf.
- *
- * Returns the size of the RDB payload to read, or 0 in case an EOF marker is used and the size
- * is unknown, also returns 0 in case a PSYNC +CONTINUE was found (no RDB payload).
- *
- * The out_full_mode parameter if 1 means this is a full sync, if 0 means this is partial mode. */
-unsigned long long sendSync(valkeyContext *c, int send_sync, char *out_eof, int *out_full_mode) {
-    /* To start we need to send the SYNC command and return the payload.
-     * The libvalkey client lib does not understand this part of the protocol
-     * and we don't want to mess with its buffers, so everything is performed
-     * using direct low-level I/O. */
-    char buf[4096], *p;
-    ssize_t nread;
-
-    if (out_full_mode) *out_full_mode = 1;
-
-    if (send_sync) {
-        /* Send the SYNC command. */
-        if (cliWriteConn(c, "SYNC\r\n", 6) != 6) {
-            fprintf(stderr, "Error writing to primary\n");
-            exit(1);
-        }
-    } else {
-        /* We have written the command into c->obuf before. */
-        if (cliWriteConn(c, "", 0) != 0) {
-            fprintf(stderr, "Error writing to primary\n");
-            exit(1);
-        }
-    }
-
-    /* Read $<payload>\r\n, making sure to read just up to "\n" */
-    p = buf;
-    while (1) {
-        nread = readConn(c, p, 1);
-        if (nread <= 0) {
-            fprintf(stderr, "Error reading bulk length while SYNCing\n");
-            exit(1);
-        }
-        if (*p == '\n' && p != buf) break;
-        if (*p != '\n') p++;
-        if (p >= buf + sizeof(buf) - 1) break; /* Go back one more char for null-term. */
-    }
-    *p = '\0';
-    if (buf[0] == '-') {
-        fprintf(stderr, "SYNC with primary failed: %s\n", buf);
-        exit(1);
-    }
-
-    /* Handling PSYNC responses.
-     * Read +FULLRESYNC <replid> <offset>\r\n, after that is the $<payload> or the $EOF:<40 bytes delimiter>
-     * Read +CONTINUE <replid>\r\n or +CONTINUE\r\n, after that is the command stream */
-    if (!strncmp(buf, "+FULLRESYNC", 11) || !strncmp(buf, "+CONTINUE", 9)) {
-        int sync_partial = !strncmp(buf, "+CONTINUE", 9);
-        fprintf(stderr, "PSYNC replied %s\n", buf);
-        p = buf;
-        while (1) {
-            nread = readConn(c, p, 1);
-            if (nread <= 0) {
-                fprintf(stderr, "Error reading bulk length while PSYNCing\n");
-                exit(1);
-            }
-            if (*p == '\n' && p != buf) break;
-            if (*p != '\n') p++;
-            if (p >= buf + sizeof(buf) - 1) break; /* Go back one more char for null-term. */
-        }
-        *p = '\0';
-
-        if (sync_partial) {
-            if (out_full_mode) *out_full_mode = 0;
-            return 0;
-        }
-    }
-
-    if (strncmp(buf + 1, "EOF:", 4) == 0 && strlen(buf + 5) >= RDB_EOF_MARK_SIZE) {
-        memcpy(out_eof, buf + 5, RDB_EOF_MARK_SIZE);
-        return 0;
-    }
-    return strtoull(buf + 1, NULL, 10);
-}
-
-static void replicaMode(int send_sync) {
-    static char eofmark[RDB_EOF_MARK_SIZE];
-    static char lastbytes[RDB_EOF_MARK_SIZE];
-    static int usemark = 0;
-    static int out_full_mode;
-    unsigned long long payload = sendSync(context, send_sync, eofmark, &out_full_mode);
-    char buf[1024];
-    int original_output = config.output;
-    char *info = out_full_mode ? "Full resync" : "Partial resync";
-
-    if (out_full_mode == 1 && payload == 0) {
-        /* SYNC with EOF marker or PSYNC +FULLRESYNC with EOF marker. */
-        payload = ULLONG_MAX;
-        memset(lastbytes, 0, RDB_EOF_MARK_SIZE);
-        usemark = 1;
-        fprintf(stderr,
-                "%s with primary, discarding "
-                "bytes of bulk transfer until EOF marker...\n",
-                info);
-    } else if (out_full_mode == 1 && payload != 0) {
-        /* SYNC without EOF marker or PSYNC +FULLRESYNC. */
-        fprintf(stderr,
-                "%s with primary, discarding %llu "
-                "bytes of bulk transfer...\n",
-                info, payload);
-    } else if (out_full_mode == 0 && payload == 0) {
-        /* PSYNC +CONTINUE (no RDB payload). */
-        fprintf(stderr, "%s with primary...\n", info);
-    }
-
-    /* Discard the payload. */
-    while (payload) {
-        ssize_t nread;
-
-        nread = readConn(context, buf, (payload > sizeof(buf)) ? sizeof(buf) : payload);
-        if (nread <= 0) {
-            fprintf(stderr, "Error reading RDB payload while %sing\n", info);
-            exit(1);
-        }
-        payload -= nread;
-
-        if (usemark) {
-            /* Update the last bytes array, and check if it matches our delimiter.*/
-            if (nread >= RDB_EOF_MARK_SIZE) {
-                memcpy(lastbytes, buf + nread - RDB_EOF_MARK_SIZE, RDB_EOF_MARK_SIZE);
-            } else {
-                int rem = RDB_EOF_MARK_SIZE - nread;
-                memmove(lastbytes, lastbytes + nread, rem);
-                memcpy(lastbytes + rem, buf, nread);
-            }
-            if (memcmp(lastbytes, eofmark, RDB_EOF_MARK_SIZE) == 0) break;
-        }
-    }
-
-    if (usemark) {
-        unsigned long long offset = ULLONG_MAX - payload;
-        fprintf(stderr, "%s done after %llu bytes. Logging commands from primary.\n", info, offset);
-        /* put the replica online */
-        sleep(1);
-        sendReplconf("ACK", "0");
-    } else
-        fprintf(stderr, "%s done. Logging commands from primary.\n", info);
-
-    /* Now we can use libvalkey to read the incoming protocol. */
-    config.output = OUTPUT_CSV;
-    while (cliReadReply(0) == VALKEY_OK);
-    config.output = original_output;
-}
-
-/*------------------------------------------------------------------------------
- * RDB transfer mode
- *--------------------------------------------------------------------------- */
-
-/* This function implements --rdb, so it uses the replication protocol in order
- * to fetch the RDB file from a remote server. */
-static void getRDB(void) {
-    int fd;
-    valkeyContext *s = context;
-    char *filename = config.rdb_filename;
-    static char eofmark[RDB_EOF_MARK_SIZE];
-    static char lastbytes[RDB_EOF_MARK_SIZE];
-    static int usemark = 0;
-    unsigned long long payload = sendSync(s, 1, eofmark, NULL);
-    char buf[4096];
-
-    if (payload == 0) {
-        payload = ULLONG_MAX;
-        memset(lastbytes, 0, RDB_EOF_MARK_SIZE);
-        usemark = 1;
-        fprintf(stderr,
-                "SYNC sent to primary, writing bytes of bulk transfer "
-                "until EOF marker to '%s'\n",
-                filename);
-    } else {
-        fprintf(stderr, "SYNC sent to primary, writing %llu bytes to '%s'\n", payload, filename);
-    }
-
-    int write_to_stdout = !strcmp(filename, "-");
-    /* Write to file. */
-    if (write_to_stdout) {
-        fd = STDOUT_FILENO;
-    } else {
-        fd = open(filename, O_CREAT | O_WRONLY, 0644);
-        if (fd == -1) {
-            fprintf(stderr, "Error opening '%s': %s\n", filename, strerror(errno));
-            exit(1);
-        }
-    }
-
-    while (payload) {
-        ssize_t nread, nwritten;
-
-        nread = readConn(s, buf, (payload > sizeof(buf)) ? sizeof(buf) : payload);
-        if (nread <= 0) {
-            fprintf(stderr, "I/O Error reading RDB payload from socket\n");
-            exit(1);
-        }
-        nwritten = write(fd, buf, nread);
-        if (nwritten != nread) {
-            fprintf(stderr, "Error writing data to file: %s\n", (nwritten == -1) ? strerror(errno) : "short write");
-            exit(1);
-        }
-        payload -= nread;
-
-        if (usemark) {
-            /* Update the last bytes array, and check if it matches our delimiter.*/
-            if (nread >= RDB_EOF_MARK_SIZE) {
-                memcpy(lastbytes, buf + nread - RDB_EOF_MARK_SIZE, RDB_EOF_MARK_SIZE);
-            } else {
-                int rem = RDB_EOF_MARK_SIZE - nread;
-                memmove(lastbytes, lastbytes + nread, rem);
-                memcpy(lastbytes + rem, buf, nread);
-            }
-            if (memcmp(lastbytes, eofmark, RDB_EOF_MARK_SIZE) == 0) break;
-        }
-    }
-    if (usemark) {
-        payload = ULLONG_MAX - payload - RDB_EOF_MARK_SIZE;
-        if (!write_to_stdout && ftruncate(fd, payload) == -1) {
-            fprintf(stderr, "ftruncate failed: %s.\n", strerror(errno));
-            exit(1);
-        }
-        fprintf(stderr, "Transfer finished with success after %llu bytes\n", payload);
-    } else {
-        fprintf(stderr, "Transfer finished with success.\n");
-    }
-    valkeyFree(s); /* Close the connection ASAP as fsync() may take time. */
-    if (!write_to_stdout && fsync(fd) == -1) {
-        fprintf(stderr, "Fail to fsync '%s': %s\n", filename, strerror(errno));
-        exit(1);
-    }
-    close(fd);
-    exit(0);
 }
 
 /*------------------------------------------------------------------------------
@@ -4611,14 +4312,11 @@ int main(int argc, char **argv) {
     config.latency_history = 0;
     config.lru_test_mode = 0;
     config.lru_test_sample_size = 0;
-    config.replica_mode = 0;
-    config.getrdb_mode = 0;
     config.stat_mode = 0;
     config.scan_mode = 0;
     config.count = 10;
     config.intrinsic_latency_mode = 0;
     config.pattern = NULL;
-    config.rdb_filename = NULL;
     config.pipe_mode = 0;
     config.pipe_timeout = CLI_DEFAULT_PIPE_TIMEOUT;
     config.bigkeys = 0;
@@ -4685,22 +4383,6 @@ int main(int argc, char **argv) {
     if (config.latency_dist_mode) {
         if (cliConnect(0) == VALKEY_ERR) exit(1);
         latencyDistMode();
-    }
-
-    /* Replica mode */
-    if (config.replica_mode) {
-        if (cliConnect(0) == VALKEY_ERR) exit(1);
-        sendCapa();
-        sendReplconf("rdb-filter-only", "");
-        replicaMode(1);
-    }
-
-    /* Get RDB mode. */
-    if (config.getrdb_mode) {
-        if (cliConnect(0) == VALKEY_ERR) exit(1);
-        sendCapa();
-        sendRdbOnly();
-        getRDB();
     }
 
     /* Pipe mode */

@@ -512,169 +512,13 @@ ustime_t activeExpireCycle(int type) {
     return elapsed;
 }
 
-/*-----------------------------------------------------------------------------
- * Expires of keys created in writable replicas
- *
- * Normally replicas do not process expires: they wait the primaries to synthesize
- * DEL operations in order to retain consistency. However writable replicas are
- * an exception: if a key is created in the replica and an expire is assigned
- * to it, we need a way to expire such a key, since the primary does not know
- * anything about such a key.
- *
- * In order to do so, we track keys created in the replica side with an expire
- * set, and call the expirereplicaKeys() function from time to time in order to
- * reclaim the keys if they already expired.
- *
- * Note that the use case we are trying to cover here, is a popular one where
- * replicas are put in writable mode in order to compute slow operations in
- * the replica side that are mostly useful to actually read data in a more
- * processed way. Think at sets intersections in a tmp key, with an expire so
- * that it is also used as a cache to avoid intersecting every time.
- *
- * This implementation is currently not perfect but a lot better than leaking
- * the keys as implemented in 3.2.
- *----------------------------------------------------------------------------*/
-
-/* The dictionary where we remember key names and database ID of keys we may
- * want to expire from the replica. Since this function is not often used we
- * don't even care to initialize the database at startup. We'll do it once
- * the feature is used the first time, that is, when rememberreplicaKeyWithExpire()
- * is called.
- *
- * The dictionary has an SDS string representing the key as the hash table
- * key, while the value is a 64 bit unsigned integer with the bits corresponding
- * to the DB where the keys may exist set to 1. Currently the keys created
- * with a DB id > 63 are not expired, but a trivial fix is to set the bitmap
- * to the max 64 bit unsigned value when we know there is a key with a DB
- * ID greater than 63, and check all the configured DBs in such a case. */
-dict *replicaKeysWithExpire = NULL;
-
-/* Check the set of keys created by the primary with an expire set in order to
- * check if they should be evicted. */
-void expireReplicaKeys(void) {
-    if (replicaKeysWithExpire == NULL || dictSize(replicaKeysWithExpire) == 0) return;
-
-    int cycles = 0, noexpire = 0;
-    mstime_t start = mstime();
-    while (1) {
-        dictEntry *de = dictGetRandomKey(replicaKeysWithExpire);
-        sds keyname = dictGetKey(de);
-        uint64_t dbids = dictGetUnsignedIntegerVal(de);
-        uint64_t new_dbids = 0;
-
-        /* Check the key against every database corresponding to the
-         * bits set in the value bitmap. */
-        int dbid = 0;
-        while (dbids && dbid < server.dbnum) {
-            if ((dbids & 1) != 0) {
-                serverDb *db = server.db[dbid];
-                int didx = 0;
-                robj *expire = db == NULL ? NULL : dbFindExpiresWithDictIndex(db, keyname, didx);
-                int expired = 0;
-
-                if (expire && activeExpireCycleTryExpire(db, expire, start, didx)) {
-                    expired = 1;
-                    /* Propagate the DEL (writable replicas do not propagate anything to other replicas,
-                     * but they might propagate to AOF) and trigger module hooks. */
-                    postExecutionUnitOperations();
-                }
-
-                /* If the key was not expired in this DB, we need to set the
-                 * corresponding bit in the new bitmap we set as value.
-                 * At the end of the loop if the bitmap is zero, it means we
-                 * no longer need to keep track of this key. */
-                if (expire && !expired) {
-                    noexpire++;
-                    new_dbids |= (uint64_t)1 << dbid;
-                }
-            }
-            dbid++;
-            dbids >>= 1;
-        }
-
-        /* Set the new bitmap as value of the key, in the dictionary
-         * of keys with an expire set directly in the writable replica. Otherwise
-         * if the bitmap is zero, we no longer need to keep track of it. */
-        if (new_dbids)
-            dictSetUnsignedIntegerVal(de, new_dbids);
-        else
-            dictDelete(replicaKeysWithExpire, keyname);
-
-        /* Stop conditions: found 3 keys we can't expire in a row or
-         * time limit was reached. */
-        cycles++;
-        if (noexpire > 3) break;
-        if ((cycles % 64) == 0 && mstime() - start > 1) break;
-        if (dictSize(replicaKeysWithExpire) == 0) break;
-    }
-}
-
-/* Track keys that received an EXPIRE or similar command in the context
- * of a writable replica. */
-
-void rememberReplicaKeyWithExpire(serverDb *db, robj *key) {
-    if (replicaKeysWithExpire == NULL) {
-        static dictType dt = {
-            .entryGetKey = dictEntryGetKey,
-            .hashFunction = dictSdsHash,
-            .keyCompare = dictSdsKeyCompare,
-            .entryDestructor = dictEntryDestructorSdsKey,
-        };
-        replicaKeysWithExpire = dictCreate(&dt);
-    }
-    if (db->id > 63) return;
-
-    dictEntry *de = dictAddOrFind(replicaKeysWithExpire, objectGetVal(key));
-    /* If the entry was just created, set it to a copy of the SDS string
-     * representing the key: we don't want to need to take those keys
-     * in sync with the main DB. The keys will be removed by expireReplicaKeys()
-     * as it scans to find keys to remove. */
-    if (dictGetKey(de) == objectGetVal(key)) {
-        dictSetKey(replicaKeysWithExpire, de, sdsdup(objectGetVal(key)));
-        dictSetUnsignedIntegerVal(de, 0);
-    }
-
-    uint64_t dbids = dictGetUnsignedIntegerVal(de);
-    dbids |= (uint64_t)1 << db->id;
-    dictSetUnsignedIntegerVal(de, dbids);
-}
-
-/* Return the number of keys we are tracking. */
-size_t getReplicaKeyWithExpireCount(void) {
-    if (replicaKeysWithExpire == NULL) return 0;
-    return dictSize(replicaKeysWithExpire);
-}
-
-/* Remove the keys in the hash table. We need to do that when data is
- * flushed from the server. We may receive new keys from the primary with
- * the same name/db and it is no longer a good idea to expire them.
- *
- * Note: technically we should handle the case of a single DB being flushed
- * but it is not worth it since anyway race conditions using the same set
- * of key names in a writable replica and in its primary will lead to
- * inconsistencies. This is just a best-effort thing we do. */
-void flushReplicaKeysWithExpireList(int async) {
-    if (replicaKeysWithExpire) {
-        if (async) {
-            freeReplicaKeysWithExpireAsync(replicaKeysWithExpire);
-        } else {
-            dictRelease(replicaKeysWithExpire);
-        }
-        replicaKeysWithExpire = NULL;
-    }
-}
-
 int checkAlreadyExpired(mstime_t when) {
     /* EXPIRE with negative TTL, or EXPIREAT with a timestamp into the past
-     * should never be executed as a DEL when load the AOF or in the context
-     * of a replica instance.
+     * should never be executed as a DEL when loading the AOF.
      *
-     * Instead we add the already expired key to the database with expire time
-     * (possibly in the past) and wait for an explicit DEL from the primary.
-     *
-     * If the server is a primary and in the import mode, we also add the already
-     * expired key and wait for an explicit DEL from the import source. */
-    return (when <= commandTimeSnapshot() && !server.loading && !server.primary_host && !server.import_mode);
+     * In the import mode, we add the already expired key and wait for an
+     * explicit DEL from the import source. */
+    return (when <= commandTimeSnapshot() && !server.loading && !server.import_mode);
 }
 
 /* Parse additional flags of expire commands up to the specify max_index.
@@ -855,7 +699,7 @@ void expireGenericCommand(client *c, mstime_t basetime, int unit) {
         addReply(c, shared.cone);
         return;
     } else {
-        obj = setExpire(c, c->db, key, when);
+        obj = setExpire(c->db, key, when);
         signalModifiedKey(c, c->db, key);
         notifyKeyspaceEvent(NOTIFY_GENERIC, "expire", key, c->db->id);
         server.dirty++;
@@ -982,22 +826,7 @@ bool timestampIsExpired(mstime_t when) {
 expirationPolicy getExpirationPolicyWithFlags(int flags) {
     if (server.loading) return POLICY_IGNORE_EXPIRE;
 
-    /* If we are running in the context of a replica, instead of
-     * evicting the expired key from the database, we return ASAP:
-     * the replica key expiration is controlled by the primary that will
-     * send us synthesized DEL operations for expired keys. The
-     * exception is when write operations are performed on writable
-     * replicas.
-     *
-     * Still we try to reflect the correct state to the caller,
-     * that is, POLICY_KEEP_EXPIRED so that the key will be ignored, but not deleted.
-     *
-     * When replicating commands from the primary, keys are never considered
-     * expired, so we return POLICY_IGNORE_EXPIRE */
-    if (server.primary_host != NULL) {
-        if (server.current_client && (server.current_client->flag.primary)) return POLICY_IGNORE_EXPIRE;
-        if (!(flags & EXPIRE_FORCE_DELETE_EXPIRED)) return POLICY_KEEP_EXPIRED;
-    } else if (server.import_mode) {
+    if (server.import_mode) {
         /* If we are running in the import mode on a primary, instead of
          * evicting the expired key from the database, we return ASAP:
          * the key expiration is controlled by the import source that will

@@ -456,34 +456,6 @@ start_server {tags {"cli logreqres:skip"}} {
         r acl deluser clitest
     }
     
-    proc test_valkey_cli_rdb_dump {} {
-        r flushdb
-
-        set dir [lindex [r config get dir] 1]
-
-        assert_equal "OK" [r debug populate 100000 key 1000]
-        catch {run_cli --rdb $dir/cli.rdb} output
-        assert_match {*Transfer finished with success*} $output
-
-        file delete "$dir/dump.rdb"
-        file rename "$dir/cli.rdb" "$dir/dump.rdb"
-
-        assert_equal "OK" [r set should-not-exist 1]
-        assert_equal "OK" [r debug reload nosave]
-        assert_equal {} [r get should-not-exist]
-        assert_equal 100000 [r dbsize]
-    }
-
-    test "Dumping an RDB" {
-        # Disk-based master
-        assert_match "OK" [r config set repl-diskless-sync no]
-        test_valkey_cli_rdb_dump
-
-        # Disk-less master
-        assert_match "OK" [r config set repl-diskless-sync yes]
-        assert_match "OK" [r config set repl-diskless-sync-delay 0]
-        test_valkey_cli_rdb_dump
-    } {} {needs:repl needs:debug}
 
     test "Scan mode" {
         r flushdb
@@ -499,40 +471,6 @@ start_server {tags {"cli logreqres:skip"}} {
         assert_equal {key:2} [split [run_cli --scan --quoted-pattern {"*:\x32"}]]
     }
 
-    proc test_valkey_cli_repl {} {
-        set fd [open_cli "--replica"]
-        wait_for_condition 500 100 {
-            [string match {*slave0:*state=online*} [r info]]
-        } else {
-            fail "valkey-cli --replica did not connect"
-        }
-
-        for {set i 0} {$i < 100} {incr i} {
-           r set test-key test-value-$i
-        }
-
-        wait_for_condition 500 100 {
-            [string match {*test-value-99*} [read_cli $fd]]
-        } else {
-            fail "valkey-cli --replica didn't read commands"
-        }
-
-        fconfigure $fd -blocking true
-        r client kill type slave
-        catch { close_cli $fd } err
-        assert_match {*Server closed the connection*} $err
-    }
-
-    test "Connecting as a replica" {
-        # Disk-based master
-        assert_match "OK" [r config set repl-diskless-sync no]
-        test_valkey_cli_repl
-
-        # Disk-less master
-        assert_match "OK" [r config set repl-diskless-sync yes]
-        assert_match "OK" [r config set repl-diskless-sync-delay 0]
-        test_valkey_cli_repl
-    } {} {needs:repl}
 
     test "Piping raw protocol" {
         set cmds [tmpfile "cli_cmds"]

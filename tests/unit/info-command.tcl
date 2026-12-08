@@ -45,13 +45,13 @@ start_server {tags {"info and its relative command"}} {
         set info [r info cpu sentinel]
         assert { [string match "*used_cpu_user*" $info] }
         assert { ![string match "*sentinel_tilt*" $info] }
-        assert { ![string match "*master_repl_offset*" $info] }
+        assert { ![string match "*rdb_changes_since_last_save*" $info] }
 
         set info [r info cpu all]
         assert { [string match "*used_cpu_user*" $info] }
         assert { ![string match "*sentinel_tilt*" $info] }
         assert { [string match "*used_memory*" $info] }
-        assert { [string match "*master_repl_offset*" $info] }
+        assert { [string match "*rdb_changes_since_last_save*" $info] }
         assert { [string match "*rejected_calls*" $info] }
         # check that we didn't get the same info twice
         assert { ![string match "*used_cpu_user_children*used_cpu_user_children*" $info] }
@@ -60,7 +60,7 @@ start_server {tags {"info and its relative command"}} {
         assert { [string match "*used_cpu_user*" $info] }
         assert { ![string match "*sentinel_tilt*" $info] }
         assert { [string match "*used_memory*" $info] }
-        assert { [string match "*master_repl_offset*" $info] }
+        assert { [string match "*rdb_changes_since_last_save*" $info] }
         assert { ![string match "*rejected_calls*" $info] }
         # check that we didn't get the same info twice
         assert { ![string match "*used_cpu_user_children*used_cpu_user_children*" $info] }

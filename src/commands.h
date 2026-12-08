@@ -36,7 +36,6 @@ typedef enum {
 #define CMD_PUBSUB (1ULL << 5)
 #define CMD_BLOCKING (1ULL << 8) /* Has potential to block. */
 #define CMD_LOADING (1ULL << 9)
-#define CMD_STALE (1ULL << 10)
 #define CMD_SKIP_MONITOR (1ULL << 11)
 #define CMD_SKIP_COMMANDLOG (1ULL << 12)
 #define CMD_FAST (1ULL << 14)
@@ -44,7 +43,6 @@ typedef enum {
 #define CMD_MAY_REPLICATE (1ULL << 16)
 #define CMD_NO_MANDATORY_KEYS (1ULL << 19)
 #define CMD_PROTECTED (1ULL << 20)
-#define CMD_NO_ASYNC_LOADING (1ULL << 23)
 #define CMD_NO_MULTI (1ULL << 24)
 #define CMD_MOVABLE_KEYS (1ULL << 25) /* The legacy range spec doesn't cover all keys. \
                                        * Populated by populateCommandLegacyRangeSpec. */

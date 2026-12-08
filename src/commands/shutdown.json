@@ -9,70 +9,42 @@
         "history": [
             [
                 "7.0.0",
-                "Added the `NOW`, `FORCE` and `ABORT` modifiers."
+                "Added the `FORCE` modifier."
             ]
         ],
         "command_flags": [
             "ADMIN",
             "LOADING",
-            "STALE",
             "NO_MULTI"
         ],
         "arguments": [
             {
-                "name": "abort-selector",
+                "name": "save-selector",
                 "type": "oneof",
                 "optional": true,
                 "arguments": [
                     {
-                        "name": "save-selector-block",
-                        "type": "block",
-                        "arguments": [
-                            {
-                                "name": "save-selector",
-                                "type": "oneof",
-                                "optional": true,
-                                "arguments": [
-                                    {
-                                        "name": "nosave",
-                                        "type": "pure-token",
-                                        "token": "NOSAVE"
-                                    },
-                                    {
-                                        "name": "save",
-                                        "type": "pure-token",
-                                        "token": "SAVE"
-                                    }
-                                ]
-                            },
-                            {
-                                "name": "now",
-                                "type": "pure-token",
-                                "token": "NOW",
-                                "optional": true,
-                                "since": "7.0.0"
-                            },
-                            {
-                                "name": "force",
-                                "type": "pure-token",
-                                "token": "FORCE",
-                                "optional": true,
-                                "since": "7.0.0"
-                            }
-                        ]
+                        "name": "nosave",
+                        "type": "pure-token",
+                        "token": "NOSAVE"
                     },
                     {
-                        "name": "abort",
+                        "name": "save",
                         "type": "pure-token",
-                        "token": "ABORT",
-                        "since": "7.0.0"
+                        "token": "SAVE"
                     }
                 ]
+            },
+            {
+                "name": "force",
+                "type": "pure-token",
+                "token": "FORCE",
+                "optional": true,
+                "since": "7.0.0"
             }
         ],
         "reply_schema": {
-            "description": "OK if ABORT was specified and shutdown was aborted. On successful shutdown, nothing is returned since the server quits and the connection is closed. On failure, an error is returned.",
-            "const": "OK"
+            "description": "On successful shutdown, nothing is returned since the server quits and the connection is closed. On failure, an error is returned."
         },
         "acl_categories": [
             "ADMIN",

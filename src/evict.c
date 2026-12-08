@@ -32,8 +32,6 @@
 
 #include "server.h"
 #include "bio.h"
-#include "forkless.h"
-#include "bgiteration.h"
 #include <math.h>
 
 /* ----------------------------------------------------------------------------
@@ -189,50 +187,18 @@ int evictionPoolPopulate(serverDb *db, kvstore *samplekvs, struct evictionPoolEn
     return count;
 }
 
-/* We don't want to count AOF buffers and replicas output buffers as
- * used memory: the eviction should use mostly data size, because
- * it can cause feedback-loop when we push DELs into them, putting
- * more and more DELs will make them bigger, if we count them, we
- * need to evict more keys, and then generate more DELs, maybe cause
- * massive eviction loop, even all keys are evicted.
+/* We don't want to count AOF buffers as used memory: the eviction should
+ * use mostly data size, because it can cause feedback-loop when we push
+ * DELs into them, putting more and more DELs will make them bigger, if we
+ * count them, we need to evict more keys, and then generate more DELs,
+ * maybe cause massive eviction loop, even all keys are evicted.
  *
- * This function returns the sum of AOF and replication buffer. */
+ * This function returns the size of the AOF buffer. */
 size_t freeMemoryGetNotCountedMemory(void) {
     size_t overhead = 0;
 
-    /* Since all replicas and replication backlog share global replication
-     * buffer, we think only the part of exceeding backlog size is the extra
-     * separate consumption of replicas.
-     *
-     * Note that although the backlog is also initially incrementally grown
-     * (pushing DELs consumes memory), it'll eventually stop growing and
-     * remain constant in size, so even if its creation will cause some
-     * eviction, it's capped, and also here to stay (no resonance effect)
-     *
-     * Note that, because we trim backlog incrementally in the background,
-     * backlog size may exceeds our setting if slow replicas that reference
-     * vast replication buffer blocks disconnect. To avoid massive eviction
-     * loop, we don't count the delayed freed replication backlog into used
-     * memory even if there are no replicas, i.e. we still regard this memory
-     * as replicas'. */
-    if ((long long)server.repl_buffer_mem > server.repl_backlog_size) {
-        /* We use list structure to manage replication buffer blocks, so backlog
-         * also occupies some extra memory, we can't know exact blocks numbers,
-         * we only get approximate size according to per block size. */
-        size_t extra_approx_size =
-            (server.repl_backlog_size / PROTO_REPLY_CHUNK_BYTES + 1) * (sizeof(replBufBlock) + sizeof(listNode));
-        size_t counted_mem = server.repl_backlog_size + extra_approx_size;
-        if (server.repl_buffer_mem > counted_mem) {
-            overhead += (server.repl_buffer_mem - counted_mem);
-        }
-    }
-
     if (server.aof_state != AOF_OFF) {
         overhead += sdsAllocSize(server.aof_buf);
-    }
-
-    if (forklessIteratorOwnsIncomingReplication()) {
-        overhead += bgIteration_memoryInuseForReplication();
     }
 
     return overhead;
@@ -250,7 +216,7 @@ size_t freeMemoryGetNotCountedMemory(void) {
  *  'total'     total amount of bytes used.
  *              (Populated both for C_ERR and C_OK)
  *
- *  'logical'   the amount of memory used minus the replicas/AOF buffers.
+ *  'logical'   the amount of memory used minus the AOF buffer.
  *              (Populated when C_ERR is returned)
  *
  *  'tofree'    the amount of memory that should be released
@@ -266,7 +232,7 @@ int getMaxmemoryState(size_t *total, size_t *logical, size_t *tofree, float *lev
     size_t mem_reported, mem_used, mem_tofree;
 
     /* Check if we are over the memory usage limit. If we are not, no need
-     * to subtract the replicas output buffers. We can just return ASAP. */
+     * to subtract the AOF buffer. We can just return ASAP. */
     mem_reported = zmalloc_used_memory();
     if (total) *total = mem_reported;
 
@@ -277,8 +243,7 @@ int getMaxmemoryState(size_t *total, size_t *logical, size_t *tofree, float *lev
     }
     if (mem_reported <= server.maxmemory && !level) return C_OK;
 
-    /* Remove the size of replicas output buffers and AOF buffer from the
-     * count of used memory. */
+    /* Remove the size of the AOF buffer from the count of used memory. */
     mem_used = mem_reported;
     size_t overhead = freeMemoryGetNotCountedMemory();
     mem_used = (mem_used > overhead) ? mem_used - overhead : 0;
@@ -347,10 +312,6 @@ void startEvictionTimeProc(void) {
 static int isSafeToPerformEvictions(void) {
     /* We must not be loading data right now.  */
     if (server.loading) return 0;
-
-    /* By default replicas should ignore maxmemory
-     * and just be primaries exact copies. */
-    if (server.primary_host && server.repl_replica_ignore_maxmemory) return 0;
 
     /* If 'evict' action is paused, for whatever reason, then return false */
     if (isPausedActionsWithUpdate(PAUSE_ACTION_EVICT)) return 0;
@@ -449,7 +410,6 @@ int performEvictions(void) {
     long long mem_freed = 0; /* Maybe become negative */
     mstime_t latency;
     long long delta;
-    int replicas = listLength(server.replicas);
     int result = EVICT_FAIL;
 
     if (getMaxmemoryState(&mem_reported, NULL, &mem_tofree, NULL) == C_OK) {
@@ -457,7 +417,7 @@ int performEvictions(void) {
         goto update_metrics;
     }
 
-    if (server.maxmemory_policy == MAXMEMORY_NO_EVICTION || (iAmPrimary() && server.import_mode)) {
+    if (server.maxmemory_policy == MAXMEMORY_NO_EVICTION || server.import_mode) {
         result = EVICT_FAIL; /* We need to free memory, but policy forbids or we are in import mode. */
         goto update_metrics;
     }
@@ -588,12 +548,6 @@ int performEvictions(void) {
             keys_freed++;
 
             if (keys_freed % 16 == 0) {
-                /* When the memory to free starts to be big enough, we may
-                 * start spending so much time here that is impossible to
-                 * deliver data to the replicas fast enough, so we force the
-                 * transmission here inside the loop. */
-                if (replicas) flushReplicasOutputBuffers();
-
                 /* Normally our stop condition is the ability to release
                  * a fixed, pre-computed amount of memory. However when we
                  * are deleting objects in another thread, it's better to

@@ -116,7 +116,7 @@ start_server {tags {"dump"}} {
         set encoded [r dump key{t}]
         set now [clock milliseconds]
 
-        set repl [attach_to_replication_stream]
+        set repl [attach_to_propagation_stream]
 
         # Keys that have expired will not be stored.
         r config set lazyfree-lazy-server-del no
@@ -126,13 +126,13 @@ start_server {tags {"dump"}} {
         assert_equal {0} [r exists key1{t} key2{t}]
 
         # Verify the propagate of DEL and UNLINK.
-        assert_replication_stream $repl {
+        assert_propagation_stream $repl {
             {select *}
             {del key1{t}}
             {unlink key2{t}}
         }
 
-        close_replication_stream $repl
+        close_propagation_stream $repl
     } {} {needs:repl}
 
     test {RESTORE key with future RDB version, strict version check} {

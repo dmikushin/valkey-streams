@@ -8,7 +8,6 @@
         "function": "quitCommand",
         "command_flags": [
             "LOADING",
-            "STALE",
             "FAST",
             "NO_AUTH"
         ],

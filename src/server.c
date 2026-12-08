@@ -48,8 +48,6 @@
 #include "compression.h"
 #include "tls.h"
 #include "sds.h"
-#include "throttle.h"
-#include "throttle_repl.h"
 #include "util.h"
 #include "forkless.h"
 
@@ -107,10 +105,6 @@ struct valkeyServer server; /* Server global state */
 
 /*============================ Internal prototypes ========================== */
 
-static inline int isShutdownInitiated(void);
-int isReadyToShutdown(void);
-int finishShutdown(void);
-const char *replstateToString(int replstate);
 void addReplyCommandInfo(client *c, struct serverCommand *cmd);
 
 /*============================ Utility functions ============================ */
@@ -183,8 +177,8 @@ void serverLogRaw(int level, const char *msg) {
     const int syslogLevelMap[] = {LOG_DEBUG, LOG_INFO, LOG_NOTICE, LOG_WARNING};
     const char *c = ".-*#";
     const char *verbose_level[] = {"debug", "info", "notice", "warning"};
-    const char *roles[] = {"RDB/AOF", "replica", "primary"};
-    const char *role_chars = "CSM";
+    const char *roles[] = {"RDB/AOF", "primary"};
+    const char *role_chars = "CM";
     const char *logfmt_format = "pid=%d role=%s timestamp=\"%s\" level=%s message=\"%s\"\n";
     FILE *fp;
     char buf[64];
@@ -228,12 +222,8 @@ void serverLogRaw(int level, const char *msg) {
             snprintf(buf, sizeof(buf), "%lld", (long long)tv.tv_sec * 1000 + (long long)tv.tv_usec / 1000);
             break;
         }
-        int role_index;
-        if (pid != server.pid) {
-            role_index = 0; /* RDB / AOF writing child. */
-        } else {
-            role_index = (server.primary_host ? 1 : 2); /* Replica or Primary. */
-        }
+        /* RDB / AOF writing child, or the main process. */
+        int role_index = (pid != server.pid) ? 0 : 1;
         switch (server.log_format) {
         case LOG_FORMAT_LOGFMT:
             if (hasInvalidLogfmtChar(msg)) {
@@ -900,12 +890,6 @@ void resetChildState(void) {
     closeChildInfoPipe();
 }
 
-/* Return true if this instance has persistence completely turned off:
- * both RDB and AOF are disabled. */
-int allPersistenceDisabled(void) {
-    return server.saveparamslen == 0 && server.aof_state == AOF_OFF;
-}
-
 /* ======================= Cron: called every 100 ms ======================== */
 
 /* Add a sample to the instantaneous metric. This function computes the quotient
@@ -954,8 +938,8 @@ int clientsCronResizeQueryBuffer(client *c) {
         if (idletime > 2) {
             /* 1) Query is idle for a long time. */
             size_t remaining = sdslen(c->querybuf) - c->qb_pos;
-            if (!isReplicatedClient(c) && !remaining) {
-                /* If the client is not replicated and no data is pending,
+            if (!remaining) {
+                /* If no data is pending,
                  * The client can safely use the shared query buffer in the next read - free the client's querybuf. */
                 sdsfree(c->querybuf);
                 /* By setting the querybuf to NULL, the client will use the shared query buffer in the next read.
@@ -1145,7 +1129,7 @@ void removeClientFromMemUsageBucket(client *c, int allow_eviction) {
  * together clients consuming about the same amount of memory and can quickly
  * free them in case we reach maxmemory-clients (client eviction).
  *
- * Note: This function filters clients of type no-evict, primary or replica regardless
+ * Note: This function filters clients of type no-evict regardless
  * of whether the eviction is enabled or not, so the memory usage we get from these
  * types of clients via the INFO command may be out of date.
  *
@@ -1322,24 +1306,9 @@ long long clientsTimeProc(struct aeEventLoop *eventLoop, long long id, void *cli
  * incrementally in the databases, such as active key expiring, resizing,
  * rehashing. */
 void databasesCron(void) {
-    /* Expire keys by random sampling. Not required for replicas
-     * as primary will synthesize DELs for us. */
-    if (server.active_expire_enabled) {
-        if (!iAmPrimary()) {
-            expireReplicaKeys();
-        } else {
-            if (!server.import_mode) {
-                activeExpireCycle(ACTIVE_EXPIRE_CYCLE_SLOW);
-            }
-            /* If this node was previously a writable replica
-             * and replicaKeysWithExpire is not empty,
-             * it needs to be cleaned up;
-             * otherwise, it may lead to memory leaks. */
-            size_t replica_key_count = getReplicaKeyWithExpireCount();
-            if (replica_key_count > 0) {
-                flushReplicaKeysWithExpireList(1);
-            }
-        }
+    /* Expire keys by random sampling. */
+    if (server.active_expire_enabled && !server.import_mode) {
+        activeExpireCycle(ACTIVE_EXPIRE_CYCLE_SLOW);
     }
 
     /* Start active defrag cycle or adjust defrag CPU if needed. */
@@ -1485,9 +1454,6 @@ void checkChildrenDone(void) {
         } else {
             serverLog(LL_WARNING, "Warning, detected child with unmatched pid: %ld", (long)pid);
         }
-
-        /* start any pending forks immediately. */
-        replicationStartPendingFork();
     }
 }
 
@@ -1533,7 +1499,6 @@ void cronUpdateMemoryStats(void) {
  * - Incremental rehashing of the DBs hash tables.
  * - Triggering BGSAVE / AOF rewrite, and handling of terminated children.
  * - Clients timeout of different kinds.
- * - Replication reconnection.
  * - Many more...
  *
  * Everything directly called here will be called server.hz times per second,
@@ -1560,15 +1525,8 @@ long long serverCron(struct aeEventLoop *eventLoop, long long id, void *clientDa
         monotime current_time = getMonotonicUs();
         long long factor = 1000000; // us
         trackInstantaneousMetric(STATS_METRIC_COMMAND, server.stat_numcommands, current_time, factor);
-        trackInstantaneousMetric(STATS_METRIC_NET_INPUT, server.stat_net_input_bytes + server.stat_net_repl_input_bytes + server.bio_stat_net_repl_input_bytes,
-                                 current_time, factor);
-        trackInstantaneousMetric(STATS_METRIC_NET_OUTPUT,
-                                 server.stat_net_output_bytes + server.stat_net_repl_output_bytes, current_time,
-                                 factor);
-        trackInstantaneousMetric(STATS_METRIC_NET_INPUT_REPLICATION, server.stat_net_repl_input_bytes + server.bio_stat_net_repl_input_bytes, current_time,
-                                 factor);
-        trackInstantaneousMetric(STATS_METRIC_NET_OUTPUT_REPLICATION, server.stat_net_repl_output_bytes, current_time,
-                                 factor);
+        trackInstantaneousMetric(STATS_METRIC_NET_INPUT, server.stat_net_input_bytes, current_time, factor);
+        trackInstantaneousMetric(STATS_METRIC_NET_OUTPUT, server.stat_net_output_bytes, current_time, factor);
         trackInstantaneousMetric(STATS_METRIC_EL_CYCLE, server.duration_stats[EL_DURATION_TYPE_EL].cnt, current_time,
                                  factor);
         trackInstantaneousMetric(STATS_METRIC_EL_DURATION, server.duration_stats[EL_DURATION_TYPE_EL].sum,
@@ -1584,7 +1542,7 @@ long long serverCron(struct aeEventLoop *eventLoop, long long id, void *clientDa
 
     /* We received a SIGTERM or SIGINT, shutting down here in a safe way, as it is
      * not ok doing so inside the signal handler. */
-    if (server.shutdown_asap && !isShutdownInitiated()) {
+    if (server.shutdown_asap) {
         int shutdownFlags = SHUTDOWN_NOFLAGS;
         if (server.last_sig_received == SIGINT && server.shutdown_on_sigint)
             shutdownFlags = server.shutdown_on_sigint;
@@ -1592,11 +1550,7 @@ long long serverCron(struct aeEventLoop *eventLoop, long long id, void *clientDa
             shutdownFlags = server.shutdown_on_sigterm;
 
         if (prepareForShutdown(NULL, shutdownFlags) == C_OK) exit(0);
-    } else if (isShutdownInitiated()) {
-        if (server.mstime >= server.shutdown_mstime || isReadyToShutdown()) {
-            if (finishShutdown() == C_OK) exit(0);
-            /* Shutdown failed. Continue running. An error has been logged. */
-        }
+        /* Shutdown failed. Continue running. An error has been logged. */
     }
 
     /* Show some info about non-empty databases */
@@ -1623,9 +1577,8 @@ long long serverCron(struct aeEventLoop *eventLoop, long long id, void *clientDa
         size_t zmalloc_used = zmalloc_used_memory();
         bytesToHuman(hmem, sizeof(hmem), zmalloc_used);
 
-        serverLog(LL_DEBUG, "Total: %lu clients connected (%lu replicas), %zu (%s) bytes in use",
-                  listLength(server.clients) - listLength(server.replicas), listLength(server.replicas),
-                  zmalloc_used, hmem);
+        serverLog(LL_DEBUG, "Total: %lu clients connected, %zu (%s) bytes in use",
+                  listLength(server.clients), zmalloc_used, hmem);
     }
 
     /* Handle background operations on databases. */
@@ -1701,19 +1654,6 @@ long long serverCron(struct aeEventLoop *eventLoop, long long id, void *clientDa
     /* Clear the paused actions state if needed. */
     updatePausedActions();
 
-    /* Replication cron function -- used to reconnect to primary,
-     * detect transfer failures, start background RDB transfers and so forth.
-     *
-     * If the server is trying to failover then run the replication cron faster so
-     * progress on the handshake happens more quickly. */
-    if (server.failover_state != NO_FAILOVER) {
-        run_with_period(100) replicationCron();
-    } else {
-        run_with_period(1000) replicationCron();
-    }
-
-    run_with_period(100) throttleRepl_adjustThrottling();
-
     /* Resize tracking keys table if needed. This is also done at every
      * command execution, but we want to be sure that if the last command
      * executed changes the value via CONFIG SET, the server will perform
@@ -1729,11 +1669,7 @@ long long serverCron(struct aeEventLoop *eventLoop, long long id, void *clientDa
 
     /* Start a scheduled BGSAVE if the corresponding flag is set. This is
      * useful when we are forced to postpone a BGSAVE because an AOF
-     * rewrite is in progress.
-     *
-     * Note: this code must be after the replicationCron() call above so
-     * make sure when refactoring this file to keep this order. This is useful
-     * because we want to give priority to RDB savings for replication. */
+     * rewrite is in progress. */
     if (!hasActiveSaveOrChild() && server.rdb_bgsave_scheduled &&
         (server.unixtime - server.lastbgsave_try > CONFIG_BGSAVE_RETRY_DELAY || server.lastbgsave_status == C_OK)) {
         if (rdbStartBgsave(resolveBgsaveType()) == C_OK) server.rdb_bgsave_scheduled = 0;
@@ -1741,7 +1677,7 @@ long long serverCron(struct aeEventLoop *eventLoop, long long id, void *clientDa
 
     /* TLS auto-reload if enabled (only when TLS is built-in). */
 #ifdef USE_OPENSSL
-    if ((server.tls_port || server.tls_replication) &&
+    if (server.tls_port &&
         server.tls_ctx_config.auto_reload_interval > 0) {
         run_with_period(1000) {
             tlsReconfigureIfNeeded();
@@ -1820,30 +1756,7 @@ void whileBlockedCron(void) {
     }
 }
 
-static void sendGetackToReplicas(void) {
-    robj *argv[3];
-    argv[0] = shared.replconf;
-    argv[1] = shared.getack;
-    argv[2] = shared.special_asterisk; /* Not used argument. */
-    replicationFeedReplicas(-1, argv, 3);
-}
-
 extern int ProcessingEventsWhileBlocked;
-
-/* Process one buffered decompression slice before the event loop sleeps.
- * Returning true lets processEventsWhileBlocked count the slice as progress. */
-static bool processPendingReplStreamDecode(void) {
-    client *primary = server.primary;
-    if (!primary || primary->flag.close_asap || !replStreamHasPendingDecode()) return false;
-    /* streamReplDataBufToDb owns the reader while replaying dual-channel
-     * buffers. Resuming it here could read newer socket bytes before the
-     * remaining buffered blocks. */
-    if (server.pending_repl_data.blocks) return false;
-    if (primary->io_write_state != CLIENT_IDLE || primary->io_read_state != CLIENT_IDLE) return false;
-
-    readQueryFromClient(primary->conn);
-    return true;
-}
 
 /* This function gets called every time the server is entering the
  * main loop of the event driven library, that is, before to sleep
@@ -1877,9 +1790,6 @@ void beforeSleep(struct aeEventLoop *eventLoop) {
         uint64_t processed = 0;
         processed += processIOThreadsResponses();
         processed += connTypeProcessPendingData();
-        /* Keep an online compressed primary draining when a long-running
-         * command yields to the event loop. */
-        processed += processPendingReplStreamDecode();
         if (server.aof_state == AOF_ON || server.aof_state == AOF_WAIT_REWRITE) flushAppendOnlyFile(0);
         processed += handleClientsWithPendingWrites();
         int last_processed = 0;
@@ -1903,10 +1813,6 @@ void beforeSleep(struct aeEventLoop *eventLoop) {
 
     /* If any connection type(typical TLS) still has pending unread data don't sleep at all. */
     int dont_sleep = connTypeHasPendingData();
-    if (processPendingReplStreamDecode()) {
-        server.el_iteration_active = true;
-        if (replStreamHasPendingDecode()) dont_sleep = 1;
-    }
 
     /* Release keys from bgIteration before processing unblocked clients. */
     bgIteration_beforeSleep();
@@ -1923,28 +1829,9 @@ void beforeSleep(struct aeEventLoop *eventLoop) {
     /* Run a fast expire cycle (the called function will return
      * ASAP if a fast cycle is not needed). */
     ustime_t expire_cycle_time = 0;
-    if (server.active_expire_enabled && !server.import_mode && iAmPrimary()) {
+    if (server.active_expire_enabled && !server.import_mode) {
         expire_cycle_time = activeExpireCycle(ACTIVE_EXPIRE_CYCLE_FAST);
     }
-
-    /* Send all the replicas an ACK request if at least one client blocked
-     * during the previous event loop iteration. Note that we do this after
-     * processUnblockedClients(), so if there are multiple pipelined WAITs
-     * and the just unblocked WAIT gets blocked again, we don't have to wait
-     * a server cron cycle in absence of other event loop events. See #6623.
-     *
-     * We also don't send the ACKs while clients are paused, since it can
-     * increment the replication backlog, they'll be sent after the pause
-     * if we are still the primary. */
-    if (server.get_ack_from_replicas && !isPausedActionsWithUpdate(PAUSE_ACTION_REPLICA)) {
-        sendGetackToReplicas();
-        server.get_ack_from_replicas = 0;
-    }
-
-    /* We may have received updates from clients about their current offset. NOTE:
-     * this can't be done where the ACK is received since failover will disconnect
-     * our clients. */
-    updateFailoverStatus();
 
     /* Since we rely on current_client to send scheduled invalidation messages
      * we have to flush them after each command, so when we get here, the list
@@ -1960,8 +1847,6 @@ void beforeSleep(struct aeEventLoop *eventLoop) {
     monotime aof_start_time = getMonotonicUs();
     /* Record cron time in beforeSleep. This does not include the time consumed by AOF writing and IO writing below. */
     monotime duration_before_aof = aof_start_time - cron_start_time_before_aof;
-    /* Record the fsync'd offset before flushAppendOnly */
-    long long prev_fsynced_reploff = server.fsynced_reploff;
 
     /* Write the AOF buffer on disk,
      * must be done before handleClientsWithPendingWrites,
@@ -1972,18 +1857,6 @@ void beforeSleep(struct aeEventLoop *eventLoop) {
     monotime aof_duration = getMonotonicUs() - aof_start_time;
     durationAddSample(EL_DURATION_TYPE_AOF, aof_duration);
     latencyTraceIfNeeded(aof, aof_flush, aof_duration);
-
-    /* Update the fsynced replica offset.
-     * If an initial rewrite is in progress then not all data is guaranteed to have actually been
-     * persisted to disk yet, so we cannot update the field. We will wait for the rewrite to complete. */
-    if (server.aof_state == AOF_ON && server.fsynced_reploff != -1) {
-        long long fsynced_reploff_pending = atomic_load_explicit(&server.fsynced_reploff_pending, memory_order_relaxed);
-        server.fsynced_reploff = fsynced_reploff_pending;
-
-        /* If we have blocked [WAIT]AOF clients, and fsynced_reploff changed, we want to try to
-         * wake them up ASAP. */
-        if (listLength(server.clients_waiting_acks) && prev_fsynced_reploff != server.fsynced_reploff) dont_sleep = 1;
-    }
 
     /* Handle writes with pending output buffers. */
     int client_writes = handleClientsWithPendingWrites();
@@ -2004,10 +1877,6 @@ void beforeSleep(struct aeEventLoop *eventLoop) {
 
     /* Close clients that need to be closed asynchronous */
     freeClientsInAsyncFreeQueue();
-
-    /* Incrementally trim replication backlog, 10 times the normal speed is
-     * to free replication backlog as much as possible. */
-    if (server.repl_backlog) incrementalTrimReplicationBacklog(10 * REPL_BACKLOG_TRIM_BLOCKS_PER_CALL);
 
     /* Disconnect some clients if they are consuming too much memory. */
     evictClients();
@@ -2151,12 +2020,9 @@ void createSharedObjects(void) {
     createSharedObjectsForCompat(0);
     createSharedObjectsForCompat(1);
     updateSharedObjectsWithCompat();
-    shared.primarydownerr = createSharedString("-MASTERDOWN Link with MASTER is down and replica-serve-stale-data is set to 'no'.\r\n");
-    shared.roreplicaerr = createSharedString("-READONLY You can't write against a read only replica.\r\n");
     shared.noautherr = createSharedString("-NOAUTH Authentication required.\r\n");
     shared.oomerr = createSharedString("-OOM command not allowed when used memory > 'maxmemory'.\r\n");
     shared.execaborterr = createSharedString("-EXECABORT Transaction discarded because of previous errors.\r\n");
-    shared.noreplicaserr = createSharedString("-NOREPLICAS Not enough good replicas to write.\r\n");
     shared.busykeyerr = createSharedString("-BUSYKEY Target key name already exists.\r\n");
 
     /* The shared NULL depends on the protocol version. */
@@ -2220,7 +2086,6 @@ void createSharedObjects(void) {
     shared.xclaim = createSharedString("XCLAIM");
     shared.xdel = createSharedString("XDEL");
     shared.xack = createSharedString("XACK");
-    shared.replconf = createSharedString("REPLCONF");
     shared.pexpireat = createSharedString("PEXPIREAT");
     shared.pexpire = createSharedString("PEXPIRE");
     shared.persist = createSharedString("PERSIST");
@@ -2244,7 +2109,6 @@ void createSharedObjects(void) {
     shared.absttl = createSharedString("ABSTTL");
     shared.load = createSharedString("LOAD");
     shared.createconsumer = createSharedString("CREATECONSUMER");
-    shared.getack = createSharedString("GETACK");
     shared.special_asterisk = createSharedString("*");
     shared.special_equals = createSharedString("=");
     shared.redacted = createSharedString("(redacted)");
@@ -2299,8 +2163,6 @@ void initServerConfig(void) {
     server.cmd_time_snapshot = server.mstime;
     getRandomHexChars(server.runid, CONFIG_RUN_ID_SIZE);
     server.runid[CONFIG_RUN_ID_SIZE] = '\0';
-    changeReplicationId();
-    clearReplicationId2();
     server.hz = CONFIG_DEFAULT_HZ;   /* Initialize it ASAP, even if it may get
                                         updated later after loading the config.
                                         This value may be used before the server
@@ -2317,7 +2179,6 @@ void initServerConfig(void) {
     server.lazy_expire_disabled = 0;
     server.skip_checksum_validation = 0;
     server.loading = 0;
-    server.async_loading = 0;
     server.loading_rdb_used_mem = 0;
     server.aof_state = AOF_OFF;
     server.aof_rewrite_base_size = 0;
@@ -2341,8 +2202,6 @@ void initServerConfig(void) {
     server.blocked_clients = 0;
     memset(server.blocked_clients_by_type, 0, sizeof(server.blocked_clients_by_type));
     server.shutdown_asap = 0;
-    server.shutdown_flags = 0;
-    server.shutdown_mstime = 0;
     server.next_client_id = 1; /* Client IDs, start from 1 .*/
     server.page_size = sysconf(_SC_PAGESIZE);
     server.extended_redis_compat = 0;
@@ -2372,42 +2231,11 @@ void initServerConfig(void) {
     appendServerSaveParams(300, 100);   /* save after 5 minutes and 100 changes */
     appendServerSaveParams(60, 10000);  /* save after 1 minute and 10000 changes */
 
-    /* Replication related */
-    server.primary_host = NULL;
-    server.primary_port = 6379;
-    server.primary = NULL;
-    server.cached_primary = NULL;
-    server.primary_initial_offset = -1;
-    server.primary_initial_offset_in_rdb = false;
-    server.repl_state = REPL_STATE_NONE;
-    server.repl_rdb_channel_state = REPL_DUAL_CHANNEL_STATE_NONE;
-    server.repl_transfer_tmpfile = NULL;
-    server.repl_transfer_fd = -1;
-    server.repl_transfer_s = NULL;
-    server.repl_compression_advertised = REPL_COMPRESSION_CAPA_UNKNOWN;
-    server.repl_syncio_timeout = CONFIG_REPL_SYNCIO_TIMEOUT;
-    server.repl_down_since = 0; /* Never connected, repl is down since EVER. */
-    server.primary_repl_offset = 0;
-    server.fsynced_reploff_pending = 0;
-    server.rdb_client_id = -1;
     server.loading_process_events_interval_ms = LOADING_PROCESS_EVENTS_INTERVAL_DEFAULT;
     server.loading_rio = NULL;
-    server.repl_full_sync_start_time = 0;
-    server.repl_full_sync_complete_duration_ms = -1;
-
-    /* Replication partial resync backlog */
-    server.repl_backlog = NULL;
-    server.repl_no_replicas_since = time(NULL);
-
-    /* Failover related */
-    server.failover_end_time = 0;
-    server.force_failover = 0;
-    server.target_replica_host = NULL;
-    server.target_replica_port = 0;
-    server.failover_state = NO_FAILOVER;
 
     /* Client output buffer limits */
-    for (j = 0; j < CLIENT_TYPE_OBUF_COUNT; j++) server.client_obuf_limits[j] = clientBufferLimitsDefaults[j];
+    for (j = 0; j < CLIENT_TYPE_COUNT; j++) server.client_obuf_limits[j] = clientBufferLimitsDefaults[j];
 
     /* Linux OOM Score config */
     for (j = 0; j < CONFIG_OOM_COUNT; j++) server.oom_score_adj_values[j] = configOOMScoreAdjValuesDefaults[j];
@@ -2471,8 +2299,8 @@ int restartServer(client *c, int flags, mstime_t delay) {
         return C_ERR;
     }
 
-    /* Perform a proper shutdown. We don't wait for lagging replicas though. */
-    if (flags & RESTART_SERVER_GRACEFULLY && prepareForShutdown(c, SHUTDOWN_NOW) != C_OK) {
+    /* Perform a proper shutdown. */
+    if (flags & RESTART_SERVER_GRACEFULLY && prepareForShutdown(c, SHUTDOWN_NOFLAGS) != C_OK) {
         serverLog(LL_WARNING, "Can't restart: error preparing for shutdown");
         return C_ERR;
     }
@@ -2501,11 +2329,10 @@ int restartServer(client *c, int flags, mstime_t delay) {
  * to user specified configuration. This is currently implemented on Linux
  * only.
  *
- * A process_class value of -1 implies OOM_CONFIG_PRIMARY or OOM_CONFIG_REPLICA,
- * depending on current role.
+ * A process_class value of -1 implies CONFIG_OOM_SERVER.
  */
 int setOOMScoreAdj(int process_class) {
-    if (process_class == -1) process_class = (server.primary_host ? CONFIG_OOM_REPLICA : CONFIG_OOM_PRIMARY);
+    if (process_class == -1) process_class = CONFIG_OOM_SERVER;
 
     serverAssert(process_class >= 0 && process_class < CONFIG_OOM_COUNT);
 
@@ -2817,14 +2644,8 @@ void resetServerStats(void) {
     server.stat_fork_time = 0;
     server.stat_fork_rate = 0;
     server.stat_total_forks = 0;
-    server.stat_forkless_fallbacks_exclude_data = 0;
-    server.stat_forkless_fallbacks_missing_inband_repl = 0;
-    server.stat_forkless_fallbacks_compression = 0;
     server.stat_rejected_conn = 0;
     server.stat_rejected_priority_conn = 0;
-    server.stat_sync_full = 0;
-    server.stat_sync_partial_ok = 0;
-    server.stat_sync_partial_err = 0;
     server.stat_io_reads_processed = 0;
     server.stat_total_reads_processed = 0;
     server.stat_io_writes_processed = 0;
@@ -2845,9 +2666,6 @@ void resetServerStats(void) {
     server.stat_aofrw_consecutive_failures = 0;
     server.stat_net_input_bytes = 0;
     server.stat_net_output_bytes = 0;
-    server.stat_net_repl_input_bytes = 0;
-    server.bio_stat_net_repl_input_bytes = 0;
-    server.stat_net_repl_output_bytes = 0;
     server.stat_unexpected_error_replies = 0;
     server.stat_total_error_replies = 0;
     server.stat_dump_payload_sanitizations = 0;
@@ -2892,7 +2710,7 @@ bool dbsHaveNoKeys(void) {
     return true;
 }
 
-serverDb *createDatabase(int id) {
+static serverDb *createDatabase(int id) {
     int flags = KVSTORE_ALLOCATE_HASHTABLES_ON_DEMAND;
 
     serverDb *db = zmalloc(sizeof(serverDb));
@@ -2931,10 +2749,7 @@ void initServer(void) {
 
     /* Initialization after setting defaults from the config system. */
     server.aof_state = server.aof_enabled ? AOF_ON : AOF_OFF;
-    server.fsynced_reploff = server.aof_enabled ? 0 : -1;
     server.in_fork_child = CHILD_TYPE_NONE;
-    server.rdb_pipe_read = -1;
-    server.rdb_child_exit_pipe = -1;
     server.main_thread_id = pthread_self();
     server.current_client = NULL;
     server.errors = raxNew();
@@ -2942,19 +2757,13 @@ void initServer(void) {
     server.clients = listCreate();
     server.clients_index = raxNew();
     server.clients_to_close = listCreate();
-    server.replicas = listCreate();
     server.monitors = listCreate();
-    server.replicas_waiting_psync = raxNew();
-    server.wait_before_rdb_client_free = DEFAULT_WAIT_BEFORE_RDB_CLIENT_FREE;
     server.clients_pending_write = listCreate();
     server.clients_timeout_table = raxNew();
-    server.replicas_eldb = -1; /* Force to emit the first SELECT command. */
     server.unblocked_clients = listCreate();
     server.ready_keys = listCreate();
     server.tracking_pending_keys = listCreate();
     server.pending_push_messages = listCreate();
-    server.clients_waiting_acks = listCreate();
-    server.get_ack_from_replicas = 0;
     server.paused_actions = 0;
     memset(server.client_pause_per_purpose, 0, sizeof(server.client_pause_per_purpose));
     server.postponed_clients = listCreate();
@@ -2967,9 +2776,6 @@ void initServer(void) {
     server.reply_buffer_resizing_enabled = 1;
     server.client_mem_usage_buckets = NULL;
     server.debug_client_enforce_reply_list = 0;
-    server.debug_force_free_primary_async = 0;
-    server.debug_pause_before_psync = 0;
-    resetReplicationBuffer();
 
     /* Make sure the locale is set on startup based on the config file. */
     if (setlocale(LC_COLLATE, server.locale_collate) == NULL) {
@@ -3028,15 +2834,8 @@ void initServer(void) {
     server.cronloops = 0;
     server.in_exec = 0;
     server.in_call = 0;
-    server.client_pause_in_transaction = 0;
     server.child_pid = -1;
     server.child_type = CHILD_TYPE_NONE;
-    server.rdb_write_target = RDB_WRITE_TARGET_NONE;
-    server.rdb_pipe_conns = NULL;
-    server.rdb_pipe_numconns = 0;
-    server.rdb_pipe_numconns_writing = 0;
-    server.rdb_pipe_buff = NULL;
-    server.rdb_pipe_bufflen = 0;
     server.rdb_bgsave_scheduled = 0;
     server.child_info_pipe[0] = -1;
     server.child_info_pipe[1] = -1;
@@ -3072,7 +2871,6 @@ void initServer(void) {
     server.cur_bgsave_type = RDB_BGSAVE_TYPE_NONE;
     server.aof_last_write_status = C_OK;
     server.aof_last_write_errno = 0;
-    server.repl_good_replicas_count = 0;
     server.last_sig_received = 0;
 
     /* Create the timer callback, this is our way to process many background
@@ -3106,7 +2904,6 @@ void initServer(void) {
 
     commandlogInit();
     latencyMonitorInit();
-    throttle_init();
     initSharedQueryBuf();
     bgIteration_init();
 
@@ -3140,7 +2937,7 @@ void initListeners(void) {
         listener->ct = ct;
     }
 
-    if (server.tls_port || server.tls_replication) {
+    if (server.tls_port) {
         ConnectionType *ct_tls = connectionTypeTls();
         if (!ct_tls) {
             serverLog(LL_WARNING, "Failed finding TLS support.");
@@ -3436,7 +3233,7 @@ void resetErrorTableStats(void) {
 
 /* ========================== OP Array API ============================ */
 
-int serverOpArrayAppend(serverOpArray *oa, int dbid, robj **argv, int argc, int target) {
+int serverOpArrayAppend(serverOpArray *oa, int dbid, robj **argv, int argc) {
     serverOp *op;
     int prev_capacity = oa->capacity;
 
@@ -3451,7 +3248,6 @@ int serverOpArrayAppend(serverOpArray *oa, int dbid, robj **argv, int argc, int 
     op->dbid = dbid;
     op->argv = argv;
     op->argc = argc;
-    op->target = target;
     oa->numops++;
     return oa->numops;
 }
@@ -3568,40 +3364,17 @@ struct serverCommand *lookupCommandOrOriginal(robj **argv, int argc) {
     return cmd;
 }
 
-/* Determines if commands on this client are replicated from some source */
-int isReplicatedClient(client *c) {
-    return c->flag.primary;
-}
-
-/* Commands arriving from the primary client or AOF client, should never be rejected. */
+/* Commands arriving from the AOF client should never be rejected. */
 int mustObeyClient(client *c) {
-    return c->id == CLIENT_ID_AOF || isReplicatedClient(c);
+    return c->id == CLIENT_ID_AOF;
 }
 
-bool clientSupportStandAloneRedirect(client *c) {
-    return server.primary_host && c->capa & CLIENT_CAPA_REDIRECT;
-}
-
-static int shouldPropagate(int target) {
-    if (target == PROPAGATE_NONE || server.loading) return 0;
-
-    if (target & PROPAGATE_AOF) {
-        if (server.aof_state != AOF_OFF) return 1;
-    }
-    if (target & PROPAGATE_REPL) {
-        if (server.primary_host == NULL && (server.repl_backlog || listLength(server.replicas) != 0)) return 1;
-    }
-
-    return 0;
+static int shouldPropagate(void) {
+    return !server.loading && server.aof_state != AOF_OFF;
 }
 
 /* Propagate the specified command (in the context of the specified database id)
- * to AOF and replicas.
- *
- * flags are an xor between:
- * + PROPAGATE_NONE (no propagation of command at all)
- * + PROPAGATE_AOF (propagate into the AOF file if is enabled)
- * + PROPAGATE_REPL (propagate into replication links)
+ * to the AOF.
  *
  * This is an internal low-level function and should not be called!
  *
@@ -3610,88 +3383,13 @@ static int shouldPropagate(int target) {
  * dbid value of -1 is saved to indicate that the called do not want
  * to replicate SELECT for this command (used for database neutral commands).
  */
-static void propagateNow(int dbid, robj **argv, int argc, int target) {
-    if (!shouldPropagate(target)) return;
-
-    /* This needs to be unreachable since the dataset should be fixed during
-     * replica pause (otherwise data may be lost during a failover).
-     *
-     * Though, there are exceptions:
-     *
-     * 1. We allow write commands that were queued up before and after to
-     *    execute, if a CLIENT PAUSE executed during a transaction, we will
-     *    track the state, the CLIENT PAUSE takes effect only after a transaction
-     *    has finished. */
-    serverAssert(!isPausedActions(PAUSE_ACTION_REPLICA) || server.client_pause_in_transaction);
-
-    int propagate_to_aof = server.aof_state != AOF_OFF && target & PROPAGATE_AOF;
-
-    /* When AOF is on, we want to propagate to replicas even when we have no
-     * replicas for the WAITAOF implementation. But otherwise, we only propagate
-     * when we have replicas. */
-    int propagate_to_repl = target & PROPAGATE_REPL;
-    if (propagate_to_repl && !propagate_to_aof) {
-        propagate_to_repl = server.primary_host == NULL && (server.repl_backlog || listLength(server.replicas) != 0);
-    }
-
-    if (propagate_to_aof) feedAppendOnlyFile(dbid, argv, argc);
-    if (propagate_to_repl) replicationFeedReplicas(dbid, argv, argc);
-}
-
-/* BgIteration requires that replication is sent after each command, however the
- * alsoPropagate mechanism queues replication until the end of the transaction
- * (when propagatePendingCommands is invoked).  Also, the propagation mechanism
- * strips out multi/exec, adding them back during propagatePendingCommands (if
- * necessary).  This function ensures that replication, including multi/exec are
- * sequenced with the commands for bgIteration.
- *
- * Called from alsoPropagate with regular params.
- * Called from propagatePendingCommands with dbid = -1 (to close multi/exec). */
-static void propagateToBgIteration(int dbid, int argc, robj **argv, int target) {
-    /* STATIC indicates that we have sent the MULTI, and need to match it with
-     *  an EXEC during propagatePendingCommands. */
-    static bool sentMultiToBgIterator = false;
-    /* STATIC indicates that last DBID that was sent, so that we can use the
-     *  same DBID when sending a generated EXEC. */
-    static int lastDbidSentToBgIterator;
-
-    if (dbid >= 0) {
-        // Called from alsoPropagate() to replicate a command
-        if (target & PROPAGATE_REPL && bgIteration_iterationActive()) {
-            if (!sentMultiToBgIterator && server.in_exec) {
-                /* For a multi/exec, we should be sending the MULTI at
-                 * the beginning of the execution unit.  There shouldn't be any
-                 * commands in the propagation queue yet. */
-                serverAssert(server.also_propagate.numops == 0);
-                /* If this is the first propagated command of a multi,
-                 * make it a transaction.  It may turn out that there is only 1
-                 * command in the MULTI block, but we can't know that now.
-                 * Unlike regular replication, we can't defer all of the
-                 * replication until we know for sure.  We must call bgIteration
-                 * after each command. */
-                static struct serverCommand *cmd_multi = NULL; // STATIC
-                if (cmd_multi == NULL) cmd_multi = lookupCommandOrOriginal(&shared.multi, 1);
-                bgIteration_handleCommandReplication(dbid, cmd_multi, 1, &shared.multi);
-                sentMultiToBgIterator = true;
-            }
-            struct serverCommand *cmd = lookupCommandOrOriginal(argv, argc);
-            bgIteration_handleCommandReplication(dbid, cmd, argc, argv);
-            lastDbidSentToBgIterator = dbid;
-        }
-    } else {
-        // Called from propagatePendingCommands() to finalize a transaction
-        if (sentMultiToBgIterator) {
-            // If a MULTI was sent to bgIterator via alsoPropagate(), then send the matching EXEC.
-            static struct serverCommand *cmd_exec = NULL; // STATIC
-            if (cmd_exec == NULL) cmd_exec = lookupCommandOrOriginal(&shared.exec, 1);
-            bgIteration_handleCommandReplication(lastDbidSentToBgIterator, cmd_exec, 1, &shared.exec);
-            sentMultiToBgIterator = false;
-        }
-    }
+static void propagateNow(int dbid, robj **argv, int argc) {
+    if (!shouldPropagate()) return;
+    feedAppendOnlyFile(dbid, argv, argc);
 }
 
 /* Used inside commands to schedule the propagation of additional commands
- * after the current command is propagated to AOF / Replication.
+ * after the current command is propagated to AOF.
  *
  * dbid is the database ID the command should be propagated into.
  * Arguments of the command to propagate are passed as an array of
@@ -3701,29 +3399,26 @@ static void propagateToBgIteration(int dbid, int argc, robj **argv, int target) 
  * so it is up to the caller to release the passed argv (but it is usually
  * stack allocated).  The function automatically increments ref count of
  * passed objects, so the caller does not need to. */
-void alsoPropagate(int dbid, robj **argv, int argc, int target) {
-    propagateToBgIteration(dbid, argc, argv, target);
-
+void alsoPropagate(int dbid, robj **argv, int argc) {
     robj **argvcopy;
     int j;
 
-    if (!shouldPropagate(target)) return;
+    if (!shouldPropagate()) return;
 
     argvcopy = zmalloc(sizeof(robj *) * argc);
     for (j = 0; j < argc; j++) {
         argvcopy[j] = argv[j];
         incrRefCount(argv[j]);
     }
-    serverOpArrayAppend(&server.also_propagate, dbid, argvcopy, argc, target);
+    serverOpArrayAppend(&server.also_propagate, dbid, argvcopy, argc);
 }
 
 /* It is possible to call the function forceCommandPropagation() inside a
  * command implementation in order to to force the propagation of a
- * specific command execution into AOF / Replication. */
-void forceCommandPropagation(client *c, int flags) {
+ * specific command execution into AOF. */
+void forceCommandPropagation(client *c) {
     serverAssert(c->cmd->flags & (CMD_WRITE | CMD_MAY_REPLICATE));
-    if (flags & PROPAGATE_REPL) c->flag.force_repl = 1;
-    if (flags & PROPAGATE_AOF) c->flag.force_aof = 1;
+    c->flag.force_aof = 1;
 }
 
 /* Avoid that the executed command is propagated at all. This way we
@@ -3731,16 +3426,6 @@ void forceCommandPropagation(client *c, int flags) {
  * API. */
 void preventCommandPropagation(client *c) {
     c->flag.prevent_prop = 1;
-}
-
-/* AOF specific version of preventCommandPropagation(). */
-void preventCommandAOF(client *c) {
-    c->flag.prevent_aof_prop = 1;
-}
-
-/* Replication specific version of preventCommandPropagation(). */
-void preventCommandReplication(client *c) {
-    c->flag.prevent_repl_prop = 1;
 }
 
 /* This function is called in order to update the total command histogram duration.
@@ -3759,12 +3444,6 @@ void updateCommandLatencyHistogram(struct hdr_histogram **latency_histogram, int
  * multiple separated commands. Note that alsoPropagate() is not affected
  * by CLIENT_PREVENT_PROP flag. */
 static void propagatePendingCommands(void) {
-    /* This is done before the check on server.also_propagate.numops.  Numops
-     * might be zero if there is no replica but we might be running bgIteration
-     * for something other than replication.  If we sent the multi (to
-     * bgIteration), we need to send the matching exec. */
-    propagateToBgIteration(-1, 0, NULL, 0);
-
     if (server.also_propagate.numops == 0) return;
 
     int j;
@@ -3786,18 +3465,17 @@ static void propagatePendingCommands(void) {
     if (transaction) {
         /* We use dbid=-1 to indicate we do not want to replicate SELECT.
          * It'll be inserted together with the next command (inside the MULTI) */
-        propagateNow(-1, &shared.multi, 1, PROPAGATE_AOF | PROPAGATE_REPL);
+        propagateNow(-1, &shared.multi, 1);
     }
 
     for (j = 0; j < server.also_propagate.numops; j++) {
         rop = &server.also_propagate.ops[j];
-        serverAssert(rop->target);
-        propagateNow(rop->dbid, rop->argv, rop->argc, rop->target);
+        propagateNow(rop->dbid, rop->argv, rop->argc);
     }
 
     if (transaction) {
         /* We use dbid=-1 to indicate we do not want to replicate select */
-        propagateNow(-1, &shared.exec, 1, PROPAGATE_AOF | PROPAGATE_REPL);
+        propagateNow(-1, &shared.exec, 1);
     }
 
     serverOpArrayFree(&server.also_propagate);
@@ -3810,7 +3488,7 @@ static void propagatePendingCommands(void) {
  * Must stay an OR of every condition below - never drop one as an
  * optimization, since that would silently skip real pending work. */
 static inline int hasPostExecutionUnitPendingWork(void) {
-    return server.also_propagate.numops || bgIteration_iterationActive();
+    return server.also_propagate.numops;
 }
 
 /* Performs operations that should be performed after an execution unit ends.
@@ -3865,35 +3543,24 @@ int incrCommandStatsOnError(struct serverCommand *cmd, int flags) {
  *
  * The following flags can be passed:
  * CMD_CALL_NONE        No flags.
- * CMD_CALL_PROPAGATE_AOF   Append command to AOF if it modified the dataset
- *                          or if the client flags are forcing propagation.
- * CMD_CALL_PROPAGATE_REPL  Send command to replicas if it modified the dataset
- *                          or if the client flags are forcing propagation.
- * CMD_CALL_PROPAGATE   Alias for PROPAGATE_AOF|PROPAGATE_REPL.
- * CMD_CALL_FULL        Alias for SLOWLOG|STATS|PROPAGATE.
+ * CMD_CALL_PROPAGATE   Append command to AOF if it modified the dataset
+ *                      or if the client flags are forcing propagation.
+ * CMD_CALL_FULL        Alias for PROPAGATE.
  *
  * The exact propagation behavior depends on the client flags.
  * Specifically:
  *
- * 1. If the client flags CLIENT_FORCE_AOF or CLIENT_FORCE_REPL are set
- *    and assuming the corresponding CMD_CALL_PROPAGATE_AOF/REPL is set
- *    in the call flags, then the command is propagated even if the
- *    dataset was not affected by the command.
- * 2. If the client flags CLIENT_PREVENT_REPL_PROP or CLIENT_PREVENT_AOF_PROP
- *    are set, the propagation into AOF or to replicas is not performed even
- *    if the command modified the dataset.
- *
- * Note that regardless of the client flags, if CMD_CALL_PROPAGATE_AOF
- * or CMD_CALL_PROPAGATE_REPL are not set, then respectively AOF or
- * replicas propagation will never occur.
+ * 1. If the client flag CLIENT_FORCE_AOF is set and assuming
+ *    CMD_CALL_PROPAGATE is set in the call flags, then the command is
+ *    propagated even if the dataset was not affected by the command.
+ * 2. If the client flag CLIENT_PREVENT_PROP is set, the propagation into
+ *    AOF is not performed even if the command modified the dataset.
  *
  * Client flags are modified by the implementation of a given command
  * using the following API:
  *
- * forceCommandPropagation(client *c, int flags);
+ * forceCommandPropagation(client *c);
  * preventCommandPropagation(client *c);
- * preventCommandAOF(client *c);
- * preventCommandReplication(client *c);
  *
  */
 void call(client *c, int flags) {
@@ -3921,7 +3588,6 @@ void call(client *c, int flags) {
     /* Initialization: clear the flags that must be set by the command on
      * demand, and initialize the array for additional commands propagation. */
     c->flag.force_aof = 0;
-    c->flag.force_repl = 0;
     c->flag.prevent_prop = 0;
 
     /* The redaction bitmap describes the argv of the command about to execute and
@@ -3933,7 +3599,6 @@ void call(client *c, int flags) {
 
     /* Call the command. */
     dirty = server.dirty;
-    long long old_primary_repl_offset = server.primary_repl_offset;
     incrCommandStatsOnError(NULL, 0);
 
     const ustime_t call_timer = ustime();
@@ -4014,7 +3679,7 @@ void call(client *c, int flags) {
     if (update_command_stats && !reprocessing_command && !(c->cmd->flags & (CMD_SKIP_MONITOR | CMD_ADMIN))) {
         robj **argv = c->original_argv ? c->original_argv : c->argv;
         int argc = c->original_argv ? c->original_argc : c->argc;
-        replicationFeedMonitors(c, server.monitors, c->db->id, argv, argc);
+        feedMonitors(c, server.monitors, c->db->id, argv, argc);
     }
 
     /* Populate the per-command and per-slot statistics that we show in INFO commandstats and CLUSTER SLOT-STATS,
@@ -4032,38 +3697,18 @@ void call(client *c, int flags) {
         c->duration = 0;
     }
 
-    /* Propagate the command into the AOF and replication link.
-     * We never propagate EXEC explicitly, it will be implicitly
-     * propagated if needed (see propagatePendingCommands). */
-    if (flags & CMD_CALL_PROPAGATE && !c->flag.prevent_prop && c->cmd->proc != execCommand) {
-        int propagate_flags = PROPAGATE_NONE;
-
-        /* Check if the command operated changes in the data set. If so
-         * set for replication / AOF propagation. */
-        if (dirty) propagate_flags |= (PROPAGATE_AOF | PROPAGATE_REPL);
-
-        /* If the client forced AOF / replication of the command, set
-         * the flags regardless of the command effects on the data set. */
-        if (c->flag.force_repl) propagate_flags |= PROPAGATE_REPL;
-        if (c->flag.force_aof) propagate_flags |= PROPAGATE_AOF;
-
-        /* However prevent AOF / replication propagation if the command
-         * implementation called preventCommandPropagation() or similar,
-         * or if we don't have the call() flags to do so. */
-        if (c->flag.prevent_repl_prop || !(flags & CMD_CALL_PROPAGATE_REPL))
-            propagate_flags &= ~PROPAGATE_REPL;
-        if (c->flag.prevent_aof_prop || !(flags & CMD_CALL_PROPAGATE_AOF))
-            propagate_flags &= ~PROPAGATE_AOF;
-
-        /* Call alsoPropagate() only if at least one of AOF / replication
-         * propagation is needed. */
-        if (propagate_flags != PROPAGATE_NONE) alsoPropagate(c->db->id, c->argv, c->argc, propagate_flags);
+    /* Propagate the command into the AOF if it changed the data set or the
+     * command forced it, unless the command implementation called
+     * preventCommandPropagation(). We never propagate EXEC explicitly, it
+     * will be implicitly propagated if needed (see propagatePendingCommands). */
+    if (flags & CMD_CALL_PROPAGATE && !c->flag.prevent_prop && c->cmd->proc != execCommand &&
+        (dirty || c->flag.force_aof)) {
+        alsoPropagate(c->db->id, c->argv, c->argc);
     }
 
-    /* Restore the old replication flags, since call() can be executed
+    /* Restore the old propagation flags, since call() can be executed
      * recursively. */
     c->flag.force_aof = client_old_flags.force_aof;
-    c->flag.force_repl = client_old_flags.force_repl;
     c->flag.prevent_prop = client_old_flags.prevent_prop;
 
     /* If the client has keys tracking enabled for client side caching,
@@ -4092,16 +3737,6 @@ void call(client *c, int flags) {
 
     /* Do some maintenance job and cleanup */
     afterCommand(c);
-
-    /* Remember the replication offset of the client, right after its last
-     * command that resulted in propagation. */
-    if (old_primary_repl_offset != server.primary_repl_offset) c->woff = server.primary_repl_offset;
-
-    /* Client pause takes effect after a transaction has finished. This needs
-     * to be located after everything is propagated. */
-    if (!server.in_exec && server.client_pause_in_transaction) {
-        server.client_pause_in_transaction = 0;
-    }
 
     server.executing_client = prev_client;
     server.in_call--;
@@ -4339,12 +3974,8 @@ int processCommand(client *c) {
     int is_read_command = (combined_flags & CMD_READONLY);
     int is_write_command = (combined_flags & CMD_WRITE);
     int is_denyoom_command = (combined_flags & CMD_DENYOOM);
-    int is_denystale_command = (combined_inv_flags & CMD_STALE);
     int is_denyloading_command = (combined_inv_flags & CMD_LOADING);
     int is_may_replicate_command = (combined_flags & (CMD_WRITE | CMD_MAY_REPLICATE));
-    int is_deny_async_loading_command = (combined_flags & CMD_NO_ASYNC_LOADING);
-
-    const int obey_client = mustObeyClient(c);
 
     if (c->flag.multi && c->cmd->flags & CMD_NO_MULTI) {
         sds nomulti_err =
@@ -4367,42 +3998,6 @@ int processCommand(client *c) {
         return C_OK;
     }
 
-    if (clientSupportStandAloneRedirect(c) && !obey_client &&
-        (is_write_command || is_read_command)) {
-        if (server.failover_state == FAILOVER_IN_PROGRESS) {
-            /* During the FAILOVER process, when conditions are met (such as
-             * when the force time is reached or the primary and replica offsets
-             * are consistent), the primary actively becomes the replica and
-             * transitions to the FAILOVER_IN_PROGRESS state.
-             *
-             * After the primary becomes the replica, and after handshaking
-             * and other operations, it will eventually send the PSYNC FAILOVER
-             * command to the replica, then the replica will become the primary.
-             * This means that the upgrade of the replica to the primary is an
-             * asynchronous operation, which implies that during the
-             * FAILOVER_IN_PROGRESS state, there may be a period of time where
-             * both nodes are replicas.
-             *
-             * In this scenario, if a -REDIRECT is returned, the request will be
-             * redirected to the replica and then redirected back, causing back
-             * and forth redirection. To avoid this situation, during the
-             * FAILOVER_IN_PROGRESS state, we temporarily suspend the clients
-             * that need to be redirected until the replica truly becomes the primary,
-             * and then resume the execution. */
-            blockPostponeClient(c);
-        } else {
-            if (c->cmd->proc == execCommand) {
-                discardTransaction(c);
-            } else {
-                flagTransaction(c);
-            }
-            c->duration = 0;
-            c->cmd->rejected_calls++;
-            addReplyErrorSds(c, sdscatprintf(sdsempty(), "-REDIRECT %s:%d", server.primary_host, server.primary_port));
-        }
-        return C_OK;
-    }
-
     /* Disconnect some clients if total clients memory is too high. We do this
      * before key eviction, after the last command was executed and consumed
      * some client output buffer memory. */
@@ -4422,10 +4017,6 @@ int processCommand(client *c) {
          * message belongs to the old value of the key before it gets evicted.*/
         trackingHandlePendingKeyInvalidations();
 
-        /* performEvictions may flush replica output buffers. This may result
-         * in a replica, that may be the active client, to be freed. */
-        if (server.current_client == NULL) return C_ERR;
-
         if (out_of_memory && is_denyoom_command) {
             rejectCommand(c, shared.oomerr);
             return C_OK;
@@ -4436,43 +4027,13 @@ int processCommand(client *c) {
      * caching metadata. */
     if (server.tracking_clients) trackingLimitUsedSlots();
 
-    /* Don't accept write commands if there are problems persisting on disk
-     * unless coming from our primary, in which case check the replica ignore
-     * disk write error config to either log or crash. */
+    /* Don't accept write commands if there are problems persisting on disk. */
     int deny_write_type = writeCommandsDeniedByDiskError();
     if (deny_write_type != DISK_ERROR_TYPE_NONE && (is_write_command || c->cmd->proc == pingCommand)) {
-        if (obey_client) {
-            if (!server.repl_ignore_disk_write_error && c->cmd->proc != pingCommand) {
-                serverPanic("Replica was unable to write command to disk.");
-            } else {
-                static mstime_t last_log_time_ms = 0;
-                const mstime_t log_interval_ms = 10000;
-                if (server.mstime > last_log_time_ms + log_interval_ms) {
-                    last_log_time_ms = server.mstime;
-                    serverLog(LL_WARNING, "Replica is applying a command even though "
-                                          "it is unable to write to disk.");
-                }
-            }
-        } else {
-            sds err = writeCommandsGetDiskErrorMessage(deny_write_type);
-            /* remove the newline since rejectCommandSds adds it. */
-            sdssubstr(err, 0, sdslen(err) - 2);
-            rejectCommandSds(c, err);
-            return C_OK;
-        }
-    }
-
-    /* Don't accept write commands if there are not enough good replicas and
-     * user configured the min-replicas-to-write option. */
-    if (is_write_command && !checkGoodReplicasStatus()) {
-        rejectCommand(c, shared.noreplicaserr);
-        return C_OK;
-    }
-
-    /* Don't accept write commands if this is a read only replica. But
-     * accept write commands if this is our primary. */
-    if (server.primary_host && server.repl_replica_ro && !obey_client && is_write_command) {
-        rejectCommand(c, shared.roreplicaerr);
+        sds err = writeCommandsGetDiskErrorMessage(deny_write_type);
+        /* remove the newline since rejectCommandSds adds it. */
+        sdssubstr(err, 0, sdslen(err) - 2);
+        rejectCommandSds(c, err);
         return C_OK;
     }
 
@@ -4491,46 +4052,29 @@ int processCommand(client *c) {
         return C_OK;
     }
 
-    /* Only allow commands with flag "t", such as INFO, REPLICAOF and so on,
-     * when replica-serve-stale-data is no and we are a replica with a broken
-     * link with primary. */
-    if (server.primary_host && server.repl_state != REPL_STATE_CONNECTED && server.repl_serve_stale_data == 0 &&
-        is_denystale_command) {
-        rejectCommand(c, shared.primarydownerr);
-        return C_OK;
-    }
-
     /* Loading DB? Return an error if the command has not the
      * CMD_LOADING flag. */
-    if (server.loading && !server.async_loading && is_denyloading_command) {
+    if (server.loading && is_denyloading_command) {
         rejectCommand(c, shared.loadingerr);
         return C_OK;
     }
 
-    /* During async-loading, block certain commands. */
-    if (server.async_loading && is_deny_async_loading_command) {
-        rejectCommand(c, shared.loadingerr);
-        return C_OK;
-    }
-
-    /* Prevent a replica from sending commands that access the keyspace.
+    /* Prevent a MONITOR client from sending commands that access the keyspace.
      * The main objective here is to prevent abuse of client pause check
-     * from which replicas are exempt. */
-    if (c->flag.replica && (is_may_replicate_command || is_write_command || is_read_command)) {
-        sds replica_err = sdsnew("Replica can't interact with the keyspace");
-        rejectCommandSds(c, replica_err);
+     * from which MONITOR clients are exempt. */
+    if (c->flag.monitor && (is_may_replicate_command || is_write_command || is_read_command)) {
+        sds monitor_err = sdsnew("MONITOR client can't interact with the keyspace");
+        rejectCommandSds(c, monitor_err);
         return C_OK;
     }
 
-    /* If the server is paused, block the client until the pause has ended. Replicas
-     * are never paused to allow failover to succeed. */
-    if (!c->flag.replica &&
+    /* If the server is paused, block the client until the pause has ended.
+     * MONITOR clients are never paused. */
+    if (!c->flag.monitor &&
         ((isPausedActions(PAUSE_ACTION_CLIENT_ALL)) || ((isPausedActions(PAUSE_ACTION_CLIENT_WRITE)) && is_may_replicate_command))) {
         blockPostponeClient(c);
         return C_OK;
     }
-
-    if (throttle_throttleClientIfNeeded(c)) return C_OK;
 
     /* Exec the command */
     if (c->flag.multi && c->cmd->proc != execCommand && c->cmd->proc != discardCommand &&
@@ -4594,15 +4138,8 @@ void closeListeningSockets(int unlink_unix_socket) {
  * - SHUTDOWN_NOSAVE: Don't save any database dump even if the server is
  *   configured to save one.
  *
- * - SHUTDOWN_NOW: Don't wait for replicas to catch up before shutting down.
- *
  * - SHUTDOWN_FORCE: Ignore errors writing AOF and RDB files on disk, which
  *   would normally prevent a shutdown.
- *
- * Unless SHUTDOWN_NOW is set and if any replicas are lagging behind, C_ERR is
- * returned and server.shutdown_mstime is set to a timestamp to allow a grace
- * period for the replicas to catch up. This is checked and handled by
- * serverCron() which completes the shutdown as soon as possible.
  *
  * If shutting down fails due to errors writing RDB or AOF files, C_ERR is
  * returned and an error is logged. If the flag SHUTDOWN_FORCE is set, these
@@ -4610,15 +4147,11 @@ void closeListeningSockets(int unlink_unix_socket) {
  *
  * On success, this function returns C_OK and then it's OK to call exit(0). */
 int prepareForShutdown(client *c, int flags) {
-    if (isShutdownInitiated()) return C_ERR;
-
     /* When SHUTDOWN is called while the server is loading a dataset in
      * memory we need to make sure no attempt is performed to save
      * the dataset on shutdown (otherwise it could overwrite the current DB
      * with half-read data). */
     if (server.loading) flags = (flags & ~SHUTDOWN_SAVE) | SHUTDOWN_NOSAVE;
-
-    server.shutdown_flags = flags;
 
     if (c != NULL) {
         sds client = catClientInfoShortString(sdsempty(), c, server.hide_user_data_from_log);
@@ -4629,92 +4162,9 @@ int prepareForShutdown(client *c, int flags) {
     }
     if (server.supervised_mode == SUPERVISED_SYSTEMD) serverCommunicateSystemd("STOPPING=1\n");
 
-    /* If we have any replicas, let them catch up the replication offset before
-     * we shut down, to avoid data loss. */
-    if (!(flags & SHUTDOWN_NOW) && server.shutdown_timeout != 0 && !isReadyToShutdown()) {
-        server.shutdown_mstime = server.mstime + server.shutdown_timeout * 1000;
-        if (!isPausedActions(PAUSE_ACTION_REPLICA)) sendGetackToReplicas();
-        pauseActions(PAUSE_DURING_SHUTDOWN, LLONG_MAX, PAUSE_ACTIONS_CLIENT_WRITE_SET);
-        serverLog(LL_NOTICE, "Waiting for replicas before shutting down.");
-        return C_ERR;
-    }
-
-    return finishShutdown();
-}
-
-static inline int isShutdownInitiated(void) {
-    return server.shutdown_mstime != 0;
-}
-
-/* Returns 0 if there are any replicas which are lagging in replication which we
- * need to wait for before shutting down. Returns 1 if we're ready to shut
- * down now. */
-int isReadyToShutdown(void) {
-    if (listLength(server.replicas) == 0) return 1; /* No replicas. */
-
-    listIter li;
-    listNode *ln;
-    listRewind(server.replicas, &li);
-    while ((ln = listNext(&li)) != NULL) {
-        client *replica = listNodeValue(ln);
-        if (replica->repl_data->repl_ack_off != server.primary_repl_offset) return 0;
-    }
-    return 1;
-}
-
-static void cancelShutdown(void) {
-    server.shutdown_asap = 0;
-    server.shutdown_flags = 0;
-    server.shutdown_mstime = 0;
-    server.last_sig_received = 0;
-    replyToClientsBlockedOnShutdown();
-    unpauseActions(PAUSE_DURING_SHUTDOWN);
-}
-
-/* Returns C_OK if shutdown was aborted and C_ERR if shutdown wasn't ongoing. */
-int abortShutdown(void) {
-    if (isShutdownInitiated()) {
-        cancelShutdown();
-    } else if (server.shutdown_asap) {
-        /* Signal handler has requested shutdown, but it hasn't been initiated
-         * yet. Just clear the flag. */
-        server.shutdown_asap = 0;
-    } else {
-        /* Shutdown neither initiated nor requested. */
-        return C_ERR;
-    }
-    serverLog(LL_NOTICE, "Shutdown manually aborted.");
-    return C_OK;
-}
-
-/* The final step of the shutdown sequence. Returns C_OK if the shutdown
- * sequence was successful and it's OK to call exit(). If C_ERR is returned,
- * it's not safe to call exit(). */
-int finishShutdown(void) {
-    bool save = (server.shutdown_flags & SHUTDOWN_SAVE) != 0;
-    bool nosave = (server.shutdown_flags & SHUTDOWN_NOSAVE) != 0;
-    bool force = (server.shutdown_flags & SHUTDOWN_FORCE) != 0;
-
-    /* Log a warning for each replica that is lagging. */
-    listIter replicas_iter;
-    listNode *replicas_list_node;
-    int num_replicas = 0, num_lagging_replicas = 0;
-    listRewind(server.replicas, &replicas_iter);
-    while ((replicas_list_node = listNext(&replicas_iter)) != NULL) {
-        client *replica = listNodeValue(replicas_list_node);
-        num_replicas++;
-        if (replica->repl_data->repl_ack_off != server.primary_repl_offset) {
-            num_lagging_replicas++;
-            long lag = replica->repl_data->repl_state == REPLICA_STATE_ONLINE ? time(NULL) - replica->repl_data->repl_ack_time : 0;
-            serverLog(LL_NOTICE, "Lagging replica %s reported offset %lld behind master, lag=%ld, state=%s.",
-                      replicationGetReplicaName(replica), server.primary_repl_offset - replica->repl_data->repl_ack_off, lag,
-                      replstateToString(replica->repl_data->repl_state));
-        }
-    }
-    if (num_replicas > 0) {
-        serverLog(LL_NOTICE, "%d of %d replicas are in sync when shutting down.", num_replicas - num_lagging_replicas,
-                  num_replicas);
-    }
+    bool save = (flags & SHUTDOWN_SAVE) != 0;
+    bool nosave = (flags & SHUTDOWN_NOSAVE) != 0;
+    bool force = (flags & SHUTDOWN_FORCE) != 0;
 
     /* Kill the saving child if there is a background saving in progress.
        We want to avoid race conditions, for instance our saving child may
@@ -4768,15 +4218,12 @@ int finishShutdown(void) {
         if (server.supervised_mode == SUPERVISED_SYSTEMD)
             serverCommunicateSystemd("STATUS=Saving the final RDB snapshot\n");
         /* Snapshotting. Perform a SYNC SAVE and exit */
-        rdbSaveInfo rsi, *rsiptr;
-        rsiptr = rdbPopulateSaveInfo(&rsi);
         /* Keep the page cache since it's likely to restart soon */
-        if (rdbSave(REPLICA_REQ_NONE, server.rdb_filename, rsiptr, RDBFLAGS_KEEP_CACHE) != C_OK) {
+        if (rdbSave(server.rdb_filename, RDBFLAGS_KEEP_CACHE) != C_OK) {
             /* Oops.. error saving! The best we can do is to continue
              * operating. Note that if there was a background saving process,
              * in the next cron() the server will be notified that the background
-             * saving aborted, handling special stuff like replicas pending for
-             * synchronization... */
+             * saving aborted. */
             if (force) {
                 serverLog(LL_WARNING, "Error trying to save the DB. Exit anyway.");
             } else {
@@ -4797,10 +4244,6 @@ int finishShutdown(void) {
         unlink(server.pidfile);
     }
 
-    /* Best effort flush of replica output buffers, so that we hopefully
-     * send them pending writes. */
-    flushReplicasOutputBuffers();
-
     /* Close the listening sockets. Apparently this allows faster restarts. */
     closeListeningSockets(1);
 
@@ -4811,7 +4254,8 @@ int finishShutdown(void) {
 
 error:
     serverLog(LL_WARNING, "Errors trying to shut down the server. Check the logs for more information.");
-    cancelShutdown();
+    server.shutdown_asap = 0;
+    server.last_sig_received = 0;
     return C_ERR;
 }
 
@@ -4921,7 +4365,6 @@ void addReplyFlagsForCommand(client *c, struct serverCommand *cmd) {
                                   {CMD_PUBSUB, "pubsub"},
                                   {CMD_BLOCKING, "blocking"},
                                   {CMD_LOADING, "loading"},
-                                  {CMD_STALE, "stale"},
                                   {CMD_SKIP_MONITOR, "skip_monitor"},
                                   {CMD_SKIP_COMMANDLOG, "skip_commandlog"},
                                   {CMD_FAST, "fast"},
@@ -4929,7 +4372,6 @@ void addReplyFlagsForCommand(client *c, struct serverCommand *cmd) {
                                   /* {CMD_MAY_REPLICATE,     "may_replicate"},, Hidden on purpose */
                                   {CMD_NO_MANDATORY_KEYS, "no_mandatory_keys"},
                                   /* {CMD_PROTECTED,         "protected"}, Hidden on purpose */
-                                  {CMD_NO_ASYNC_LOADING, "no_async_loading"},
                                   {CMD_NO_MULTI, "no_multi"},
                                   {CMD_MOVABLE_KEYS, "movablekeys"},
                                   /* {CMD_TOUCHES_ARBITRARY_KEYS,  "TOUCHES_ARBITRARY_KEYS"}, Hidden on purpose */
@@ -5667,18 +5109,6 @@ sds fillPercentileDistributionLatencies(sds info, const char *histogram_name, st
     return info;
 }
 
-const char *replstateToString(int replstate) {
-    switch (replstate) {
-    case REPLICA_STATE_WAIT_BGSAVE_START:
-    case REPLICA_STATE_WAIT_BGSAVE_END: return "wait_bgsave";
-    case REPLICA_STATE_BG_RDB_LOAD: return "bg_transfer";
-    case REPLICA_STATE_SEND_BULK: return "send_bulk";
-    case REPLICA_STATE_ONLINE: return "online";
-    case REPLICA_STATE_RDB_TRANSMITTED: return "rdb_transmitted";
-    default: return "";
-    }
-}
-
 /* Characters we sanitize on INFO output to maintain expected format. */
 static char unsafe_info_chars[] = "#:\n\r";
 static char unsafe_info_chars_substs[] = "____"; /* Must be same length as above */
@@ -5785,7 +5215,6 @@ dict *genInfoSectionDict(robj **argv, int argc, char **defaults, int *out_all, i
         "memory",
         "persistence",
         "stats",
-        "replication",
         "cpu",
         "errorstats",
         "keyspace",
@@ -5914,12 +5343,6 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                 "io_threads_active:%i\r\n", server.active_io_threads_num > 1,
                 "availability_zone:%s\r\n", server.availability_zone));
 
-        /* Conditional properties */
-        if (isShutdownInitiated()) {
-            info = sdscatfmt(info, "shutdown_in_milliseconds:%I\r\n",
-                             (int64_t)(server.shutdown_mstime - commandTimeSnapshot()));
-        }
-
         /* get all the listeners information */
         info = getListensInfoString(info);
     }
@@ -5985,7 +5408,7 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
         info = sdscatprintf(
             info,
             "# Clients\r\n" FMTARGS(
-                "connected_clients:%lu\r\n", listLength(server.clients) - listLength(server.replicas),
+                "connected_clients:%lu\r\n", listLength(server.clients),
                 "connected_priority_clients:%lld\r\n", server.stat_num_active_priority_clients,
                 "maxclients:%u\r\n", server.maxclients,
                 "client_recent_max_input_buffer:%zu\r\n", maxin,
@@ -6064,10 +5487,6 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                 "mem_fragmentation_ratio:%.2f\r\n", mh->total_frag,
                 "mem_fragmentation_bytes:%zd\r\n", mh->total_frag_bytes,
                 "mem_not_counted_for_evict:%zu\r\n", freeMemoryGetNotCountedMemory(),
-                "mem_replication_backlog:%zu\r\n", mh->repl_backlog,
-                "mem_total_replication_buffers:%zu\r\n", server.repl_buffer_mem + server.pending_repl_data.mem,
-                "mem_replicas_repl_buffer:%zu\r\n", server.pending_repl_data.mem,
-                "mem_clients_slaves:%zu\r\n", mh->clients_replicas,
                 "mem_clients_normal:%zu\r\n", mh->clients_normal,
                 "mem_aof_buffer:%zu\r\n", mh->aof_buffer,
                 "mem_allocator:%s\r\n", ZMALLOC_LIB,
@@ -6106,8 +5525,7 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
         info = sdscatprintf(
             info,
             "# Persistence\r\n" FMTARGS(
-                "loading:%d\r\n", (int)(server.loading && !server.async_loading),
-                "async_loading:%d\r\n", (int)server.async_loading,
+                "loading:%d\r\n", (int)server.loading,
                 "current_cow_peak:%zu\r\n", server.stat_current_cow_peak,
                 "current_cow_size:%zu\r\n", server.stat_current_cow_bytes,
                 "current_cow_size_age:%lu\r\n", (server.stat_current_cow_updated ? (unsigned long)elapsedMs(server.stat_current_cow_updated) / 1000 : 0),
@@ -6202,19 +5620,12 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                 "total_connections_received:%lld\r\n", server.stat_numconnections,
                 "total_commands_processed:%lld\r\n", server.stat_numcommands,
                 "instantaneous_ops_per_sec:%lld\r\n", getInstantaneousMetric(STATS_METRIC_COMMAND),
-                "total_net_input_bytes:%lld\r\n", server.stat_net_input_bytes + server.stat_net_repl_input_bytes + server.bio_stat_net_repl_input_bytes,
-                "total_net_output_bytes:%lld\r\n", server.stat_net_output_bytes + server.stat_net_repl_output_bytes,
-                "total_net_repl_input_bytes:%lld\r\n", server.stat_net_repl_input_bytes + server.bio_stat_net_repl_input_bytes,
-                "total_net_repl_output_bytes:%lld\r\n", server.stat_net_repl_output_bytes,
+                "total_net_input_bytes:%lld\r\n", server.stat_net_input_bytes,
+                "total_net_output_bytes:%lld\r\n", server.stat_net_output_bytes,
                 "instantaneous_input_kbps:%.2f\r\n", (float)getInstantaneousMetric(STATS_METRIC_NET_INPUT) / 1024,
                 "instantaneous_output_kbps:%.2f\r\n", (float)getInstantaneousMetric(STATS_METRIC_NET_OUTPUT) / 1024,
-                "instantaneous_input_repl_kbps:%.2f\r\n", (float)getInstantaneousMetric(STATS_METRIC_NET_INPUT_REPLICATION) / 1024,
-                "instantaneous_output_repl_kbps:%.2f\r\n", (float)getInstantaneousMetric(STATS_METRIC_NET_OUTPUT_REPLICATION) / 1024,
                 "rejected_connections:%lld\r\n", server.stat_rejected_conn,
                 "rejected_priority_connections:%lld\r\n", server.stat_rejected_priority_conn,
-                "sync_full:%lld\r\n", server.stat_sync_full,
-                "sync_partial_ok:%lld\r\n", server.stat_sync_partial_ok,
-                "sync_partial_err:%lld\r\n", server.stat_sync_partial_err,
                 "expired_keys:%lld\r\n", server.stat_expiredkeys,
                 "expired_fields:%lld\r\n", server.stat_expiredfields,
                 "expired_stale_perc:%.2f\r\n", server.stat_expired_keys_stale_perc * 100,
@@ -6232,7 +5643,6 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                 "pubsubshard_channels:%llu\r\n", kvstoreSize(server.pubsubshard_channels),
                 "latest_fork_usec:%lld\r\n", server.stat_fork_time,
                 "total_forks:%lld\r\n", server.stat_total_forks,
-                "slave_expires_tracked_keys:%zu\r\n", getReplicaKeyWithExpireCount(),
                 "active_defrag_hits:%lld\r\n", server.stat_active_defrag_hits,
                 "active_defrag_misses:%lld\r\n", server.stat_active_defrag_misses,
                 "active_defrag_key_hits:%lld\r\n", server.stat_active_defrag_key_hits,
@@ -6267,139 +5677,6 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                 "eventloop_priority_duration_sum:%llu\r\n", server.duration_stats[EL_DURATION_TYPE_PRIORITY_EL].sum,
                 "eventloop_priority_duration_cmd_sum:%llu\r\n", server.duration_stats[EL_DURATION_TYPE_PRIORITY_CMD].sum));
         info = genValkeyInfoStringACLStats(info);
-    }
-
-    /* Replication */
-    if (all_sections || (dictFind(section_dict, "replication") != NULL)) {
-        if (sections++) info = sdscat(info, "\r\n");
-        info = sdscatprintf(info,
-                            "# Replication\r\n"
-                            "role:%s\r\n",
-                            server.primary_host == NULL ? "master" : "slave");
-        if (server.primary_host) {
-            long long replica_repl_offset = 1;
-            long long replica_read_repl_offset = 1;
-
-            if (server.primary) {
-                replica_repl_offset = server.primary->repl_data->reploff;
-                replica_read_repl_offset = server.primary->repl_data->read_reploff;
-            } else if (server.cached_primary) {
-                replica_repl_offset = server.cached_primary->repl_data->reploff;
-                replica_read_repl_offset = server.cached_primary->repl_data->read_reploff;
-            }
-
-            info = sdscatprintf(
-                info,
-                FMTARGS(
-                    "master_host:%s\r\n", server.primary_host,
-                    "master_port:%d\r\n", server.primary_port,
-                    "master_link_status:%s\r\n", (server.repl_state == REPL_STATE_CONNECTED) ? "up" : "down",
-                    "master_last_io_seconds_ago:%d\r\n", server.primary ? ((int)(server.unixtime - server.primary->last_interaction)) : -1,
-                    "last_successful_sync_duration_ms:%lld\r\n", server.repl_full_sync_complete_duration_ms,
-                    "master_sync_in_progress:%d\r\n", server.repl_state == REPL_STATE_TRANSFER,
-                    "slave_read_repl_offset:%lld\r\n", replica_read_repl_offset,
-                    "slave_repl_offset:%lld\r\n", replica_repl_offset,
-                    "replicas_repl_buffer_size:%zu\r\n", server.pending_repl_data.len,
-                    "replicas_repl_buffer_peak:%zu\r\n", server.pending_repl_data.peak));
-
-            if (server.repl_state == REPL_STATE_TRANSFER) {
-                off_t repl_transfer_size_stat;
-                off_t repl_transfer_read_stat;
-                if (atomic_load_explicit(&server.replica_bio_disk_save_state, memory_order_acquire) != REPL_BIO_DISK_SAVE_STATE_NONE) {
-                    repl_transfer_size_stat = server.bio_repl_transfer_size;
-                    repl_transfer_read_stat = server.bio_repl_transfer_read;
-                } else {
-                    repl_transfer_size_stat = server.repl_transfer_size;
-                    repl_transfer_read_stat = server.repl_transfer_read;
-                }
-                double perc = 0;
-                if (repl_transfer_size_stat) {
-                    perc = ((double)repl_transfer_read_stat / repl_transfer_size_stat) * 100;
-                }
-                info = sdscatprintf(
-                    info,
-                    FMTARGS(
-                        "master_sync_total_bytes:%lld\r\n", (long long)repl_transfer_size_stat,
-                        "master_sync_read_bytes:%lld\r\n", (long long)repl_transfer_read_stat,
-                        "master_sync_left_bytes:%lld\r\n", (long long)(repl_transfer_size_stat - repl_transfer_read_stat),
-                        "master_sync_perc:%.2f\r\n", perc,
-                        "master_sync_last_io_seconds_ago:%d\r\n", (int)(server.unixtime - server.repl_transfer_lastio)));
-            }
-
-            if (server.repl_state != REPL_STATE_CONNECTED) {
-                info = sdscatprintf(info, "master_link_down_since_seconds:%jd\r\n",
-                                    server.repl_down_since ? (intmax_t)(server.unixtime - server.repl_down_since) : -1);
-            }
-            info = sdscatprintf(
-                info,
-                FMTARGS(
-                    "slave_priority:%d\r\n", server.replica_priority,
-                    "slave_read_only:%d\r\n", server.repl_replica_ro,
-                    "replica_announced:%d\r\n", server.replica_announced));
-        }
-
-        info = sdscatprintf(info, "connected_slaves:%lu\r\n", listLength(server.replicas));
-
-        /* If min-replicas-to-write is active, write the number of replicas
-         * currently considered 'good'. */
-        if (server.repl_min_replicas_to_write && server.repl_min_replicas_max_lag) {
-            info = sdscatprintf(info, "min_slaves_good_slaves:%d\r\n", server.repl_good_replicas_count);
-        }
-
-        if (listLength(server.replicas)) {
-            int replica_id = 0;
-            listNode *ln;
-            listIter li;
-
-            listRewind(server.replicas, &li);
-            while ((ln = listNext(&li))) {
-                client *replica = listNodeValue(ln);
-                char ip[NET_IP_STR_LEN], *replica_ip = replica->repl_data->replica_addr;
-                int port;
-                long lag = 0;
-
-                if (!replica_ip) {
-                    if (connAddrPeerName(replica->conn, ip, sizeof(ip), &port) == -1) continue;
-                    replica_ip = ip;
-                }
-                const char *state = replstateToString(replica->repl_data->repl_state);
-                if (state[0] == '\0') continue;
-                if (replica->repl_data->repl_state == REPLICA_STATE_ONLINE) lag = time(NULL) - replica->repl_data->repl_ack_time;
-
-                info = sdscatprintf(info,
-                                    "slave%d:ip=%s,port=%d,state=%s,"
-                                    "offset=%lld,lag=%ld,type=%s",
-                                    replica_id, replica_ip, replica->repl_data->replica_listening_port, state,
-                                    replica->repl_data->repl_ack_off, lag,
-                                    replica->flag.repl_rdb_channel                                ? "rdb-channel"
-                                    : replica->repl_data->repl_state == REPLICA_STATE_BG_RDB_LOAD ? "main-channel"
-                                                                                                  : "replica");
-                if (replica->repl_data->repl_compression) {
-                    info = sdscatprintf(info,
-                                        ",repl_compression=%s"
-                                        ",repl_compressed_bytes=%lld"
-                                        ",repl_uncompressed_bytes=%lld",
-                                        compressionAlgoName(replica->repl_data->repl_compression->compressor.algo),
-                                        replica->repl_data->repl_compression->compressed_bytes,
-                                        replica->repl_data->repl_compression->uncompressed_bytes);
-                }
-                info = sdscat(info, "\r\n");
-                replica_id++;
-            }
-        }
-        info = sdscatprintf(
-            info,
-            FMTARGS(
-                "replicas_waiting_psync:%llu\r\n", (unsigned long long)raxSize(server.replicas_waiting_psync),
-                "master_failover_state:%s\r\n", getFailoverStateString(),
-                "master_replid:%s\r\n", server.replid,
-                "master_replid2:%s\r\n", server.replid2,
-                "master_repl_offset:%lld\r\n", server.primary_repl_offset,
-                "second_repl_offset:%lld\r\n", server.second_replid_offset,
-                "repl_backlog_active:%d\r\n", server.repl_backlog != NULL,
-                "repl_backlog_size:%lld\r\n", server.repl_backlog_size,
-                "repl_backlog_first_byte_offset:%lld\r\n", server.repl_backlog ? server.repl_backlog->offset : 0,
-                "repl_backlog_histlen:%lld\r\n", server.repl_backlog ? server.repl_backlog->histlen : 0));
     }
 
     /* CPU */
@@ -6496,14 +5773,6 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
         }
     }
 
-    /* Throttling */
-    if (all_sections || (dictFind(section_dict, "throttling") != NULL)) {
-        if (sections++) info = sdscat(info, "\r\n");
-        info = sdscat(info, "# Throttling\r\n");
-        info = throttle_sdscatInfoMetrics(info);
-        info = throttleRepl_sdscatInfoMetrics(info);
-    }
-
     if (dictFind(section_dict, "debug") != NULL) {
         if (sections++) info = sdscat(info, "\r\n");
         info = sdscatprintf(
@@ -6516,13 +5785,9 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                 "eventloop_priority_duration_max:%llu\r\n", server.duration_stats[EL_DURATION_TYPE_PRIORITY_EL].max,
                 "eventloop_priority_cmd_per_cycle_max:%lld\r\n", server.priority_el_cmd_cnt_max,
                 "io_threaded_reads_pending:%lld\r\n", server.stat_io_reads_pending,
-                "io_threaded_writes_pending:%lld\r\n", server.stat_io_writes_pending,
-                "forkless_fallbacks_exclude_data:%lld\r\n", server.stat_forkless_fallbacks_exclude_data,
-                "forkless_fallbacks_missing_inband_repl:%lld\r\n", server.stat_forkless_fallbacks_missing_inband_repl,
-                "forkless_fallbacks_compression:%lld\r\n", server.stat_forkless_fallbacks_compression));
+                "io_threaded_writes_pending:%lld\r\n", server.stat_io_writes_pending));
 
         info = forkless_catDebugInfo(info);
-        info = throttleRepl_sdscatInfoDebugMetrics(info);
     }
 
     return info;
@@ -6540,6 +5805,46 @@ void infoCommand(client *c) {
     return;
 }
 
+void feedMonitors(client *c, list *monitors, int dictid, robj **argv, int argc) {
+    /* Fast path to return if the monitors list is empty or the server is in loading. */
+    if (monitors == NULL || listLength(monitors) == 0 || server.loading) return;
+    listNode *ln;
+    listIter li;
+    int j;
+    sds cmdrepr = sdsnew("+");
+    robj *cmdobj;
+    struct timeval tv;
+
+    gettimeofday(&tv, NULL);
+    cmdrepr = sdscatprintf(cmdrepr, "%ld.%06ld ", (long)tv.tv_sec, (long)tv.tv_usec);
+    if (c->flag.unix_socket) {
+        cmdrepr = sdscatprintf(cmdrepr, "[%d unix:%s] ", dictid, server.unixsocket);
+    } else {
+        cmdrepr = sdscatprintf(cmdrepr, "[%d %s] ", dictid, getClientPeerId(c));
+    }
+
+    for (j = 0; j < argc; j++) {
+        if (clientCommandArgShouldBeRedacted(c, j)) {
+            cmdrepr = sdscatrepr(cmdrepr, (char *)objectGetVal(shared.redacted), sdslen(objectGetVal(shared.redacted)));
+        } else if (argv[j]->encoding == OBJ_ENCODING_INT) {
+            cmdrepr = sdscatprintf(cmdrepr, "\"%ld\"", (long)objectGetVal(argv[j]));
+        } else {
+            cmdrepr = sdscatrepr(cmdrepr, (char *)objectGetVal(argv[j]), sdslen(objectGetVal(argv[j])));
+        }
+        if (j != argc - 1) cmdrepr = sdscatlen(cmdrepr, " ", 1);
+    }
+    cmdrepr = sdscatlen(cmdrepr, "\r\n", 2);
+    cmdobj = createObject(OBJ_STRING, cmdrepr);
+
+    listRewind(monitors, &li);
+    while ((ln = listNext(&li))) {
+        client *monitor = ln->value;
+        addReply(monitor, cmdobj);
+        updateClientMemUsageAndBucket(monitor);
+    }
+    decrRefCount(cmdobj);
+}
+
 void monitorCommand(client *c) {
     if (c->flag.deny_blocking) {
         /**
@@ -6549,12 +5854,9 @@ void monitorCommand(client *c) {
         return;
     }
 
-    /* ignore MONITOR if already replica or in monitor mode */
-    if (c->flag.replica) return;
+    /* ignore MONITOR if already in monitor mode */
+    if (c->flag.monitor) return;
 
-    initClientReplicationData(c);
-
-    c->flag.replica = 1;
     c->flag.monitor = 1;
     listAddNodeTail(server.monitors, c);
     addReply(c, shared.ok);
@@ -6661,7 +5963,6 @@ void usage(void) {
     fprintf(stdout, "       echo 'maxmemory 128mb' | ./valkey-server -\n");
     fprintf(stdout, "       ./valkey-server /etc/valkey/6379.conf\n");
     fprintf(stdout, "       ./valkey-server --port 7777\n");
-    fprintf(stdout, "       ./valkey-server --port 7777 --replicaof 127.0.0.1 8888\n");
     fprintf(stdout, "       ./valkey-server /etc/myvalkey.conf --loglevel verbose -\n");
     fprintf(stdout, "       ./valkey-server /etc/myvalkey.conf --loglevel verbose\n");
     exit(0);
@@ -6735,7 +6036,7 @@ static void sigShutdownHandler(int sig) {
     /* SIGINT is often delivered via Ctrl+C in an interactive session.
      * If we receive the signal the second time, we interpret this as
      * the user really wanting to quit ASAP without waiting to persist
-     * on disk and without waiting for lagging replicas. */
+     * on disk. */
     if (server.shutdown_asap && sig == SIGINT) {
         serverLogRawFromHandler(LL_WARNING, "You insist... exiting now.");
         /* Make sure the process cleans up the temp files before exiting.
@@ -6870,11 +6171,11 @@ int serverFork(int purpose) {
 }
 
 void sendChildCowInfo(childInfoType info_type, char *pname) {
-    sendChildInfoGeneric(info_type, 0, 0, pname);
+    sendChildInfoGeneric(info_type, 0, pname);
 }
 
 void sendChildInfo(childInfoType info_type, size_t keys, char *pname) {
-    sendChildInfoGeneric(info_type, keys, 0, pname);
+    sendChildInfoGeneric(info_type, keys, pname);
 }
 
 /* Dismiss big chunks of memory inside a client structure, see zmadvise_dontneed() */
@@ -6919,15 +6220,6 @@ void dismissMemoryInChild(void) {
     listIter li;
     listNode *ln;
 
-    /* Dismiss replication buffer. We don't need to separately dismiss replication
-     * backlog and replica' output buffer, because they just reference the global
-     * replication buffer but don't cost real memory. */
-    listRewind(server.repl_buffer_blocks, &li);
-    while ((ln = listNext(&li))) {
-        replBufBlock *o = listNodeValue(ln);
-        dismissMemory(o, o->size);
-    }
-
     /* Dismiss all clients memory. */
     listRewind(server.clients, &li);
     while ((ln = listNext(&li))) {
@@ -6948,60 +6240,14 @@ void loadDataFromDisk(void) {
         if (ret != AOF_NOT_EXIST)
             serverLog(LL_NOTICE, "DB loaded from append only file: %.3f seconds", (float)(ustime() - start) / 1000000);
     } else {
-        rdbSaveInfo rsi = RDB_SAVE_INFO_INIT;
-        int rsi_is_valid = 0;
         errno = 0; /* Prevent a stale value from affecting error checking */
-        int rdb_flags = RDBFLAGS_NONE;
-        if (iAmPrimary()) {
-            /* Primary may delete expired keys when loading, we should
-             * propagate expire to replication backlog. */
-            createReplicationBacklog();
-            rdb_flags |= RDBFLAGS_FEED_REPL;
-        }
-        int rdb_load_ret = rdbLoad(server.rdb_filename, &rsi, rdb_flags);
+        int rdb_load_ret = rdbLoad(server.rdb_filename, RDBFLAGS_NONE);
         if (rdb_load_ret == RDB_OK) {
             serverLog(LL_NOTICE, "DB loaded from disk: %.3f seconds", (float)(ustime() - start) / 1000000);
-
-            /* Restore the replication ID / offset from the RDB file. */
-            if (rsi.repl_id_is_set && rsi.repl_offset != -1 &&
-                /* Note that older implementations may save a repl_stream_db
-                 * of -1 inside the RDB file in a wrong way, see more
-                 * information in function rdbPopulateSaveInfo. */
-                rsi.repl_stream_db != -1) {
-                rsi_is_valid = 1;
-                if (!iAmPrimary()) {
-                    memcpy(server.replid, rsi.repl_id, sizeof(server.replid));
-                    server.primary_repl_offset = rsi.repl_offset;
-                    /* If this is a replica, create a cached primary from this
-                     * information, in order to allow partial resynchronizations
-                     * with primaries. */
-                    replicationCachePrimaryUsingMyself();
-                    selectDb(server.cached_primary, rsi.repl_stream_db);
-                } else {
-                    /* If this is a primary, we can save the replication info
-                     * as secondary ID and offset, in order to allow replicas
-                     * to partial resynchronizations with primaries. */
-                    memcpy(server.replid2, rsi.repl_id, sizeof(server.replid));
-                    server.second_replid_offset = rsi.repl_offset + 1;
-                    /* Rebase primary_repl_offset from rsi.repl_offset. */
-                    server.primary_repl_offset += rsi.repl_offset;
-                    serverAssert(server.repl_backlog);
-                    server.repl_backlog->offset = server.primary_repl_offset - server.repl_backlog->histlen + 1;
-                    rebaseReplicationBuffer(rsi.repl_offset);
-                    server.repl_no_replicas_since = time(NULL);
-                }
-            }
         } else if (rdb_load_ret != RDB_NOT_EXIST) {
             serverLog(LL_WARNING, "Fatal error loading the DB, check server logs. Exiting.");
             exit(1);
         }
-
-        /* We always create replication backlog if server is a primary, we need
-         * it because we put DELs in it when loading expired keys in RDB, but
-         * if RDB doesn't have replication info or there is no rdb, it is not
-         * possible to support partial resynchronization, to avoid extra memory
-         * of replication backlog, we drop it. */
-        if (!rsi_is_valid && server.repl_backlog) freeReplicationBacklog();
     }
 }
 
@@ -7142,10 +6388,6 @@ int serverIsSupervised(int mode) {
     if (ret) server.supervised_mode = mode;
 
     return ret;
-}
-
-int iAmPrimary(void) {
-    return server.primary_host == NULL;
 }
 
 /* Initialize thread attribute with a guarded stack size.
@@ -7406,12 +6648,7 @@ __attribute__((weak)) int main(int argc, char **argv) {
     }
 
     if (server.supervised_mode == SUPERVISED_SYSTEMD) {
-        if (!server.primary_host) {
-            serverCommunicateSystemd("STATUS=Ready to accept connections\n");
-        } else {
-            serverCommunicateSystemd(
-                "STATUS=Ready to accept connections in read-only mode. Waiting for MASTER <-> REPLICA sync\n");
-        }
+        serverCommunicateSystemd("STATUS=Ready to accept connections\n");
         serverCommunicateSystemd("READY=1\n");
     }
 

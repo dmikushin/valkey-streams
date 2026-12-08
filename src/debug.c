@@ -397,9 +397,6 @@ void debugCommand(client *c) {
             "    Server will sleep before flushing the AOF, this is used for testing.",
             "ASSERT",
             "    Crash by assertion failed.",
-            "CHANGE-REPL-ID",
-            "    Change the replication IDs of the instance.",
-            "    Dangerous: should be used only for testing the replication subsystem.",
             "CONFIG-REWRITE-FORCE-ALL",
             "    Like CONFIG REWRITE but writes all configuration options, including",
             "    keywords not listed in original configuration file or default values.",
@@ -422,8 +419,6 @@ void debugCommand(client *c) {
             "    Like HTSTATS but for the hash table stored at <key>'s value.",
             "LOADAOF",
             "    Flush the AOF buffers on disk and reload the AOF in memory.",
-            "REPLICATE <string>",
-            "    Replicates the provided string to replicas, allowing data divergence.",
 #ifdef USE_JEMALLOC
             "MALLCTL <key> [<val>]",
             "    Get or set a malloc tuning integer.",
@@ -441,7 +436,7 @@ void debugCommand(client *c) {
             "POPULATE <count> [<prefix>] [<size>]",
             "    Create <count> string keys named key:<num>. If <prefix> is specified then",
             "    it is used instead of the 'key' prefix. These are not propagated to",
-            "    replicas.",
+            "    the AOF.",
             "PROTOCOL <type>",
             "    Reply with a test value of the specified type. <type> can be: string,",
             "    integer, double, bignum, null, array, set, map, attrib, push, verbatim,",
@@ -498,12 +493,6 @@ void debugCommand(client *c) {
             "    In case RESET is provided the peak reset time will be restored to the default value",
             "REPLYBUFFER RESIZING <0|1>",
             "    Enable or disable the reply buffer resize cron job",
-            "PAUSE-AFTER-FORK <0|1>",
-            "    Stop the server's main process after fork.",
-            "PAUSE-BEFORE-PSYNC <0|1>",
-            "    Stop the server's main process before sending PSYNC.",
-            "DELAY-RDB-CLIENT-FREE-SECONDS <seconds>",
-            "    Grace period in seconds for replica main channel to establish psync.",
             "DICT-RESIZING <0|1>",
             "    Enable or disable the main dict and expire dict resizing.",
             "HASHTABLE-CAN-ABORT-SHRINK <0|1>",
@@ -511,8 +500,6 @@ void debugCommand(client *c) {
             "CLIENT-ENFORCE-REPLY-LIST <0|1>",
             "    When set to 1, it enforces the use of the client reply list directly",
             "    and avoids using the client's static buffer.",
-            "FORCE-FREE-PRIMARY-ASYNC <0|1>",
-            "    Force freeClient on primary to use async path.",
             "PROTECT-CLIENT <id>",
             "    Protect a client from being freed, forcing deferred close.",
             "FORCE-TLS-WRITE-ERROR <0|1>",
@@ -553,7 +540,7 @@ void debugCommand(client *c) {
         sdsdup(objectGetVal(c->argv[2]));
         addReply(c, shared.ok);
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "reload")) {
-        if (server.loading || server.async_loading) {
+        if (server.loading) {
             addReplyErrorObject(c, shared.loadingerr);
             return;
         }
@@ -581,9 +568,7 @@ void debugCommand(client *c) {
         /* The default behavior is to save the RDB file before loading
          * it back. */
         if (save) {
-            rdbSaveInfo rsi, *rsiptr;
-            rsiptr = rdbPopulateSaveInfo(&rsi);
-            if (rdbSave(REPLICA_REQ_NONE, server.rdb_filename, rsiptr, RDBFLAGS_NONE) != C_OK) {
+            if (rdbSave(server.rdb_filename, RDBFLAGS_NONE) != C_OK) {
                 addReplyErrorObject(c, shared.err);
                 return;
             }
@@ -595,7 +580,7 @@ void debugCommand(client *c) {
         if (flush) flags |= RDBFLAGS_EMPTY_DATA;
 
         protectClient(c);
-        int ret = rdbLoad(server.rdb_filename, NULL, flags);
+        int ret = rdbLoad(server.rdb_filename, flags);
         unprotectClient(c);
         if (ret != RDB_OK) {
             addReplyError(c, "Error trying to load the RDB dump, check server logs.");
@@ -604,13 +589,13 @@ void debugCommand(client *c) {
         serverLog(LL_NOTICE, "DB reloaded by DEBUG RELOAD");
         addReply(c, shared.ok);
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "loadaof")) {
-        if (server.loading || server.async_loading) {
+        if (server.loading) {
             addReplyErrorObject(c, shared.loadingerr);
             return;
         }
 
         if (server.aof_state != AOF_OFF) flushAppendOnlyFile(1);
-        emptyData(-1, EMPTYDB_NO_FLAGS, NULL);
+        emptyData(-1, EMPTYDB_NO_FLAGS);
         protectClient(c);
         if (server.aof_manifest) aofManifestFree(server.aof_manifest);
         aofLoadManifestFromDisk();
@@ -621,7 +606,7 @@ void debugCommand(client *c) {
             addReplyError(c, "Error trying to load the AOF files, check server logs.");
             return;
         }
-        server.dirty = 0; /* Prevent AOF / replication */
+        server.dirty = 0; /* Prevent AOF propagation */
         serverLog(LL_NOTICE, "Append Only File loaded by DEBUG LOADAOF");
         addReply(c, shared.ok);
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "object") && (c->argc == 3 || c->argc == 4)) {
@@ -744,7 +729,7 @@ void debugCommand(client *c) {
 
         if (getPositiveLongFromObjectOrReply(c, c->argv[2], &keys, NULL) != C_OK) return;
 
-        if (server.loading || server.async_loading) {
+        if (server.loading) {
             addReplyErrorObject(c, shared.loadingerr);
             return;
         }
@@ -893,9 +878,6 @@ void debugCommand(client *c) {
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "aof-flush-sleep") && c->argc == 3) {
         server.aof_flush_sleep = atoi(objectGetVal(c->argv[2]));
         addReply(c, shared.ok);
-    } else if (!strcasecmp(objectGetVal(c->argv[1]), "replicate") && c->argc >= 3) {
-        replicationFeedReplicas(-1, c->argv + 2, c->argc - 2);
-        addReply(c, shared.ok);
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "error") && c->argc == 3) {
         sds errstr = sdsnewlen("-", 1);
 
@@ -972,11 +954,6 @@ void debugCommand(client *c) {
             addReplyError(c, "The value stored at the specified key is not "
                              "represented using an hash table");
         }
-    } else if (!strcasecmp(objectGetVal(c->argv[1]), "change-repl-id") && c->argc == 2) {
-        serverLog(LL_NOTICE, "Changing replication IDs after receiving DEBUG change-repl-id");
-        changeReplicationId();
-        clearReplicationId2();
-        addReply(c, shared.ok);
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "stringmatch-test") && c->argc == 2) {
         stringmatchlen_fuzz_test();
         addReplyStatus(c, "Apparently the server did not crash: test passed");
@@ -1035,15 +1012,6 @@ void debugCommand(client *c) {
             return;
         }
         addReply(c, shared.ok);
-    } else if (!strcasecmp(objectGetVal(c->argv[1]), "pause-after-fork") && c->argc == 3) {
-        server.debug_pause_after_fork = atoi(objectGetVal(c->argv[2]));
-        addReply(c, shared.ok);
-    } else if (!strcasecmp(objectGetVal(c->argv[1]), "pause-before-psync") && c->argc == 3) {
-        server.debug_pause_before_psync = atoi(objectGetVal(c->argv[2]));
-        addReply(c, shared.ok);
-    } else if (!strcasecmp(objectGetVal(c->argv[1]), "delay-rdb-client-free-seconds") && c->argc == 3) {
-        server.wait_before_rdb_client_free = atoi(objectGetVal(c->argv[2]));
-        addReply(c, shared.ok);
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "dict-resizing") && c->argc == 3) {
         server.dict_resizing = atoi(objectGetVal(c->argv[2]));
         updateDictResizePolicy();
@@ -1053,9 +1021,6 @@ void debugCommand(client *c) {
         addReply(c, shared.ok);
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "client-enforce-reply-list") && c->argc == 3) {
         server.debug_client_enforce_reply_list = atoi(objectGetVal(c->argv[2]));
-        addReply(c, shared.ok);
-    } else if (!strcasecmp(objectGetVal(c->argv[1]), "force-free-primary-async") && c->argc == 3) {
-        server.debug_force_free_primary_async = atoi(objectGetVal(c->argv[2]));
         addReply(c, shared.ok);
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "protect-client") && c->argc == 3) {
         char *endptr;
@@ -2556,12 +2521,6 @@ void applyWatchdogPeriod(void) {
         if (server.watchdog_period < min_period) server.watchdog_period = min_period;
         watchdogScheduleSignal(server.watchdog_period); /* Adjust the current timer. */
     }
-}
-
-void debugPauseProcess(void) {
-    serverLog(LL_NOTICE, "Process is about to stop.");
-    raise(SIGSTOP);
-    serverLog(LL_NOTICE, "Process has been continued.");
 }
 
 /* Positive input is sleep time in microseconds. Negative input is fractions

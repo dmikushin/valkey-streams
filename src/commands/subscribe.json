@@ -8,8 +8,7 @@
         "function": "subscribeCommand",
         "command_flags": [
             "PUBSUB",
-            "LOADING",
-            "STALE"
+            "LOADING"
         ],
         "arguments": [
             {

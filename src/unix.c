@@ -155,18 +155,6 @@ static const char *connUnixGetLastError(connection *conn) {
     return strerror(conn->last_errno);
 }
 
-static ssize_t connUnixSyncWrite(connection *conn, char *ptr, ssize_t size, long long timeout) {
-    return syncWrite(conn->fd, ptr, size, timeout);
-}
-
-static ssize_t connUnixSyncRead(connection *conn, char *ptr, ssize_t size, long long timeout) {
-    return syncRead(conn->fd, ptr, size, timeout);
-}
-
-static ssize_t connUnixSyncReadLine(connection *conn, char *ptr, ssize_t size, long long timeout) {
-    return syncReadLine(conn->fd, ptr, size, timeout);
-}
-
 static ConnectionType CT_Unix = {
     /* connection type */
     .get_type = connUnixGetType,
@@ -191,8 +179,6 @@ static ConnectionType CT_Unix = {
     .close = connUnixClose,
 
     /* connect & accept */
-    .connect = NULL,
-    .blocking_connect = NULL,
     .accept = connUnixAccept,
 
     /* IO */
@@ -202,9 +188,6 @@ static ConnectionType CT_Unix = {
     .set_write_handler = connUnixSetWriteHandler,
     .set_read_handler = connUnixSetReadHandler,
     .get_last_error = connUnixGetLastError,
-    .sync_write = connUnixSyncWrite,
-    .sync_read = connUnixSyncRead,
-    .sync_readline = connUnixSyncReadLine,
 
     /* pending data */
     .has_pending_data = NULL,

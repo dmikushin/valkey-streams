@@ -37,19 +37,14 @@
 #include <sys/types.h>
 #include <stdint.h>
 #include "sds.h"
-#include "connection.h"
 
 #define RIO_FLAG_READ_ERROR (1 << 0)
 #define RIO_FLAG_WRITE_ERROR (1 << 1)
-#define RIO_FLAG_CLOSE_ASAP (1 << 2) /* Rio was closed asynchronously during the current rio operation. */
 #define RIO_FLAG_SKIP_RDB_CHECKSUM (1 << 3)
 #define RIO_FLAG_STREAMING_COMPRESSION (1 << 4) /* Input uses whole-stream compression. */
 
 #define RIO_TYPE_FILE (1 << 0)
 #define RIO_TYPE_BUFFER (1 << 1)
-#define RIO_TYPE_CONN (1 << 2)
-#define RIO_TYPE_FD (1 << 3)
-#define RIO_TYPE_CONNSET (1 << 5)
 
 struct streamWriter;
 struct streamReader;
@@ -118,29 +113,6 @@ struct _rio {
             off_t autosync;             /* fsync after 'autosync' bytes written. */
             unsigned reclaim_cache : 1; /* A flag to indicate reclaim cache after fsync */
         } file;
-        /* Connection object (used to read from socket) */
-        struct {
-            connection *conn;   /* Connection */
-            off_t pos;          /* pos in buf that was returned */
-            sds buf;            /* buffered data */
-            size_t read_limit;  /* don't allow to buffer/read more than that */
-            size_t read_so_far; /* amount of data read from the rio (not buffered) */
-        } conn;
-        /* FD target (used to write to pipe). */
-        struct {
-            int fd; /* File descriptor. */
-            off_t pos;
-            sds buf;
-        } fd;
-        /* Multiple connections target (used to write to N sockets). */
-        struct {
-            connection **conns; /* Connections */
-            int *state;         /* Error state of each fd. 0 (if ok) or errno. */
-            int numconns;
-            off_t pos;
-            sds buf;
-            size_t net_output_bytes; /* Total bytes written across all connections. */
-        } connset;
     } io;
 };
 
@@ -158,7 +130,7 @@ size_t rioReadStream(rio *r, void *buf, size_t len);
  * logical checksum/accounting. streamWriter uses this to emit encoded bytes
  * without recursively invoking itself. */
 static inline size_t rioWriteRaw(rio *r, const void *buf, size_t len) {
-    if (r->flags & RIO_FLAG_WRITE_ERROR || r->flags & RIO_FLAG_CLOSE_ASAP) return 0;
+    if (r->flags & RIO_FLAG_WRITE_ERROR) return 0;
     while (len) {
         size_t bytes_to_write =
             (r->max_processing_chunk && r->max_processing_chunk < len) ? r->max_processing_chunk : len;
@@ -174,7 +146,7 @@ static inline size_t rioWriteRaw(rio *r, const void *buf, size_t len) {
 }
 
 static inline size_t rioWrite(rio *r, const void *buf, size_t len) {
-    if (r->flags & RIO_FLAG_WRITE_ERROR || r->flags & RIO_FLAG_CLOSE_ASAP) return 0;
+    if (r->flags & RIO_FLAG_WRITE_ERROR) return 0;
     while (len) {
         if (r->check_abort_between_writes && r->check_abort_between_writes(r)) return 0;
         size_t bytes_to_write =
@@ -193,7 +165,7 @@ static inline size_t rioWrite(rio *r, const void *buf, size_t len) {
 }
 
 static inline size_t rioRead(rio *r, void *buf, size_t len) {
-    if (r->flags & RIO_FLAG_READ_ERROR || r->flags & RIO_FLAG_CLOSE_ASAP) return 0;
+    if (r->flags & RIO_FLAG_READ_ERROR) return 0;
     while (len) {
         size_t bytes_to_read =
             (r->max_processing_chunk && r->max_processing_chunk < len) ? r->max_processing_chunk : len;
@@ -229,10 +201,6 @@ static inline int rioFlush(rio *r) {
     return rioFlushRaw(r);
 }
 
-static inline void rioCloseASAP(rio *r) {
-    r->flags |= RIO_FLAG_CLOSE_ASAP;
-}
-
 /* This function allows to know if there was a read error in any past
  * operation, since the rio stream was created or since the last call
  * to rioClearError(). */
@@ -245,26 +213,16 @@ static inline int rioGetWriteError(rio *r) {
     return (r->flags & RIO_FLAG_WRITE_ERROR) != 0;
 }
 
-/* Like rioGetReadError() but for async close errors. */
-static inline int rioGetAsyncCloseError(rio *r) {
-    return (r->flags & RIO_FLAG_CLOSE_ASAP) != 0;
-}
-
 static inline void rioClearErrors(rio *r) {
-    r->flags &= ~(RIO_FLAG_READ_ERROR | RIO_FLAG_WRITE_ERROR | RIO_FLAG_CLOSE_ASAP);
+    r->flags &= ~(RIO_FLAG_READ_ERROR | RIO_FLAG_WRITE_ERROR);
 }
 
 void rioInitWithFile(rio *r, FILE *fp);
 void rioInitWithBuffer(rio *r, sds s);
-void rioInitWithConn(rio *r, connection *conn, size_t read_limit);
-void rioInitWithFd(rio *r, int fd);
 void rioAttachStreamWriter(rio *r, struct streamWriter *writer);
 void rioDetachStreamWriter(rio *r);
 void rioAttachStreamReader(rio *r, struct streamReader *reader);
 void rioDetachStreamReader(rio *r);
-
-void rioFreeFd(rio *r);
-void rioFreeConn(rio *r, sds *out_remainingBufferedData);
 
 size_t rioWriteBulkCount(rio *r, char prefix, long count);
 size_t rioWriteBulkString(rio *r, const char *buf, size_t len);
@@ -279,8 +237,4 @@ ssize_t rioReadRawPartial(rio *r, void *buf, size_t len);
 void rioSetAutoSync(rio *r, off_t bytes);
 void rioSetReclaimCache(rio *r, int enabled);
 uint8_t rioCheckType(rio *r);
-void rioInitWithConnset(rio *r, connection **conns, int numconns);
-void rioFreeConnset(rio *r);
-void rioFreeConnectionFromConnset(rio *r, connection *conn_to_free);
-int rioConnsetConnErrno(rio *r, connection *conn);
 #endif

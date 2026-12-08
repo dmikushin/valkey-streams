@@ -8,7 +8,6 @@
         "function": "selectCommand",
         "command_flags": [
             "LOADING",
-            "STALE",
             "FAST"
         ],
         "acl_categories": [

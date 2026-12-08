@@ -607,7 +607,6 @@ void punsubscribeCommand(client *c) {
 /* PUBLISH <channel> <message> */
 void publishCommand(client *c) {
     int receivers = pubsubPublishMessage(c->argv[1], c->argv[2], 0);
-    forceCommandPropagation(c, PROPAGATE_REPL);
     addReplyLongLong(c, receivers);
 }
 
@@ -695,7 +694,6 @@ void channelList(client *c, sds pat, kvstore *pubsub_channels) {
 /* SPUBLISH <shardchannel> <message> */
 void spublishCommand(client *c) {
     int receivers = pubsubPublishMessage(c->argv[1], c->argv[2], 1);
-    forceCommandPropagation(c, PROPAGATE_REPL);
     addReplyLongLong(c, receivers);
 }
 

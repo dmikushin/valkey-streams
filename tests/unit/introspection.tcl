@@ -7,7 +7,7 @@ start_server {tags {"introspection"}} {
 
     test {CLIENT LIST} {
         r client list
-    } {id=* addr=*:* laddr=*:* fd=* name=* age=* idle=* flags=N capa= db=* sub=0 psub=0 ssub=0 multi=-1 watch=0 qbuf=0 qbuf-free=* argv-mem=* multi-mem=0 rbs=* rbp=* obl=0 oll=0 omem=0 tot-mem=* events=r cmd=client|list user=* redir=-1 resp=* lib-name=* lib-ver=* tot-net-in=* tot-net-out=* tot-cmds=*}
+    } {id=* addr=*:* laddr=*:* fd=* name=* age=* idle=* flags=N db=* sub=0 psub=0 ssub=0 multi=-1 watch=0 qbuf=0 qbuf-free=* argv-mem=* multi-mem=0 rbs=* rbp=* obl=0 oll=0 omem=0 tot-mem=* events=r cmd=client|list user=* redir=-1 resp=* lib-name=* lib-ver=* tot-net-in=* tot-net-out=* tot-cmds=*}
 
     test {CLIENT LIST with IDs} {
         set myid [r client id]
@@ -17,7 +17,7 @@ start_server {tags {"introspection"}} {
 
     test {CLIENT INFO} {
         r client info
-    } {id=* addr=*:* laddr=*:* fd=* name=* age=* idle=* flags=N capa= db=* sub=0 psub=0 ssub=0 multi=-1 watch=0 qbuf=0 qbuf-free=* argv-mem=* multi-mem=0 rbs=* rbp=* obl=0 oll=0 omem=0 tot-mem=* events=r cmd=client|info user=* redir=-1 resp=* lib-name=* lib-ver=* tot-net-in=* tot-net-out=* tot-cmds=*}
+    } {id=* addr=*:* laddr=*:* fd=* name=* age=* idle=* flags=N db=* sub=0 psub=0 ssub=0 multi=-1 watch=0 qbuf=0 qbuf-free=* argv-mem=* multi-mem=0 rbs=* rbp=* obl=0 oll=0 omem=0 tot-mem=* events=r cmd=client|info user=* redir=-1 resp=* lib-name=* lib-ver=* tot-net-in=* tot-net-out=* tot-cmds=*}
 
     test {Multiple clients WATCH same key} {
         set rd1 [valkey_client]
@@ -359,17 +359,6 @@ start_server {tags {"introspection"}} {
         }
     }
 
-    test {CLIENT LIST with CAPA filter} {
-        set c1 [valkey_client]
-        $c1 client setname "client-with-r"
-        $c1 client capa redirect
-
-        set output [r client list capa r capa r]
-        assert_match *client-with-r* $output
-
-        catch {$c1 close}
-    }
-
     test {CLIENT KILL with IP filter} {
         set c1 [valkey_client]
         $c1 client setname "killme-ip"
@@ -399,16 +388,6 @@ start_server {tags {"introspection"}} {
             $c close
         }
     }
-
-    test {CLIENT KILL with CAPA filter} {
-        set c1 [valkey_client]
-        $c1 client setname "killme-capa"
-        $c1 client capa redirect
-
-        # Kill using capa r filter
-        r client kill capa r skipme yes
-        assert_error "*I/O error*" {$c1 ping}
-    } {}
 
     test {CLIENT KILL with NAME filter} {
         # Create a client and set its name
@@ -445,7 +424,7 @@ start_server {tags {"introspection"}} {
         set c1 [valkey_client]
 
         # Kill the client by type
-        r client kill type replica type normal
+        r client kill type normal
 
         # Assert the client was killed
         assert_error "*I/O error*" {$c1 ping}
@@ -644,17 +623,6 @@ start_server {tags {"introspection"}} {
         }
     }
 
-    test {CLIENT LIST with NOT-CAPA filter} {
-        r client setname mytestclient
-        set c1 [valkey_client]
-        $c1 client setname client-with-r
-        $c1 client capa redirect
-        set cl [r client list not-capa r not-capa r]
-        assert_match "*name=mytestclient*" $cl
-        assert_no_match "*name=client-with-r*" $cl
-        catch {$c1 close}
-    }
-
     test {CLIENT KILL with NOT-IP filter} {
         set c1 [valkey_client]
         $c1 client setname "killme-not-ip"
@@ -669,22 +637,6 @@ start_server {tags {"introspection"}} {
         set list_reply [r client list]
         assert_match "*name=client-normal*" $list_reply
         assert_no_match "*name=killme-not-ip*" $list_reply
-    }
-
-    test {CLIENT KILL with NOT-CAPA filter} {
-        set c1 [valkey_client]
-        $c1 client setname "killme-not-capa"
-        r client setname "client-normal"
-
-        # Kill using not-capa filter
-        r client kill not-capa r not-capa r skipme yes
-
-        assert_error "*I/O error*" {$c1 ping}
-        catch {$c1 close}
-
-        set cl [r client list]
-        assert_match "*name=client-normal*" $cl
-        assert_no_match "*name=killme-not-capa*" $cl
     }
 
     test {CLIENT KILL with NOT-NAME filter} {
@@ -1291,7 +1243,6 @@ start_server {tags {"introspection"}} {
             daemonize
             tcp-backlog
             mptcp
-            repl-mptcp
             always-show-logo
             syslog-enabled
             disable-thp
@@ -1309,8 +1260,6 @@ start_server {tags {"introspection"}} {
             logfile
             unixsocketperm
             unixsocketgroup
-            replicaof
-            slaveof
             requirepass
             server-cpulist
             bio-cpulist
@@ -1331,7 +1280,6 @@ start_server {tags {"introspection"}} {
             socket-mark-id
             req-res-logfile
             client-default-resp
-            dual-channel-replication-enabled
             rdma-completion-vector
             rdma-rx-size
             rdma-bind
@@ -1409,12 +1357,12 @@ start_server {tags {"introspection"}} {
 
     test {CONFIG REWRITE handles save and shutdown properly} {
         r config set save "3600 1 300 100 60 10000"
-        r config set shutdown-on-sigterm "nosave now"
+        r config set shutdown-on-sigterm "nosave force"
         r config set shutdown-on-sigint "save"
         r config rewrite
         restart_server 0 true false
         assert_equal [r config get save] {save {3600 1 300 100 60 10000}}
-        assert_equal [r config get shutdown-on-sigterm] {shutdown-on-sigterm {nosave now}}
+        assert_equal [r config get shutdown-on-sigterm] {shutdown-on-sigterm {nosave force}}
         assert_equal [r config get shutdown-on-sigint] {shutdown-on-sigint save}
 
         r config set save ""
@@ -1434,7 +1382,7 @@ start_server {tags {"introspection"}} {
     } {} {external:skip}
 
     test {CONFIG SET with multiple args} {
-        set some_configs {maxmemory 10000001 repl-backlog-size 10000002 save {3000 5}}
+        set some_configs {maxmemory 10000001 proto-max-bulk-len 10000002 save {3000 5}}
 
         # Backup
         set backups {}
@@ -1496,7 +1444,7 @@ start_server {tags {"introspection"}} {
                 close $fd
                 return $val
             }
-            set some_configs [linsert $some_configs 0 oom-score-adj yes oom-score-adj-values {1 1 1}]
+            set some_configs [linsert $some_configs 0 oom-score-adj yes oom-score-adj-values {1 1}]
             set read_oom_adj [get_oom_score_adj]
         }
 
@@ -1555,13 +1503,13 @@ start_server {tags {"introspection"}} {
     }
 
     test {CONFIG GET multiple args} {
-        set res [r config get maxmemory maxmemory* bind *of]
+        set res [r config get maxmemory maxmemory* bind *slow*-max-len]
 
         # Verify there are no duplicates in the result
         assert_equal [expr [llength [dict keys $res]]*2] [llength $res]
 
         # Verify we got both name and alias in result
-        assert {[dict exists $res slaveof] && [dict exists $res replicaof]}
+        assert {[dict exists $res slowlog-max-len] && [dict exists $res commandlog-slow-execution-max-len]}
 
         # Verify pattern found multiple maxmemory* configs
         assert {[dict exists $res maxmemory] && [dict exists $res maxmemory-samples] && [dict exists $res maxmemory-clients]}
@@ -1600,68 +1548,8 @@ start_server {tags {"introspection"}} {
         # Using MULTI_ARG's own check, empty option value
         catch {exec $::VALKEY_SERVER_BIN --shutdown-on-sigint} err
         assert_match {*'shutdown-on-sigint'*argument(s) must be one of the following*} $err
-        catch {exec $::VALKEY_SERVER_BIN --shutdown-on-sigint "now force" --shutdown-on-sigterm} err
+        catch {exec $::VALKEY_SERVER_BIN --shutdown-on-sigint "nosave force" --shutdown-on-sigterm} err
         assert_match {*'shutdown-on-sigterm'*argument(s) must be one of the following*} $err
-
-        # Something like `valkey-server --some-config --config-value1 --config-value2 --loglevel debug` would break,
-        # because if you want to pass a value to a config starting with `--`, it can only be a single value.
-        catch {exec $::VALKEY_SERVER_BIN --replicaof 127.0.0.1 abc} err
-        assert_match {*'replicaof "127.0.0.1" "abc"'*Invalid primary port*} $err
-        catch {exec $::VALKEY_SERVER_BIN --replicaof --127.0.0.1 abc} err
-        assert_match {*'replicaof "--127.0.0.1" "abc"'*Invalid primary port*} $err
-        catch {exec $::VALKEY_SERVER_BIN --replicaof --127.0.0.1 --abc} err
-        assert_match {*'replicaof "--127.0.0.1"'*wrong number of arguments*} $err
-    } {} {external:skip}
-
-    test {tot-net-out for replica client}  {
-        start_server {} {
-            start_server {} {
-                set primary [srv -1 client]
-                set primary_host [srv -1 host]
-                set primary_port [srv -1 port]
-                set primary_pid [srv -1 pid]
-                set replica [srv 0 client]
-                set replica_pid [srv 0 pid]
-
-                $replica replicaof $primary_host $primary_port
-
-                # Wait for replica to be connected before proceeding.
-                wait_replica_online $primary
-
-                # Avoid PINGs to make sure tot-net-out is stable.
-                $primary config set repl-ping-replica-period 3600
-
-                # Increase repl timeout to avoid replica disconnecting
-                $primary config set repl-timeout 3600
-                $replica config set repl-timeout 3600
-
-                # Get the tot-net-out of the replica before sending the command.
-                set info_list [$primary client list]
-                foreach info [split $info_list "\r\n"] {
-                    if {[string match "* flags=*S* *" $info]} {
-                        set out_before [get_field_in_client_info $info "tot-net-out"]
-                        break
-                    }
-                }
-
-                # Send a command to the primary.
-                set value_size 10000
-                $primary set foo [string repeat "a" $value_size]
-
-                # Get the tot-net-out of the replica after sending the command.
-                set info_list [$primary client list]
-                foreach info [split $info_list "\r\n"] {
-                    if {[string match "* flags=*S* *" $info]} {
-                        set out_after [get_field_in_client_info $info "tot-net-out"]
-                        break
-                    }
-                }
-
-                assert_morethan $out_before 0
-                assert_morethan $out_after 0
-                assert_lessthan $out_after [expr $out_before + $value_size + 1000] ; # + 1000 to account for protocol overhead etc
-            }
-        }
     } {} {external:skip}
 
 
@@ -1871,8 +1759,8 @@ start_server {tags {"introspection"}} {
     } {} {external:skip}
 
     test {valkey-server command line arguments - take one bulk string with spaces for MULTI_ARG configs parsing} {
-        start_server {config "default.conf" args {--shutdown-on-sigint nosave force now --shutdown-on-sigterm "nosave force"}} {
-            assert_match [r config get shutdown-on-sigint] {shutdown-on-sigint {nosave now force}}
+        start_server {config "default.conf" args {--shutdown-on-sigint save force --shutdown-on-sigterm "nosave force"}} {
+            assert_match [r config get shutdown-on-sigint] {shutdown-on-sigint {save force}}
             assert_match [r config get shutdown-on-sigterm] {shutdown-on-sigterm {nosave force}}
         }
     } {} {external:skip}
@@ -2055,18 +1943,6 @@ test {CONFIG REWRITE fails when the old config file reads short} {
         file delete $config_file
         file rename $config_file.bak $config_file
         assert_match {ERR Rewriting config file: *} $err
-    }
-} {} {external:skip}
-
-test {CONFIG REWRITE keeps a replicaof host with a newline on one line} {
-    start_server {tags {"introspection"}} {
-        set host "127.0.0.1 1\nmaxmemory 1234567\n#"
-        r replicaof $host 1
-
-        r config rewrite
-        restart_server 0 true false
-
-        assert_equal [lindex [r config get replicaof] 1] "$host 1"
     }
 } {} {external:skip}
 

@@ -122,13 +122,6 @@ typedef struct ConnectionType {
     void (*close)(struct connection *conn);
 
     /* connect & accept */
-    int (*connect)(struct connection *conn,
-                   const char *addr,
-                   int port,
-                   const char *source_addr,
-                   int multipath,
-                   ConnectionCallbackFunc connect_handler);
-    int (*blocking_connect)(struct connection *conn, const char *addr, int port, long long timeout);
     int (*accept)(struct connection *conn, ConnectionCallbackFunc accept_handler);
 
     /* IO */
@@ -138,9 +131,6 @@ typedef struct ConnectionType {
     int (*set_write_handler)(struct connection *conn, ConnectionCallbackFunc handler, int barrier);
     int (*set_read_handler)(struct connection *conn, ConnectionCallbackFunc handler);
     const char *(*get_last_error)(struct connection *conn);
-    ssize_t (*sync_write)(struct connection *conn, char *ptr, ssize_t size, long long timeout);
-    ssize_t (*sync_read)(struct connection *conn, char *ptr, ssize_t size, long long timeout);
-    ssize_t (*sync_readline)(struct connection *conn, char *ptr, ssize_t size, long long timeout);
 
     /* pending data */
     int (*has_pending_data)(void);
@@ -218,34 +208,6 @@ static inline int connAccept(connection *conn, ConnectionCallbackFunc accept_han
     return conn->type->accept(conn, accept_handler);
 }
 
-/* Establish a connection.  The connect_handler will be called when the connection
- * is established, or if an error has occurred.
- *
- * The connection handler will be responsible to set up any read/write handlers
- * as needed.
- *
- * If C_ERR is returned, the operation failed and the connection handler shall
- * not be expected.
- */
-static inline int connConnect(connection *conn,
-                              const char *addr,
-                              int port,
-                              const char *src_addr,
-                              int multipath,
-                              ConnectionCallbackFunc connect_handler) {
-    return conn->type->connect(conn, addr, port, src_addr, multipath, connect_handler);
-}
-
-/* Blocking connect.
- *
- * NOTE: This is implemented in order to simplify the transition to the abstract
- * connections, but should probably be refactored out of cluster.c and replication.c,
- * in favor of a pure async implementation.
- */
-static inline int connBlockingConnect(connection *conn, const char *addr, int port, long long timeout) {
-    return conn->type->blocking_connect(conn, addr, port, timeout);
-}
-
 /* Write to connection, behaves the same as write(2).
  *
  * Like write(2), a short write is possible. A -1 return indicates an error.
@@ -317,18 +279,6 @@ static inline void connClose(connection *conn) {
  */
 static inline const char *connGetLastError(connection *conn) {
     return conn->type->get_last_error(conn);
-}
-
-static inline ssize_t connSyncWrite(connection *conn, char *ptr, ssize_t size, long long timeout) {
-    return conn->type->sync_write(conn, ptr, size, timeout);
-}
-
-static inline ssize_t connSyncRead(connection *conn, char *ptr, ssize_t size, long long timeout) {
-    return conn->type->sync_read(conn, ptr, size, timeout);
-}
-
-static inline ssize_t connSyncReadLine(connection *conn, char *ptr, ssize_t size, long long timeout) {
-    return conn->type->sync_readline(conn, ptr, size, timeout);
 }
 
 static inline int connGetType(connection *conn) {
@@ -432,11 +382,8 @@ static inline const char *connGetInfo(connection *conn, char *buf, size_t buf_le
 }
 
 /* anet-style wrappers to conns */
-int connBlock(connection *conn);
 int connNonBlock(connection *conn);
 int connKeepAlive(connection *conn, int interval);
-int connSendTimeout(connection *conn, long long ms);
-int connRecvTimeout(connection *conn, long long ms);
 
 /* Get cert for the secure connection */
 static inline sds connGetPeerCert(connection *conn) {

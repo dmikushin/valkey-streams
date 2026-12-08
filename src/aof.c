@@ -909,12 +909,12 @@ int aofFsyncInProgress(void) {
 /* Starts a background task that performs fsync() against the specified
  * file descriptor (the one of the AOF file) in another thread. */
 void aof_background_fsync(int fd) {
-    bioCreateFsyncJob(fd, server.primary_repl_offset, 1);
+    bioCreateFsyncJob(fd, 1);
 }
 
 /* Close the fd on the basis of aof_background_fsync. */
 void aof_background_fsync_and_close(int fd) {
-    bioCreateCloseAofJob(fd, server.primary_repl_offset, 1);
+    bioCreateCloseAofJob(fd, 1);
 }
 
 /* Kills an AOFRW child process if exists */
@@ -955,8 +955,6 @@ void stopAppendOnly(void) {
     }
     server.aof_last_incr_size = 0;
     server.aof_last_incr_fsync_offset = 0;
-    server.fsynced_reploff = -1;
-    atomic_store_explicit(&server.fsynced_reploff_pending, 0, memory_order_relaxed);
     killAppendOnlyChild();
     sdsfree(server.aof_buf);
     server.aof_buf = sdsempty();
@@ -1007,131 +1005,6 @@ int startAppendOnly(void) {
         server.aof_last_write_status = C_OK;
     }
     return C_OK;
-}
-
-/* Try to restart AOF after replica full sync by adopting `server.rdb_filename`
- * as the new BASE file (RDB preamble mode), avoiding a redundant AOFRW.
- * Returns C_OK on success; on C_ERR caller should fallback to
- * restartAOFAfterSYNC(). */
-int restartAOFWithSyncRdb(void) {
-    serverAssert(server.aof_state == AOF_OFF);
-
-    int ret = C_ERR;
-    int newfd = -1, rdbfile_renamed = 0;
-    sds new_base_filename = NULL;
-    sds new_base_filepath = NULL;
-    sds new_incr_filename = NULL;
-    sds new_incr_filepath = NULL;
-    aofManifest *temp_am = NULL;
-
-    if (dirCreateIfMissing(server.aof_dirname) == -1) {
-        serverLog(LL_WARNING, "Can't open or create append-only dir %s: %s", server.aof_dirname, strerror(errno));
-        goto cleanup;
-    }
-
-    serverAssert(server.aof_manifest != NULL);
-    temp_am = aofManifestDup(server.aof_manifest);
-
-    new_base_filename = getNewBaseFileNameAndMarkPreAsHistory(temp_am, server.aof_use_rdb_preamble);
-    serverAssert(new_base_filename != NULL);
-    new_base_filepath = makePath(server.aof_dirname, new_base_filename);
-
-    if (rename(server.rdb_filename, new_base_filepath) == -1) {
-        serverLog(LL_WARNING, "Error trying to rename the RDB file %s into %s: %s", server.rdb_filename,
-                  new_base_filepath, strerror(errno));
-        goto cleanup;
-    }
-    rdbfile_renamed = 1;
-
-    /* Mark existing incr AOF files as history BEFORE creating the new one,
-     * so the new incr entry is not inadvertently moved to history. */
-    markRewrittenIncrAofAsHistory(temp_am);
-
-    new_incr_filename = getNewIncrAofName(temp_am);
-    new_incr_filepath = makePath(server.aof_dirname, new_incr_filename);
-    newfd = open(new_incr_filepath, O_WRONLY | O_TRUNC | O_CREAT, 0666);
-    if (newfd == -1) {
-        serverLog(LL_WARNING, "Can't open the append-only file %s: %s", new_incr_filename, strerror(errno));
-        goto cleanup;
-    }
-
-    if (persistAofManifest(temp_am) == C_ERR) {
-        goto cleanup;
-    }
-
-    aofManifestFreeAndUpdate(temp_am);
-    temp_am = NULL;
-
-    aofDelHistoryFiles();
-
-    sdsfree(new_base_filepath);
-    new_base_filepath = NULL;
-    sdsfree(new_incr_filepath);
-    new_incr_filepath = NULL;
-
-    /* Drain pending fsync jobs from the previous AOF before publishing the new
-     * fsynced offset to avoid races on fsynced_reploff_pending. */
-    bioDrainWorker(BIO_AOF_FSYNC);
-    atomic_store_explicit(&server.fsynced_reploff_pending, server.primary_repl_offset, memory_order_relaxed);
-    server.fsynced_reploff =
-        atomic_load_explicit(&server.fsynced_reploff_pending, memory_order_relaxed);
-
-    int aof_bio_fsync_status = atomic_load_explicit(&server.aof_bio_fsync_status, memory_order_relaxed);
-    if (aof_bio_fsync_status == C_ERR) {
-        serverLog(LL_WARNING, "AOF reopen, just ignore the AOF fsync error in bio job");
-        atomic_store_explicit(&server.aof_bio_fsync_status, C_OK, memory_order_relaxed);
-    }
-
-    if (server.aof_last_write_status == C_ERR) {
-        serverLog(LL_WARNING, "AOF reopen, just ignore the last error.");
-        server.aof_last_write_status = C_OK;
-    }
-
-    server.aof_lastbgrewrite_status = C_OK;
-    server.stat_aofrw_consecutive_failures = 0;
-
-    server.aof_last_fsync = server.mstime;
-    server.aof_last_incr_size = 0;
-    server.aof_last_incr_fsync_offset = 0;
-    server.aof_rewrite_base_size = getAppendOnlyFileSize(new_base_filename, NULL);
-    server.aof_current_size = server.aof_rewrite_base_size;
-
-    server.aof_fd = newfd;
-    server.aof_state = AOF_ON;
-
-    serverLog(LL_NOTICE, "Reused RDB file from primary sync as AOF base file: %s", new_base_filename);
-    ret = C_OK;
-    return ret;
-
-cleanup:
-    if (rdbfile_renamed) {
-        if (rename(new_base_filepath, server.rdb_filename) == -1) {
-            serverLog(LL_WARNING,
-                      "Failed to rename AOF base back to RDB file %s: %s. "
-                      "Orphan file may remain at %s",
-                      server.rdb_filename, strerror(errno), new_base_filepath);
-        } else {
-            rdbfile_renamed = 0;
-        }
-    }
-    if (server.rdb_del_sync_files && allPersistenceDisabled()) {
-        serverLog(LL_NOTICE, "Removing the RDB file obtained from "
-                             "the primary. This replica has persistence "
-                             "disabled");
-        if (rdbfile_renamed) {
-            bg_unlink(new_base_filepath);
-        } else {
-            bg_unlink(server.rdb_filename);
-        }
-    }
-    if (newfd != -1) close(newfd);
-    if (new_incr_filepath) {
-        bg_unlink(new_incr_filepath);
-        sdsfree(new_incr_filepath);
-    }
-    if (temp_am) aofManifestFree(temp_am);
-    if (new_base_filepath) sdsfree(new_base_filepath);
-    return ret;
 }
 
 /* This is a wrapper to the write syscall in order to retry on short writes
@@ -1202,12 +1075,6 @@ void flushAppendOnlyFile(int force) {
                    server.aof_last_incr_fsync_offset != server.aof_last_incr_size) {
             goto try_fsync;
         } else {
-            /* All data is fsync'd already: Update fsynced_reploff_pending just in case.
-             * primary_repl_offset may have increased without anything to fsync (data that was only
-             * propagated to replicas, and not to AOF), and WAITAOF must not wait on that offset. */
-            if (!sync_in_progress && server.aof_fsync != AOF_FSYNC_NO)
-                atomic_store_explicit(&server.fsynced_reploff_pending, server.primary_repl_offset,
-                                      memory_order_relaxed);
             return;
         }
     }
@@ -1383,7 +1250,6 @@ try_fsync:
 
         server.aof_last_incr_fsync_offset = server.aof_last_incr_size;
         server.aof_last_fsync = server.mstime;
-        atomic_store_explicit(&server.fsynced_reploff_pending, server.primary_repl_offset, memory_order_relaxed);
     } else if (server.aof_fsync == AOF_FSYNC_EVERYSEC && server.mstime - server.aof_last_fsync >= 1000) {
         if (!sync_in_progress) {
             aof_background_fsync(server.aof_fd);
@@ -1520,11 +1386,6 @@ struct client *createAOFClient(void) {
     c->raw_flag2 = 0;
     c->flag.deny_blocking = 1;
     c->flag.fake = 1;
-
-    /* We set the fake client as a replica waiting for the synchronization
-     * so that the server will not try to send replies to this client. */
-    initClientReplicationData(c);
-    c->repl_data->repl_state = REPLICA_STATE_WAIT_BGSAVE_START;
     return c;
 }
 
@@ -1638,12 +1499,8 @@ err:
  * Returns LOAD_CMD_OK if the command ran, or LOAD_CMD_MULTI_START if it ran and
  * was a MULTI. Returns LOAD_CMD_ERR_UNKNOWN if the command name is not known, or
  * LOAD_CMD_ERR if the number of arguments is wrong. In the error cases *err is
- * set to a short message that the caller must free.
- *
- * With LOAD_CMD_SOURCE_INLINE_REPL the caller is replaying individual
- * replicated commands, so MULTI/EXEC are skipped rather than queued into a
- * transaction, and only commands a primary replicates are allowed. */
-loadCommandResult loadCommandFromArgv(client *fakeClient, robj **argv, int argc, loadCommandSource source, sds *err) {
+ * set to a short message that the caller must free. */
+loadCommandResult loadCommandFromArgv(client *fakeClient, robj **argv, int argc, sds *err) {
     struct serverCommand *cmd;
 
     fakeClient->argc = argc;
@@ -1657,23 +1514,6 @@ loadCommandResult loadCommandFromArgv(client *fakeClient, robj **argv, int argc,
         loadCommandResult res = (cmd == NULL) ? LOAD_CMD_ERR_UNKNOWN : LOAD_CMD_ERR;
         freeClientArgv(fakeClient);
         return res;
-    }
-
-    /* A caller replaying individual commands skips MULTI/EXEC framing so each
-     * command applies immediately instead of being queued into a transaction. */
-    if (source == LOAD_CMD_SOURCE_INLINE_REPL && (cmd->proc == multiCommand || cmd->proc == execCommand)) {
-        serverLog(LL_DEBUG, "Skipping %s command while replaying individual commands", cmd->fullname);
-        freeClientArgv(fakeClient);
-        return LOAD_CMD_OK;
-    }
-
-    /* Inline replication only runs commands a primary replicates. Otherwise a
-     * crafted RDB could run any command through the fake client, which bypasses
-     * ACL checks. */
-    if (source == LOAD_CMD_SOURCE_INLINE_REPL && !(cmd->flags & (CMD_WRITE | CMD_MAY_REPLICATE))) {
-        *err = sdscatfmt(sdsempty(), "command '%s' is not a replicable write", cmd->fullname);
-        freeClientArgv(fakeClient);
-        return LOAD_CMD_ERR;
     }
 
     /* Note whether this command is a MULTI before running it, so the caller
@@ -1768,7 +1608,7 @@ int loadSingleAppendOnlyFile(char *filename) {
 
         if (fseek(fp, 0, SEEK_SET) == -1) goto readerr;
         rioInitWithFile(&rdb, fp);
-        if (rdbLoadRio(&rdb, RDBFLAGS_AOF_PREAMBLE, NULL, aof_filepath) != RDB_OK) {
+        if (rdbLoadRio(&rdb, RDBFLAGS_AOF_PREAMBLE, aof_filepath) != RDB_OK) {
             if (old_style)
                 serverLog(LL_WARNING, "Error reading the RDB preamble of the AOF file %s, AOF loading aborted",
                           filename);
@@ -1826,7 +1666,7 @@ int loadSingleAppendOnlyFile(char *filename) {
         /* Command lookup, validation and execution. Keep MULTI framing (0) so
          * AOF transactions replay as transactions. */
         sds err = NULL;
-        loadCommandResult lr = loadCommandFromArgv(fakeClient, argv, argc, LOAD_CMD_SOURCE_AOF, &err);
+        loadCommandResult lr = loadCommandFromArgv(fakeClient, argv, argc, &err);
         if (lr == LOAD_CMD_ERR_UNKNOWN || lr == LOAD_CMD_ERR) {
             serverLog(LL_WARNING, "Error reading the append only file %s, error: %s", filename,
                       (server.hide_user_data_from_log && lr == LOAD_CMD_ERR_UNKNOWN) ? "*redacted*" : err);
@@ -1961,7 +1801,7 @@ int loadAppendOnlyFiles(aofManifest *am) {
         return AOF_EMPTY;
     }
 
-    startLoading(total_size, 0);
+    startLoading(total_size);
 
     /* Load BASE AOF if needed. */
     if (am->base_aof_info) {
@@ -2652,8 +2492,7 @@ int rewriteAppendOnlyFile(char *filename) {
     if (server.aof_use_rdb_preamble) {
         int error;
         compressionAlgo compression_algo = rdbCompressionAlgorithm(server.rdb_compression);
-        if (rdbSaveRio(compression_algo, REPLICA_REQ_NONE, RDB_VERSION, &aof, &error,
-                       RDBFLAGS_AOF_PREAMBLE, NULL) == C_ERR) {
+        if (rdbSaveRio(compression_algo, RDB_VERSION, &aof, &error, RDBFLAGS_AOF_PREAMBLE) == C_ERR) {
             errno = error;
             goto werr;
         }
@@ -2726,20 +2565,6 @@ int rewriteAppendOnlyFileBackground(void) {
     if (openNewIncrAofForAppend() != C_OK) {
         server.aof_lastbgrewrite_status = C_ERR;
         return C_ERR;
-    }
-
-    if (server.aof_state == AOF_WAIT_REWRITE) {
-        /* Wait for all bio jobs related to AOF to drain. This prevents a race
-         * between updates to `fsynced_reploff_pending` of the worker thread, belonging
-         * to the previous AOF, and the new one. This concern is specific for a full
-         * sync scenario where we don't wanna risk the ACKed replication offset
-         * jumping backwards or forward when switching to a different primary. */
-        bioDrainWorker(BIO_AOF_FSYNC);
-
-        /* Set the initial repl_offset, which will be applied to fsynced_reploff
-         * when AOFRW finishes (after possibly being updated by a bio thread) */
-        atomic_store_explicit(&server.fsynced_reploff_pending, server.primary_repl_offset, memory_order_relaxed);
-        server.fsynced_reploff = 0;
     }
 
     server.stat_aof_rewrites++;
@@ -3000,13 +2825,6 @@ void backgroundRewriteDoneHandler(int exitcode, int bysignal) {
         /* Change state from WAIT_REWRITE to ON if needed */
         if (server.aof_state == AOF_WAIT_REWRITE) {
             server.aof_state = AOF_ON;
-
-            /* Update the fsynced replication offset that just now become valid.
-             * This could either be the one we took in startAppendOnly, or a
-             * newer one set by the bio thread. */
-            long long fsynced_reploff_pending =
-                atomic_load_explicit(&server.fsynced_reploff_pending, memory_order_relaxed);
-            server.fsynced_reploff = fsynced_reploff_pending;
         }
 
         serverLog(LL_VERBOSE, "Background AOF rewrite signal handler took %lldus", ustime() - now);

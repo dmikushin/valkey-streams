@@ -576,21 +576,21 @@ start_server {tags {"multi"}} {
     } {11}
 
     test {MULTI / EXEC is not propagated (single write command)} {
-        set repl [attach_to_replication_stream]
+        set repl [attach_to_propagation_stream]
         r multi
         r set foo bar
         r exec
         r set foo2 bar
-        assert_replication_stream $repl {
+        assert_propagation_stream $repl {
             {select *}
             {set foo bar}
             {set foo2 bar}
         }
-        close_replication_stream $repl
+        close_propagation_stream $repl
     } {} {needs:repl}
 
     test {MULTI / EXEC is propagated correctly (multiple commands)} {
-        set repl [attach_to_replication_stream]
+        set repl [attach_to_propagation_stream]
         r multi
         r set foo{t} bar
         r get foo{t}
@@ -600,7 +600,7 @@ start_server {tags {"multi"}} {
         r get foo3{t}
         r exec
 
-        assert_replication_stream $repl {
+        assert_propagation_stream $repl {
             {multi}
             {select *}
             {set foo{t} bar}
@@ -608,11 +608,11 @@ start_server {tags {"multi"}} {
             {set foo3{t} bar3}
             {exec}
         }
-        close_replication_stream $repl
+        close_propagation_stream $repl
     } {} {needs:repl}
 
     test {MULTI / EXEC is propagated correctly (multiple commands with SELECT)} {
-        set repl [attach_to_replication_stream]
+        set repl [attach_to_propagation_stream]
         r multi
         r select 1
         r set foo{t} bar
@@ -625,7 +625,7 @@ start_server {tags {"multi"}} {
         r get foo3{t}
         r exec
 
-        assert_replication_stream $repl {
+        assert_propagation_stream $repl {
             {multi}
             {select *}
             {set foo{t} bar}
@@ -635,39 +635,39 @@ start_server {tags {"multi"}} {
             {set foo3{t} bar3}
             {exec}
         }
-        close_replication_stream $repl
+        close_propagation_stream $repl
     } {} {needs:repl singledb:skip}
 
     test {MULTI / EXEC is propagated correctly (empty transaction)} {
-        set repl [attach_to_replication_stream]
+        set repl [attach_to_propagation_stream]
         r multi
         r exec
         r set foo bar
-        assert_replication_stream $repl {
+        assert_propagation_stream $repl {
             {select *}
             {set foo bar}
         }
-        close_replication_stream $repl
+        close_propagation_stream $repl
     } {} {needs:repl}
 
     test {MULTI / EXEC is propagated correctly (read-only commands)} {
         r set foo value1
-        set repl [attach_to_replication_stream]
+        set repl [attach_to_propagation_stream]
         r multi
         r get foo
         r exec
         r set foo value2
-        assert_replication_stream $repl {
+        assert_propagation_stream $repl {
             {select *}
             {set foo value2}
         }
-        close_replication_stream $repl
+        close_propagation_stream $repl
     } {} {needs:repl}
 
     test {MULTI / EXEC is propagated correctly (write command, no effect)} {
         r del bar
         r del foo
-        set repl [attach_to_replication_stream]
+        set repl [attach_to_propagation_stream]
         r multi
         r del foo
         r exec
@@ -676,32 +676,12 @@ start_server {tags {"multi"}} {
         # propagated
         r incr foo
 
-        assert_replication_stream $repl {
+        assert_propagation_stream $repl {
             {select *}
             {incr foo}
         }
-        close_replication_stream $repl
+        close_propagation_stream $repl
     } {} {needs:repl}
-
-    test {MULTI / EXEC with REPLICAOF} {
-        # This test verifies that if we demote a master to replica inside a transaction, the
-        # entire transaction is not propagated to the already-connected replica
-        set repl [attach_to_replication_stream]
-        r set foo bar
-        r multi
-        r set foo2 bar
-        r replicaof localhost 9999
-        r set foo3 bar
-        r exec
-        catch {r set foo4 bar} e
-        assert_match {READONLY*} $e
-        assert_replication_stream $repl {
-            {select *}
-            {set foo bar}
-        }
-        close_replication_stream $repl
-        r replicaof no one
-    } {OK} {needs:repl}
 
     test {DISCARD should not fail during OOM} {
         set rd [valkey_deferring_client]
@@ -716,55 +696,6 @@ start_server {tags {"multi"}} {
         $rd close
         r ping
     } {PONG} {needs:config-maxmemory}
-
-    test {exec with write commands and state change} {
-        # check that exec that contains write commands fails if server state changed since they were queued
-        set r1 [valkey_client]
-        r set xx 1
-        r multi
-        r incr xx
-        $r1 config set min-replicas-to-write 2
-        catch {r exec} e
-        assert_match {*EXECABORT*NOREPLICAS*} $e
-        set xx [r get xx]
-        # make sure that the INCR wasn't executed
-        assert { $xx == 1}
-        $r1 config set min-replicas-to-write 0
-        $r1 close
-    } {0} {needs:repl}
-
-    test {exec with read commands and stale replica state change} {
-        # check that exec that contains read commands fails if server state changed since they were queued
-        r config set replica-serve-stale-data no
-        set r1 [valkey_client]
-        r set xx 1
-
-        # check that GET and PING are disallowed on stale replica, even if the replica becomes stale only after queuing.
-        r multi
-        r get xx
-        $r1 replicaof localhost_ 0
-        catch {r exec} e
-        assert_match {*EXECABORT*MASTERDOWN*} $e
-
-        # reset
-        $r1 replicaof no one
-
-        r multi
-        r ping
-        $r1 replicaof localhost_ 0
-        catch {r exec} e
-        assert_match {*EXECABORT*MASTERDOWN*} $e
-
-        # check that when replica is not stale, GET is allowed
-        # while we're at it, let's check that multi is allowed on stale replica too
-        r multi
-        $r1 replicaof no one
-        r get xx
-        set xx [r exec]
-        # make sure that the INCR was executed
-        assert { $xx == 1 }
-        $r1 close
-    } {0} {needs:repl}
 
     test {EXEC with only read commands should not be rejected when OOM} {
         set r2 [valkey_client]
@@ -821,23 +752,9 @@ start_server {tags {"multi"}} {
         list $m $res
     } {OK {{} {} {} {} {} {} {} {}}}
 
-    test {MULTI propagation of PUBLISH} {
-        set repl [attach_to_replication_stream]
-
-        r multi
-        r publish bla bla
-        r exec
-
-        assert_replication_stream $repl {
-            {select *}
-            {publish bla bla}
-        }
-        close_replication_stream $repl
-    } {} {needs:repl}
-
     tags {"stream"} {
         test {MULTI propagation of XREADGROUP} {
-            set repl [attach_to_replication_stream]
+            set repl [attach_to_propagation_stream]
 
             r XADD mystream * foo bar
             r XADD mystream * foo2 bar2
@@ -850,7 +767,7 @@ start_server {tags {"multi"}} {
             r XREADGROUP GROUP mygroup consumer1 STREAMS mystream ">"
             r exec
 
-            assert_replication_stream $repl {
+            assert_propagation_stream $repl {
                 {select *}
                 {xadd *}
                 {xadd *}
@@ -864,7 +781,7 @@ start_server {tags {"multi"}} {
                 {xgroup SETID * ENTRIESREAD *}
                 {exec}
             }
-            close_replication_stream $repl
+            close_propagation_stream $repl
         } {} {needs:repl}
     }
 
@@ -1016,42 +933,4 @@ start_server {overrides {appendonly {yes} appendfilename {appendonly.aof} append
         }
         r get foo
     } {}
-}
-
-start_server {tags {"multi repl external:skip"}} {
-    set primary [srv 0 client]
-    start_server {} {
-        set replica [srv 0 client]
-        $replica replicaof [srv -1 host] [srv -1 port]
-        wait_for_sync $replica
-
-        test {Replica dirties every client WATCHing an expired key the primary overwrote} {
-            $primary set x v1 px 2000
-            wait_for_ofs_sync $primary $replica
-
-            # Hold back the primary's write until the key has expired on the replica.
-            $replica client pause 100000 write
-            test_defer {$replica client unpause}
-            $primary set x v2
-            assert_equal 0 [s -1 expired_keys]
-            wait_for_condition 150 20 {[$replica exists x] == 0} else {
-                fail "x did not expire on the replica"
-            }
-
-            set rd1 [valkey_client]
-            set rd2 [valkey_client]
-            $rd1 watch x
-            $rd2 watch x
-            $replica client unpause
-            wait_for_ofs_sync $primary $replica
-
-            $rd1 multi
-            $rd1 get x
-            $rd2 multi
-            $rd2 get x
-            assert_equal {{} {}} [list [$rd1 exec] [$rd2 exec]]
-            $rd1 close
-            $rd2 close
-        }
-    }
 }

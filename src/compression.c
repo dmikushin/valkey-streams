@@ -38,28 +38,6 @@ bool streamCodecIsSupported(compressionAlgo algo) {
     }
 }
 
-uint8_t streamCodecIntegrityChecksumFlags(compressionAlgo algo) {
-    switch (algo) {
-    case ALGO_LZ4:
-        return STREAM_CHECKSUM_BLOCK;
-    case ALGO_ZSTD:
-        return STREAM_CHECKSUM_CONTENT;
-    default:
-        panic("Unsupported stream compression algorithm: %d", algo);
-    }
-}
-
-bool streamCodecNeedsBoundedFramesForIntegrity(compressionAlgo algo) {
-    switch (algo) {
-    case ALGO_LZ4:
-        return false;
-    case ALGO_ZSTD:
-        return true;
-    default:
-        panic("Unsupported stream compression algorithm: %d", algo);
-    }
-}
-
 /* ===== Compressor ===== */
 
 /* Compressor lifecycle. Codec dispatch used by streamWriter and by the
@@ -169,17 +147,6 @@ ssize_t streamDecompressorFeed(streamDecompressor *decompressor,
                                              input, input_len, input_consumed);
     default:
         panic("Unsupported stream decompression algorithm: %d", decompressor->algo);
-    }
-}
-
-int streamDecompressorReset(streamDecompressor *decompressor) {
-    switch (decompressor->algo) {
-    case ALGO_LZ4:
-        return compressionLz4DecompressorReset(decompressor);
-    case ALGO_ZSTD:
-        return compressionZstdDecompressorReset(decompressor);
-    default:
-        return C_ERR;
     }
 }
 

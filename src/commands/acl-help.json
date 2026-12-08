@@ -8,8 +8,7 @@
         "container": "ACL",
         "function": "aclCommand",
         "command_flags": [
-            "LOADING",
-            "STALE"
+            "LOADING"
         ],
         "reply_schema": {
             "type": "array",

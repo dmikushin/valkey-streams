@@ -189,15 +189,15 @@ start_server {tags {"hll"}} {
         # A sparse HLL whose single XZERO opcode covers only registers 0..8191.
         # Element "d" lands inside that range, element "a" runs off the end.
         r set hll "HYLL\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x5f\xff"
-        set repl [attach_to_replication_stream]
+        set repl [attach_to_propagation_stream]
         assert_error {*INVALIDOBJ*} {r pfadd hll d a}
         r set marker 1
-        assert_replication_stream $repl {
+        assert_propagation_stream $repl {
             {select *}
             {pfadd hll d}
             {set marker 1}
         }
-        close_replication_stream $repl
+        close_propagation_stream $repl
     } {} {needs:repl}
 
     test {Corrupted sparse HyperLogLogs are detected: Broken magic} {

@@ -83,19 +83,4 @@ start_server {tags {"dismiss external:skip"}} {
         r bgsave
         waitForBgsave r
     }
-
-    test {dismiss replication backlog} {
-        set master [srv 0 client]
-        start_server {} {
-            r slaveof [srv -1 host] [srv -1 port]
-            wait_for_sync r
-
-            set bigstr [string repeat A 8192]
-            for {set i 0} {$i < 20} {incr i} {
-                $master set $i $bigstr
-            }
-            $master bgsave
-            waitForBgsave $master
-        }
-    }
 }

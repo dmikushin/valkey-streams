@@ -8,8 +8,7 @@
         "container": "HOTKEYS",
         "function": "hotkeysHelpCommand",
         "command_flags": [
-            "LOADING",
-            "STALE"
+            "LOADING"
         ],
         "reply_schema": {
             "type": "array",

@@ -9,8 +9,7 @@
         "function": "latencyCommand",
         "command_flags": [
             "ADMIN",
-            "LOADING",
-            "STALE"
+            "LOADING"
         ],
         "command_tips": [
             "NONDETERMINISTIC_OUTPUT",

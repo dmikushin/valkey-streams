@@ -159,9 +159,8 @@ bool bgIteratorIsTerminating(bgIterator *iter);
 
 typedef enum {
     /* Indicates that the iteration has completed normally.  No more items to read.
-     * If replication is enabled, on completion, the final replication offset is recorded in
-     *  'u.master_repl_offset' and 'dbid' is set to the selected replication db.  The iteration
-     *  client will have received all *applicable* replication data to this point.  */
+     * If replication is enabled, the iteration client will have received all *applicable*
+     *  replication data to this point.  */
     BGITERATOR_ITEM_COMPLETE = 1,
 
     /* Indicates that the iteration has been terminated before completion.  No more items to read.*/
@@ -206,7 +205,6 @@ typedef struct {
     union {
         dbEntryData dbe;              // for BGITERATOR_ITEM_DBENTRY
         replicationData repl;         // for BGITERATOR_ITEM_REPLICATION
-        long long master_repl_offset; // for BGITERATOR_ITEM_COMPLETE
         int dbid2;                    // for BGITERATOR_ITEM_SWAPDB
     } u;
 } bgIteratorItem;

@@ -8,8 +8,7 @@
         "container": "COMMANDLOG",
         "function": "commandlogCommand",
         "command_flags": [
-            "LOADING",
-            "STALE"
+            "LOADING"
         ],
         "reply_schema": {
             "type": "array",

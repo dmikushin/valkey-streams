@@ -8,8 +8,7 @@
         "container": "XGROUP",
         "function": "xgroupCommand",
         "command_flags": [
-            "LOADING",
-            "STALE"
+            "LOADING"
         ],
         "acl_categories": [
             "SLOW",

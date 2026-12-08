@@ -1520,32 +1520,10 @@ struct serverMemOverhead *getMemoryOverheadData(void) {
 
     mem_total += server.initial_memory_usage;
 
-    /* Replication backlog and replicas share one global replication buffer,
-     * only if replication buffer memory is more than the repl backlog setting,
-     * we consider the excess as replicas' memory. Otherwise, replication buffer
-     * memory is the consumption of repl backlog. */
-    if (listLength(server.replicas) && (long long)server.repl_buffer_mem > server.repl_backlog_size) {
-        mh->clients_replicas = server.repl_buffer_mem - server.repl_backlog_size;
-        mh->repl_backlog = server.repl_backlog_size;
-    } else {
-        mh->clients_replicas = 0;
-        mh->repl_backlog = server.repl_buffer_mem;
-    }
-    if (server.repl_backlog) {
-        /* The approximate memory of rax tree for indexed blocks. */
-        mh->repl_backlog += server.repl_backlog->blocks_index->numnodes * sizeof(raxNode) +
-                            raxSize(server.repl_backlog->blocks_index) * sizeof(void *);
-    }
-    mh->replicas_repl_buffer = server.pending_repl_data.mem;
-    mem_total += mh->repl_backlog;
-    mem_total += mh->replicas_repl_buffer;
-    mem_total += mh->clients_replicas;
-
     /* Computing the memory used by the clients would be O(N) if done
      * here online. We use our values computed incrementally by
      * updateClientMemoryUsage(). */
-    mh->clients_normal = server.stat_clients_type_memory[CLIENT_TYPE_PRIMARY] +
-                         server.stat_clients_type_memory[CLIENT_TYPE_PUBSUB] +
+    mh->clients_normal = server.stat_clients_type_memory[CLIENT_TYPE_PUBSUB] +
                          server.stat_clients_type_memory[CLIENT_TYPE_NORMAL];
     mem_total += mh->clients_normal;
 
@@ -1616,7 +1594,6 @@ sds getMemoryDoctorReport(void) {
     int high_alloc_frag = 0; /* High allocator fragmentation. */
     int high_proc_rss = 0;   /* High process rss overhead. */
     int high_alloc_rss = 0;  /* High rss overhead. */
-    int big_replica_buf = 0; /* Replica buffers are too big. */
     int big_client_buf = 0;  /* Client buffers are too big. */
     int num_reports = 0;
     struct serverMemOverhead *mh = getMemoryOverheadData();
@@ -1656,16 +1633,9 @@ sds getMemoryDoctorReport(void) {
         }
 
         /* Clients using more than 200k each average? */
-        long num_replicas = listLength(server.replicas);
-        long numclients = listLength(server.clients) - num_replicas;
+        long numclients = listLength(server.clients);
         if (mh->clients_normal / numclients > (1024 * 200)) {
             big_client_buf = 1;
-            num_reports++;
-        }
-
-        /* Replicas using more than 10 MB each? */
-        if (num_replicas > 0 && mh->clients_replicas > (1024 * 1024 * 10)) {
-            big_replica_buf = 1;
             num_reports++;
         }
     }
@@ -1725,15 +1695,6 @@ sds getMemoryDoctorReport(void) {
                    "allocator holds). This problem may be due, on glibc systems, to memory "
                    "retained in the libc main arena (the [heap] segment) by libc-internal allocations such as "
                    "getaddrinfo(3), pthread internals or NSS. Try the MEMORY PURGE command to reclaim it.\n\n");
-        }
-        if (big_replica_buf) {
-            s = sdscat(s,
-                       " * Big replica buffers: The replica output buffers in this instance are greater than 10MB for "
-                       "each replica (on average). This likely means that there is some replica instance that is "
-                       "struggling receiving data, either because it is too slow or because of networking issues. As a "
-                       "result, data piles on the primary output buffers. Please try to identify what replica is not "
-                       "receiving data correctly and why. You can use the INFO output in order to check the replicas "
-                       "delays and the CLIENT LIST command to check the output buffers of each replica.\n\n");
         }
         if (big_client_buf) {
             s = sdscat(s, " * Big client buffers: The clients output buffers in this instance are greater than 200K "
@@ -1911,7 +1872,7 @@ void memoryCommand(client *c) {
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "stats") && c->argc == 2) {
         struct serverMemOverhead *mh = getMemoryOverheadData();
 
-        addReplyMapLen(c, 29 + mh->num_dbs);
+        addReplyMapLen(c, 26 + mh->num_dbs);
 
         addReplyBulkCString(c, "peak.allocated");
         addReplyLongLong(c, mh->peak_allocated);
@@ -1921,15 +1882,6 @@ void memoryCommand(client *c) {
 
         addReplyBulkCString(c, "startup.allocated");
         addReplyLongLong(c, mh->startup_allocated);
-
-        addReplyBulkCString(c, "replication.backlog");
-        addReplyLongLong(c, mh->repl_backlog);
-
-        addReplyBulkCString(c, "replicas.repl.buffer");
-        addReplyLongLong(c, mh->replicas_repl_buffer);
-
-        addReplyBulkCString(c, "clients.slaves");
-        addReplyLongLong(c, mh->clients_replicas);
 
         addReplyBulkCString(c, "clients.normal");
         addReplyLongLong(c, mh->clients_normal);

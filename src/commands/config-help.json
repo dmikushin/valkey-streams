@@ -8,8 +8,7 @@
         "container": "CONFIG",
         "function": "configHelpCommand",
         "command_flags": [
-            "LOADING",
-            "STALE"
+            "LOADING"
         ],
         "reply_schema": {
             "type": "array",

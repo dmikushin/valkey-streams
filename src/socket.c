@@ -106,33 +106,6 @@ static connection *connCreateAcceptedSocket(int fd, void *priv) {
     return conn;
 }
 
-static int connSocketConnect(connection *conn,
-                             const char *addr,
-                             int port,
-                             const char *src_addr,
-                             int multipath,
-                             ConnectionCallbackFunc connect_handler) {
-    int fd = anetTcpNonBlockBestEffortBindConnect(NULL, addr, port, src_addr, multipath);
-    if (fd == -1) {
-        goto error;
-    }
-
-    conn->fd = fd;
-    conn->state = CONN_STATE_CONNECTING;
-
-    conn->conn_handler = connect_handler;
-    int priority_flag = connGetAEPriorityFlag(conn);
-    if (aeCreateFileEvent(server.el, conn->fd, AE_WRITABLE | priority_flag, conn->type->ae_handler, conn) == AE_ERR)
-        goto error;
-
-    return C_OK;
-
-error:
-    conn->state = CONN_STATE_ERROR;
-    conn->last_errno = errno;
-    return C_ERR;
-}
-
 /* ------ Pure socket connections ------- */
 
 /* A very incomplete list of implementation-specific calls.  Much of the above shall
@@ -377,54 +350,6 @@ static void connSocketCloseListener(connListener *listener) {
     listener->count = 0;
 }
 
-static int connSocketBlockingConnect(connection *conn, const char *addr, int port, long long timeout) {
-    int fd = anetTcpNonBlockConnect(NULL, addr, port);
-    if (fd == -1) {
-        conn->state = CONN_STATE_ERROR;
-        conn->last_errno = errno;
-        return C_ERR;
-    }
-
-    conn->fd = fd;
-
-    if ((aeWait(fd, AE_WRITABLE, timeout) & AE_WRITABLE) == 0) {
-        conn->state = CONN_STATE_ERROR;
-        conn->last_errno = ETIMEDOUT;
-        return C_ERR;
-    }
-
-    conn->state = CONN_STATE_CONNECTED;
-    return C_OK;
-}
-
-/* Connection-based versions of syncio.c functions.
- * NOTE: This should ideally be refactored out in favor of pure async work.
- */
-
-static ssize_t connSocketSyncWrite(connection *conn, char *ptr, ssize_t size, long long timeout) {
-    ssize_t ret = syncWrite(conn->fd, ptr, size, timeout);
-    if (ret == -1) {
-        conn->last_errno = errno;
-    }
-    return ret;
-}
-
-static ssize_t connSocketSyncRead(connection *conn, char *ptr, ssize_t size, long long timeout) {
-    ssize_t ret = syncRead(conn->fd, ptr, size, timeout);
-    if (ret == -1) {
-        conn->last_errno = errno;
-    }
-    return ret;
-}
-
-static ssize_t connSocketSyncReadLine(connection *conn, char *ptr, ssize_t size, long long timeout) {
-    ssize_t ret = syncReadLine(conn->fd, ptr, size, timeout);
-    if (ret == -1) {
-        conn->last_errno = errno;
-    }
-    return ret;
-}
-
 static int connSocketGetType(void) {
     return CONN_TYPE_SOCKET;
 }
@@ -475,8 +400,6 @@ static ConnectionType CT_Socket = {
     .close = connSocketClose,
 
     /* connect & accept */
-    .connect = connSocketConnect,
-    .blocking_connect = connSocketBlockingConnect,
     .accept = connSocketAccept,
 
     /* IO */
@@ -486,9 +409,6 @@ static ConnectionType CT_Socket = {
     .set_write_handler = connSocketSetWriteHandler,
     .set_read_handler = connSocketSetReadHandler,
     .get_last_error = connSocketGetLastError,
-    .sync_write = connSocketSyncWrite,
-    .sync_read = connSocketSyncRead,
-    .sync_readline = connSocketSyncReadLine,
 
     /* pending data */
     .has_pending_data = NULL,
@@ -501,11 +421,6 @@ static ConnectionType CT_Socket = {
     .is_closing = connTcpSocketIsClosing,
 };
 
-int connBlock(connection *conn) {
-    if (conn->fd == -1) return C_ERR;
-    return anetBlock(NULL, conn->fd);
-}
-
 int connNonBlock(connection *conn) {
     if (conn->fd == -1) return C_ERR;
     return anetNonBlock(NULL, conn->fd);
@@ -514,14 +429,6 @@ int connNonBlock(connection *conn) {
 int connKeepAlive(connection *conn, int interval) {
     if (conn->fd == -1) return C_ERR;
     return anetKeepAlive(NULL, conn->fd, interval);
-}
-
-int connSendTimeout(connection *conn, long long ms) {
-    return anetSendTimeout(NULL, conn->fd, ms);
-}
-
-int connRecvTimeout(connection *conn, long long ms) {
-    return anetRecvTimeout(NULL, conn->fd, ms);
 }
 
 int RedisRegisterConnectionTypeSocket(void) {

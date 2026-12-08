@@ -13,8 +13,7 @@
             ]
         ],
         "command_flags": [
-            "LOADING",
-            "STALE"
+            "LOADING"
         ],
         "acl_categories": [
             "DANGEROUS",

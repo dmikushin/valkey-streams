@@ -48,9 +48,6 @@ extern "C" {
 #include "ae.h"
 #include "compression.h"
 #include "server.h"
-#include "stat_calc.h"
-#include "throttle.h"
-#include "throttle_token_bucket.h"
 
 /**
  * The list of wrapper methods defined.  Each wrapper method must
@@ -84,20 +81,6 @@ int __wrap_ACLCheckAllUserCommandPerm(user *u, struct serverCommand *cmd, robj *
 
 size_t __wrap_hashtableScan(hashtable *ht, size_t cursor, hashtableScanFunction fn, void *privdata);
 bool __wrap_hashtableScanHasPassedKey(hashtable *ht, const void *key, size_t cursor);
-
-/* Throttler mocks */
-throttler *__wrap_throttle_register(throttleCriteriaProc *criteria_proc, void *priv_data, const char *metrics_name);
-void __wrap_throttle_deregister(throttler *t);
-double __wrap_throttle_adjustRate(throttler *t, double multiplier);
-void __wrap_throttle_getMetrics(const char *metrics_name, throttleMetrics *metrics);
-long __wrap_throttle_getGuardrailSecs(throttler *t);
-
-/* Token bucket mocks */
-bool __wrap_tokenBucket_tryConsume(tokenBucket *bucket, double tokens, bool force_consume);
-
-/* Statcalc mocks */
-double __wrap_tpsCalculator_averageTps(tpsCalculator *calc);
-double __wrap_trendCalculator_changePerSecShortTerm(trendCalculator *calc);
 
 #undef protected
 #undef _Bool

@@ -269,135 +269,6 @@ start_server {tags {"maxmemory external:skip"}} {
     }
 }
 
-# Calculate query buffer memory of slave
-proc slave_query_buffer {srv} {
-    set clients [split [$srv client list] "\r\n"]
-    set c [lsearch -inline $clients *flags=S*]
-    if {[string length $c] > 0} {
-        assert {[regexp {qbuf=([0-9]+)} $c - qbuf]}
-        assert {[regexp {qbuf-free=([0-9]+)} $c - qbuf_free]}
-        return [expr $qbuf + $qbuf_free]
-    }
-    return 0
-}
-
-proc test_slave_buffers {test_name cmd_count payload_len limit_memory pipeline} {
-    start_server {tags {"maxmemory external:skip"}} {
-        start_server {} {
-        set slave_pid [s process_id]
-        test "$test_name" {
-            set slave [srv 0 client]
-            set slave_host [srv 0 host]
-            set slave_port [srv 0 port]
-            set master [srv -1 client]
-            set master_host [srv -1 host]
-            set master_port [srv -1 port]
-
-            # Disable slow log for master to avoid memory growth in slow env.
-            $master config set slowlog-log-slower-than -1
-
-            # add 100 keys of 100k (10MB total)
-            for {set j 0} {$j < 100} {incr j} {
-                $master setrange "key:$j" 100000 asdf
-            }
-
-            # make sure master doesn't disconnect slave because of timeout
-            $master config set repl-timeout 1200 ;# 20 minutes (for valgrind and slow machines)
-            $master config set maxmemory-policy allkeys-random
-            $master config set client-output-buffer-limit "replica 100000000 100000000 300"
-            $master config set repl-backlog-size [expr {10*1024}]
-
-            # disable latency tracking
-            $master config set latency-tracking no
-            $slave config set latency-tracking no
-
-            $slave slaveof $master_host $master_port
-            wait_for_condition 50 100 {
-                [s 0 master_link_status] eq {up}
-            } else {
-                fail "Replication not started."
-            }
-
-            # measure used memory after the slave connected and set maxmemory
-            set orig_used [s -1 used_memory]
-            set orig_client_buf [s -1 mem_clients_normal]
-            set orig_mem_not_counted_for_evict [s -1 mem_not_counted_for_evict]
-            set orig_used_no_repl [expr {$orig_used - $orig_mem_not_counted_for_evict}]
-            set limit [expr {$orig_used - $orig_mem_not_counted_for_evict + 32*1024}]
-
-            if {$limit_memory==1} {
-                $master config set maxmemory $limit
-            }
-
-            # put the slave to sleep
-            set rd_slave [valkey_deferring_client]
-            pause_process $slave_pid
-
-            # send some 10mb worth of commands that don't increase the memory usage
-            if {$pipeline == 1} {
-                set rd_master [valkey_deferring_client -1]
-                $rd_master client reply off
-                $rd_master flush
-                for {set k 0} {$k < $cmd_count} {incr k} {
-                    $rd_master setrange key:0 0 [string repeat A $payload_len]
-                    if {$k % 10000 == 0} {$rd_master flush}
-                }
-                $rd_master client reply on
-                $rd_master flush
-                $rd_master read ;# read the +OK from CLIENT REPLY ON
-            } else {
-                for {set k 0} {$k < $cmd_count} {incr k} {
-                    $master setrange key:0 0 [string repeat A $payload_len]
-                }
-            }
-
-            set new_used [s -1 used_memory]
-            set slave_buf [s -1 mem_clients_slaves]
-            set client_buf [s -1 mem_clients_normal]
-            set mem_not_counted_for_evict [s -1 mem_not_counted_for_evict]
-            set used_no_repl [expr {$new_used - $mem_not_counted_for_evict - [slave_query_buffer $master]}]
-            # we need to exclude replies buffer and query buffer of replica from used memory.
-            # removing the replica (output) buffers is done so that we are able to measure any other
-            # changes to the used memory and see that they're insignificant (the test's purpose is to check that
-            # the replica buffers are counted correctly, so the used memory growth after deducting them
-            # should be nearly 0).
-            # we remove the query buffers because on slow test platforms, they can accumulate many ACKs.
-            set delta [expr {($used_no_repl - $client_buf) - ($orig_used_no_repl - $orig_client_buf)}]
-
-            assert {[$master dbsize] == 100}
-            assert {$slave_buf > 2*1024*1024} ;# some of the data may have been pushed to the OS buffers
-            set delta_max [expr {$cmd_count / 2}] ;# 1 byte unaccounted for, with 1M commands will consume some 1MB
-            assert {$delta < $delta_max && $delta > -$delta_max}
-
-            $master client kill type slave
-            set info_str [$master info memory]
-            set killed_used [getInfoProperty $info_str used_memory]
-            set killed_mem_not_counted_for_evict [getInfoProperty $info_str mem_not_counted_for_evict]
-            set killed_slave_buf [s -1 mem_clients_slaves]
-            # we need to exclude replies buffer and query buffer of slave from used memory after kill slave
-            set killed_used_no_repl [expr {$killed_used - $killed_mem_not_counted_for_evict - [slave_query_buffer $master]}]
-            set delta_no_repl [expr {$killed_used_no_repl - $used_no_repl}]
-            assert {[$master dbsize] == 100}
-            assert {$killed_slave_buf == 0}
-            assert {$delta_no_repl > -$delta_max && $delta_no_repl < $delta_max}
-
-        }
-        # unfreeze slave process (after the 'test' succeeded or failed, but before we attempt to terminate the server
-        resume_process $slave_pid
-        }
-    }
-}
-
-# test that slave buffer are counted correctly
-# we wanna use many small commands, and we don't wanna wait long
-# so we need to use a pipeline (valkey_deferring_client)
-# that may cause query buffer to fill and induce eviction, so we disable it
-test_slave_buffers {slave buffer are counted correctly} 1000000 10 0 1
-
-# test that slave buffer don't induce eviction
-# test again with fewer (and bigger) commands without pipeline, but with eviction
-test_slave_buffers "replica buffer don't induce eviction" 100000 100 1 0
-
 start_server {tags {"maxmemory external:skip"}} {
     test {Don't rehash if used memory exceeds maxmemory after rehash} {
         r config set latency-tracking no
@@ -505,7 +376,7 @@ start_server {tags {"maxmemory external:skip io-threads:skip"}} {
 
 start_server {tags {"maxmemory" "external:skip"}} {
     test {propagation with eviction} {
-        set repl [attach_to_replication_stream]
+        set repl [attach_to_propagation_stream]
 
         r set asdf1 1
         r set asdf2 2
@@ -525,7 +396,7 @@ start_server {tags {"maxmemory" "external:skip"}} {
 
         r set asdf4 4
 
-        assert_replication_stream $repl {
+        assert_propagation_stream $repl {
             {select *}
             {set asdf1 1}
             {set asdf2 2}
@@ -535,7 +406,7 @@ start_server {tags {"maxmemory" "external:skip"}} {
             {unlink asdf*}
             {set asdf4 4}
         }
-        close_replication_stream $repl
+        close_propagation_stream $repl
 
         r config set maxmemory 0
         r config set maxmemory-policy noeviction
@@ -544,7 +415,7 @@ start_server {tags {"maxmemory" "external:skip"}} {
 
 start_server {tags {"maxmemory" "external:skip"}} {
     test {propagation with eviction in MULTI} {
-        set repl [attach_to_replication_stream]
+        set repl [attach_to_propagation_stream]
 
         r config set maxmemory-policy allkeys-lru
 
@@ -560,7 +431,7 @@ start_server {tags {"maxmemory" "external:skip"}} {
             fail "Not all keys have been evicted"
         }
 
-        assert_replication_stream $repl {
+        assert_propagation_stream $repl {
             {multi}
             {select *}
             {incr x}
@@ -568,7 +439,7 @@ start_server {tags {"maxmemory" "external:skip"}} {
             {exec}
             {unlink x}
         }
-        close_replication_stream $repl
+        close_propagation_stream $repl
 
         r config set maxmemory 0
         r config set maxmemory-policy noeviction

@@ -8,7 +8,6 @@
         "function": "watchCommand",
         "command_flags": [
             "LOADING",
-            "STALE",
             "FAST",
             "NO_MULTI"
         ],

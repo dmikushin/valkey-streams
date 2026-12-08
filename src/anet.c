@@ -108,25 +108,6 @@ int anetNonBlock(char *err, int fd) {
     return anetSetBlock(err, fd, 1);
 }
 
-int anetBlock(char *err, int fd) {
-    return anetSetBlock(err, fd, 0);
-}
-
-int anetIsBlock(char *err, int fd) {
-    int flags = anetGetSocketFlags(err, fd);
-
-    if (flags == ANET_ERR) {
-        return ANET_ERR;
-    }
-
-    /* Check if the O_NONBLOCK flag is set */
-    if (flags & O_NONBLOCK) {
-        return 0; /* Socket is non-blocking */
-    } else {
-        return 1; /* Socket is blocking */
-    }
-}
-
 /* Enable the FD_CLOEXEC on the given fd to avoid fd leaks.
  * This function should be invoked for fd's on specific places
  * where fork + execve system calls are called. */
@@ -303,38 +284,6 @@ int anetEnableTcpNoDelay(char *err, int fd) {
     return anetSetTcpNoDelay(err, fd, 1);
 }
 
-int anetDisableTcpNoDelay(char *err, int fd) {
-    return anetSetTcpNoDelay(err, fd, 0);
-}
-
-/* Set the socket send timeout (SO_SNDTIMEO socket option) to the specified
- * number of milliseconds, or disable it if the 'ms' argument is zero. */
-int anetSendTimeout(char *err, int fd, long long ms) {
-    struct timeval tv;
-
-    tv.tv_sec = ms / 1000;
-    tv.tv_usec = (ms % 1000) * 1000;
-    if (setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)) == -1) {
-        anetSetError(err, "setsockopt SO_SNDTIMEO: %s", strerror(errno));
-        return ANET_ERR;
-    }
-    return ANET_OK;
-}
-
-/* Set the socket receive timeout (SO_RCVTIMEO socket option) to the specified
- * number of milliseconds, or disable it if the 'ms' argument is zero. */
-int anetRecvTimeout(char *err, int fd, long long ms) {
-    struct timeval tv;
-
-    tv.tv_sec = ms / 1000;
-    tv.tv_usec = (ms % 1000) * 1000;
-    if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) == -1) {
-        anetSetError(err, "setsockopt SO_RCVTIMEO: %s", strerror(errno));
-        return ANET_ERR;
-    }
-    return ANET_OK;
-}
-
 /* Resolve the hostname "host" and set the string representation of the
  * IP address into the buffer pointed by "ipbuf".
  *
@@ -453,101 +402,6 @@ static int anetTcpGetProtocol(int is_mptcp_enabled) {
     assert(!is_mptcp_enabled);
     return IPPROTO_TCP;
 #endif
-}
-
-#define ANET_CONNECT_NONE 0
-#define ANET_CONNECT_NONBLOCK 1
-#define ANET_CONNECT_BE_BINDING 2 /* Best effort binding. */
-#define ANET_CONNECT_MPTCP 4
-static int anetTcpGenericConnect(char *err, const char *addr, int port, const char *source_addr, int flags) {
-    int s = ANET_ERR, rv;
-    char portstr[6]; /* strlen("65535") + 1; */
-    struct addrinfo hints, *servinfo, *bservinfo, *p, *b;
-
-    snprintf(portstr, sizeof(portstr), "%d", port);
-    memset(&hints, 0, sizeof(hints));
-    hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = SOCK_STREAM;
-
-    if ((rv = getaddrinfo(addr, portstr, &hints, &servinfo)) != 0) {
-        anetSetError(err, "%s", gai_strerror(rv));
-        return ANET_ERR;
-    }
-    for (p = servinfo; p != NULL; p = p->ai_next) {
-        /* Try to create the socket and to connect it.
-         * If we fail in the socket() call, or on connect(), we retry with
-         * the next entry in servinfo.
-         *
-         * Make sure connection-intensive things like the benchmark tool
-         * will be able to close/open sockets a zillion of times.
-         */
-        int ai_protocol = anetTcpGetProtocol(flags & ANET_CONNECT_MPTCP);
-        int sockflags = ANET_SOCKET_CLOEXEC | ANET_SOCKET_REUSEADDR;
-        if (flags & ANET_CONNECT_NONBLOCK) sockflags |= ANET_SOCKET_NONBLOCK;
-        if ((s = anetCreateSocket(err, p->ai_family, p->ai_socktype, ai_protocol, sockflags)) == ANET_ERR) continue;
-        if (source_addr) {
-            int bound = 0;
-            /* Using getaddrinfo saves us from self-determining IPv4 vs IPv6 */
-            if ((rv = getaddrinfo(source_addr, NULL, &hints, &bservinfo)) != 0) {
-                anetSetError(err, "%s", gai_strerror(rv));
-                goto error;
-            }
-            for (b = bservinfo; b != NULL; b = b->ai_next) {
-                if (bind(s, b->ai_addr, b->ai_addrlen) != -1) {
-                    bound = 1;
-                    break;
-                }
-            }
-            freeaddrinfo(bservinfo);
-            if (!bound) {
-                anetSetError(err, "bind: %s", strerror(errno));
-                goto error;
-            }
-        }
-        if (connect(s, p->ai_addr, p->ai_addrlen) == -1) {
-            /* If the socket is non-blocking, it is ok for connect() to
-             * return an EINPROGRESS error here. */
-            if (errno == EINPROGRESS && flags & ANET_CONNECT_NONBLOCK) goto end;
-            close(s);
-            s = ANET_ERR;
-            continue;
-        }
-
-        /* Enable TCP_NODELAY by default */
-        anetEnableTcpNoDelay(NULL, s);
-
-        /* If we ended an iteration of the for loop without errors, we
-         * have a connected socket. Let's return to the caller. */
-        goto end;
-    }
-    if (p == NULL) anetSetError(err, "creating socket: %s", strerror(errno));
-
-error:
-    if (s != ANET_ERR) {
-        close(s);
-        s = ANET_ERR;
-    }
-
-end:
-    freeaddrinfo(servinfo);
-
-    /* Handle best effort binding: if a binding address was used, but it is
-     * not possible to create a socket, try again without a binding address. */
-    if (s == ANET_ERR && source_addr && (flags & ANET_CONNECT_BE_BINDING)) {
-        return anetTcpGenericConnect(err, addr, port, NULL, flags);
-    } else {
-        return s;
-    }
-}
-
-int anetTcpNonBlockConnect(char *err, const char *addr, int port) {
-    return anetTcpGenericConnect(err, addr, port, NULL, ANET_CONNECT_NONBLOCK);
-}
-
-int anetTcpNonBlockBestEffortBindConnect(char *err, const char *addr, int port, const char *source_addr, int mptcp) {
-    int flags = ANET_CONNECT_NONBLOCK | ANET_CONNECT_BE_BINDING;
-    if (mptcp) flags |= ANET_CONNECT_MPTCP;
-    return anetTcpGenericConnect(err, addr, port, source_addr, flags);
 }
 
 static int anetListen(char *err, int s, struct sockaddr *sa, socklen_t len, int backlog, mode_t perm, char *group) {

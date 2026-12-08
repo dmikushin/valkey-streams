@@ -8,8 +8,7 @@
         "container": "MEMORY",
         "function": "memoryCommand",
         "command_flags": [
-            "LOADING",
-            "STALE"
+            "LOADING"
         ],
         "reply_schema": {
             "type": "array",

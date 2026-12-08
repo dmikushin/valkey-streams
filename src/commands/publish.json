@@ -9,7 +9,6 @@
         "command_flags": [
             "PUBSUB",
             "LOADING",
-            "STALE",
             "FAST",
             "MAY_REPLICATE"
         ],

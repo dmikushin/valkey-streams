@@ -134,7 +134,6 @@ static int mapFlagType(const sds flagStr) {
         {CMD_PUBSUB, "pubsub"},
         {CMD_BLOCKING, "blocking"},
         {CMD_LOADING, "loading"},
-        {CMD_STALE, "stale"},
         {CMD_SKIP_MONITOR, "skip_monitor"},
         {CMD_SKIP_COMMANDLOG, "skip_commandlog"},
         {CMD_FAST, "fast"},
@@ -142,16 +141,15 @@ static int mapFlagType(const sds flagStr) {
         {CMD_MAY_REPLICATE, "may_replicate"},
         {CMD_NO_MANDATORY_KEYS, "no_mandatory_keys"},
         {CMD_PROTECTED, "protected"},
-        {CMD_NO_ASYNC_LOADING, "no_async_loading"},
         {CMD_NO_MULTI, "no_multi"},
         {CMD_MOVABLE_KEYS, "movablekeys"},
         {CMD_TOUCHES_ARBITRARY_KEYS, "touches_arbitrary_keys"},
         {0, NULL}};
 
     /* Compile-time check: Ensure we have entries for all flags up to bit 28
-     * (bits 3, 6, 7, 13, 17, 18, 21, 22, 26 and 27 are unused). If this fails, new CMD_* flags
+     * (bits 3, 6, 7, 10, 13, 17, 18, 21, 22, 23, 26 and 27 are unused). If this fails, new CMD_* flags
      * were added to commands.h - update flagNames array above. */
-    _Static_assert(sizeof(flagNames) / sizeof(flagNames[0]) > 19,
+    _Static_assert(sizeof(flagNames) / sizeof(flagNames[0]) > 17,
                    "flagNames array missing entries - update mapFlagType when CMD_* flags are added to server.h");
 
     if (!flagStr) return 0;
@@ -381,8 +379,6 @@ static int shouldFilterConfig(const char *key) {
         "requirepass",
         "bind",
         "rdma-bind",
-        "min-replicas-to-write",
-        "replicaof",
         "dir",
         "save",
         "shutdown-on-sigint",
@@ -441,8 +437,8 @@ void generateRandomEnumValue(FuzzerCommand *cmd, ConfigEntry *entry, const char 
         static const char *options[] = {"allchannels", "resetchannels"};
         appendArg(cmd, sdsnew(options[rand() % 2]));
     } else if (strcasecmp(config_name, "propagation-error-behavior") == 0) {
-        static const char *options[] = {"ignore", "panic", "panic-on-replicas"};
-        appendArg(cmd, sdsnew(options[rand() % 3]));
+        static const char *options[] = {"ignore", "panic"};
+        appendArg(cmd, sdsnew(options[rand() % 2]));
     } else if (strcasecmp(config_name, "log-format") == 0) {
         static const char *options[] = {"legacy", "logfmt"};
         appendArg(cmd, sdsnew(options[rand() % 2]));
@@ -469,8 +465,8 @@ void generateRandomSpecialValue(FuzzerCommand *cmd, ConfigEntry *entry, const ch
         appendArg(cmd, sdscatprintf(sdsempty(), "%d %d", seconds, changes));
     } else if (strcasecmp(config_name, "client-output-buffer-limit") == 0) {
         /* Format: <class> <hard limit> <soft limit> <soft seconds> */
-        static const char *classes[] = {"normal", "replica", "pubsub"};
-        const char *class = classes[rand() % 3];
+        static const char *classes[] = {"normal", "pubsub"};
+        const char *class = classes[rand() % 2];
         long hard_limit = (1 + rand() % 10) * 1024 * 1024; /* 1MB to 10MB */
         long soft_limit = hard_limit / 2;                  /* Half of hard limit */
         int soft_seconds = 10 + rand() % 50;               /* 10 to 60 seconds */
@@ -962,16 +958,11 @@ static int shouldFilterCommand(const sds cmdName, int fuzz_flags) {
         "SHUTDOWN",
         "FLUSHDB",
         "FLUSHALL",
-        "REPLICAOF",
-        "SLAVEOF",
-        "FAILOVER",
         "CLUSTER REPLICATE",
         "CLIENT PAUSE",
         "SAVE",
         "BGSAVE",
         "BGREWRITEAOF",
-        "SYNC",
-        "PSYNC",
         "MULTI",
         "EXEC",
         "CLIENT REPLY",
@@ -1363,7 +1354,6 @@ static void generateStringArgValue(FuzzerCommand *cmd, const char *argName, Comm
         "memory",
         "persistence",
         "stats",
-        "replication",
         "cpu",
         "debug",
         "errorstats",
@@ -1454,9 +1444,6 @@ static void generateStringArgValue(FuzzerCommand *cmd, const char *argName, Comm
         appendArg(cmd, sdsnew(types[rand() % (sizeof(types) / sizeof(types[0]))]));
     } else if (strcmp(argName, "capability") == 0) {
         appendArg(cmd, sdsnew(capabilities[rand() % (sizeof(capabilities) / sizeof(capabilities[0]))]));
-    } else if (strcmp(argName, "capa") == 0) {
-        /* For client list CAPA filter, currently only 'r' is supported (CLIENT_CAPA_REDIRECT) */
-        appendArg(cmd, sdsnew("r"));
     } else if (strcmp(argName, "section") == 0) {
         appendArg(cmd, sdsnew(sections[rand() % (sizeof(sections) / sizeof(sections[0]))]));
     } else if (strcmp(argName, "event") == 0) {

@@ -12,7 +12,6 @@
         "command_flags": [
             "ADMIN",
             "LOADING",
-            "STALE",
             "PROTECTED"
         ],
         "acl_categories": [

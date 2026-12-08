@@ -160,8 +160,7 @@ struct hdr_histogram;
 #define AOF_ANNOTATION_LINE_MAX_LEN 1024
 #define CONFIG_RUN_ID_SIZE 40
 #define RDB_EOF_MARK_SIZE 40
-#define CONFIG_REPL_BACKLOG_MIN_SIZE (1024 * 16) /* 16k */
-#define CONFIG_BGSAVE_RETRY_DELAY 5              /* Wait a few secs before trying again. */
+#define CONFIG_BGSAVE_RETRY_DELAY 5 /* Wait a few secs before trying again. */
 #define CONFIG_DEFAULT_PID_FILE "/var/run/valkey.pid"
 #define CONFIG_DEFAULT_BINDADDR_COUNT 2
 #define CONFIG_DEFAULT_BINDADDR \
@@ -169,8 +168,6 @@ struct hdr_histogram;
 #define CONFIG_BINDADDR_MAX 16
 #define CONFIG_MIN_RESERVED_FDS 32
 #define CONFIG_DEFAULT_PROC_TITLE_TEMPLATE "{title} {listen-addr}"
-#define DEFAULT_WAIT_BEFORE_RDB_CLIENT_FREE 5       /* Grace period in seconds for replica main \
-                                                     * channel to establish psync. */
 #define LOADING_PROCESS_EVENTS_INTERVAL_DEFAULT 100 /* Default: 0.1 seconds */
 #if !defined(DEBUG_FORCE_DEFRAG)
 #define CONFIG_ACTIVE_DEFRAG_DEFAULT 0
@@ -197,19 +194,12 @@ struct hdr_histogram;
  * and hold back additional reading based on this factor. */
 #define CHILD_COW_DUTY_CYCLE 100
 
-/* When child process is performing write to connset it iterates on the set
- * writing a chunk of the available data to send on each connection.
- * This constant defines the maximal size of the chunk to use. */
-#define RIO_CONNSET_WRITE_MAX_CHUNK_SIZE 16384
-
 /* Instantaneous metrics tracking. */
 #define STATS_METRIC_SAMPLES 16 /* Number of samples per metric. */
 typedef enum {
     STATS_METRIC_COMMAND = 0,             /* Number of commands executed. */
     STATS_METRIC_NET_INPUT,               /* Bytes read from network. */
     STATS_METRIC_NET_OUTPUT,              /* Bytes written to network. */
-    STATS_METRIC_NET_INPUT_REPLICATION,   /* Bytes read from network during replication. */
-    STATS_METRIC_NET_OUTPUT_REPLICATION,  /* Bytes written to network during replication. */
     STATS_METRIC_EL_CYCLE,                /* Number of eventloop cycled. */
     STATS_METRIC_EL_DURATION,             /* Eventloop duration. */
     STATS_METRIC_IO_WAIT,                 /* IO queue size */
@@ -236,10 +226,9 @@ typedef enum {
 #define CONFIG_FDSET_INCR (CONFIG_MIN_RESERVED_FDS + 96)
 
 /* OOM Score Adjustment classes. */
-#define CONFIG_OOM_PRIMARY 0
-#define CONFIG_OOM_REPLICA 1
-#define CONFIG_OOM_BGCHILD 2
-#define CONFIG_OOM_COUNT 3
+#define CONFIG_OOM_SERVER 0
+#define CONFIG_OOM_BGCHILD 1
+#define CONFIG_OOM_COUNT 2
 
 extern int configOOMScoreAdjValuesDefaults[CONFIG_OOM_COUNT];
 
@@ -341,19 +330,14 @@ extern int configOOMScoreAdjValuesDefaults[CONFIG_OOM_COUNT];
 #define CMD_DOC_DEPRECATED (1 << 0) /* Command is deprecated */
 #define CMD_DOC_SYSCMD (1 << 1)     /* System (internal) command */
 
-/* Client capabilities */
-#define CLIENT_CAPA_REDIRECT (1 << 0) /* Indicate that the client can handle redirection */
-
 /* Client block type (btype field in client structure)
  * if CLIENT_BLOCKED flag is set. */
 typedef enum blocking_type {
     BLOCKED_NONE,     /* Not blocked, no CLIENT_BLOCKED flag set. */
     BLOCKED_LIST,     /* BLPOP & co. */
-    BLOCKED_WAIT,     /* WAIT for synchronous replication. */
     BLOCKED_STREAM,   /* XREAD. */
     BLOCKED_ZSET,     /* BZPOP et al. */
     BLOCKED_POSTPONE, /* Blocked by processCommand, re-try processing later. */
-    BLOCKED_SHUTDOWN, /* SHUTDOWN. */
     BLOCKED_INUSE,    /* Key in use by background thread. */
     BLOCKED_NUM,      /* Number of blocked states. */
     BLOCKED_END       /* End of enumeration */
@@ -365,14 +349,9 @@ typedef enum blocking_type {
 
 /* Client classes for client limits, currently used only for
  * the max-client-output-buffer limit implementation. */
-#define CLIENT_TYPE_NORMAL 0      /* Normal req-reply clients + MONITORs */
-#define CLIENT_TYPE_REPLICA 1     /* Replicas. */
-#define CLIENT_TYPE_PUBSUB 2      /* Clients subscribed to PubSub channels. */
-#define CLIENT_TYPE_PRIMARY 3     /* Primary. */
-#define CLIENT_TYPE_COUNT 4       /* Total number of client types. */
-#define CLIENT_TYPE_OBUF_COUNT 3  /* Number of clients to expose to output \
-                                     buffer configuration. Just the first  \
-                                     three: normal, replica, pubsub. */
+#define CLIENT_TYPE_NORMAL 0 /* Normal req-reply clients + MONITORs */
+#define CLIENT_TYPE_PUBSUB 1 /* Clients subscribed to PubSub channels. */
+#define CLIENT_TYPE_COUNT 2  /* Total number of client types. */
 
 /* Type of commandlog */
 typedef enum {
@@ -389,101 +368,6 @@ typedef struct commandlog {
     long long threshold;
     unsigned long max_len;
 } commandlog;
-
-/* Replica replication state. Used in server.repl_state for replicas to remember
- * what to do next. */
-typedef enum {
-    REPL_STATE_NONE = 0,   /* No active replication */
-    REPL_STATE_CONNECT,    /* Must connect to primary */
-    REPL_STATE_CONNECTING, /* Connecting to primary */
-    /* --- Handshake states, must be ordered --- */
-    REPL_STATE_RECEIVE_PING_REPLY,    /* Wait for PING reply */
-    REPL_STATE_SEND_HANDSHAKE,        /* Send handshake sequence to primary */
-    REPL_STATE_RECEIVE_AUTH_REPLY,    /* Wait for AUTH reply */
-    REPL_STATE_RECEIVE_PORT_REPLY,    /* Wait for REPLCONF reply */
-    REPL_STATE_RECEIVE_IP_REPLY,      /* Wait for REPLCONF reply */
-    REPL_STATE_RECEIVE_CAPA_REPLY,    /* Wait for REPLCONF reply */
-    REPL_STATE_RECEIVE_VERSION_REPLY, /* Wait for REPLCONF reply */
-    REPL_STATE_SEND_PSYNC,            /* Send PSYNC */
-    REPL_STATE_RECEIVE_PSYNC_REPLY,   /* Wait for PSYNC reply */
-    /* --- End of handshake states --- */
-    REPL_STATE_TRANSFER,  /* Receiving .rdb from primary */
-    REPL_STATE_CONNECTED, /* Connected to primary */
-} repl_state;
-
-/* Replica rdb-channel replication state. Used in server.repl_rdb_channel_state for
- * replicas to remember what to do next. */
-typedef enum {
-    REPL_DUAL_CHANNEL_STATE_NONE = 0,         /* No active rdb channel sync */
-    REPL_DUAL_CHANNEL_SEND_HANDSHAKE,         /* Send handshake sequence to primary */
-    REPL_DUAL_CHANNEL_RECEIVE_AUTH_REPLY,     /* Wait for AUTH reply */
-    REPL_DUAL_CHANNEL_RECEIVE_REPLCONF_REPLY, /* Wait for REPLCONF reply */
-    REPL_DUAL_CHANNEL_RECEIVE_ENDOFF,         /* Wait for $ENDOFF reply */
-    REPL_DUAL_CHANNEL_RDB_LOAD,               /* Loading rdb using rdb channel */
-    REPL_DUAL_CHANNEL_RDB_LOADED,
-} repl_rdb_channel_state;
-
-typedef enum {
-    REPL_BIO_DISK_SAVE_STATE_NONE = 0,    /* No active disk-saving Bio thread */
-    REPL_BIO_DISK_SAVE_STATE_IN_PROGRESS, /* The disk-saving Bio job has been created */
-    REPL_BIO_DISK_SAVE_STATE_FINISHED,    /* The disk-saving Bio job finished */
-    REPL_BIO_DISK_SAVE_STATE_FAIL         /* The disk-saving Bio job failed */
-} replica_bio_disk_save_state;
-
-/* The state of an in progress coordinated failover */
-typedef enum {
-    NO_FAILOVER = 0,        /* No failover in progress */
-    FAILOVER_WAIT_FOR_SYNC, /* Waiting for target replica to catch up */
-    FAILOVER_IN_PROGRESS    /* Waiting for target replica to accept
-                             * PSYNC FAILOVER request. */
-} failover_state;
-
-
-/* State of replicas from the POV of the primary. Used in client->replstate.
- * In SEND_BULK and ONLINE state the replica receives new updates
- * in its output queue. In the WAIT_BGSAVE states instead the server is waiting
- * to start the next background saving in order to send updates to it. */
-#define REPLICA_STATE_WAIT_BGSAVE_START 6 /* We need to produce a new RDB file. */
-#define REPLICA_STATE_WAIT_BGSAVE_END 7   /* Waiting RDB file creation to finish. */
-#define REPLICA_STATE_SEND_BULK 8         /* Sending RDB file to replica. */
-#define REPLICA_STATE_ONLINE 9            /* RDB file transmitted, sending just updates. */
-#define REPLICA_STATE_RDB_TRANSMITTED 10  /* RDB file transmitted - This state is used only for \
-                                           * a replica that only wants RDB without replication buffer  */
-#define REPLICA_STATE_BG_RDB_LOAD 11      /* Main channel of a replica which uses dual channel replication. */
-
-/* Replica capability flags */
-#define REPLICA_CAPA_NONE 0
-#define REPLICA_CAPA_EOF (1 << 0)               /* Can parse the RDB EOF streaming format. */
-#define REPLICA_CAPA_PSYNC2 (1 << 1)            /* Supports PSYNC2 protocol. */
-#define REPLICA_CAPA_DUAL_CHANNEL (1 << 2)      /* Supports dual channel replication sync */
-#define REPLICA_CAPA_SKIP_RDB_CHECKSUM (1 << 3) /* Supports skipping RDB checksum for sync requests. */
-#define REPLICA_CAPA_LZ4 (1 << 4)               /* Accepts LZ4 streaming-compressed replication payloads. */
-#define REPLICA_CAPA_ZSTD (1 << 5)              /* Accepts Zstd streaming-compressed replication payloads. */
-#define REPLICA_CAPA_INBAND_REPL (1 << 6)       /* Supports RDB_OPCODE_UPDATE for inline replication. */
-#define REPLICA_CAPA_COMPRESSION_MASK (REPLICA_CAPA_LZ4 | REPLICA_CAPA_ZSTD)
-
-/* Replica capability strings */
-#define REPLICA_CAPA_SKIP_RDB_CHECKSUM_STR "skip-rdb-checksum" /* Supports skipping RDB checksum for sync requests. */
-#define REPLICA_CAPA_LZ4_STR "lz4"                             /* Accepts LZ4 streaming-compressed replication payloads. */
-#define REPLICA_CAPA_ZSTD_STR "zstd"                           /* Accepts Zstd streaming-compressed replication payloads. */
-#define REPLICA_CAPA_INBAND_REPL_STR "inband-repl"             /* Supports RDB_OPCODE_UPDATE for inline replication. */
-
-/* Replica requirements */
-#define REPLICA_REQ_NONE 0
-#define REPLICA_REQ_RDB_EXCLUDE_DATA (1 << 0)      /* Exclude data from RDB */
-#define REPLICA_REQ_RDB_CHANNEL (1 << 2)           /* Use dual-channel-replication */
-/* Mask of all bits in the replica requirements bitfield that represent non-standard (filtered) RDB requirements */
-#define REPLICA_REQ_RDB_MASK (REPLICA_REQ_RDB_EXCLUDE_DATA)
-
-/* Synchronous read timeout - replica side */
-#define CONFIG_REPL_SYNCIO_TIMEOUT 5
-
-/* The default number of replication backlog blocks to trim per call. */
-#define REPL_BACKLOG_TRIM_BLOCKS_PER_CALL 64
-
-/* In order to quickly find the requested offset for PSYNC requests,
- * we index some nodes in the replication buffer linked list into a rax. */
-#define REPL_BACKLOG_INDEX_PER_BLOCKS 64
 
 /* List related stuff */
 #define LIST_HEAD 0
@@ -510,16 +394,9 @@ typedef enum {
 
 
 /* Append only defines */
-#define REPL_MAX_WRITTEN_BEFORE_FSYNC (1024 * 1024 * 8) /* 8 MB */
 #define AOF_FSYNC_NO 0
 #define AOF_FSYNC_ALWAYS 1
 #define AOF_FSYNC_EVERYSEC 2
-
-/* Replication diskless load defines */
-#define REPL_DISKLESS_LOAD_DISABLED 0
-#define REPL_DISKLESS_LOAD_WHEN_DB_EMPTY 1
-#define REPL_DISKLESS_LOAD_SWAPDB 2
-#define REPL_DISKLESS_LOAD_FLUSH_BEFORE_LOAD 3
 
 /* TLS Client Authentication */
 #define TLS_CLIENT_AUTH_NO 0
@@ -570,27 +447,18 @@ typedef enum {
 #define SHUTDOWN_NOFLAGS 0         /* No flags. */
 #define SHUTDOWN_SAVE (1 << 0)     /* Force SAVE on SHUTDOWN even if no save points are configured. */
 #define SHUTDOWN_NOSAVE (1 << 1)   /* Don't SAVE on SHUTDOWN. */
-#define SHUTDOWN_NOW (1 << 2)      /* Don't wait for replicas to catch up. */
 #define SHUTDOWN_FORCE (1 << 3)    /* Don't let errors prevent shutdown. */
 
 /* Command call flags, see call() function */
 #define CMD_CALL_NONE 0
-#define CMD_CALL_PROPAGATE_AOF (1 << 0)
-#define CMD_CALL_PROPAGATE_REPL (1 << 1)
-#define CMD_CALL_PROPAGATE (CMD_CALL_PROPAGATE_AOF | CMD_CALL_PROPAGATE_REPL)
+#define CMD_CALL_PROPAGATE (1 << 0)
 #define CMD_CALL_FULL (CMD_CALL_PROPAGATE)
-
-/* Command propagation flags, see propagateNow() function */
-#define PROPAGATE_NONE 0
-#define PROPAGATE_AOF 1
-#define PROPAGATE_REPL 2
 
 /* Actions pause types */
 #define PAUSE_ACTION_CLIENT_WRITE (1 << 0)
 #define PAUSE_ACTION_CLIENT_ALL (1 << 1) /* must be bigger than PAUSE_ACTION_CLIENT_WRITE */
 #define PAUSE_ACTION_EXPIRE (1 << 2)
 #define PAUSE_ACTION_EVICT (1 << 3)
-#define PAUSE_ACTION_REPLICA (1 << 4) /* pause replica traffic */
 
 /* Sets log format */
 typedef enum {
@@ -619,15 +487,6 @@ typedef enum {
     RDB_COMPRESSION_ZSTD    /* Pin whole-stream Zstandard compression. */
 } rdb_compression_mode;
 
-typedef enum {
-    REPL_COMPRESSION_NO = 0, /* Disable replication compression. */
-    REPL_COMPRESSION_YES,    /* Use the default compression algorithm (currently LZ4). */
-    REPL_COMPRESSION_LZ4,    /* Pin whole-stream LZ4 compression. */
-    REPL_COMPRESSION_ZSTD    /* Pin whole-stream Zstandard compression. */
-} repl_compression_mode;
-
-#define REPL_COMPRESSION_CAPA_UNKNOWN -1
-
 /* Structure representing a non-owning view of a buffer.
  * A stringRef struct does not manage the underlying memory, so its destruction
  * will not free the buffer. */
@@ -638,15 +497,13 @@ typedef struct stringRef {
 
 /* common sets of actions to pause/unpause */
 #define PAUSE_ACTIONS_CLIENT_WRITE_SET \
-    (PAUSE_ACTION_CLIENT_WRITE | PAUSE_ACTION_EXPIRE | PAUSE_ACTION_EVICT | PAUSE_ACTION_REPLICA)
+    (PAUSE_ACTION_CLIENT_WRITE | PAUSE_ACTION_EXPIRE | PAUSE_ACTION_EVICT)
 #define PAUSE_ACTIONS_CLIENT_ALL_SET \
-    (PAUSE_ACTION_CLIENT_ALL | PAUSE_ACTION_EXPIRE | PAUSE_ACTION_EVICT | PAUSE_ACTION_REPLICA)
+    (PAUSE_ACTION_CLIENT_ALL | PAUSE_ACTION_EXPIRE | PAUSE_ACTION_EVICT)
 
 /* Client pause purposes. Each purpose has its own end time and pause type. */
 typedef enum {
     PAUSE_BY_CLIENT_COMMAND = 0,
-    PAUSE_DURING_SHUTDOWN,
-    PAUSE_DURING_FAILOVER,
     NUM_PAUSE_PURPOSES /* This value is the number of purposes above. */
 } pause_purpose;
 
@@ -654,13 +511,6 @@ typedef struct {
     uint32_t paused_actions; /* Bitmask of actions */
     mstime_t end;
 } pause_event;
-
-/* RDB write target type. */
-typedef enum {
-    RDB_WRITE_TARGET_NONE = 0,
-    RDB_WRITE_TARGET_DISK = 1,  /* RDB is written to disk. */
-    RDB_WRITE_TARGET_SOCKET = 2 /* RDB is written to replica socket. */
-} rdbWriteTarget;
 
 /* RDB bgsave type. */
 typedef enum {
@@ -883,33 +733,6 @@ typedef struct clientReplyBlock {
     char buf[];
 } clientReplyBlock;
 
-/* Replication buffer blocks is the list of replBufBlock.
- *
- * +--------------+       +--------------+       +--------------+
- * | refcount = 1 |  ...  | refcount = 0 |  ...  | refcount = 2 |
- * +--------------+       +--------------+       +--------------+
- *      |                                            /       \
- *      |                                           /         \
- *      |                                          /           \
- *  Repl Backlog                               Replica_A    Replica_B
- *
- * Each replica or replication backlog increments only the refcount of the
- * 'ref_repl_buf_node' which it points to. So when replica walks to the next
- * node, it should first increase the next node's refcount, and when we trim
- * the replication buffer nodes, we remove node always from the head node which
- * refcount is 0. If the refcount of the head node is not 0, we must stop
- * trimming and never iterate the next node. */
-
-/* Similar with 'clientReplyBlock', it is used for shared buffers between
- * all replica clients and replication backlog. */
-typedef struct replBufBlock {
-    int refcount;          /* Number of replicas or repl backlog using. */
-    long long id;          /* The unique incremental number. */
-    long long repl_offset; /* Start replication offset of the block. */
-    size_t size, used;
-    char buf[];
-} replBufBlock;
-
 /* Database representation. There are multiple databases identified
  * by integers from 0 (the default database) up to the max configured
  * database. The database number is the 'id' field in the structure. */
@@ -935,11 +758,6 @@ typedef struct serverDb {
  * whether not to set those objects on their rightful place.
  * For example: dbarray need to be set as main database on
  *              successful loading and dropped on failure. */
-typedef struct rdbLoadingCtx {
-    serverDb **dbarray;
-    client *update_client; /* Fake client for executing inline replication commands during RDB load. */
-} rdbLoadingCtx;
-
 typedef sds (*rdbAuxFieldEncoder)(int flags);
 typedef int (*rdbAuxFieldDecoder)(int flags, sds s);
 
@@ -980,7 +798,6 @@ typedef struct blockingState {
     int unblock_on_nokey; /* Whether to unblock the client when at least one of the keys
                              is deleted or does not exist anymore */
     union {
-        listNode *client_waiting_acks_list_node; /* list node in server.clients_waiting_acks list. */
         listNode *postponed_list_node;           /* list node in server.postponed_clients */
         listNode *generic_blocked_list_node;     /* generic placeholder for blocked clients utility lists.
                                                     Since a client cannot be blocked multiple times, we can assume
@@ -990,12 +807,6 @@ typedef struct blockingState {
 
     /* BLOCKED_LIST, BLOCKED_ZSET and BLOCKED_STREAM or any other Keys related blocking */
     dict *keys; /* The keys we are blocked on */
-
-    /* BLOCKED_WAIT */
-    int numreplicas;      /* Number of replicas we are waiting for ACK. */
-    int numlocal;         /* Indication if WAITAOF is waiting for local fsync. */
-    long long reploffset; /* Replication offset to reach. */
-
 } blockingState;
 
 /* The following structure represents a node in the server.ready_keys list,
@@ -1065,31 +876,6 @@ typedef struct user {
                                                       -2, ... and so forth. */
 #define CLIENT_ID_CACHED_RESPONSE (UINT64_MAX - 1) /* Client for cached response, see createCachedResponseClient. */
 
-/* Replication backlog is not a separate memory, it just is one consumer of
- * the global replication buffer. This structure records the reference of
- * replication buffers. Since the replication buffer block list may be very long,
- * it would cost much time to search replication offset on partial resync, so
- * we use one rax tree to index some blocks every REPL_BACKLOG_INDEX_PER_BLOCKS
- * to make searching offset from replication buffer blocks list faster. */
-typedef struct replBacklog {
-    listNode *ref_repl_buf_node; /* Referenced node of replication buffer blocks,
-                                  * see the definition of replBufBlock. */
-    size_t unindexed_count;      /* The count from last creating index block. */
-    rax *blocks_index;           /* The index of recorded blocks of replication
-                                  * buffer for quickly searching replication
-                                  * offset on partial resynchronization. */
-    long long histlen;           /* Backlog actual data length */
-    long long offset;            /* Replication "primary offset" of first
-                                  * byte in the replication backlog buffer.*/
-} replBacklog;
-
-typedef struct replDataBuf {
-    list *blocks; /* List of replDataBufBlock */
-    size_t mem;   /* Total allocated memory including buffer metadata and list nodes */
-    size_t len;   /* Total replication data bytes pending processing */
-    size_t peak;  /* Peak value of len during buffer lifetime */
-} replDataBuf;
-
 typedef struct {
     list *clients;
     size_t mem_usage_sum;
@@ -1127,9 +913,7 @@ typedef enum {
 } clientIOState;
 
 typedef struct ClientFlags {
-    uint64_t primary : 1;                  /* This client is a primary */
-    uint64_t replica : 1;                  /* This client is a replica */
-    uint64_t monitor : 1;                  /* This client is a replica monitor, see MONITOR */
+    uint64_t monitor : 1;                  /* This client is a MONITOR */
     uint64_t multi : 1;                    /* This client is in a MULTI context */
     uint64_t blocked : 1;                  /* The client is waiting in a blocking operation */
     uint64_t dirty_cas : 1;                /* Watched keys modified. EXEC will fail. */
@@ -1138,14 +922,9 @@ typedef struct ClientFlags {
     uint64_t close_asap : 1;               /* Close this client ASAP */
     uint64_t unix_socket : 1;              /* Client connected via Unix domain socket */
     uint64_t dirty_exec : 1;               /* EXEC will fail for errors while queueing */
-    uint64_t primary_force_reply : 1;      /* Queue replies even if is primary */
     uint64_t force_aof : 1;                /* Force AOF propagation of current cmd. */
-    uint64_t force_repl : 1;               /* Force replication of current cmd. */
-    uint64_t pre_psync : 1;                /* Instance don't understand PSYNC. */
     uint64_t pubsub : 1;                   /* Client is in Pub/Sub mode. */
-    uint64_t prevent_aof_prop : 1;         /* Don't propagate to AOF. */
-    uint64_t prevent_repl_prop : 1;        /* Don't propagate to replicas. */
-    uint64_t prevent_prop : 1;             /* Don't propagate to AOF or replicas. */
+    uint64_t prevent_prop : 1;             /* Don't propagate to AOF. */
     uint64_t pending_write : 1;            /* Client has output to send but a write handler is yet not installed. */
     uint64_t pending_read : 1;             /* Client has output to send but a write handler is yet not installed. */
     uint64_t buf_encoded : 1;              /* True if c->buf content is encoded (e.g. for copy avoidance) */
@@ -1166,41 +945,16 @@ typedef struct ClientFlags {
     uint64_t protocol_error : 1;           /* Protocol error chatting with it. */
     uint64_t close_after_command : 1;      /* Close after executing commands and writing entire reply. */
     uint64_t deny_blocking : 1;            /* Indicate that the client should not be blocked. */
-    uint64_t repl_rdbonly : 1;             /* This client is a replica that only wants RDB without replication buffer. */
     uint64_t no_evict : 1;                 /* This client is protected against client memory eviction. */
     uint64_t no_touch : 1;                 /* This client will not touch LFU/LRU stats. */
     uint64_t pushing : 1;                  /* This client is pushing notifications. */
     uint64_t reexecuting_command : 1;      /* The client is re-executing the command. */
     uint64_t processing_command : 1;       /* The client is inside processCommandAndResetClient(). */
-    uint64_t replication_done : 1;         /* Indicate that replication has been done on the client */
     uint64_t authenticated : 1;            /* Indicate a client has successfully authenticated */
     uint64_t ever_authenticated : 1;       /* Indicate a client was ever successfully authenticated during it's lifetime */
-    uint64_t protected_rdb_channel : 1;    /* Dual channel replication sync: Protects the RDB client from premature \
-                                            * release during full sync. This flag is used to ensure that the RDB client, which \
-                                            * references the first replication data block required by the replica, is not \
-                                            * released prematurely. Protecting the client is crucial for prevention of \
-                                            * synchronization failures: \
-                                            * If the RDB client is released before the replica initiates PSYNC, the primary \
-                                            * will reduce the reference count (o->refcount) of the block needed by the replica.
-                                            * \
-                                            * This could potentially lead to the removal of the required data block, resulting \
-                                            * in synchronization failures. Such failures could occur even in scenarios where \
-                                            * the replica only needs an additional 4KB beyond the minimum size of the
-                                            * repl_backlog.
-                                            * By using this flag, we ensure that the RDB client remains intact until the replica
-                                            * \ has successfully initiated PSYNC. */
-    uint64_t repl_rdb_channel : 1;         /* Dual channel replication sync: track a connection which is used for rdb snapshot */
-    uint64_t dont_cache_primary : 1;       /* In some cases we don't want to cache the primary. For example, the replica
-                                            * knows that it does not need the cache and required a full sync. With this
-                                            * flag, we won't cache the primary in freeClient. */
     uint64_t fake : 1;                     /* This is a fake client without a real connection. */
     uint64_t import_source : 1;            /* This client is importing data to server and can visit expired key. */
-    uint64_t throttled : 1;                /* Currently queued in a throttler */
-    uint64_t throttle_checked : 1;         /* Already passed throttle check for this command */
-    uint64_t throttle_multi : 1;           /* Matches multiple throttlers */
     uint64_t priority_source : 1;          /* Client connection originated from priority-subnets */
-    uint64_t forkless_managed : 1;         /* Client is owned by forkless save. Written only on the
-                                            * main thread. The save thread only reads it */
 } ClientFlags;
 /* Ensure ClientFlags never silently grows beyond two uint64_t words.
  * If this fires, move a flag to a separate field or widen the limit. */
@@ -1220,63 +974,6 @@ typedef struct ClientPubSubData {
                                       subscribed to in BCAST mode, in the
                                       context of client side caching. */
 } ClientPubSubData;
-
-/* Max decoded bytes processed before yielding to the event loop. This is
- * shared by steady-state and dual-channel replication paths. */
-#define REPL_DECODE_EVENT_BUDGET (1024 * 1024)
-
-/* Bound compression work and staging memory for one write dispatch. */
-#define REPL_COMPRESSION_BATCH_SIZE (1024 * 1024)
-
-/* Primary-side compression state for one replica link. */
-typedef struct replicaCompressionState {
-    streamCompressor compressor;     /* Codec state retained across replication write batches. */
-    bool envelope_written;           /* The VCS envelope is emitted once per link. */
-    sds out_buf;                     /* Compressed bytes waiting for the socket. */
-    size_t out_buf_pos;              /* Next byte to send from out_buf. */
-    size_t batch_uncompressed_bytes; /* Backlog bytes represented by out_buf. */
-    size_t frame_uncompressed_bytes; /* Raw bytes accumulated in the current codec frame. */
-    size_t frame_max_bytes;          /* Close a frame at this raw-byte threshold, or 0 to keep it open. */
-    long long compressed_bytes;      /* Completed batches, for INFO replication. */
-    long long uncompressed_bytes;    /* Completed batches, for INFO replication. */
-} replicaCompressionState;
-
-typedef struct ClientReplicationData {
-    int repl_state;                      /* Replication state if this is a replica. */
-    int repl_start_cmd_stream_on_ack;    /* Install replica write handler on first ACK. */
-    int repldbfd;                        /* Replication DB file descriptor. */
-    off_t repldboff;                     /* Replication DB file offset. */
-    off_t repldbsize;                    /* Replication DB file size. */
-    sds replpreamble;                    /* Replication DB preamble. */
-    long long read_reploff;              /* Read replication offset if this is a primary. */
-    long long reploff;                   /* Applied replication offset if this is a primary. */
-    long long repl_applied;              /* Applied replication data count in querybuf, if this is a replica. */
-    int repl_applied_dbid;               /* DB selected at repl_applied in the stream, if this is a slot import. */
-    long long repl_ack_off;              /* Replication ack offset, if this is a replica. */
-    long long repl_aof_off;              /* Replication AOF fsync ack offset, if this is a replica. */
-    long long repl_ack_time;             /* Replication ack time, if this is a replica. */
-    long long repl_last_partial_write;   /* The last time the server did a partial write from the RDB child pipe to this
-                                            replica  */
-    long long psync_initial_offset;      /* FULLRESYNC reply offset other replicas
-                                            copying this replica output buffer
-                                            should use. */
-    char replid[CONFIG_RUN_ID_SIZE + 1]; /* primary replication ID (if primary). */
-    int replica_listening_port;          /* As configured with: REPLCONF listening-port */
-    char *replica_addr;                  /* Optionally given by REPLCONF ip-address */
-    int replica_version;                 /* Version on the form 0xMMmmpp. */
-    short replica_capa;                  /* Replica capabilities: REPLICA_CAPA_* bitwise OR. */
-    _Atomic(int) forkless_pending_close; /* Main thread asks the forkless save to hand this replica
-                                          * back for closing. Atomic (relaxed) since both threads access it without a lock. */
-    short replica_req;                   /* Replica requirements: REPLICA_REQ_* */
-    uint64_t associated_rdb_client_id;   /* The client id of this replica's rdb connection */
-    time_t rdb_client_disconnect_time;   /* Time of the first freeClient call on this client. Used for delaying free. */
-    listNode *ref_repl_buf_node;         /* Referenced node of replication buffer blocks,
-                                           see the definition of replBufBlock. */
-    size_t ref_block_pos;                /* Access position of referenced buffer block,
-                                           i.e. the next offset to send. */
-
-    replicaCompressionState *repl_compression; /* Primary-side compression state for this link, or NULL for plaintext. */
-} ClientReplicationData;
 
 /* Parser state and parse result of a command from a client's input buffer. */
 typedef struct parsedCommand {
@@ -1312,10 +1009,6 @@ typedef struct client {
     /* Input buffer and command parsing fields */
     sds querybuf;        /* Buffer we use to accumulate client queries. */
     size_t qb_pos;       /* The position we have read in querybuf. */
-    size_t qb_applied;   /* Right boundary of the *current* command in querybuf.
-                          * qb_pos may run ahead due to multi-command parsing, so
-                          * we use qb_applied (replicated clients only) to advance
-                          * reploff by exactly this command's bytes. */
     robj **argv;         /* Arguments of current command. */
     int argc;            /* Num of arguments of current command. */
     int argv_len;        /* Size of argv array (may be more than argc) */
@@ -1323,7 +1016,6 @@ typedef struct client {
     int reqtype;         /* Request protocol type: PROTO_REQ_* */
     int multibulklen;    /* Number of multi bulk arguments left to read. */
     long bulklen;        /* Length of bulk argument in multi bulk request. */
-    long long woff;      /* Last write global replication offset. */
     cmdQueue cmd_queue;  /* Parsed commands queue */
     /* Command execution state and command information */
     struct serverCommand *cmd;        /* Current command. */
@@ -1334,7 +1026,6 @@ typedef struct client {
     serverDb *db;                     /* Pointer to currently SELECTed DB. */
     /* Client state structs. */
     ClientPubSubData *pubsub_data;    /* Required for: pubsub commands and tracking. lazily initialized when first needed */
-    ClientReplicationData *repl_data; /* Required for Replication operations. lazily initialized when first needed */
     multiState *mstate;               /* MULTI/EXEC state, lazily initialized when first needed */
     blockingState *bstate;            /* Blocking state, lazily initialized when first needed */
     /* Output buffer and reply handling */
@@ -1371,7 +1062,6 @@ typedef struct client {
      * client, and in which category the client was, in order to remove it
      * before adding it the new value. */
     uint8_t last_memory_type;
-    uint8_t capa; /* Client capabilities: CLIENT_CAPA* macros. */
     /* Statistics and metrics */
     unsigned long long net_input_bytes;           /* Total network input bytes read from this client. */
     unsigned long long net_input_bytes_curr_cmd;  /* Total network input bytes read for the* execution of this client's current command. */
@@ -1403,22 +1093,16 @@ typedef struct client {
     sds peerid;                              /* Cached peer ID. */
     sds sockname;                            /* Cached connection target address. */
     time_t ctime;                            /* Client creation time. */
-    /* Throttling */
-    struct throttler *throttler;       /* Current throttler this client is queued in, or NULL */
-    listNode *throttle_node;           /* Node in throttler's client_queue */
-    monotime throttle_start;           /* When this client was queued for throttling */
-    struct trendCalculator *cob_trend; /* Per-replica COB size trend (NULL if not replica) */
 #ifdef LOG_REQ_RES
     clientReqResInfo reqres;
 #endif
 } client;
 
-/* Absolute postpone mask from client IO offload state and forkless ownership (not artificial READ hold). */
+/* Absolute postpone mask from client IO offload state (not artificial READ hold). */
 static inline int clientConnPostponeMaskFromIOState(client *c) {
     int mask = 0;
     if (c->io_read_state != CLIENT_IDLE) mask |= CONN_POSTPONE_READ;
     if (c->io_write_state != CLIENT_IDLE) mask |= CONN_POSTPONE_WRITE;
-    if (c->flag.forkless_managed) mask |= CONN_POSTPONE_WRITE;
     return mask;
 }
 
@@ -1427,15 +1111,9 @@ static inline int clientConnPostponeMaskFromIOState(client *c) {
  *
  * The function will return one of the following:
  * CLIENT_TYPE_NORMAL -> Normal client, including MONITOR
- * CLIENT_TYPE_REPLICA  -> replica
  * CLIENT_TYPE_PUBSUB -> Client subscribed to Pub/Sub channels
- * CLIENT_TYPE_PRIMARY -> The client representing our replication primary.
  */
 static inline int getClientType(client *c) {
-    if (unlikely(c->flag.primary)) return CLIENT_TYPE_PRIMARY;
-    /* Even though MONITOR clients are marked as replicas, we
-     * want the expose them as normal clients. */
-    if (unlikely(c->flag.replica) && !c->flag.monitor) return CLIENT_TYPE_REPLICA;
     if (c->flag.pubsub) return CLIENT_TYPE_PUBSUB;
     return CLIENT_TYPE_NORMAL;
 }
@@ -1464,13 +1142,13 @@ struct saveparam {
 struct sharedObjectsStruct {
     robj *ok, *err, *emptybulk, *czero, *cone, *pong, *space, *queued, *null[4], *nullarray[4], *emptymap[4],
         *emptyset[4], *emptyarray, *wrongtypeerr, *nokeyerr, *syntaxerr, *sameobjecterr, *outofrangeerr,
-        *loadingerr, *bgsaveerr, *primarydownerr, *roreplicaerr,
+        *loadingerr, *bgsaveerr,
         *loadingerr_variants[2], *bgsaveerr_variants[2],
-        *execaborterr, *noautherr, *noreplicaserr, *busykeyerr, *oomerr, *plus, *messagebulk, *pmessagebulk,
+        *execaborterr, *noautherr, *busykeyerr, *oomerr, *plus, *messagebulk, *pmessagebulk,
         *subscribebulk, *unsubscribebulk, *psubscribebulk, *punsubscribebulk, *del, *unlink, *rpop, *lpop, *lpush, *zadd,
         *rpoplpush, *lmove, *blmove, *zpopmin, *zpopmax, *emptyscan, *multi, *exec, *left, *right, *hset, *hsetex, *hdel, *hpexpireat, *hpersist, *srem,
-        *xgroup, *xclaim, *xdel, *xack, *replconf, *persist, *set, *pexpireat, *pexpire, *time, *pxat, *absttl,
-        *retrycount, *force, *justid, *entriesread, *lastid, *ping, *setid, *keepttl, *load, *createconsumer, *getack,
+        *xgroup, *xclaim, *xdel, *xack, *persist, *set, *pexpireat, *pexpire, *time, *pxat, *absttl,
+        *retrycount, *force, *justid, *entriesread, *lastid, *ping, *setid, *keepttl, *load, *createconsumer,
         *special_asterisk, *special_equals, *default_username, *redacted, *ssubscribebulk, *sunsubscribebulk, *fields,
         *finish, *state, *success, *failed, *name, *message,
         *smessagebulk, *select[PROTO_SHARED_SELECT_CMDS], *integers[OBJ_SHARED_INTEGERS],
@@ -1518,23 +1196,22 @@ typedef struct clientBufferLimitsConfig {
     time_t soft_limit_seconds;
 } clientBufferLimitsConfig;
 
-extern clientBufferLimitsConfig clientBufferLimitsDefaults[CLIENT_TYPE_OBUF_COUNT];
+extern clientBufferLimitsConfig clientBufferLimitsDefaults[CLIENT_TYPE_COUNT];
 
 /* The serverOp structure defines an Operation, that is an instance of
- * a command with an argument vector, database ID, propagation target
- * (PROPAGATE_*), and command pointer.
+ * a command with an argument vector and database ID.
  *
- * Currently only used to additionally propagate more commands to AOF/Replication
+ * Currently only used to additionally propagate more commands to AOF
  * after the propagation of the executed command. */
 typedef struct serverOp {
     robj **argv;
-    int argc, dbid, target;
+    int argc, dbid;
 } serverOp;
 
 /* Defines an array of Operations. There is an API to add to this
  * structure in an easy way.
  *
- * int serverOpArrayAppend(serverOpArray *oa, int dbid, robj **argv, int argc, int target);
+ * int serverOpArrayAppend(serverOpArray *oa, int dbid, robj **argv, int argc);
  * void serverOpArrayFree(serverOpArray *oa);
  */
 typedef struct serverOpArray {
@@ -1549,9 +1226,6 @@ struct serverMemOverhead {
     size_t peak_allocated;
     size_t total_allocated;
     size_t startup_allocated;
-    size_t repl_backlog;
-    size_t replicas_repl_buffer;
-    size_t clients_replicas;
     size_t clients_normal;
     size_t aof_buffer;
     size_t overhead_total;
@@ -1579,34 +1253,12 @@ struct serverMemOverhead {
     } *db;
 };
 
-/* Replication error behavior determines the replica behavior
- * when it receives an error over the replication stream. In
- * either case the error is logged. */
+/* Propagation error behavior determines what happens when a command
+ * replayed from the AOF returns an error. In either case the error is logged. */
 typedef enum {
     PROPAGATION_ERR_BEHAVIOR_IGNORE = 0,
-    PROPAGATION_ERR_BEHAVIOR_PANIC,
-    PROPAGATION_ERR_BEHAVIOR_PANIC_ON_REPLICAS
-} replicationErrorBehavior;
-
-/* This structure can be optionally passed to RDB save/load functions in
- * order to implement additional functionalities, by storing and loading
- * metadata to the RDB file.
- *
- * For example, to use select a DB at load time, useful in
- * replication in order to make sure that chained replicas (replicas of replicas)
- * select the correct DB and are able to accept the stream coming from the
- * top-level primary. */
-typedef struct rdbSaveInfo {
-    /* Used saving and loading. */
-    int repl_stream_db; /* DB to select in server.primary client. */
-
-    /* Used only loading. */
-    int repl_id_is_set;                   /* True if repl_id field is set. */
-    char repl_id[CONFIG_RUN_ID_SIZE + 1]; /* Replication ID. */
-    long long repl_offset;                /* Replication offset. */
-} rdbSaveInfo;
-
-#define RDB_SAVE_INFO_INIT {-1, 0, "0000000000000000000000000000000000000000", -1}
+    PROPAGATION_ERR_BEHAVIOR_PANIC
+} propagationErrorBehavior;
 
 struct malloc_stats {
     size_t zmalloc_used;
@@ -1722,8 +1374,7 @@ typedef struct {
 typedef enum childInfoType {
     CHILD_INFO_TYPE_CURRENT_INFO,
     CHILD_INFO_TYPE_AOF_COW_SIZE,
-    CHILD_INFO_TYPE_RDB_COW_SIZE,
-    CHILD_INFO_TYPE_REPL_OUTPUT_BYTES
+    CHILD_INFO_TYPE_RDB_COW_SIZE
 } childInfoType;
 
 struct valkeyServer {
@@ -1746,9 +1397,7 @@ struct valkeyServer {
     int io_ae_fired_events;                           /* Number of poll events received by the IO thread. */
     rax *errors;                                      /* Errors table */
     volatile sig_atomic_t shutdown_asap;              /* Shutdown ordered by signal handler. */
-    mstime_t shutdown_mstime;                         /* Timestamp to limit graceful shutdown. */
     int last_sig_received;                            /* Indicates the last SIGNAL received, if any (e.g., SIGINT or SIGTERM). */
-    int shutdown_flags;                               /* Flags passed to prepareForShutdown(). */
     int activerehashing;                              /* Incremental rehash in serverCron() */
     int active_defrag_cpu_percent;                    /* Current desired CPU percentage for active defrag */
     char *pidfile;                                    /* PID file path */
@@ -1760,7 +1409,6 @@ struct valkeyServer {
     int in_exec;                                      /* Are we inside EXEC? */
     int in_call;                                      /* Nesting level within the call() function. */
     char *ignore_warnings;                            /* Config: warnings that should be ignored. */
-    int client_pause_in_transaction;                  /* Was a client pause executed during this Exec? */
     int thp_enabled;                                  /* If true, THP is enabled. */
     size_t page_size;                                 /* The page size of OS. */
     pid_t child_pid;                   /* PID of current child */
@@ -1772,19 +1420,13 @@ struct valkeyServer {
     int mptcp;                             /* Use Multipath TCP */
     char *bindaddr[CONFIG_BINDADDR_MAX];   /* Addresses we should bind to */
     int bindaddr_count;                    /* Number of addresses in server.bindaddr[] */
-    char *bind_source_addr;                /* Source address to bind on for outgoing connections */
     char *unixsocket;                      /* UNIX socket path */
     connListener listeners[CONN_TYPE_MAX]; /* TCP/Unix/TLS even more types */
     uint32_t socket_mark_id;               /* ID for listen socket marking */
     list *clients;                         /* List of active clients */
     list *clients_to_close;                /* Clients to close asynchronously */
     list *clients_pending_write;           /* There is to write or install handler. */
-    list *replicas, *monitors;             /* List of replicas and MONITORs */
-    rax *replicas_waiting_psync;           /* Radix tree for tracking replicas awaiting partial synchronization.
-                                            * Key: RDB client ID
-                                            * Value: RDB client object
-                                            * This structure holds dual-channel sync replicas from the start of their
-                                            * RDB transfer until their main channel establishes partial synchronization. */
+    list *monitors;                        /* List of MONITORs */
     client *current_client;                /* The client that triggered the command execution (External or AOF). */
     client *executing_client;              /* The client executing the current command. */
 
@@ -1817,14 +1459,12 @@ struct valkeyServer {
     int enable_debug_cmd;                     /* Enable DEBUG commands, see PROTECTED_ACTION_ALLOWED_* */
     int enable_debug_assert;                  /* Enable debug asserts */
     int debug_client_enforce_reply_list;      /* Force client to always use the reply list */
-    int debug_force_free_primary_async;       /* Force freeClient on primary to use async path */
     /* Reply construction copy avoidance */
     int min_io_threads_copy_avoid;           /* Minimum number of IO threads for copy avoidance in reply construction */
     int min_string_size_copy_avoid_threaded; /* Minimum bulk string size for copy avoidance in reply construction when IO threads enabled */
     int min_string_size_copy_avoid;          /* Minimum bulk string size for copy avoidance in reply construction when IO threads disabled */
     /* RDB / AOF loading information */
     volatile sig_atomic_t loading;       /* We are loading data from disk if true */
-    volatile sig_atomic_t async_loading; /* We are loading data without blocking the db being served */
     off_t loading_total_bytes;
     off_t loading_rdb_used_mem;
     off_t loading_loaded_bytes;
@@ -1861,22 +1501,13 @@ struct valkeyServer {
     long long stat_fork_time;                              /* Time needed to perform latest fork() */
     double stat_fork_rate;                                 /* Fork rate in GB/sec. */
     long long stat_total_forks;                            /* Total count of fork. */
-    long long stat_forkless_fallbacks_exclude_data;        /* Forkless fallbacks caused by data-excluding RDB requests. */
-    long long stat_forkless_fallbacks_missing_inband_repl; /* Forkless fallbacks caused by missing inline replication support. */
-    long long stat_forkless_fallbacks_compression;         /* Forkless fallbacks caused by stream compression. */
     long long stat_rejected_conn;                          /* Clients rejected because of maxclients */
     long long stat_rejected_priority_conn;                 /* Prioritized clients rejected because of maxclients */
     long long stat_num_active_priority_clients;            /* Number of active prioritized clients */
-    long long stat_sync_full;                              /* Number of full resyncs with replicas. */
-    long long stat_sync_partial_ok;                        /* Number of accepted PSYNC requests. */
-    long long stat_sync_partial_err;                       /* Number of unaccepted PSYNC requests. */
     commandlog commandlog[COMMANDLOG_TYPE_NUM];            /* Logs of commands. */
     struct malloc_stats cron_malloc_stats;                 /* sampled in serverCron(). */
     long long stat_net_input_bytes;                        /* Bytes read from network. */
     long long stat_net_output_bytes;                       /* Bytes written to network. */
-    long long stat_net_repl_input_bytes;                   /* Bytes read during replication, added to stat_net_input_bytes in 'info'. */
-    /* Bytes written during replication, added to stat_net_output_bytes in 'info'. */
-    long long stat_net_repl_output_bytes;
     size_t stat_current_cow_peak;                       /* Peak size of copy on write bytes. */
     size_t stat_current_cow_bytes;                      /* Copy on write bytes while child is active. */
     monotime stat_current_cow_updated;                  /* Last update time of stat_current_cow_bytes */
@@ -1957,7 +1588,7 @@ struct valkeyServer {
     int daemonize;                               /* True if running as a daemon */
     int set_proc_title;                          /* True if change proc title */
     char *proc_title_template;                   /* Process title template format */
-    clientBufferLimitsConfig client_obuf_limits[CLIENT_TYPE_OBUF_COUNT];
+    clientBufferLimitsConfig client_obuf_limits[CLIENT_TYPE_COUNT];
     int extended_redis_compat;                 /* True if extended Redis OSS compatibility is enabled */
     int pause_cron;                            /* Don't run cron tasks (debug) */
     int dict_resizing;                         /* Whether to allow main dict and expired dict to be resized (debug) */
@@ -2018,30 +1649,17 @@ struct valkeyServer {
     int saveparamslen;                    /* Number of saving points */
     char *rdb_filename;                   /* Name of RDB file */
     int rdb_compression;                  /* RDB compression mode */
-    int repl_compression;                 /* Replication compression mode */
     int rdb_checksum;                     /* Use RDB checksum? */
-    int rdb_del_sync_files;               /* Remove RDB files used only for SYNC if
-                                             the instance does not use persistence. */
     int forkless_infrastructure_enabled;  /* Enable forkless options support. */
     time_t lastsave;                      /* Unix time of last successful save */
     time_t lastbgsave_try;                /* Unix time of last attempted bgsave */
     time_t rdb_save_time_last;            /* Time used by last RDB save run. */
     time_t rdb_save_time_start;           /* Current RDB save start time. */
     int rdb_bgsave_scheduled;             /* BGSAVE when possible if true. */
-    rdbWriteTarget rdb_write_target;      /* Type of save by active child. */
     rdbBgsaveType cur_bgsave_type;        /* Current bgsave type. */
     rdbBgsaveType lastbgsave_type;        /* Last completed bgsave type. */
-    compressionAlgo rdb_child_sync_algo;  /* Streaming compression used by the active replication disk child. */
     int lastbgsave_status;                /* C_OK or C_ERR */
     int stop_writes_on_bgsave_err;        /* Don't allow writes if can't BGSAVE */
-    int rdb_pipe_read;                    /* RDB pipe used to transfer the rdb data */
-                                          /* to the parent process in diskless repl. */
-    int rdb_child_exit_pipe;              /* Used by the diskless parent allow child exit. */
-    connection **rdb_pipe_conns;          /* Connections which are currently the */
-    int rdb_pipe_numconns;                /* target of diskless rdb fork child. */
-    int rdb_pipe_numconns_writing;        /* Number of rdb conns with pending writes. */
-    char *rdb_pipe_buff;                  /* In diskless replication, this buffer holds data */
-    int rdb_pipe_bufflen;                 /* that was read from the rdb pipe. */
     int rdb_key_save_delay;               /* Delay in microseconds between keys while
                                            * writing aof or rdb. (for testings). negative
                                            * value means fractions of microseconds (on average). */
@@ -2052,7 +1670,7 @@ struct valkeyServer {
     /* Pipe and data structures for child -> parent info sharing. */
     int child_info_pipe[2]; /* Pipe used to write the child_info_data. */
     int child_info_nread;   /* Num of bytes of the last read from pipe */
-    /* Propagation of commands in AOF / replication */
+    /* Propagation of commands in AOF */
     serverOpArray also_propagate; /* Additional command to propagate. */
     /* Logging */
     char *logfile;            /* Path of log file */
@@ -2069,121 +1687,14 @@ struct valkeyServer {
     int log_format;           /* Print log in specific format */
     int log_timestamp_format; /* Timestamp format in log */
     /* Shutdown */
-    int shutdown_timeout;    /* Graceful shutdown time limit in seconds. */
     int shutdown_on_sigint;  /* Shutdown flags configured for SIGINT. */
     int shutdown_on_sigterm; /* Shutdown flags configured for SIGTERM. */
 
-    /* Replication (primary) */
-    char replid[CONFIG_RUN_ID_SIZE + 1];        /* My current replication ID. */
-    char replid2[CONFIG_RUN_ID_SIZE + 1];       /* replid inherited from primary*/
-    long long primary_repl_offset;              /* My current replication offset */
-    long long second_replid_offset;             /* Accept offsets up to this for replid2. */
-    _Atomic(long long) fsynced_reploff_pending; /* Largest replication offset to
-                                                 * potentially have been fsynced, applied to
-                                                   fsynced_reploff only when AOF state is AOF_ON
-                                                   (not during the initial rewrite) */
-    long long fsynced_reploff;                  /* Largest replication offset that has been confirmed to be fsynced */
-    int replicas_eldb;                          /* Last SELECTed DB in replication output */
-    int repl_ping_replica_period;               /* Primary pings the replica every N seconds */
-    replBacklog *repl_backlog;                  /* Replication backlog for partial syncs */
-    long long repl_backlog_size;                /* Backlog circular buffer size */
-    replDataBuf pending_repl_data;              /* Replication data buffer for dual-channel-replication */
-    time_t repl_backlog_time_limit;             /* Time without replicas after the backlog
-                                                   gets released. */
-    time_t repl_no_replicas_since;              /* We have no replicas since that time.
-                                                 Only valid if server.replicas len is 0. */
-    int repl_min_replicas_to_write;             /* Min number of replicas to write. */
-    int repl_min_replicas_max_lag;              /* Max lag of <count> replicas to write. */
-    int repl_good_replicas_count;               /* Number of replicas with lag <= max_lag. */
-    int repl_diskless_sync;                     /* Primary send RDB to replicas sockets directly. */
-    int repl_diskless_load;                     /* Replica parse RDB directly from the socket.
-                                                 * see REPL_DISKLESS_LOAD_* enum */
-    int repl_diskless_sync_delay;               /* Delay to start a diskless repl BGSAVE. */
-    int repl_diskless_sync_max_replicas;        /* Max replicas for diskless repl BGSAVE
-                                                 * delay (start sooner if they all connect). */
-    int dual_channel_replication;               /* Config used to determine if the replica should
-                                                 * use dual channel replication for full syncs. */
-    _Atomic(int) replica_bio_disk_save_state;   /* Flag set by the bio thread to indicate that the
-                                                 * RDB save to disk has completed, or failed */
-    _Atomic(bool) replica_bio_abort_save;       /* Flag set by main thread, used to signal to replica's
-                                                 * disk-saving bio thread to abort the save */
-    long long bio_stat_net_repl_input_bytes;    /* Used to calculate stat_net_repl_input_bytes on the
-                                                 * replica's bio thread without touching main thread vars */
-    off_t bio_repl_transfer_size;               /* Used to calculate bio_repl_transfer_size on the
-                                                 * replica's bio thread without touching main thread vars */
-    off_t bio_repl_transfer_read;               /* Used to calculate bio_repl_transfer_read on the
-                                                 * replica's bio thread without touching main thread vars */
-    int wait_before_rdb_client_free;            /* Grace period in seconds for replica main channel
-                                                 * to establish psync. */
-    int debug_pause_after_fork;                 /* Debug param that pauses the main process
-                                                 * after a replication fork() (for bgsave). */
-    int debug_pause_before_psync;               /* Replica pauses (SIGSTOP) right before
-                                                 * sending PSYNC to its primary. */
-    size_t repl_buffer_mem;                     /* The memory of replication buffer. */
-    list *repl_buffer_blocks;                   /* Replication buffers blocks list
-                                                 * (serving replica clients and repl backlog) */
-    /* Replication (replica) */
-    char *primary_user;     /* AUTH with this user and primary_auth with primary */
-    sds primary_auth;       /* AUTH with this password with primary */
-    char *primary_host;     /* Hostname of primary */
-    int primary_port;       /* Port of primary */
-    int repl_timeout;       /* Timeout after N seconds of primary idle */
-    client *primary;        /* Client that is primary for this replica */
-    uint64_t rdb_client_id; /* Rdb client id as it defined at primary side */
-    struct {
-        connection *conn;
-        char replid[CONFIG_RUN_ID_SIZE + 1];
-        long long reploff;
-        long long read_reploff;
-        int dbid;
-    } repl_provisional_primary;
-    client *cached_primary;               /* Cached primary to be reused for PSYNC. */
-    rio *loading_rio;                     /* Pointer to the rio object currently used for loading data. */
-    int repl_syncio_timeout;              /* Timeout for synchronous I/O calls */
-    int repl_state;                       /* Replication status if the instance is a replica */
-    int repl_rdb_channel_state;           /* State of the replica's rdb channel during dual-channel-replication */
-    off_t repl_transfer_size;             /* Size of RDB to read from primary during sync. */
-    off_t repl_transfer_read;             /* Amount of RDB read from primary during sync. */
-    off_t repl_transfer_last_fsync_off;   /* Offset when we fsync-ed last time. */
-    connection *repl_transfer_s;          /* Replica -> Primary SYNC connection */
-    connection *repl_rdb_transfer_s;      /* Primary FULL SYNC connection (RDB download) */
-    int repl_transfer_fd;                 /* Replica -> Primary SYNC temp file descriptor */
-    char *repl_transfer_tmpfile;          /* Replica-> Primary SYNC temp file name */
-    _Atomic(time_t) repl_transfer_lastio; /* Unix time of the latest read, for timeout */
-    int repl_serve_stale_data;            /* Serve stale data when link is down? */
-    int repl_replica_ro;                  /* Replica is read only? */
-    int repl_replica_ignore_maxmemory;    /* If true replicas do not evict. */
-    time_t repl_down_since;               /* Unix time at which link with primary went down */
-    int repl_disable_tcp_nodelay;         /* Disable TCP_NODELAY after SYNC? */
-    int repl_mptcp;                       /* Use Multipath TCP for replica on client side */
-    int replica_priority;                 /* Reported in INFO and used by Sentinel. */
-    int replica_announced;                /* If true, replica is announced by Sentinel */
-    int replica_announce_port;            /* Give the primary this listening port. */
-    char *replica_announce_ip;            /* Give the primary this ip address. */
-    int propagation_error_behavior;       /* Configures the behavior of the replica
-                                           * when it receives an error on the replication stream */
-    int repl_ignore_disk_write_error;     /* Configures whether replicas panic when unable to
-                                           * persist writes to AOF. */
-
-    int repl_compression_advertised;             /* Compression algorithm advertised in the current upstream
-                                                  * handshake, or REPL_COMPRESSION_CAPA_UNKNOWN before REPLCONF capa. */
-    struct streamPushReader *repl_stream_reader; /* Decoder for the upstream command stream, or NULL for plaintext. */
-
-    /* The following two fields is where we store primary PSYNC replid/offset
-     * while the PSYNC is in progress. At the end we'll copy the fields into
-     * the server->primary client structure. */
-    char primary_replid[CONFIG_RUN_ID_SIZE + 1];   /* Primary PSYNC runid. */
-    long long primary_initial_offset;              /* Primary PSYNC offset. */
-    bool primary_initial_offset_in_rdb;            /* Set on +FULLRESYNC <replid> -1: start offset
-                                                    * comes from the RDB repl-offset aux field. */
-    int repl_replica_lazy_flush;                   /* Lazy FLUSHALL before loading DB? */
-    monotime repl_full_sync_start_time;            /* Monotonic time when full sync started. */
-    long long repl_full_sync_complete_duration_ms; /* Duration of the last successful full sync in ms. */
+    rio *loading_rio;               /* Pointer to the rio object currently used for loading data. */
+    int propagation_error_behavior; /* Configures the behavior when a command
+                                     * replayed from the AOF returns an error. */
     /* Import Mode */
     int import_mode; /* If true, server is in import mode and forbid expiration and eviction. */
-    /* Synchronous replication. */
-    list *clients_waiting_acks; /* Clients waiting in WAIT or WAITAOF. */
-    int get_ack_from_replicas;  /* If true we send REPLCONF GETACK. */
     /* Limits */
     unsigned int maxclients;                    /* Max number of simultaneous clients */
     unsigned int maxclients_reserved;           /* Client connection slots reserved for priority subnets */
@@ -2269,7 +1780,6 @@ struct valkeyServer {
     /* System hardware info */
     size_t system_memory_size; /* Total memory in system as reported by OS */
     /* TLS Configuration */
-    int tls_replication;
     int tls_auth_clients;
     serverTLSContextConfig tls_ctx_config;
     long long tls_server_cert_expire_time;
@@ -2287,14 +1797,6 @@ struct valkeyServer {
     char *bio_cpulist;            /* cpu affinity list of bio thread. */
     char *aof_rewrite_cpulist;    /* cpu affinity list of aof rewrite process. */
     char *bgsave_cpulist;         /* cpu affinity list of bgsave process. */
-    /* Coordinate failover info */
-    mstime_t failover_end_time;              /* Deadline for failover command. */
-    int force_failover;                      /* If true then failover will be forced at the
-                                              * deadline; otherwise, failover is aborted. */
-    char *target_replica_host;               /* Failover target host. If null during a
-                                              * failover then any replica can be used. */
-    int target_replica_port;                 /* Failover target port */
-    int failover_state;                      /* Failover state */
     long reply_buffer_peak_reset_time;       /* The amount of time (in milliseconds) to wait between reply buffer peak resets */
     int reply_buffer_resizing_enabled;       /* Is reply buffer resizing enabled (1 by default) */
     sds availability_zone;                   /* When run in a cloud environment we can configure the availability zone it is running in */
@@ -2493,13 +1995,6 @@ typedef int *commandDbIdArgs(robj **argv, int argc, int *count);
  * This is the meaning of the flags:
  *
  * CMD_WRITE:       Write command (may modify the key space).
- *                  WARNING: a command marked CMD_WRITE (or CMD_MAY_REPLICATE)
- *                  is accepted by the RDB inline-replication opcode
- *                  (RDB_OPCODE_UPDATE) and will be executed through a fake
- *                  client, with ACL checks bypassed, when such an RDB is
- *                  loaded - including a persisted dump.rdb or AOF preamble, not
- *                  only a live replication stream. Only mark a command with
- *                  these flags if it is safe to run unconditionally on load.
  *
  * CMD_READONLY:    Commands just reading from keys without changing the content.
  *                  Note that commands that don't read from the keyspace such as
@@ -2519,12 +2014,6 @@ typedef int *commandDbIdArgs(robj **argv, int argc, int *count);
  *
  * CMD_LOADING:     Allow the command while loading the database.
  *
- * CMD_NO_ASYNC_LOADING: Deny during async loading (when a replica uses diskless
- *                       sync swapdb, and allows access to the old dataset)
- *
- * CMD_STALE:       Allow the command while a replica has stale data but is not
- *                  allowed to serve this data.
- *
  * CMD_SKIP_MONITOR:  Do not automatically propagate the command on MONITOR.
  *
  * CMD_SKIP_COMMANDLOG:  Do not automatically propagate the command to the commandlog.
@@ -2536,16 +2025,9 @@ typedef int *commandDbIdArgs(robj **argv, int argc, int *count);
  *
  * CMD_NO_AUTH:     Command doesn't require authentication
  *
- * CMD_MAY_REPLICATE:   Command may produce replication traffic, but should be
- *                      allowed under circumstances where write commands are disallowed.
- *                      Examples include PUBLISH, which replicates pubsub messages.
- *                      A command cannot be marked
- *                      both CMD_WRITE and CMD_MAY_REPLICATE
- *                      WARNING: like CMD_WRITE, a command marked CMD_MAY_REPLICATE
- *                      is accepted by the RDB inline-replication opcode and runs
- *                      on load through a fake client with ACL checks bypassed. Only
- *                      mark a command with it if it is safe to run unconditionally
- *                      on load.
+ * CMD_MAY_REPLICATE:   Command is not a write but is blocked by CLIENT PAUSE WRITE
+ *                      like one, e.g. PUBLISH. A command cannot be marked
+ *                      both CMD_WRITE and CMD_MAY_REPLICATE.
  *
  * CMD_NO_MANDATORY_KEYS: This key arguments for this command are optional.
  *
@@ -2794,12 +2276,10 @@ void dictVanillaFree(void *val);
 #define READ_FLAGS_ERROR_BIG_BULK_COUNT (1 << 6)
 #define READ_FLAGS_ERROR_MBULK_UNEXPECTED_CHARACTER (1 << 7)
 #define READ_FLAGS_ERROR_MBULK_INVALID_BULK_LEN (1 << 8)
-#define READ_FLAGS_ERROR_UNEXPECTED_INLINE_FROM_REPLICATED_CLIENT (1 << 9)
 #define READ_FLAGS_ERROR_UNBALANCED_QUOTES (1 << 10)
 #define READ_FLAGS_INLINE_ZERO_QUERY_LEN (1 << 11)
 #define READ_FLAGS_PARSING_NEGATIVE_MBULK_LEN (1 << 12)
 #define READ_FLAGS_PARSING_COMPLETED (1 << 13)
-#define READ_FLAGS_REPLICATED (1 << 14)
 #define READ_FLAGS_DONT_PARSE (1 << 15)
 #define READ_FLAGS_AUTH_REQUIRED (1 << 16)
 #define READ_FLAGS_COMMAND_NOT_FOUND (1 << 17)
@@ -2812,7 +2292,6 @@ void dictVanillaFree(void *val);
 
 /* Write flags for various write errors and states */
 #define WRITE_FLAGS_WRITE_ERROR (1 << 0)
-#define WRITE_FLAGS_IS_REPLICA (1 << 1)
 /* Unlike a retryable socket write error, a compression error is fatal. The IO
  * thread reports it here for the main thread to disconnect the replica. */
 #define WRITE_FLAGS_COMPRESSION_ERROR (1 << 2)
@@ -2821,11 +2300,9 @@ client *createClient(connection *conn);
 int freeClient(client *c);
 void freeClientAsync(client *c);
 void freeClientOrCloseLater(client *c, int async);
-void logInvalidUseAndFreeClientAsync(client *c, const char *fmt, ...);
 void beforeNextClient(client *c);
 void clearClientConnectionState(client *c);
 void resetClient(client *c);
-void resetClientIOState(client *c);
 void discardCommandQueue(client *c);
 void freeClientOriginalArgv(client *c);
 void freeClientArgv(client *c);
@@ -2884,7 +2361,6 @@ void addReplyAttributeLen(client *c, long length);
 void addReplyPushLen(client *c, long length);
 void addReplyHelp(client *c, const char **help);
 void addReplySubcommandSyntaxError(client *c);
-void copyReplicaOutputBuffer(client *dst, client *src);
 void addListRangeReply(client *c, robj *o, long start, long end, int reverse);
 size_t getStringObjectSdsUsedMemory(robj *o);
 size_t getStringObjectMemory(robj *o);
@@ -2912,8 +2388,6 @@ int closeClientOnOutputBufferLimitReached(client *c, int async);
 int getClientType(client *c);
 int getClientTypeByName(char *name);
 char *getClientTypeName(int client_class);
-void flushReplicasOutputBuffers(void);
-void disconnectReplicas(void);
 void evictClients(void);
 int listenToPort(connListener *fds);
 void pauseActions(pause_purpose purpose, mstime_t end, uint32_t actions);
@@ -3124,80 +2598,17 @@ size_t objectGetMetadataSize(const robj *o);
 void *objectGetMetadata(const robj *o);
 void objectCopyMetadata(robj *dst, const robj *src);
 
-/* Synchronous I/O with timeout */
-ssize_t syncWrite(int fd, char *ptr, ssize_t size, long long timeout);
-ssize_t syncRead(int fd, char *ptr, ssize_t size, long long timeout);
-ssize_t syncReadLine(int fd, char *ptr, ssize_t size, long long timeout);
-
-/* Replication */
-int prepareReplicasToWrite(void);
-void replicationFeedReplicas(int dictid, robj **argv, int argc);
-void replicationFeedStreamFromPrimaryStream(char *buf, size_t buflen);
-void resetReplicationBuffer(void);
-void feedReplicationBuffer(char *buf, size_t len);
-void freeReplicaReferencedReplBuffer(client *replica);
-void replicationFeedMonitors(client *c, list *monitors, int dictid, robj **argv, int argc);
-void updateReplicasWaitingBgsave(int bgsaveerr, int type);
-void replicationCron(void);
-void replicationStartPendingFork(void);
-void replicationHandlePrimaryDisconnection(void);
-void replicationCachePrimary(client *c);
-void resizeReplicationBacklog(void);
-void replicationSetPrimary(char *ip, int port, int full_sync_required, bool disconnect_blocked);
-void replicationUnsetPrimary(void);
-void refreshGoodReplicasCount(void);
-int checkGoodReplicasStatus(void);
-void processClientsWaitingReplicas(void);
-void unblockClientWaitingReplicas(client *c);
-int replicationCountAcksByOffset(long long offset);
-int replicationCountAOFAcksByOffset(long long offset);
-void replicationSendNewlineToPrimary(void);
-long long replicationGetReplicaOffset(void);
-char *replicationGetReplicaName(client *c);
-long long getPsyncInitialOffset(void);
-int replicationSetupReplicaForFullResync(client *replica, long long offset);
-void changeReplicationId(void);
-void clearReplicationId2(void);
-void createReplicationBacklog(void);
-void freeReplicationBacklog(void);
-void replicationCachePrimaryUsingMyself(void);
-void feedReplicationBacklog(void *ptr, size_t len);
-void incrementalTrimReplicationBacklog(size_t blocks);
-int canFeedReplicaReplBuffer(client *replica);
-void rebaseReplicationBuffer(long long base_repl_offset);
-void showLatestBacklog(void);
-void rdbPipeReadHandler(struct aeEventLoop *eventLoop, int fd, void *clientData, int mask);
-void rdbPipeWriteHandlerConnRemoved(struct connection *conn);
+/* MONITOR */
+void feedMonitors(client *c, list *monitors, int dictid, robj **argv, int argc);
 int rdbRegisterAuxField(char *auxfield, rdbAuxFieldEncoder encoder, rdbAuxFieldDecoder decoder);
-void clearFailoverState(bool success);
-void updateFailoverStatus(void);
-void abortFailover(const char *err);
-const char *getFailoverStateString(void);
-sds getReplicaPortString(void);
-int sendCurrentOffsetToReplica(client *replica);
-int replicaRdbVersion(client *replica);
-/* Full-sync compression policy: select the codec and gate replica eligibility on capability. */
-compressionAlgo replSelectFullSyncCompression(int replica_capa);
-bool isReplicaInCohort(client *replica, int req, int rdbver, compressionAlgo compr);
-void addRdbReplicaToPsyncWait(client *replica);
-void initClientReplicationData(client *c);
-void freeClientReplicationData(client *c);
-ssize_t replDecodeToQueryBuf(client *primary, const void *wire_buf, size_t wire_len, size_t output_budget);
-bool replStreamHasPendingDecode(void);
-void replicaReceiveRDBFromPrimaryToDisk(connection *conn, int is_dual_channel, compressionAlgo target_algo);
-sds replicationSendAuth(connection *conn, const char *user, size_t user_len, const char *pass, size_t pass_len);
-sds receiveSynchronousResponse(connection *conn);
-ConnectionType *connTypeOfReplication(void);
-robj *generateSelectCommand(int dictid);
 
 /* Generic persistence functions */
 void startLoadingFile(size_t size, char *filename);
-void startLoading(size_t size, int async);
+void startLoading(size_t size);
 void loadingAbsProgress(off_t pos);
 void loadingIncrProgress(off_t size);
 void stopLoading(void);
 void updateLoadingFileName(char *filename);
-int allPersistenceDisabled(void);
 
 #define DISK_ERROR_TYPE_AOF 1  /* Don't accept writes: AOF errors. */
 #define DISK_ERROR_TYPE_RDB 2  /* Don't accept writes: RDB errors. */
@@ -3222,7 +2633,6 @@ int startAppendOnly(void);
 int restartAOFWithSyncRdb(void);
 void backgroundRewriteDoneHandler(int exitcode, int bysignal);
 void killAppendOnlyChild(void);
-void restartAOFAfterSYNC(void);
 void aofLoadManifestFromDisk(void);
 void aofOpenIfNeededOnServerStart(void);
 void aofManifestFree(aofManifest *am);
@@ -3234,7 +2644,7 @@ int rewriteSelectDbRio(rio *aof, int db_num);
 /* Child info */
 void openChildInfoPipe(void);
 void closeChildInfoPipe(void);
-void sendChildInfoGeneric(childInfoType info_type, size_t keys, size_t repl_output_bytes, char *pname);
+void sendChildInfoGeneric(childInfoType info_type, size_t keys, char *pname);
 void sendChildCowInfo(childInfoType info_type, char *pname);
 void sendChildInfo(childInfoType info_type, size_t keys, char *pname);
 void receiveChildInfo(void);
@@ -3398,22 +2808,16 @@ int commandCheckArity(struct serverCommand *cmd, int argc, sds *err);
 void startCommandExecution(void);
 int incrCommandStatsOnError(struct serverCommand *cmd, int flags);
 void call(client *c, int flags);
-void alsoPropagate(int dbid, robj **argv, int argc, int target);
+void alsoPropagate(int dbid, robj **argv, int argc);
 void postExecutionUnitOperations(void);
 void serverOpArrayFree(serverOpArray *oa);
-void forceCommandPropagation(client *c, int flags);
+void forceCommandPropagation(client *c);
 void preventCommandPropagation(client *c);
-void preventCommandAOF(client *c);
-void preventCommandReplication(client *c);
 void commandlogPushCurrentCommand(client *c, struct serverCommand *cmd);
 void updateCommandLatencyHistogram(struct hdr_histogram **latency_histogram, int64_t duration_hist);
 int prepareForShutdown(client *c, int flags);
-void replyToClientsBlockedOnShutdown(void);
-int abortShutdown(void);
 void afterCommand(client *c);
-int isReplicatedClient(client *c);
 int mustObeyClient(client *c);
-bool clientSupportStandAloneRedirect(client *c);
 #ifdef __GNUC__
 void _serverLog(int level, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 void serverLogFromHandler(int level, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
@@ -3638,7 +3042,7 @@ int propagateFieldsDeletion(serverDb *db, robj *o, size_t n_fields, robj *fields
 size_t dbReclaimExpiredFields(robj *o, serverDb *db, mstime_t now, unsigned long max_entries);
 int keyIsExpired(serverDb *db, robj *key);
 long long getExpire(serverDb *db, robj *key);
-robj *setExpire(client *c, serverDb *db, robj *key, long long when);
+robj *setExpire(serverDb *db, robj *key, long long when);
 int checkAlreadyExpired(mstime_t when);
 robj *lookupKeyRead(serverDb *db, robj *key);
 robj *lookupKeyWrite(serverDb *db, robj *key);
@@ -3678,15 +3082,14 @@ robj *dbUnshareStringValue(serverDb *db, robj *key, robj *o);
 #define EMPTYDB_NO_FLAGS 0           /* No flags. */
 #define EMPTYDB_ASYNC (1 << 0)       /* Reclaim memory in another thread. */
 typedef int(emptyDataHashtableFilter)(int didx);
-long long emptyData(int dbnum, int flags, void(callback)(hashtable *));
-long long emptyDbStructure(serverDb **dbarray, int dbnum, int async, void(callback)(hashtable *));
+long long emptyData(int dbnum, int flags);
+long long emptyDbStructure(int dbnum, int async);
 void resetDbExpiryState(serverDb *db);
 int parseFlushCommandFlags(client *c, int *flags);
 int parseFlushCommandFlagsOrReply(client *c, int *flags);
 void flushAllDataAndResetRDB(int flags);
 long long dbTotalServerKeyCount(void);
 serverDb *initTempDb(int id);
-void discardTempDb(serverDb **tempDb);
 int selectDb(client *c, int id);
 void signalModifiedKey(client *c, serverDb *db, robj *key);
 void signalFlushedDb(int dbid, int async);
@@ -3700,8 +3103,6 @@ size_t lazyfreeGetPendingObjectsCount(void);
 size_t lazyfreeGetFreedObjectsCount(void);
 void lazyfreeResetStats(void);
 void freeObjAsync(robj *obj);
-void freeReplicationBacklogRefMemAsync(list *blocks, rax *index);
-void freePendingReplDataBufAsync(list *pending_repl_data_blocks);
 void dbUntrackKeyWithVolatileItems(serverDb *db, robj *o);
 void dbTrackKeyWithVolatileItems(serverDb *db, robj *o);
 void dbUpdateObjectWithVolatileItemsTracking(serverDb *db, robj *o);
@@ -3756,17 +3157,13 @@ void queueClientForReprocessing(client *c);
 int blockedClientMayTimeout(client *c);
 void replyToBlockedClientTimedOut(client *c);
 int getTimeoutFromObjectOrReply(client *c, robj *object, mstime_t *timeout, int unit);
-void disconnectOrRedirectAllBlockedClients(void);
 void handleClientsBlockedOnKeys(void);
 void signalKeyAsReady(serverDb *db, robj *key, int type);
 void blockForKeys(client *c, int btype, robj **keys, int numkeys, mstime_t timeout, int unblock_on_nokey);
-void blockClientShutdown(client *c);
 void blockPostponeClient(client *c);
 void blockClientInUseOnKeys(client *c, int num_keys, robj *keys[]);
 void unblockClientsInUseOnKey(robj *key);
 void unblockClientsInUseOnAllKeys(void);
-void blockClientForReplicaAck(client *c, mstime_t timeout, long long offset, int numreplicas, int numlocal);
-void replicationRequestAckFromReplicas(void);
 void signalDeletedKeyAsReady(serverDb *db, robj *key, int type);
 void updateStatsOnUnblock(client *c, long blocked_us, long reply_us, int failed_or_rejected);
 void scanDatabaseForDeletedKeys(serverDb *emptied, serverDb *replaced_with);
@@ -3902,7 +3299,6 @@ void sunionstoreCommand(client *c);
 void sdiffCommand(client *c);
 void sdiffstoreCommand(client *c);
 void sscanCommand(client *c);
-void syncCommand(client *c);
 void flushdbCommand(client *c);
 void flushallCommand(client *c);
 void sortCommand(client *c);
@@ -3925,8 +3321,6 @@ void pttlCommand(client *c);
 void expiretimeCommand(client *c);
 void pexpiretimeCommand(client *c);
 void persistCommand(client *c);
-void replicaofCommand(client *c);
-void roleCommand(client *c);
 void debugCommand(client *c);
 void msetCommand(client *c);
 void msetnxCommand(client *c);
@@ -4043,7 +3437,6 @@ void clientCachingCommand(client *c);
 void clientGetredirCommand(client *c);
 void clientTrackingInfoCommand(client *c);
 void clientNoTouchCommand(client *c);
-void clientCapaCommand(client *c);
 void clientImportSourceCommand(client *c);
 void helloCommand(client *c);
 void clientSetinfoCommand(client *c);
@@ -4051,9 +3444,6 @@ void timeCommand(client *c);
 void bitopCommand(client *c);
 void bitcountCommand(client *c);
 void bitposCommand(client *c);
-void replconfCommand(client *c);
-void waitCommand(client *c);
-void waitaofCommand(client *c);
 void georadiusbymemberCommand(client *c);
 void georadiusbymemberroCommand(client *c);
 void georadiusCommand(client *c);
@@ -4092,7 +3482,6 @@ void aclCommand(client *c);
 void lcsCommand(client *c);
 void quitCommand(client *c);
 void resetCommand(client *c);
-void failoverCommand(client *c);
 void hotkeysGetCommand(client *c);
 void hotkeysResetCommand(client *c);
 void hotkeysHelpCommand(client *c);
@@ -4137,13 +3526,10 @@ void commandAddSubcommand(struct serverCommand *parent, struct serverCommand *su
 void debugDelay(int usec);
 void killThreads(void);
 void makeThreadKillable(void);
-serverDb *createDatabase(int id);
 int dbHasNoKeys(int dbid);
 bool dbsHaveNoKeys(void);
 serverDb *createDatabaseIfNeeded(int id);
-void swapMainDbWithTempDb(serverDb **tempDb);
 sds getVersion(void);
-void debugPauseProcess(void);
 
 /* Use macro for checking log level to avoid evaluating arguments in cases log
  * should be ignored due to low level. */
@@ -4164,7 +3550,6 @@ void debugPauseProcess(void);
 #define serverDebugMark() printf("-- MARK %s:%d --\n", __FILE__, __LINE__)
 
 void serverInitThreadAttribute(pthread_attr_t *attr);
-int iAmPrimary(void);
 
 #define STRINGIFY_(x) #x
 #define STRINGIFY(x) STRINGIFY_(x)

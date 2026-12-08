@@ -190,7 +190,7 @@ void execCommandAbort(client *c, sds error) {
      * EXEC so it is clear that the transaction is over. If called from call(),
      * it will feed monitors when it returns. */
     if (!c->flag.executing_command) {
-        replicationFeedMonitors(c, server.monitors, c->db->id, c->argv, c->argc);
+        feedMonitors(c, server.monitors, c->db->id, c->argv, c->argc);
     }
 }
 

@@ -69,32 +69,6 @@ proc test_loopback {host bindaddr timeout} {
     return [expr {$::test_loopback_state == {connected}}]
 }
 
-test {CONFIG SET bind-source-addr} {
-    if {[test_loopback 127.0.0.1 127.0.0.2 1000]} {
-        start_server {} {
-            start_server {} {
-                set replica [srv 0 client]
-                set master [srv -1 client]
-
-                $master config set protected-mode no
-
-                $replica config set bind-source-addr 127.0.0.2
-                $replica replicaof [srv -1 host] [srv -1 port]
-
-                wait_for_condition 50 100 {
-                    [s 0 master_link_status] eq {up}
-                } else {
-                    fail "Replication not started."
-                }
-
-                assert_match {*ip=127.0.0.2*} [s -1 slave0]
-            }
-        }
-    } else {
-        if {$::verbose} { puts "Skipping bind-source-addr test." }
-    }
-} {} {external:skip}
-
 start_server {config "minimal.conf" tags {"external:skip"}} {
     test {Default bind address configuration handling} {
         # Default is explicit and sane
@@ -292,46 +266,6 @@ start_server {config "minimal.conf" tags {"external:skip"} overrides {enable-deb
             set new_prefetch_entries [getInfoProperty $info io_threaded_total_prefetch_entries]
             assert_equal $prefetch_entries $new_prefetch_entries
       }
-
-      start_server {} {
-            test {replicas writes are offloaded to IO threads} {
-                set primary [srv -1 client]
-                set primary_host [srv -1 host]
-                set primary_port [srv -1 port]
-    
-                set replica [srv 0 client]
-                $replica replicaof $primary_host $primary_port
-    
-                wait_for_condition 500 100 {
-                    [s 0 master_link_status] eq {up}
-                } else {
-                    fail "Replication not started."
-                }
-                
-                # get the current io_threaded_writes_processed
-                set info [$primary info stats]
-                set io_threaded_writes_processed [getInfoProperty $info io_threaded_writes_processed]
-                
-                # Send a write command to the primary
-                $primary set a 1
-    
-                # Wait for the write to be propagated to the replica
-                wait_for_condition 50 100 {
-                    [$replica get a] eq {1}
-                } else {
-                    fail "Replication not propagated."
-                }
-                
-                # Get the new io_threaded_writes_processed
-                set info [$primary info stats]
-                set new_io_threaded_writes_processed [getInfoProperty $info io_threaded_writes_processed]
-                # Assert new is old + 3, 3 for the write to the info-client, set-client and to the replica.
-                assert {$new_io_threaded_writes_processed >= $io_threaded_writes_processed + 3} ;
-    
-                # Verify the write was propagated to the replica
-                assert_equal {1} [$replica get a]
-            }
-        }
     }
 }
 

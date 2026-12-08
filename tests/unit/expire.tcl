@@ -512,7 +512,7 @@ start_server {tags {"expire"}} {
         # See Redis OSS issue: https://github.com/redis/redis/issues/8433
 
         r flushall ; # Clean up keyspace to avoid interference by keys from other tests
-        set repl [attach_to_replication_stream]
+        set repl [attach_to_propagation_stream]
         # SET commands
         r set foo1 bar ex 200
         r set foo1 bar px 100000
@@ -543,7 +543,7 @@ start_server {tags {"expire"}} {
         r msetex 1 foo8 bar ex 100 ex 200
         r hsetex foo9 px 100000 px 200000 fields 1 f v
 
-        assert_replication_stream $repl {
+        assert_propagation_stream $repl {
             {select *}
             {set foo1 bar PXAT *}
             {set foo1 bar PXAT *}
@@ -569,109 +569,8 @@ start_server {tags {"expire"}} {
             {msetex 1 foo8 bar PXAT *}
             {hsetex foo9 PXAT * fields 1 f v}
         }
-        close_replication_stream $repl
+        close_propagation_stream $repl
     } {} {needs:repl}
-
-    # Start another server to test replication of TTLs
-    start_server {tags {needs:repl external:skip}} {
-        # Set the outer layer server as primary
-        set primary [srv -1 client]
-        set primary_host [srv -1 host]
-        set primary_port [srv -1 port]
-        # Set this inner layer server as replica
-        set replica [srv 0 client]
-
-        test {First server should have role slave after REPLICAOF} {
-            $replica replicaof $primary_host $primary_port
-            wait_for_condition 50 100 {
-                [s 0 role] eq {slave}
-            } else {
-                fail "Replication not started."
-            }
-        }
-
-        test {For all replicated TTL-related commands, absolute expire times are identical on primary and replica} {
-            # Apply each TTL-related command to a unique key on primary
-            # SET commands
-            $primary set foo1 bar ex 100
-            $primary set foo2 bar px 100000
-            $primary set foo3 bar exat [expr [clock seconds]+100]
-            $primary set foo4 bar pxat [expr [clock milliseconds]+100000]
-            $primary setex foo5 100 bar
-            $primary psetex foo6 100000 bar
-            # EXPIRE-family commands
-            $primary set foo7 bar
-            $primary expire foo7 100
-            $primary set foo8 bar
-            $primary pexpire foo8 100000
-            $primary set foo9 bar
-            $primary expireat foo9 [expr [clock seconds]+100]
-            $primary set foo10 bar
-            $primary pexpireat foo10 [expr [clock milliseconds]+100000]
-            # GETEX commands
-            $primary set foo11 bar
-            $primary getex foo11 ex 100
-            $primary set foo12 bar
-            $primary getex foo12 px 100000
-            $primary set foo13 bar
-            $primary getex foo13 exat [expr [clock seconds]+100]
-            $primary set foo14 bar
-            $primary getex foo14 pxat [expr [clock milliseconds]+100000]
-            # RESTORE commands
-            $primary set foo15 bar
-            set encoded [$primary dump foo15]
-            $primary restore foo16 100000 $encoded
-            $primary restore foo17 [expr [clock milliseconds]+100000] $encoded absttl
-
-            # Wait for replica to get the keys and TTLs
-            assert {[$primary wait 1 0] == 1}
-
-            # Verify absolute TTLs are identical on primary and replica for all keys
-            # This is because TTLs are always replicated as absolute values
-            foreach key [$primary keys *] {
-                assert_equal [$primary pexpiretime $key] [$replica pexpiretime $key]
-            }
-        }
-
-        test {MSETEX and HSETEX with a repeated expire option are replicated with the last one} {
-            $replica replicaof $primary_host $primary_port
-            wait_for_sync $replica
-            $primary msetex 1 foo18 bar ex 100 ex 200
-            $primary msetex 1 foo19 bar px 100000 px 200000
-            $primary msetex 1 foo20 bar exat [expr [clock seconds]+100] exat [expr [clock seconds]+200]
-            $primary hsetex foo21 ex 100 ex 200 fields 1 f v
-            $primary hsetex foo22 px 100000 px 200000 fields 1 f v
-            $primary hsetex foo23 exat [expr [clock seconds]+100] exat [expr [clock seconds]+200] fields 1 f v
-            # Keys and values named like the option
-            $primary msetex 1 ex ex ex 100 ex 200
-            $primary hsetex px px 100000 px 200000 fields 1 f v
-            wait_for_ofs_sync $primary $replica
-
-            foreach key {foo18 foo19 foo20 ex} {
-                assert_equal [$primary pexpiretime $key] [$replica pexpiretime $key]
-            }
-            foreach key {foo21 foo22 foo23 px} {
-                assert_equal [$primary hpexpiretime $key FIELDS 1 f] [$replica hpexpiretime $key FIELDS 1 f]
-            }
-        }
-
-        test {expired key which is created in writable replicas should be deleted by active expiry} {
-            $primary flushall
-            $replica config set replica-read-only no
-            foreach {yes_or_no} {yes no} {
-                $replica config set appendonly $yes_or_no
-                waitForBgrewriteaof $replica
-                set prev_expired [s expired_keys]
-                $replica set foo bar PX 1
-                wait_for_condition 100 10 {
-                    [s expired_keys] eq $prev_expired + 1
-                } else {
-                    fail "key not expired"
-                }
-                assert_equal {} [$replica get foo]
-            }
-        }
-    }
 
     test {SET command will remove expire} {
         r set foo bar EX 100
@@ -714,18 +613,18 @@ start_server {tags {"expire"}} {
         # In the above tests, many keys with random expiration times are set, flush
         # the DBs to avoid active expiry kicking in and messing the replication streams.
         r flushall
-       set repl [attach_to_replication_stream]
+       set repl [attach_to_propagation_stream]
        r set foo bar EX 100
        r getex foo PERSIST
        r getex foo
        r getex foo exat [expr [clock seconds]-100]
-       assert_replication_stream $repl {
+       assert_propagation_stream $repl {
            {select *}
            {set foo bar PXAT *}
            {persist foo}
            {unlink foo}
         }
-        close_replication_stream $repl
+        close_propagation_stream $repl
     } {} {needs:repl}
 
     test {EXPIRE with NX option on a key with ttl} {
@@ -853,7 +752,7 @@ start_server {tags {"expire"}} {
         r debug set-active-expire 0
         r flushall ; # Clean up keyspace to avoid interference by keys from other tests
         r set foo bar PX 1
-        set repl [attach_to_replication_stream]
+        set repl [attach_to_propagation_stream]
         wait_for_condition 50 100 {
             [r get foo] eq {}
         } else {
@@ -863,12 +762,12 @@ start_server {tags {"expire"}} {
         # dummy command to verify nothing else gets into the replication stream.
         r set x 1
 
-        assert_replication_stream $repl {
+        assert_propagation_stream $repl {
             {select *}
             {unlink foo}
             {set x 1}
         }
-        close_replication_stream $repl
+        close_propagation_stream $repl
         assert_equal [r debug set-active-expire 1] {OK}
     } {} {needs:debug}
 
@@ -880,16 +779,16 @@ start_server {tags {"expire"}} {
         r set foo2 bar PX 1
         after 2
 
-        set repl [attach_to_replication_stream]
+        set repl [attach_to_propagation_stream]
 
         r scan 0
 
-        assert_replication_stream $repl {
+        assert_propagation_stream $repl {
             {select *}
             {unlink foo*}
             {unlink foo*}
         }
-        close_replication_stream $repl
+        close_propagation_stream $repl
         assert_equal [r debug set-active-expire 1] {OK}
     } {} {needs:debug}
 
@@ -901,16 +800,16 @@ start_server {tags {"expire"}} {
         r set foo2 bar PX 1
         after 2
 
-        set repl [attach_to_replication_stream]
+        set repl [attach_to_propagation_stream]
 
         r randomkey
 
-        assert_replication_stream $repl {
+        assert_propagation_stream $repl {
             {select *}
             {unlink foo*}
             {unlink foo*}
         }
-        close_replication_stream $repl
+        close_propagation_stream $repl
         assert_equal [r debug set-active-expire 1] {OK}
     } {} {needs:debug}
 
@@ -1064,73 +963,6 @@ start_server {tags {"expire"}} {
             fail "Keys did not actively expire."
         }
     } {} {needs:reset}
-
-    test {replicaKeysWithExpire memory leak verification and cleanup} {
-        # This test verifies the memory leak issue and cleanup mechanism for replicaKeysWithExpire
-        
-        # Set up a primary-replica relationship
-        start_server {tags {needs:repl external:skip}} {
-            # Set the outer layer server as primary
-            set primary [srv -1 client]
-            set primary_host [srv -1 host]
-            set primary_port [srv -1 port]
-            # Set this inner layer server as replica
-            set replica [srv 0 client]
-            set replica_host [srv 0 host]
-            set replica_port [srv 0 port]
-            
-            $replica replicaof $primary_host $primary_port
-            
-            # Wait for replication to sync
-            wait_for_sync $replica
-            
-            # Enable writable replica mode
-            $replica config set replica-read-only no
-            
-            # Disable the cleanup via debug command to simulate the memory leak scenario
-            $replica debug set-active-expire 0
-            
-            # Write a batch of keys with expiration directly to the replica
-            $replica flushall
-            set key_count 10
-            for {set i 0} {$i < $key_count} {incr i} {
-                $replica set "expire_key_$i" "value_from_replica_$i"
-                $replica expire "expire_key_$i" 1
-            }
-            
-            # Check the initial replicaKeysWithExpire count via info command
-            set replica_count_before [s 0 slave_expires_tracked_keys]
-            assert {$replica_count_before > 0}
-            
-            # Now perform failover from primary to this replica
-            $primary failover to $replica_host $replica_port
-            
-            # Verify the failover completed and this server is now primary
-            wait_for_condition 50 100 {
-                [s -1 master_failover_state] == "no-failover"
-            } else {
-                fail "Failover from primary to replica did not finish"
-            }
-            
-            # Verify that the count is the same - this demonstrates the memory leak
-            set primary_count_before_cleanup [s 0 slave_expires_tracked_keys]
-            assert {$primary_count_before_cleanup == $replica_count_before} 
-            
-            # Now enable the cleanup via debug command
-            $replica debug set-active-expire 1
-
-            # Check the replicaKeysWithExpire count after cleanup - should be 0
-            wait_for_condition 50 100 {
-                [s 0 slave_expires_tracked_keys] eq "0"
-            } else {
-                fail "Count should be 0 after cleanup"
-            }
-            
-            # Clean up
-            $replica flushall
-            assert_equal [$replica dbsize] 0
-        }
-    }
 }
 
 start_server {tags {expire} overrides {hz 100}} {

@@ -8,8 +8,7 @@
         "container": "COMMAND",
         "function": "commandDocsCommand",
         "command_flags": [
-            "LOADING",
-            "STALE"
+            "LOADING"
         ],
         "acl_categories": [
             "CONNECTION",

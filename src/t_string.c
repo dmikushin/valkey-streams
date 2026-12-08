@@ -150,7 +150,7 @@ void setGenericCommand(client *c,
     setkey_flags |= found ? SETKEY_ALREADY_EXIST : SETKEY_DOESNT_EXIST;
 
     setKey(c, c->db, key, &val, setkey_flags);
-    if (expire) val = setExpire(c, c->db, key, milliseconds);
+    if (expire) val = setExpire(c->db, key, milliseconds);
 
     /* By setting the reallocated value back into argv, we can avoid duplicating
      * a large string value when adding it to the db. */
@@ -393,7 +393,7 @@ void getexCommand(client *c) {
          * has already elapsed so delete the key in that case. */
         deleteExpiredKeyFromOverwriteAndPropagate(c, c->argv[1]);
     } else if (expire) {
-        o = setExpire(c, c->db, c->argv[1], milliseconds);
+        o = setExpire(c->db, c->argv[1], milliseconds);
         /* Propagate as PXEXPIREAT millisecond-timestamp if there is
          * EX/PX/EXAT/PXAT flag and the key has not expired. */
         robj *milliseconds_obj = createStringObjectFromLongLong(milliseconds);
@@ -664,7 +664,7 @@ void msetexCommand(client *c) {
         robj *val = c->argv[j + 1];
         val = tryObjectEncoding(val);
         setKey(c, c->db, key, &val, setkey_flags);
-        if (expire) val = setExpire(c, c->db, key, milliseconds);
+        if (expire) val = setExpire(c->db, key, milliseconds);
         incrRefCount(val);
         c->argv[j + 1] = val;
         server.dirty++;
@@ -1035,7 +1035,7 @@ void increxCommand(client *c) {
     server.dirty++;
 
     if (apply_expire) {
-        new = setExpire(c, c->db, c->argv[1], milliseconds);
+        new = setExpire(c->db, c->argv[1], milliseconds);
         robj *milliseconds_obj = createStringObjectFromLongLong(milliseconds);
         rewriteClientCommandVector(c, 5, shared.set, c->argv[1], new, shared.pxat, milliseconds_obj);
         decrRefCount(milliseconds_obj);

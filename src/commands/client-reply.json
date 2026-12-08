@@ -9,8 +9,7 @@
         "function": "clientReplyCommand",
         "command_flags": [
             "NO_MULTI",
-            "LOADING",
-            "STALE"
+            "LOADING"
         ],
         "acl_categories": [
             "CONNECTION",

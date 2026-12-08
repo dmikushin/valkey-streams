@@ -932,9 +932,6 @@ static void feedIterator(bgIterator *it, monotime end_time_us) {
             bgIteratorItem *completionItem = itemFreeList_getElementOrAllocate();
             *completionItem = (bgIteratorItem){.type = BGITERATOR_ITEM_COMPLETE};
             if (it->iteration_flags & BGITERATOR_FLAG_REPLICATION) {
-                rdbSaveInfo rsi;
-                completionItem->dbid = (rdbPopulateSaveInfo(&rsi)) ? rsi.repl_stream_db : 0;
-                completionItem->u.master_repl_offset = server.primary_repl_offset;
                 if (BGITERATION_DEBUG) {
                     debugBuffer = sdscat(debugBuffer, "REPLDONE FN\n");
                 }
