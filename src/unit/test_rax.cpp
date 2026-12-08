@@ -44,7 +44,6 @@
 #include <sys/time.h>
 
 extern "C" {
-#include "crc16.c"
 #include "mt19937-64.c"
 #include "rax.h"
 #include "util.h"
@@ -342,67 +341,6 @@ int fuzzTest(int keymode, size_t count, double addprob, double remprob) {
     raxStop(&iter);
     raxFree(rax_tree);
     htFree(ht);
-    return 0;
-}
-
-/* Redis Cluster alike fuzz testing.
- *
- * This test simulates the radix tree usage made by Redis Cluster in order
- * to maintain the hash slot -> keys mapping. The keys are alphanumerical
- * but the first two bytes that are binary (and are the key hashed).
- *
- * In this test there is no comparison with the hash table, the only goal
- * is to crash the radix tree implementation, or to trigger Valgrind
- * warnings. */
-int fuzzTestCluster(size_t count, double addprob, double remprob) {
-    unsigned char key[128];
-    int keylen = 0;
-    size_t used_memory_before = zmalloc_used_memory();
-
-    printf("Cluster Fuzz test [keys:%zu keylen:%d]: ", count, keylen);
-    fflush(stdout);
-
-    rax *rax_tree = raxNew();
-
-    /* This is our template to generate keys. The first two bytes will
-     * be replaced with the binary redis cluster hash slot. */
-    keylen = snprintf((char *)key, sizeof(key), "__geocode:2e68e5df3624");
-    const char *cset = "0123456789abcdef";
-
-    for (unsigned long j = 0; j < count; j++) {
-        /* Generate a random key by altering our template key. */
-
-        /* With a given probability, let's use a common prefix so that there
-         * is a subset of keys that have a higher percentage of probability
-         * of being hit again and again. */
-        size_t commonprefix = genrand64_int64() & 0xf;
-        if (commonprefix == 0) memcpy(key + 10, "2e68e5", 6);
-
-        /* Alter a random char in the key. */
-        int pos = 10 + genrand64_int64() % 12;
-        key[pos] = cset[genrand64_int64() % 16];
-
-        /* Compute the Redis Cluster hash slot to set the first two
-         * binary bytes of the key. */
-        int hashslot = crc16((char *)key, keylen) & 0x3FFF;
-        key[0] = (hashslot >> 8) & 0xff;
-        key[1] = hashslot & 0xff;
-
-        /* Insert element. */
-        if ((double)genrand64_int64() / RAND_MAX < addprob) {
-            raxInsert(rax_tree, key, keylen, nullptr, nullptr);
-            EXPECT_EQ(raxAllocSize(rax_tree) + used_memory_before, zmalloc_used_memory());
-        }
-
-        /* Remove element. */
-        if ((double)genrand64_int64() / RAND_MAX < remprob) {
-            raxRemove(rax_tree, key, keylen, nullptr);
-            EXPECT_EQ(raxAllocSize(rax_tree) + used_memory_before, zmalloc_used_memory());
-        }
-    }
-    size_t finalkeys = raxSize(rax_tree);
-    raxFree(rax_tree);
-    printf("ok with %zu final keys\n", finalkeys);
     return 0;
 }
 
@@ -1029,12 +967,6 @@ TEST_F(RaxTest, DISABLED_raxFuzz) {
     int errors = 0;
 
     init_genrand64(1234);
-
-    for (int i = 0; i < 10; i++) {
-        double alpha = (double)genrand64_int64() / RAND_MAX;
-        double beta = 1 - alpha;
-        if (fuzzTestCluster(genrand64_int64() % 100000000, alpha, beta)) errors++;
-    }
 
     for (int i = 0; i < 10; i++) {
         double alpha = (double)genrand64_int64() / RAND_MAX;

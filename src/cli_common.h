@@ -48,14 +48,9 @@ sds unquoteCString(char *str);
 
 void parseUri(const char *uri, const char *tool_name, cliConnInfo *connInfo, int *tls_flag);
 
-void freeCliConnInfo(cliConnInfo connInfo);
 
 sds cliVersion(void);
 
 valkeyContext *valkeyConnectWrapper(enum valkeyConnectionType ct, const char *ip_or_path, int port, const struct timeval tv, int nonblock, int multipath);
-
-/* 62-bit per-thread PRNG (splitmix64), lock-free. Each thread's stream is
- * seeded on first use from the srandom()-seedable global generator. */
-uint64_t rand62(void);
 
 #endif /* __CLICOMMON_H */

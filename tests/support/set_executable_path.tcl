@@ -22,7 +22,6 @@ proc valkey_bin_absolute_path {name} {
 
 set ::VALKEY_SERVER_BIN    [valkey_bin_absolute_path "valkey-server"]
 set ::VALKEY_CLI_BIN       [valkey_bin_absolute_path "valkey-cli"]
-set ::VALKEY_BENCHMARK_BIN [valkey_bin_absolute_path "valkey-benchmark"]
 set ::VALKEY_CHECK_AOF_BIN [valkey_bin_absolute_path "valkey-check-aof"]
 set ::VALKEY_CHECK_RDB_BIN [valkey_bin_absolute_path "valkey-check-rdb"]
 

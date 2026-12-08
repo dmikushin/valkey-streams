@@ -8,7 +8,15 @@ tags {"aof external:skip"} {
     # was subsequently appended to the new AOF, resulting in duplicate commands.
     start_server_aof [list dir $server_path] {
         set client [valkey [srv host] [srv port] 0 $::tls]
-        set bench [open "|$::VALKEY_BENCHMARK_BIN -q -s [srv unixsocket] -c 20 -n 20000 xadd foo * f v" "r+"]
+
+        # Write load: 20000 XADDs streamed over one connection by valkey-cli --pipe.
+        set cmds [tmpfile "aof_race_cmds"]
+        set cmds_fd [open $cmds "w"]
+        for {set i 0} {$i < 20000} {incr i} {
+            puts -nonewline $cmds_fd [formatCommand xadd foo * f v]
+        }
+        close $cmds_fd
+        set load [open "|$::VALKEY_CLI_BIN -s [srv unixsocket] --pipe < $cmds" "r"]
 
         wait_for_condition 100 1 {
             [$client xlen foo] > 0
@@ -16,11 +24,13 @@ tags {"aof external:skip"} {
             # Don't care if it fails.
         }
 
-        # Benchmark should be running by now: start background rewrite
+        # The load should be running by now: start background rewrite
         $client bgrewriteaof
 
-        # Read until benchmark pipe reaches EOF
-        while {[string length [read $bench]] > 0} {}
+        # Read until the load pipe reaches EOF
+        while {[string length [read $load]] > 0} {}
+        close $load
+        file delete $cmds
 
         waitForBgrewriteaof $client
 
