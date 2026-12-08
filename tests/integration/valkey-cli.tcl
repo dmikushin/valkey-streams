@@ -400,30 +400,6 @@ start_server {tags {"cli logreqres:skip"}} {
         r ACL deluser clienv
     }
 
-if {!$::tls} { ;# fake_redis_node doesn't support TLS
-    test_nontty_cli "ASK redirect test" {
-        # Set up two fake nodes.
-        set tclsh [info nameofexecutable]
-        set script "tests/helpers/fake_redis_node.tcl"
-        set port1 [find_available_port $::baseport $::portcount]
-        set port2 [find_available_port $::baseport $::portcount]
-        set p1 [exec $tclsh $script $port1 \
-                "SET foo bar" "-ASK 12182 127.0.0.1:$port2" &]
-        set p2 [exec $tclsh $script $port2 \
-                "ASKING" "+OK" \
-                "SET foo bar" "+OK" &]
-        # Make sure both fake nodes have started listening
-        wait_for_condition 50 50 {
-            [catch {close [socket "127.0.0.1" $port1]}] == 0 && \
-            [catch {close [socket "127.0.0.1" $port2]}] == 0
-        } else {
-            fail "Failed to start fake Valkey nodes"
-        }
-        # Run the cli
-        assert_equal "OK" [run_cli_host_port_db "127.0.0.1" $port1 0 -c SET foo bar]
-    }
-}
-
     test_nontty_cli "Quoted input arguments" {
         r set "\x00\x00" "value"
         assert_equal "value" [run_cli --quoted-input get {"\x00\x00"}]

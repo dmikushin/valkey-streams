@@ -110,7 +110,6 @@ static bool getParamsForSwapdb(int argc, robj **argv, client *permission_client,
 
     long long dbid1, dbid2;
     if (argc != 3) return false;
-    if (server.cluster_enabled) return false;
     if (getLongLongFromObject(argv[1], &dbid1) != C_OK) return false;
     if (getLongLongFromObject(argv[2], &dbid2) != C_OK) return false;
     if (dbid1 < 0 || dbid1 >= server.dbnum) return false;
@@ -223,8 +222,7 @@ void bgIteration_unitTestEnableCloning(int item_bytes, int pool_bytes) {
 
 typedef enum {
     BGITERATION_TYPE_NONE,
-    BGITERATION_TYPE_FULLSCAN,
-    BGITERATION_TYPE_CLUSTERSLOT
+    BGITERATION_TYPE_FULLSCAN
 } bgIterationType;
 
 
@@ -365,7 +363,7 @@ struct bgIterator {
     void *privdata;                  // Client's private data to be passed to cleanup function
 
     int iteration_flags;                 // Consistent and/or Replication
-    int iteration_type;                  // Full scan or cluster slot
+    int iteration_type;                  // Full scan
     uint32_t consistent_modification_id; // iterator epoch at time of iterator creation
 
     genericIterator *keyset_iter; // Low-level iterator (polymorphic)
@@ -605,15 +603,8 @@ static bool fullScanIteratorHasPassedItem(genericIterator *genIt, const_sds key,
 
     if (it->kvs == NULL) return true; // just finished this DB
 
-    /* We're in the middle of processing a DB.  In cluster-mode, the DB is divided into 1 hashtable
-     * per slot.  In cluster-mode-disabled, we treat all keys as in slot 0. */
-    int keySlot = server.cluster_enabled ? getKVStoreIndexForKey((sds)key) : 0;
-    if (keySlot < it->kvs_didx) return true;
-    if (keySlot > it->kvs_didx) return false;
-
-    // At this point, we're down to a specific hashtable.
-
-    hashtable *ht = kvstoreGetHashtable(it->kvs, keySlot);
+    // We're in the middle of processing a DB, whose keys are all in a single hashtable.
+    hashtable *ht = kvstoreGetHashtable(it->kvs, 0);
     if (hashtableScanHasPassedKey(ht, key, it->ht_cursor)) return true;
 
     return false;
@@ -648,80 +639,6 @@ static genericIterator *fullScanIteratorCreate(void) {
     it->callbacks.hasPassedItem = fullScanIteratorHasPassedItem;
     it->callbacks.originalDb = fullScanIteratorOriginalDb;
     it->callbacks.isKeyInScope = fullScanIteratorIsKeyInScope;
-
-    return (genericIterator *)it;
-}
-
-
-/* =============================================================================================
- *                        Cluster Slot Iterator
- * =============================================================================================
- * The cluster slot iterator performs iteration over one cluster slot of the Valkey keyset.  The
- * iterator is only used from within the Valkey main thread. */
-struct clusterSlotIterator {
-    genericIterator callbacks; // (must be first item)
-};
-
-static void clusterSlotIteratorRelease(genericIterator *genIt) {
-    UNUSED(genIt);
-    serverAssert(false); // Not yet implemented
-}
-
-static fifo *clusterSlotIteratorGetEntries(genericIterator *genIt, int *orig_dbid, int *cur_dbid) {
-    UNUSED(genIt);
-    UNUSED(orig_dbid);
-    UNUSED(cur_dbid);
-    serverAssert(false); // Not yet implemented
-}
-
-static void clusterSlotIteratorSwapDb(genericIterator *genIt, int db1, int db2) {
-    UNUSED(genIt);
-    UNUSED(db1);
-    UNUSED(db2);
-    serverAssert(false); // swap not valid in cluster mode
-}
-
-static void clusterSlotIteratorFlushDb(genericIterator *genIt, int cur_dbid) {
-    UNUSED(genIt);
-    UNUSED(cur_dbid);
-    serverAssert(false); // Not yet implemented
-}
-
-static bool clusterSlotIteratorHasPassedItem(genericIterator *genIt, const_sds key, int cur_dbid) {
-    UNUSED(genIt);
-    UNUSED(key);
-    UNUSED(cur_dbid);
-    serverAssert(false); // Not yet implemented
-}
-
-static int clusterSlotIteratorOriginalDb(genericIterator *genIt, int cur_dbid) {
-    UNUSED(genIt);
-    UNUSED(cur_dbid);
-    return cur_dbid; // swap not supported in cluster mode
-}
-
-/* When checking if a command is in scope for this iterator, all of its keys should be either in
- * scope or not. In cluster mode enabled a command cannot reference keys from different slots, so
- * this assumption will always be true. */
-static bool clusterSlotIteratorIsKeyInScope(genericIterator *genIt, const_sds key) {
-    UNUSED(genIt);
-    UNUSED(key);
-    serverAssert(false); // Not yet implemented
-}
-
-static genericIterator *clusterSlotIteratorCreate(const int *slots, size_t slots_count) {
-    struct clusterSlotIterator *it = zmalloc(sizeof(struct clusterSlotIterator));
-    it->callbacks.release = clusterSlotIteratorRelease;
-    it->callbacks.getEntries = clusterSlotIteratorGetEntries;
-    it->callbacks.swapDb = clusterSlotIteratorSwapDb;
-    it->callbacks.flushDb = clusterSlotIteratorFlushDb;
-    it->callbacks.hasPassedItem = clusterSlotIteratorHasPassedItem;
-    it->callbacks.originalDb = clusterSlotIteratorOriginalDb;
-    it->callbacks.isKeyInScope = clusterSlotIteratorIsKeyInScope;
-
-    UNUSED(slots);
-    UNUSED(slots_count);
-    serverAssert(false); // Not yet implemented
 
     return (genericIterator *)it;
 }
@@ -1246,7 +1163,6 @@ static bool expediteKeysForCopy(bgIterator *it,
  *   - Block and immediately queue any WRITE-key that has not already been iterated
  *
  * Iterator:  CONSISTENT = YES, REPLICATION = YES
- *   (Combination only valid in cluster mode - no SWAPDB possible)
  *   - Block if any write-key is in use by an iterator
  *   - Block and immediately queue any key (read or write) that has not already been iterated */
 static bool expediteKeysForWrite(bgIterator *it,
@@ -1261,8 +1177,8 @@ static bool expediteKeysForWrite(bgIterator *it,
 
     bool mustBlock = false;
 
-    /* All keys of the command should either be in scope or not since in cluster mode enabled they
-     * should all be in the same slot. So we just check the first key. */
+    /* All keys of the command are either in scope or not (scope is the whole keyspace),
+     * so we just check the first key. */
     robj *oKey = argv[keyrefs[0].pos];
     sds key = objectGetVal(oKey);
     /* If it's not in the iteration scope for the current iterator, then we don't need to do
@@ -1804,7 +1720,6 @@ static void resetReplicationFlagForIterators(client *c) {
 static void handleSwapdb(int db1, int db2) {
     serverAssert(hasMainThreadExclusivity());
     serverAssert(bgIteration_iterationActive());
-    serverAssert(!server.cluster_enabled);
 
     listIter li;
     listNode *node;
@@ -2025,7 +1940,7 @@ static bgIterator *bgIteratorCreate(const char *name,
                                     genericIterator *keyset_iter) {
     serverAssert(server.forkless_infrastructure_enabled);
     serverAssert(hasMainThreadExclusivity());
-    serverAssert(server.cluster_enabled || iter_type == BGITERATION_TYPE_FULLSCAN);
+    serverAssert(iter_type == BGITERATION_TYPE_FULLSCAN);
 
     int flags;
     switch (consistency) {
@@ -2112,18 +2027,6 @@ bgIterator *bgIteratorCreateFullScanIter(const char *name,
                                          void *privdata) {
     return bgIteratorCreate(name, consistency, repldone, cleanup, privdata,
                             BGITERATION_TYPE_FULLSCAN, fullScanIteratorCreate());
-}
-
-// PUBLIC API
-bgIterator *bgIteratorCreateSlotsIter(const char *name,
-                                      bgIteratorConsistency consistency,
-                                      const int *slots,
-                                      int slots_count,
-                                      bgIteratorReplDoneFunc repldone,
-                                      bgIteratorCleanupFunc cleanup,
-                                      void *privdata) {
-    return bgIteratorCreate(name, consistency, repldone, cleanup, privdata,
-                            BGITERATION_TYPE_CLUSTERSLOT, clusterSlotIteratorCreate(slots, slots_count));
 }
 
 // PUBLIC API

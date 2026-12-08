@@ -767,19 +767,19 @@ start_server {tags {"scripting"}} {
         r del myset
         r sadd myset 1 2 3 4 10
         r eval {return redis.call('sort',KEYS[1],'desc')} 1 myset
-    } {10 4 3 2 1} {cluster:skip}
+    } {10 4 3 2 1} {}
 
     test "SORT BY <constant> output gets ordered for scripting" {
         r del myset
         r sadd myset a b c d e f g h i l m n o p q r s t u v z aa aaa azz
         r eval {return redis.call('sort',KEYS[1],'by','_')} 1 myset
-    } {a aa aaa azz b c d e f g h i l m n o p q r s t u v z} {cluster:skip}
+    } {a aa aaa azz b c d e f g h i l m n o p q r s t u v z} {}
 
     test "SORT BY <constant> with GET gets ordered for scripting" {
         r del myset
         r sadd myset a b c
         r eval {return redis.call('sort',KEYS[1],'by','_','get','#','get','_:*')} 1 myset
-    } {a {} b {} c {}} {cluster:skip}
+    } {a {} b {} c {}} {}
     } ;# is_eval
 
     test "redis.sha1hex() implementation" {
@@ -1090,15 +1090,6 @@ start_server {tags {"scripting"}} {
         } e
         set e
     } {*wrong number*}
-
-    test {CLUSTER RESET can not be invoke from within a script} {
-        catch {
-            run_script {
-                  redis.call('cluster', 'reset', 'hard')
-            } 0
-        } e
-        set _ $e
-    } {*command is not allowed*}
 
     test {Script with RESP3 map} {
         set expected_dict [dict create field value]
@@ -2902,7 +2893,7 @@ start_server {tags {"scripting"}} {
         assert_equal [s total_error_replies] {1}
         assert_match {calls=1*rejected_calls=0,failed_calls=1*} [cmdrstat geoadd r]
         assert_match {calls=1*rejected_calls=0,failed_calls=1*} [cmdrstat eval r]
-    } {} {cluster:skip}
+    } {} {}
 
     test "LUA redis.error_reply API" {
         r config resetstat

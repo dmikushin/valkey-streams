@@ -6,7 +6,6 @@
 
 #include "server.h"
 #include "hotkeys.h"
-#include "cluster.h"
 #include "monotonic.h"
 #include "space_saving.h"
 
@@ -49,22 +48,9 @@ void hotkeysCron(void) {
     if (server.hotkeys_manager) spaceSavingManagerRotate(server.hotkeys_manager, getMonotonicUs());
 }
 
-/* The cluster hash slot is not stored per entry — it is derived from the key
- * name on demand, only when a slot-scoped purge asks for it. */
-static int hotkeysItemInSlot(sds key, int dbid, void *arg) {
-    UNUSED(dbid);
-    return (int)keyHashSlot(key, (int)sdslen(key)) == *(int *)arg;
-}
-
 static int hotkeysItemInDb(sds key, int dbid, void *arg) {
     UNUSED(key);
     return dbid == *(int *)arg;
-}
-
-/* Drop every entry on `slot` from both windows, so a removed slot's keys
- * disappear from reports immediately and do not resurface on rotation. */
-void hotkeysPurgeSlot(int slot) {
-    if (server.hotkeys_manager) spaceSavingManagerRemoveIf(server.hotkeys_manager, hotkeysItemInSlot, &slot);
 }
 
 /* Drop every entry in database `dbid` from both windows. */
@@ -96,14 +82,11 @@ static void hotkeysRecordSample(robj *key, int dbid) {
 
 /* True when the current activity is a genuine client executing a command — a
  * real client that is actually processing a command, and is not the replication
- * link/AOF, and not RDB/AOF loading, and not an administrative bulk slot
- * deletion (delKeysInSlot, e.g. CLUSTER FLUSHSLOT / slot migration — that is not
- * user key access and must not feed or evict the sampler). Importing traffic is
+ * link/AOF, and not RDB/AOF loading. Importing traffic is
  * user-driven load and is counted. */
 static bool hotkeysShouldRecord(void) {
     client *c = server.current_client;
-    return c != NULL && c->flag.executing_command && !mustObeyClient(c) && !server.loading &&
-           !server.server_del_keys_in_slot;
+    return c != NULL && c->flag.executing_command && !mustObeyClient(c) && !server.loading;
 }
 
 /* Charge a sampled read/write access of `key` in `dbid`, for a lookup carrying

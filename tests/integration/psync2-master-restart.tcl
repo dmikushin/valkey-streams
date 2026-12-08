@@ -1,4 +1,4 @@
-start_server {tags {psync2 external:skip cluster:skip}} {
+start_server {tags {psync2 external:skip}} {
 start_server {} {
 start_server {} {
     set master [srv 0 client]

@@ -1545,12 +1545,6 @@ proc file_has_pattern {path pattern} {
     return [regexp $pattern [read_file $path]]
 }
 
-proc cluster_nodes_conf_path {id} {
-    set dir [lindex [R $id config get dir] 1]
-    set conf [lindex [R $id config get cluster-config-file] 1]
-    return [file join $dir $conf]
-}
-
 # Return a finite operand `x` such that `x + x` overflows the server's `long double`.
 #
 # The width of `long double` is platform dependent, so no single constant works

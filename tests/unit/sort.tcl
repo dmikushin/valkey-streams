@@ -59,21 +59,21 @@ start_server {
 
         test "$title: SORT BY key" {
             assert_equal $result [r sort tosort BY weight_*]
-        } {} {cluster:skip}
+        } {} {}
 
         test "$title: SORT BY key with limit" {
             assert_equal [lrange $result 5 9] [r sort tosort BY weight_* LIMIT 5 5]
-        } {} {cluster:skip}
+        } {} {}
 
         test "$title: SORT BY hash field" {
             assert_equal $result [r sort tosort BY wobj_*->weight]
-        } {} {cluster:skip}
+        } {} {}
     }
 
     set result [create_random_dataset 16 lpush]
     test "SORT GET #" {
         assert_equal [lsort -integer $result] [r sort tosort GET #]
-    } {} {cluster:skip}
+    } {} {}
 
 foreach command {SORT SORT_RO} {
     test "$command GET <const>" {
@@ -81,7 +81,7 @@ foreach command {SORT SORT_RO} {
         set res [r $command tosort GET foo]
         assert_equal 16 [llength $res]
         foreach item $res { assert_equal {} $item }
-    } {} {cluster:skip}
+    } {} {}
 }
 
     test "SORT GET (key and hash) with sanity check" {
@@ -92,21 +92,21 @@ foreach command {SORT SORT_RO} {
             assert_equal $w1 [r get weight_$id1]
             assert_equal $w2 [r get weight_$id1]
         }
-    } {} {cluster:skip}
+    } {} {}
 
     test "SORT BY key STORE" {
         r sort tosort BY weight_* store sort-res
         assert_equal $result [r lrange sort-res 0 -1]
         assert_equal 16 [r llen sort-res]
         check_sort_store_encoding sort-res
-    } {} {cluster:skip}
+    } {} {}
 
     test "SORT BY hash field STORE" {
         r sort tosort BY wobj_*->weight store sort-res
         assert_equal $result [r lrange sort-res 0 -1]
         assert_equal 16 [r llen sort-res]
         check_sort_store_encoding sort-res
-    } {} {cluster:skip}
+    } {} {}
 
     test "SORT extracts STORE correctly" {
         r command getkeys sort abc store def
@@ -294,7 +294,7 @@ foreach command {SORT SORT_RO} {
         r sadd myset a b c d e f g h i l m n o p q r s t u v z aa aaa azz
         r sort myset alpha by _ store mylist
         r lrange mylist 0 -1
-    } {a aa aaa azz b c d e f g h i l m n o p q r s t u v z} {cluster:skip}
+    } {a aa aaa azz b c d e f g h i l m n o p q r s t u v z} {}
 
     test "SORT will complain with numerical sorting and bad doubles (1)" {
         r del myset
@@ -311,7 +311,7 @@ foreach command {SORT SORT_RO} {
         set e {}
         catch {r sort myset by score:*} e
         set e
-    } {*ERR*double*} {cluster:skip}
+    } {*ERR*double*} {}
 
     test "SORT BY sub-sorts lexicographically if score is the same" {
         r del myset
@@ -320,39 +320,39 @@ foreach command {SORT SORT_RO} {
             set score:$ele 100
         }
         r sort myset by score:*
-    } {a aa aaa azz b c d e f g h i l m n o p q r s t u v z} {cluster:skip}
+    } {a aa aaa azz b c d e f g h i l m n o p q r s t u v z} {}
 
     test "SORT GET with pattern ending with just -> does not get hash field" {
         r del mylist
         r lpush mylist a
         r set x:a-> 100
         r sort mylist by num get x:*->
-    } {100} {cluster:skip}
+    } {100} {}
 
     test "SORT by nosort retains native order for lists" {
         r del testa
         r lpush testa 2 1 4 3 5
         r sort testa by nosort
-    } {5 3 4 1 2} {cluster:skip}
+    } {5 3 4 1 2} {}
 
     test "SORT by nosort plus store retains native order for lists" {
         r del testa
         r lpush testa 2 1 4 3 5
         r sort testa by nosort store testb
         r lrange testb 0 -1
-    } {5 3 4 1 2} {cluster:skip}
+    } {5 3 4 1 2} {}
 
     test "SORT by nosort with limit returns based on original list order" {
         r sort testa by nosort limit 0 3 store testb
         r lrange testb 0 -1
-    } {5 3 4} {cluster:skip}
+    } {5 3 4} {}
 
     test "SORT_RO - Successful case" {
         r del mylist
         r lpush mylist a
         r set x:a 100
         r sort_ro mylist by nosort get x:*->
-    } {100} {cluster:skip}
+    } {100} {}
 
     test "SORT_RO - Cannot run with STORE arg" {
         catch {r sort_ro foolist STORE bar} e
@@ -373,7 +373,7 @@ foreach command {SORT SORT_RO} {
                 puts -nonewline "\n  Average time to sort: [expr double($elapsed)/100] milliseconds "
                 flush stdout
             }
-        } {} {cluster:skip}
+        } {} {}
 
         test "SORT speed, $num element list BY hash field, 100 times" {
             set start [clock clicks -milliseconds]
@@ -385,7 +385,7 @@ foreach command {SORT SORT_RO} {
                 puts -nonewline "\n  Average time to sort: [expr double($elapsed)/100] milliseconds "
                 flush stdout
             }
-        } {} {cluster:skip}
+        } {} {}
 
         test "SORT speed, $num element list directly, 100 times" {
             set start [clock clicks -milliseconds]
@@ -409,7 +409,7 @@ foreach command {SORT SORT_RO} {
                 puts -nonewline "\n  Average time to sort: [expr double($elapsed)/100] milliseconds "
                 flush stdout
             }
-        } {} {cluster:skip}
+        } {} {}
     }
 
     test {SETRANGE with huge offset} {
@@ -434,44 +434,4 @@ foreach command {SORT SORT_RO} {
         assert_match "*ql_listpack_max:-1 ql_compressed:1*" [r debug object lst_dst{t}]
         config_set list-max-listpack-size $origin_config
     } {} {needs:debug}
-}
-
-start_cluster 1 0 {tags {"external:skip cluster sort"}} {
-
-    r flushall
-    r lpush "{a}mylist" 1 2 3
-    r set "{a}by1" 20
-    r set "{a}by2" 30
-    r set "{a}by3" 0
-    r set "{a}get1" 200
-    r set "{a}get2" 100
-    r set "{a}get3" 30
-
-    test "sort by in cluster mode" {
-        catch {r sort "{a}mylist" by by*} e
-        assert_match {ERR BY option of SORT denied in Cluster mode when *} $e
-        assert_equal {3 1 2} [r sort "{a}mylist" by "{a}by*"]
-        assert_equal {3 1 2} [r sort "{a}mylist" by "{a}by*" get #]
-    }
-
-    test "sort get in cluster mode" {
-        catch {r sort "{a}mylist" by "{a}by*" get get*} e
-        assert_match {ERR GET option of SORT denied in Cluster mode when *} $e
-        assert_equal {30 200 100} [r sort "{a}mylist" by "{a}by*" get "{a}get*"]
-        assert_equal {30 3 200 1 100 2} [r sort "{a}mylist" by "{a}by*" get "{a}get*" get #]
-    }
-
-    test "sort_ro by in cluster mode" {
-        catch {r sort_ro "{a}mylist" by by*} e
-        assert_match {ERR BY option of SORT denied in Cluster mode when *} $e
-        assert_equal {3 1 2} [r sort_ro "{a}mylist" by "{a}by*"]
-        assert_equal {3 1 2} [r sort_ro "{a}mylist" by "{a}by*" get #]
-    }
-
-    test "sort_ro get in cluster mode" {
-        catch {r sort_ro "{a}mylist" by "{a}by*" get get*} e
-        assert_match {ERR GET option of SORT denied in Cluster mode when *} $e
-        assert_equal {30 200 100} [r sort_ro "{a}mylist" by "{a}by*" get "{a}get*"]
-        assert_equal {30 3 200 1 100 2} [r sort_ro "{a}mylist" by "{a}by*" get "{a}get*" get #]
-    }
 }

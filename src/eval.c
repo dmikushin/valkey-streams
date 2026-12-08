@@ -45,7 +45,6 @@
 #include "server.h"
 #include "sha1.h"
 #include "rand.h"
-#include "cluster.h"
 #include "monotonic.h"
 #include "resp_parser.h"
 #include "script.h"

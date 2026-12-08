@@ -21,9 +21,6 @@ typedef enum {
     JOB_REQ_FREE_OBJ,
     JOB_REQ_POLL,
     JOB_REQ_ACCEPT,
-    JOB_REQ_CLUSTER_READ,
-    JOB_REQ_CLUSTER_WRITE,
-    JOB_REQ_CLUSTER_ACCEPT,
     JOB_REQ_COUNT
 } JobRequestSPMC;
 static_assert(JOB_REQ_COUNT <= 8, "JOB_REQ_COUNT must not exceed 8 for pointer arithmetic");
@@ -32,9 +29,6 @@ static_assert(JOB_REQ_COUNT <= 8, "JOB_REQ_COUNT must not exceed 8 for pointer a
 typedef enum {
     JOB_RES_READ_CLIENT = 0,
     JOB_RES_WRITE_CLIENT,
-    JOB_RES_CLUSTER_READ,
-    JOB_RES_CLUSTER_WRITE,
-    JOB_RES_CLUSTER_ACCEPT,
     JOB_RES_COUNT
 } JobResult;
 static_assert(JOB_RES_COUNT <= 8, "JOB_RES_COUNT must not exceed 8 for pointer arithmetic");
@@ -54,16 +48,11 @@ void drainIOThreadsQueue(void);
 void testOnlyInitIOThreadQueues(void);
 void testOnlyFreeIOThreadQueues(void);
 void testOnlyFillIOThreadInbox(void);
-size_t testOnlyGetClusterIOPendingResponses(void);
 const void *testOnlyGetIOThreadActiveTimeSlot(int id);
 const void *testOnlyGetIOJobsFinishedCounter(void);
 const void *testOnlyGetIOJobsSubmittedCounter(void);
 void trySendPollJobToIOThreads(void);
 int trySendAcceptToIOThreads(connection *conn);
-struct clusterLink;
-int trySendClusterReadToIOThreads(struct clusterLink *link);
-int trySendClusterWriteToIOThreads(struct clusterLink *link);
-int trySendClusterAcceptToIOThreads(connection *conn);
 int updateIOThreads(const char **err);
 long long getIOThreadActiveTimeMicroseconds(int id);
 int clientHasPendingIO(struct client *c);

@@ -146,9 +146,7 @@ static const char *logfile = "";
  *
  * However, there are some tests which are are unique to these configurations and use a specialized
  * derived class to handle the differences.  We do not want to duplicate all of the tests for
- * the different configurations, but we do want to ensure that each configuration works properly.
- *   - bgIterationTestCluster - handles tests unique to full scan in cluster mode
- *   - bgIterationTestClusterSlots - handles tests unique to cluster slot-based iteration */
+ * the different configurations, but we do want to ensure that each configuration works properly. */
 class BgIterationTest : public ::testing::Test {
   protected:
     static const int DB_COUNT = 2;
@@ -260,7 +258,6 @@ class BgIterationTest : public ::testing::Test {
          * mocked scan function to ensure a consistent iteration order */
 
         server.dbnum = DB_COUNT;
-        server.cluster_enabled = false;
         server.db = static_cast<serverDb **>(zcalloc(sizeof(serverDb *) * server.dbnum));
 
         for (int dbid = 0; dbid < server.dbnum; dbid++) {

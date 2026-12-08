@@ -6,10 +6,7 @@
 
 #include "io_threads.h"
 #include "ae.h"
-#include "cluster.h"
-#include "cluster_legacy.h"
 #include "connhelpers.h"
-#include "cluster_migrateslots.h"
 #include "connection.h"
 #include "queues.h"
 #include "server.h"
@@ -21,14 +18,14 @@
 
 /* QoS Swim Lanes for I/O threads
  * High priority queues: reserved for critical internal communication such as
- * cluster bus messages, slot migration, and replication streams
+ * replication streams
  * Normal priority queues: used for normal client connections
  */
 typedef enum {
     /* Normal priority jobs - used for normal client connections */
     JOB_PRIORITY_NORMAL = 0,
     /* High priority jobs - used for critical internal communication such as
-     * cluster bus messages, slot migration, and replication streams */
+     * replication streams */
     JOB_PRIORITY_HIGH,
     /* Number of priority levels */
     JOB_PRIORITY_COUNT
@@ -56,7 +53,6 @@ typedef struct {
 } io_jobs_finished_counter;
 static_assert(sizeof(io_jobs_finished_counter) == CACHE_LINE_SIZE, "io_jobs_finished must occupy exactly one cache line");
 static io_jobs_finished_counter io_jobs_finished;
-static size_t cluster_io_pending_responses;
 static int io_threads_initialized = 0;
 /* Set during process exit to stop worker response retries. */
 static _Atomic int io_threads_exiting = 0;
@@ -116,7 +112,7 @@ static size_t getPendingIOThreadsJobs(void) {
 
 /* Read/write jobs awaiting response from IO threads. */
 static size_t getPendingIOResponsesCount(void) {
-    return server.stat_io_writes_pending + server.stat_io_reads_pending + cluster_io_pending_responses;
+    return server.stat_io_writes_pending + server.stat_io_reads_pending;
 }
 
 /* Drains the I/O threads queue by waiting for all jobs to be processed.
@@ -358,15 +354,6 @@ static inline void processTaggedSPMCJob(void *tagged_job) {
         break;
     case JOB_REQ_POLL:
         ioThreadPoll((aeEventLoop *)data);
-        break;
-    case JOB_REQ_CLUSTER_READ:
-        clusterReadJob((clusterLink *)data);
-        break;
-    case JOB_REQ_CLUSTER_WRITE:
-        clusterWriteJob((clusterLink *)data);
-        break;
-    case JOB_REQ_CLUSTER_ACCEPT:
-        clusterAcceptJob((connection *)data);
         break;
     default:
         serverPanic("Invalid SPMC job type: %d", type);
@@ -612,7 +599,6 @@ void initIOThreads(int prev_threads_num) {
         }
         io_jobs_submitted = 0;
         atomic_init(&io_jobs_finished.value, 0);
-        cluster_io_pending_responses = 0;
         prefetchCommandsBatchInit();
         io_threads_initialized = 1;
     }
@@ -637,7 +623,6 @@ void testOnlyInitIOThreadQueues(void) {
     }
     io_jobs_submitted = 0;
     atomic_store_explicit(&io_jobs_finished.value, 0, memory_order_relaxed);
-    cluster_io_pending_responses = 0;
 }
 
 void testOnlyFreeIOThreadQueues(void) {
@@ -652,7 +637,6 @@ void testOnlyFreeIOThreadQueues(void) {
     }
     io_jobs_submitted = 0;
     atomic_store_explicit(&io_jobs_finished.value, 0, memory_order_relaxed);
-    cluster_io_pending_responses = 0;
 }
 
 /* Fill the shared inbox so the next dispatch has to take its enqueue-failure
@@ -663,12 +647,6 @@ void testOnlyFillIOThreadInbox(void) {
             /* Keep going until the queue rejects the push. */
         }
     }
-}
-
-/* Expose the cluster pending-response count so tests can assert that a failed
- * or completed dispatch leaves no response outstanding. */
-size_t testOnlyGetClusterIOPendingResponses(void) {
-    return cluster_io_pending_responses;
 }
 
 /* Addresses of the IO thread counters, so unit tests can check their cache line layout. */
@@ -710,9 +688,6 @@ int trySendReadToIOThreads(client *c) {
     /* For simplicity let the main-thread handle the blocked clients */
     if (c->flag.blocked || c->flag.unblocked) return C_ERR;
     if (c->flag.close_asap) return C_ERR;
-    /* Avoid offloading reads to IO thread for the slot migration export job while snapshotting.
-     * During this phase, the main thread writes snapshot data directly via connWrite(). */
-    if (c->slot_migration_job && !clusterSlotMigrationShouldInstallWriteHandler(c)) return C_ERR;
 
     c->read_flags = canParseCommand(c) ? 0 : READ_FLAGS_DONT_PARSE;
     c->read_flags |= authRequired(c) ? READ_FLAGS_AUTH_REQUIRED : 0;
@@ -750,11 +725,6 @@ int trySendWriteToIOThreads(client *c) {
     if (getClientType(c) == CLIENT_TYPE_REPLICA && c->repl_data->repl_state != REPLICA_STATE_ONLINE) return C_ERR;
     /* We can't offload debugged clients as the main-thread may read at the same time  */
     if (c->flag.lua_debug) return C_ERR;
-    /* Avoid offloading writes to IO thread for the slot migration export job while snapshotting.
-     * During this phase, replies accumulate in the output buffer but must not be flushed
-     * as concurrent IO thread writes would race with the main thread processing incoming
-     * ACKs on the same client's query buffer. */
-    if (c->slot_migration_job && !clusterSlotMigrationShouldInstallWriteHandler(c)) return C_ERR;
 
     int is_replica = getClientType(c) == CLIENT_TYPE_REPLICA;
     clientReplyBlock *block = NULL;
@@ -809,171 +779,6 @@ int trySendWriteToIOThreads(client *c) {
 
     io_jobs_submitted++;
     server.stat_io_writes_pending++;
-    return C_OK;
-}
-
-/* Try to offload a cluster link read to an I/O thread.
- * Enqueues a tagged job onto io_shared_inbox (SPMC queue).
- * Returns C_OK if offloaded or if a job is already pending (to prevent
- *   the caller from falling back to synchronous I/O on a connection
- *   with an in-flight worker job).
- * Returns C_ERR if fallback is needed (pool inactive or spmcEnqueue fails). */
-int trySendClusterReadToIOThreads(struct clusterLink *link) {
-    /* If any I/O job is already in flight for this link, return C_OK
-     * so the caller does NOT fall back to synchronous I/O. */
-    if (link->io_read_state != CLUSTER_LINK_IO_IDLE) return C_OK;
-    if (link->io_write_state != CLUSTER_LINK_IO_IDLE) {
-        link->io_read_deferred = 1;
-        return C_OK;
-    }
-    link->io_read_deferred = 0;
-
-    /* Invariant: io_refs must be 0 when both states are IDLE. */
-    serverAssert(link->io_refs == 0);
-
-    /* clusterReadHandler() drains any queued complete packets before
-     * attempting a new dispatch. */
-    serverAssert(link->io_complete_bytes == 0);
-    serverAssert(link->io_complete_packets == 0);
-
-    /* The connection is not established yet. See the equivalent guard in
-     * trySendClusterWriteToIOThreads() for why we return C_OK here. */
-    if (connGetState(link->conn) != CONN_STATE_CONNECTED) return C_OK;
-
-    /* No I/O thread pool available — synchronous fallback. */
-    if (server.active_io_threads_num <= 1) {
-        server.stat_cluster_io_main_thread_fallbacks++;
-        return C_ERR;
-    }
-
-    /* Postpone connection state updates while the I/O thread operates. */
-    connSetPostponeUpdateState(link->conn, 1);
-
-    /* Transition link to pending-read state. */
-    link->io_read_state = CLUSTER_LINK_IO_PENDING;
-    link->io_refs++;
-    link->rcvbuf_alloc_at_dispatch = link->rcvbuf_alloc;
-
-    /* Enqueue the read job. */
-    if (unlikely(spmcEnqueue(&io_shared_inbox[JOB_PRIORITY_HIGH], tagJob(link, JOB_REQ_CLUSTER_READ)) == false)) {
-        /* Rollback on enqueue failure. */
-        link->io_read_state = CLUSTER_LINK_IO_IDLE;
-        link->io_refs--;
-        connSetPostponeUpdateState(link->conn, 0);
-        server.stat_cluster_io_main_thread_fallbacks++;
-        return C_ERR;
-    }
-
-    io_jobs_submitted++;
-    cluster_io_pending_responses++;
-    return C_OK;
-}
-
-/* Try to offload a cluster link write to an I/O thread.
- * Enqueues a tagged job onto io_shared_inbox after snapshotting the current
- * head offset and the last queue node visible to the worker. New messages
- * appended by clusterSendMessage during the write stay queued on the main
- * thread and are picked up by a later dispatch.
- * Returns C_OK if offloaded or if a job is already pending (to prevent
- *   the caller from falling back to synchronous I/O on a connection
- *   with an in-flight worker job).
- * Returns C_ERR if fallback is needed (pool inactive or spmcEnqueue fails). */
-int trySendClusterWriteToIOThreads(struct clusterLink *link) {
-    listNode *last_send_block;
-
-    /* If any I/O job is already in flight for this link, return C_OK
-     * so the caller does NOT fall back to synchronous I/O. */
-    if (link->io_write_state != CLUSTER_LINK_IO_IDLE) return C_OK;
-    if (link->io_read_state != CLUSTER_LINK_IO_IDLE) return C_OK;
-
-    /* Invariant: io_refs must be 0 when both states are IDLE. */
-    serverAssert(link->io_refs == 0);
-
-    /* Nothing to write. */
-    if (listLength(link->send_msg_queue) == 0) return C_OK;
-
-    /* The connection is still being established (TCP connect or TLS handshake
-     * in progress). Don't dispatch: connWrite() fails with a non-EAGAIN error
-     * on a connection that isn't connected yet, the worker reports
-     * CLUSTER_IO_WRITE_ERROR and the completion handler turns that into a link
-     * teardown, so a slow handshake would kill the link. Nothing is stranded:
-     * the caller installed the write handler and the connection layer drives it
-     * once the handshake completes. Return C_OK so the caller neither retries
-     * synchronously (which fails the same way, see clusterWriteHandler) nor
-     * records a main-thread fallback. */
-    if (connGetState(link->conn) != CONN_STATE_CONNECTED) return C_OK;
-
-    /* No I/O thread pool available — synchronous fallback. */
-    if (server.active_io_threads_num <= 1) {
-        server.stat_cluster_io_main_thread_fallbacks++;
-        return C_ERR;
-    }
-
-    /* Yield one dispatch to a read skipped earlier: WRITE_BARRIER fires writable
-     * first, so a never-empty send queue would re-claim the link and never read. */
-    if (link->io_read_deferred) {
-        link->io_read_deferred = 0;
-        return C_OK;
-    }
-
-    last_send_block = listLast(link->send_msg_queue);
-    serverAssert(last_send_block != NULL);
-
-    /* Postpone connection state updates while the I/O thread operates. */
-    connSetPostponeUpdateState(link->conn, 1);
-
-    /* Snapshot the canonical queue for one write job. */
-    link->io_last_send_block = last_send_block;
-    link->io_head_offset = link->head_msg_send_offset;
-    link->io_nodes_sent = 0;
-
-    /* Transition link to pending-write state. */
-    link->io_write_state = CLUSTER_LINK_IO_PENDING;
-    link->io_refs++;
-
-    /* Enqueue the write job. */
-    if (unlikely(spmcEnqueue(&io_shared_inbox[JOB_PRIORITY_HIGH], tagJob(link, JOB_REQ_CLUSTER_WRITE)) == false)) {
-        link->io_write_state = CLUSTER_LINK_IO_IDLE;
-        link->io_refs--;
-        link->io_last_send_block = NULL;
-        link->io_head_offset = 0;
-        link->io_nodes_sent = 0;
-        connSetPostponeUpdateState(link->conn, 0);
-        server.stat_cluster_io_main_thread_fallbacks++;
-        return C_ERR;
-    }
-
-    io_jobs_submitted++;
-    cluster_io_pending_responses++;
-    return C_OK;
-}
-
-/* Try to offload a cluster TLS accept to an I/O thread.
- * Called from clusterAcceptHandler BEFORE any clusterLink exists.
- * Returns C_OK if offloaded, C_ERR if fallback is needed. */
-int trySendClusterAcceptToIOThreads(connection *conn) {
-    if (!(conn->flags & CONN_FLAG_ALLOW_ACCEPT_OFFLOAD)) return C_ERR;
-    /* A cluster accept job is already in flight for this connection. */
-    if (conn->flags & CONN_FLAG_ACCEPT_OFFLOAD_PENDING) return C_OK;
-    if (server.active_io_threads_num <= 1) {
-        server.stat_cluster_io_main_thread_fallbacks++;
-        return C_ERR;
-    }
-
-    conn->flags |= CONN_FLAG_ACCEPT_OFFLOAD_PENDING;
-    connSetPostponeUpdateState(conn, 1);
-    connIncrRefs(conn);
-
-    if (unlikely(spmcEnqueue(&io_shared_inbox[JOB_PRIORITY_HIGH], tagJob(conn, JOB_REQ_CLUSTER_ACCEPT)) == false)) {
-        connDecrRefs(conn);
-        connSetPostponeUpdateState(conn, 0);
-        conn->flags &= ~CONN_FLAG_ACCEPT_OFFLOAD_PENDING;
-        server.stat_cluster_io_main_thread_fallbacks++;
-        return C_ERR;
-    }
-
-    io_jobs_submitted++;
-    cluster_io_pending_responses++;
     return C_OK;
 }
 
@@ -1138,8 +943,6 @@ void sendToMainThread(void *data, int type) {
     if (type == JOB_RES_READ_CLIENT || type == JOB_RES_WRITE_CLIENT) {
         client *c = (client *)data;
         qidx = getJobPriority(c);
-    } else if (type == JOB_RES_CLUSTER_READ || type == JOB_RES_CLUSTER_WRITE || type == JOB_RES_CLUSTER_ACCEPT) {
-        qidx = JOB_PRIORITY_HIGH;
     }
     if (unlikely(pending_io_responses[qidx])) {
         flushPendingIOResponsesList(&pending_io_responses[qidx], &io_shared_outbox[qidx], &io_thread_ticket[qidx], 0);
@@ -1178,12 +981,6 @@ int trySendAcceptToIOThreads(connection *conn) {
 
     if (!(conn->flags & CONN_FLAG_ALLOW_ACCEPT_OFFLOAD)) {
         return C_ERR;
-    }
-
-    /* Cluster TLS accepts have no client private-data yet. Route them to the
-     * dedicated cluster accept offload path. */
-    if (connGetOwnerKind(conn) == CONN_OWNER_CLUSTER_LINK) {
-        return trySendClusterAcceptToIOThreads(conn);
     }
 
     client *c = connGetPrivateData(conn);
@@ -1291,21 +1088,6 @@ static int processOutboxBatch(mpscQueue *outbox) {
                 client *c = (client *)data;
                 serverAssert(c->io_write_state == CLIENT_COMPLETED_IO);
                 write_jobs[write_count++] = c;
-            } else if (job_type == JOB_RES_CLUSTER_READ) {
-                serverAssert(cluster_io_pending_responses > 0);
-                cluster_io_pending_responses--;
-                server.stat_cluster_threaded_reads_processed++;
-                clusterHandleReadCompletion((struct clusterLink *)data);
-            } else if (job_type == JOB_RES_CLUSTER_WRITE) {
-                serverAssert(cluster_io_pending_responses > 0);
-                cluster_io_pending_responses--;
-                server.stat_cluster_threaded_writes_processed++;
-                clusterHandleWriteCompletion((struct clusterLink *)data);
-            } else if (job_type == JOB_RES_CLUSTER_ACCEPT) {
-                serverAssert(cluster_io_pending_responses > 0);
-                cluster_io_pending_responses--;
-                server.stat_cluster_threaded_accepts_processed++;
-                clusterHandleAcceptCompletion((connection *)data);
             } else {
                 serverPanic("Unknown job type %d", job_type);
             }
@@ -1329,7 +1111,7 @@ int processIOThreadsResponses(void) {
     int total_processed = 0;
     /* Loop until we consume all pending jobs */
     while (1) {
-        /* 1. Strict Priority: First, drain high-priority events (cluster bus, replication, and slot migration jobs) */
+        /* 1. Strict Priority: First, drain high-priority events (replication) */
         int processed = processOutboxBatch(&io_shared_outbox[JOB_PRIORITY_HIGH]);
         if (processed == 0) {
             /* 2. Preemptive Poll: When high-priority outbox is empty, check if any new

@@ -196,7 +196,7 @@ start_server {tags {"introspection"}} {
     }
 
     test {COMMAND DOCS marks RESTORE eviction metadata as mutually exclusive} {
-        foreach command {restore restore-asking} {
+        foreach command {restore} {
             set docs [dict get [r command docs $command] $command]
             set eviction [lindex [dict get $docs arguments] 5]
             assert_equal oneof [dict get $eviction type]
@@ -358,12 +358,6 @@ start_server {tags {"introspection"}} {
         assert_error {ERR The command has no key arguments} {r command getkeysandflags ssubscribe mychannel}
         assert_error {ERR The command has no key arguments} {r command getkeysandflags sunsubscribe mychannel}
         assert_error {ERR The command has no key arguments} {r command getkeysandflags spublish mychannel mymessage}
-
-        # CLUSTERSCAN - cursor is a routing token, not a key
-        assert_error {ERR The command has no key arguments} {r command getkeys clusterscan 0}
-        assert_error {ERR The command has no key arguments} {r command getkeys clusterscan 0-{06S}-0}
-        assert_error {ERR The command has no key arguments} {r command getkeysandflags clusterscan 0}
-        assert_error {ERR The command has no key arguments} {r command getkeysandflags clusterscan 0-{06S}-0}
     }
 
     test "COMMAND LIST syntax error" {
@@ -407,9 +401,9 @@ start_server {tags {"introspection"}} {
         assert_not_equal [lsearch $commands "config|rewrite"] -1
 
         # We can filter subcommands across parent commands.
-        set commands [r command list filterby pattern cl*help]
+        set commands [r command list filterby pattern c*help]
         assert_not_equal [lsearch $commands "client|help"] -1
-        assert_not_equal [lsearch $commands "cluster|help"] -1
+        assert_not_equal [lsearch $commands "config|help"] -1
 
         # Negative check, command that doesn't exist.
         assert_equal {} [r command list filterby pattern non_exists]
@@ -461,7 +455,7 @@ start_server {tags {"introspection"}} {
         }
     }
 
-    foreach cmd {ZUNIONSTORE XREAD EVAL EXEC SORT SORT_RO MIGRATE GEORADIUS} {
+    foreach cmd {ZUNIONSTORE XREAD EVAL EXEC SORT SORT_RO GEORADIUS} {
         test "$cmd command is marked with movablekeys" {
             set info [lindex [r command info $cmd] 0]
             assert_match {*movablekeys*} [lindex $info 2]
@@ -480,7 +474,7 @@ start_server {tags {"introspection"}} {
                                      hash hash stream stream pathhash pathhash]
         # Groups whose commands operate on the types above rather than adding one
         # of their own, plus the groups that are not about keys at all.
-        set typeless_groups {bitmap cluster connection generic geo hyperloglog pubsub scripting server transactions}
+        set typeless_groups {bitmap connection generic geo hyperloglog pubsub scripting server transactions}
 
         set supported [fuzzy_traffic_commands_by_type]
         set uncovered {}

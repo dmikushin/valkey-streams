@@ -32,7 +32,6 @@
 #include "server.h"
 #include "pqsort.h" /* Partial qsort for SORT+LIMIT */
 #include <math.h>   /* isnan() */
-#include "cluster.h"
 
 #include "valkey_strtod.h"
 #include "ordered_index.h"
@@ -241,16 +240,6 @@ void sortCommandGeneric(client *c, int readonly) {
             if (strchr(objectGetVal(c->argv[j + 1]), '*') == NULL) {
                 dontsort = 1;
             } else {
-                /* If BY is specified with a real pattern, we can't accept it in cluster mode,
-                 * unless we can make sure the keys formed by the pattern are in the same slot
-                 * as the key to sort. */
-                if (server.cluster_enabled &&
-                    patternHashSlot(objectGetVal(sortby), sdslen(objectGetVal(sortby))) != getCachedKeySlot(objectGetVal(c->argv[1]))) {
-                    addReplyError(c, "BY option of SORT denied in Cluster mode when "
-                                     "keys formed by the pattern may be in different slots.");
-                    syntax_error++;
-                    break;
-                }
                 /* If BY is specified with a real pattern, we can't accept
                  * it if no full ACL key access is applied for this command. */
                 if (!user_has_full_key_access) {
@@ -261,17 +250,6 @@ void sortCommandGeneric(client *c, int readonly) {
             }
             j++;
         } else if (!strcasecmp(objectGetVal(c->argv[j]), "get") && leftargs >= 1) {
-            /* If GET is specified with a real pattern, we can't accept it in cluster mode,
-             * unless we can make sure the keys formed by the pattern are in the same slot
-             * as the key to sort. */
-            if (server.cluster_enabled &&
-                !isReturnSubstPattern(objectGetVal(c->argv[j + 1])) &&
-                patternHashSlot(objectGetVal(c->argv[j + 1]), sdslen(objectGetVal(c->argv[j + 1]))) != getCachedKeySlot(objectGetVal(c->argv[1]))) {
-                addReplyError(c, "GET option of SORT denied in Cluster mode when "
-                                 "keys formed by the pattern may be in different slots.");
-                syntax_error++;
-                break;
-            }
             if (!user_has_full_key_access) {
                 addReplyError(c, "GET option of SORT denied due to insufficient ACL permissions.");
                 syntax_error++;

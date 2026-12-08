@@ -1960,7 +1960,7 @@ void hsetexCommand(client *c) {
                 int idx = 0;
                 while (idx < expired_overwritten) {
                     idx += propagateFieldsDeletion(c->db, o, expired_overwritten - idx,
-                                                   &keepttl_fields[idx], c->slot);
+                                                   &keepttl_fields[idx]);
                 }
                 zfree(keepttl_fields);
                 keepttl_fields = NULL;

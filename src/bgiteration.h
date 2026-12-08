@@ -105,36 +105,6 @@ bgIterator *bgIteratorCreateFullScanIter(
     void *privdata);
 
 
-/* Create a background slots iterator (bgIterator).
- * This bgIterator will iterate through the keys belonging to a set of cluster slots.
- *
- * NAME:        a human readable name for the iterator (must be unique)
- * CONSISTENCY: the consistency guarantee for the iteration
- * SLOTS:       array of cluster slots to iterate over
- * SLOTS_COUNT: size of the array of slots
- * REPLDONE:    if provided, called after the last replication item has been queued (on the Valkey main thread)
- * CLEANUP:     if provided, called at the end of iteration (on the Valkey main thread)
- * PRIVDATA:    passed to cleanup function
- *
- * This method creates and initializes the bgIterator.  It does not perform any thread management.
- * It is expected that the main Valkey thread will call this method, and then start a new thread to
- * to implement the iteration client which will read from the returned bgIterator.
- *
- * The caller of this function has the ownership of the `slots` array's memory. This function will
- * just copy its data and leave the array untouched.
- *
- * There is no need to delete/destroy a bgIterator.  It will automatically be cleaned up after the
- * last item is read. */
-bgIterator *bgIteratorCreateSlotsIter(
-    const char *name,
-    bgIteratorConsistency consistency,
-    const int *slots,
-    int slots_count,
-    bgIteratorReplDoneFunc repldone,
-    bgIteratorCleanupFunc cleanup,
-    void *privdata);
-
-
 /* Find an existing bgIterator by name.
  * Returns NULL if the iterator does not exist (or has completed). */
 bgIterator *bgIteratorFind(const char *name);

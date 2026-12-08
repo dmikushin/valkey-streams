@@ -82,7 +82,6 @@ The above runs the main integration tests. Additional tests are started using:
 
     % make test-unit     # Unit tests
     % make test-modules  # Tests of the module API
-    % make test-cluster  # Valkey Cluster integration tests
 
 More about running the integration tests can be found in
 [tests/README.md](tests/README.md) and for unit tests, see
@@ -224,8 +223,6 @@ Use `valkey-cli` to connect to the Valkey server:
 ```
 
 Specifying `--tls-replication yes` makes a replica connect to the primary.
-
-Using `--tls-cluster yes` makes Valkey Cluster use TLS across nodes.
 
 # Running Valkey with RDMA:
 

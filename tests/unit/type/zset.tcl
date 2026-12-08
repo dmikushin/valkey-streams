@@ -2837,7 +2837,7 @@ start_server {tags {"zset"}} {
 
         $rd1 close
         $rd2 close
-    } {0} {cluster:skip}
+    } {0} {}
 
     test {ZSET btree signed zero score matches numeric zero in range ops} {
         with_config zset-max-ziplist-entries 0 {
@@ -3751,7 +3751,7 @@ start_server [list overrides [list save ""] tags {"zset needs:debug external:ski
     }
 }
 
-start_server {tags {"zset" "cluster:skip"}} {
+start_server {tags {"zset"}} {
     test {ZUNIONSTORE with btree-encoded inputs} {
         with_config zset-max-ziplist-entries 0 {
 

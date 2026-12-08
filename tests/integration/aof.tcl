@@ -796,26 +796,10 @@ tags {"aof external:skip logreqres:skip"} {
     }
 }
 
-tags {"aof cluster external:skip singledb"} {
-    test {Test cluster slots / cluster shards in aof won't crash} {
-        create_aof $aof_dirpath $aof_file {
-            append_to_aof [formatCommand cluster slots]
-            append_to_aof [formatCommand cluster shards]
-        }
-
-        create_aof_manifest $aof_dirpath $aof_manifest_file {
-            append_to_manifest "file appendonly.aof.1.incr.aof seq 1 type i\n"
-        }
-
-        start_server_aof [list dir $server_path cluster-enabled yes cluster-port [find_available_port $::baseport $::portcount]] {
-            assert_equal [r ping] {PONG}
-        }
-        clean_aof_persistence $aof_dirpath
-    }
-
+tags {"aof external:skip singledb"} {
     test {Test command check in aof won't crash} {
-        # cluster, wrong number of arguments for 'cluster' command
-        create_aof $aof_dirpath $aof_file { append_to_aof [formatCommand cluster] }
+        # config, wrong number of arguments for 'config' command
+        create_aof $aof_dirpath $aof_file { append_to_aof [formatCommand config] }
         create_aof_manifest $aof_dirpath $aof_manifest_file { append_to_manifest "file appendonly.aof.1.incr.aof seq 1 type i\n" }
         start_server_aof_ex [list dir $server_path] [list wait_ready false] {
             wait_for_condition 100 50 {
@@ -823,12 +807,12 @@ tags {"aof cluster external:skip singledb"} {
             } else {
                 fail "AOF loading didn't fail"
             }
-            assert_equal 1 [count_message_lines $server_path/stdout "wrong number of arguments for 'cluster' command"]
+            assert_equal 1 [count_message_lines $server_path/stdout "wrong number of arguments for 'config' command"]
         }
         clean_aof_persistence $aof_dirpath
 
-        # cluster slots-xxx, unknown subcommand 'slots-xxx'
-        create_aof $aof_dirpath $aof_file { append_to_aof [formatCommand cluster slots-xxx] }
+        # config get-xxx, unknown subcommand 'get-xxx'
+        create_aof $aof_dirpath $aof_file { append_to_aof [formatCommand config get-xxx] }
         create_aof_manifest $aof_dirpath $aof_manifest_file { append_to_manifest "file appendonly.aof.1.incr.aof seq 1 type i\n" }
         start_server_aof_ex [list dir $server_path] [list wait_ready false] {
             wait_for_condition 100 50 {
@@ -836,12 +820,12 @@ tags {"aof cluster external:skip singledb"} {
             } else {
                 fail "AOF loading didn't fail"
             }
-            assert_equal 1 [count_message_lines $server_path/stdout "unknown subcommand 'slots-xxx'"]
+            assert_equal 1 [count_message_lines $server_path/stdout "unknown subcommand 'get-xxx'"]
         }
         clean_aof_persistence $aof_dirpath
 
-        # cluster slots xxx, wrong number of arguments for 'cluster|slots' command
-        create_aof $aof_dirpath $aof_file { append_to_aof [formatCommand cluster slots xxx] }
+        # config get, wrong number of arguments for 'config|get' command
+        create_aof $aof_dirpath $aof_file { append_to_aof [formatCommand config get] }
         create_aof_manifest $aof_dirpath $aof_manifest_file { append_to_manifest "file appendonly.aof.1.incr.aof seq 1 type i\n" }
         start_server_aof_ex [list dir $server_path] [list wait_ready false] {
             wait_for_condition 100 50 {
@@ -849,7 +833,7 @@ tags {"aof cluster external:skip singledb"} {
             } else {
                 fail "AOF loading didn't fail"
             }
-            assert_equal 1 [count_message_lines $server_path/stdout "wrong number of arguments for 'cluster|slots' command"]
+            assert_equal 1 [count_message_lines $server_path/stdout "wrong number of arguments for 'config|get' command"]
         }
         clean_aof_persistence $aof_dirpath
     }

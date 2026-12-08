@@ -7,7 +7,6 @@ source tests/support/stacktrace.tcl
 source tests/support/valkey.tcl
 source tests/support/aofmanifest.tcl
 source tests/support/server.tcl
-source tests/support/cluster_util.tcl
 source tests/support/tmpfile.tcl
 source tests/support/test.tcl
 source tests/support/util.tcl
@@ -15,13 +14,11 @@ source tests/support/set_executable_path.tcl
 
 set dir [pwd]
 set ::all_tests []
-set ::cluster_all_test []
 set ::module_api_all_tests []
 
 set test_dirs {
     unit
     unit/type
-    unit/cluster
     integration
 }
 
@@ -31,11 +28,6 @@ foreach test_dir $test_dirs {
     foreach file $files {
         lappend ::all_tests $test_dir/[file root [file tail $file]]
     }
-}
-
-set cluster_test_dir unit/cluster
-foreach file [glob -nocomplain $dir/tests/$cluster_test_dir/*.tcl] {
-    lappend ::cluster_all_tests $cluster_test_dir/[file root [file tail $file]]
 }
 
 set moduleapi_test_dir unit/moduleapi
@@ -89,7 +81,6 @@ set ::dump_logs 0
 set ::loop 0
 set ::tlsdir "tests/tls"
 set ::singledb 0
-set ::cluster_mode 0
 set ::ignoreencoding 0
 set ::ignoredigest 0
 set ::large_memory 0
@@ -295,11 +286,6 @@ proc s {args} {
         set args [lrange $args 1 end]
     }
     status [srv $level "client"] [lindex $args 0]
-}
-
-# Get the specified field from the givens instances cluster info output.
-proc CI {index field} {
-    getInfoProperty [R $index cluster info] $field
 }
 
 # Provide easy access to CLIENT INFO properties from CLIENT INFO string.
@@ -735,8 +721,6 @@ proc send_data_packet {fd status data {elapsed 0}} {
 proc print_help_screen {} {
     #   |-- This is for terminal output, so assume default term width of 80 columns. ---|
     puts [join {
-        "--cluster          Run the cluster tests, by default cluster tests run along"
-        "                   with all tests."
         "--moduleapi        Run the module API tests, this option should only be used in"
         "                   runtest-moduleapi which will build the test module."
         "--skip-leaks       Disable macOS leaks verification."
@@ -789,9 +773,6 @@ proc print_help_screen {} {
         "--baseport <port>  Initial port number for spawned valkey servers."
         "--portcount <num>  Port range for spawned valkey servers."
         "--singledb         Use a single database, avoid SELECT."
-        "--cluster-mode     Skip tests that are not compatible with cluster mode."
-        "                   When running tests against an external node in cluster"
-        "                   mode, it needs to be started with cluster-databases 16."
         "--ignore-encoding  Don't validate object encoding."
         "--ignore-digest    Don't use debug digest validations."
         "--large-memory     Run tests using over 100mb."
@@ -820,8 +801,6 @@ for {set j 0} {$j < [llength $argv]} {incr j} {
             }
         }
         incr j
-    } elseif {$opt eq {--cluster}} {
-        set ::all_tests $::cluster_all_tests
     } elseif {$opt eq {--moduleapi}} {
         set ::all_tests $::module_api_all_tests
     } elseif {$opt eq {--config}} {
@@ -954,8 +933,6 @@ for {set j 0} {$j < [llength $argv]} {incr j} {
         incr j
     } elseif {$opt eq {--singledb}} {
         set ::singledb 1
-    } elseif {$opt eq {--cluster-mode}} {
-        set ::cluster_mode 1
     } elseif {$opt eq {--large-memory}} {
         set ::large_memory 1
     } elseif {$opt eq {--ignore-encoding}} {
@@ -1086,9 +1063,9 @@ proc assert_replication_stream {s patterns} {
         lappend patterns_list $pattern
         set value [read_from_replication_stream $s]
         # Skip pings that can appear depending on timing. The primary sends
-        # pings at regular intervals when the replication stream is idle. In
-        # cluster mode, a ping is sent immediately when the first replica comes
-        # online, to bump the replication offset to non-zero.
+        # pings at regular intervals when the replication stream is idle, and
+        # a ping is sent immediately when the first replica comes online, to
+        # bump the replication offset to non-zero.
         while {$value eq "ping"} {
             set value [read_from_replication_stream $s]
         }

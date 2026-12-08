@@ -276,7 +276,7 @@ static int tlsGetX509Expiry(X509 *cert, long long *expiry) {
 }
 
 void tlsResetCertInfo(void) {
-    if (server.tls_port || server.tls_replication || server.tls_cluster) {
+    if (server.tls_port || server.tls_replication) {
         tlsRefreshAllCertInfo();
         return;
     }
@@ -430,7 +430,7 @@ static void tlsPublishCertInfo(long long src_expiry, sds src_serial, long long *
 }
 
 static void tlsRefreshServerCertInfo(void) {
-    if (!(server.tls_port || server.tls_replication || server.tls_cluster) || !valkey_tls_ctx) {
+    if (!(server.tls_port || server.tls_replication) || !valkey_tls_ctx) {
         tlsClearCertInfo(&server.tls_server_cert_expire_time, &server.tls_server_cert_serial);
         tlsClearCertInfo(&server.tls_server_alt_cert_expire_time, &server.tls_server_alt_cert_serial);
         return;
@@ -659,7 +659,7 @@ static int tlsCreateContexts(serverTLSContextConfig *ctx_config,
         goto error;
     }
 
-    if (((server.tls_auth_clients != TLS_CLIENT_AUTH_NO) || server.tls_cluster || server.tls_replication) &&
+    if (((server.tls_auth_clients != TLS_CLIENT_AUTH_NO) || server.tls_replication) &&
         !ctx_config->ca_cert_file && !ctx_config->ca_cert_dir) {
         serverLog(LL_WARNING, "Either tls-ca-cert-file or tls-ca-cert-dir must be specified when tls-cluster, "
                               "tls-replication or tls-auth-clients are enabled!");
@@ -2068,7 +2068,7 @@ int RedisRegisterConnectionTypeTLS(void) {
 static void tlsClearAllCertInfo(void);
 
 void tlsResetCertInfo(void) {
-    if (server.tls_port || server.tls_replication || server.tls_cluster) return;
+    if (server.tls_port || server.tls_replication) return;
     tlsClearAllCertInfo();
 }
 

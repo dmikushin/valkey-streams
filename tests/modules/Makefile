@@ -70,7 +70,6 @@ TEST_MODULES = \
     moduleauthtwo.so \
     rdbloadsave.so \
     crash.so \
-    cluster.so \
     hellovalkey.so \
     helloscripting.so \
     unsupported_features.so \

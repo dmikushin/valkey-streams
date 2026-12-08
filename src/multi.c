@@ -112,7 +112,6 @@ void queueMultiCommand(client *c, uint64_t cmd_flags) {
     mc->argc = c->argc;
     mc->argv = c->argv;
     mc->argv_len = c->argv_len;
-    mc->slot = c->slot;
 
     if (mc->cmd->get_dbid_args && mc->cmd->proc == selectCommand) {
         int count = 0;

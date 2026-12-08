@@ -29,7 +29,6 @@ typedef struct bulkStrRef {
 typedef struct __attribute__((__packed__)) payloadHeader {
     size_t payload_len;
     size_t reply_len;
-    int16_t slot;
     uint8_t payload_type : 1;
     uint8_t track_bytes : 1;
     uint8_t reserved : 6;
@@ -60,13 +59,12 @@ typedef struct replyIOV {
 /* Forward declarations for helper functions from networking.c */
 void _addReplyToBufferOrList(client *c, const char *s, size_t len);
 int inMainThread(void);
-int clusterSlotStatsEnabled(int slot);
 
 /* Wrapper functions for static functions in networking.c */
 void testOnlyPostWriteToReplica(client *c);
 void testOnlyWriteToReplica(client *c);
 void testOnlyBackupAndUpdateClientArgv(client *c, int new_argc, robj **new_argv);
-size_t testOnlyUpsertPayloadHeader(char *buf, size_t *bufpos, payloadHeader **last_header, uint8_t type, size_t len, int slot, size_t available);
+size_t testOnlyUpsertPayloadHeader(char *buf, size_t *bufpos, payloadHeader **last_header, uint8_t type, size_t len, size_t available);
 int testOnlyIsCopyAvoidPreferred(client *c, robj *obj);
 size_t testOnlyAddReplyPayloadToBuffer(client *c, const void *payload, size_t len, uint8_t payload_type);
 size_t testOnlyAddBulkStrRefToBuffer(client *c, const void *payload, size_t len);

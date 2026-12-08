@@ -17,7 +17,7 @@ start_server {tags {"keyspace"}} {
         r mset foo1 a foo2 b foo3 c
         assert_equal {a b c {}} [r mget foo1 foo2 foo3 foo4]
         r del foo1 foo2 foo3 foo4
-    } {3} {cluster:skip}
+    } {3} {}
 
     test {KEYS with pattern} {
         foreach key {key_x key_y key_z foo_a foo_b foo_c} {
@@ -626,7 +626,7 @@ foreach {type large} [array get largevalue] {
        assert_error "ERR invalid first DB index*" {r swapdb a 55}
        assert_error "ERR invalid first DB index*" {r swapdb a b}
        assert_match "OK" [r swapdb 0 0]
-    } {} {singledb:skip cluster:skip}
+    } {} {singledb:skip}
 
     test {Coverage: SWAPDB and FLUSHDB} {
        # set a key in each db and swapdb one of 2 with different db
@@ -648,7 +648,7 @@ foreach {type large} [array get largevalue] {
        assert_no_match "*db0:keys=*" [r info keyspace]
        assert_no_match "*db2:keys=*" [r info keyspace]
        r flushall
-    } {OK} {singledb:skip cluster:skip}
+    } {OK} {singledb:skip}
 
     test {Regression for pattern matching very long nested loops} {
         r flushdb
@@ -656,15 +656,4 @@ foreach {type large} [array get largevalue] {
         r KEYS [string repeat "*?" 50000]
     } {}
 
-}
-
-start_cluster 1 0 {tags {"keyspace external:skip cluster"}} {
-    test {KEYS with empty DB in cluster mode} {
-        assert_equal {} [r keys *]
-        assert_equal {} [r keys foo*]
-    }
-
-    test {KEYS with empty slot in cluster mode} {
-        assert_equal {} [r keys foo]
-    }
 }

@@ -36,9 +36,6 @@
 #include "ordered_index.h"
 #include "connection.h"
 #include "monotonic.h"
-#include "cluster.h"
-#include "cluster_slot_stats.h"
-#include "cluster_migrateslots.h"
 #include "commandlog.h"
 #include "bio.h"
 #include "latency.h"
@@ -829,14 +826,6 @@ hashtableType kvstoreChannelHashtableType = {
     .getMetadataSize = kvstoreHashtableMetadataSize,
 };
 
-/* Migrate cache dict type. */
-dictType migrateCacheDictType = {
-    .entryGetKey = dictEntryGetKey,
-    .hashFunction = dictSdsHash,
-    .keyCompare = dictSdsKeyCompare,
-    .entryDestructor = dictEntryDestructorSdsKey,
-};
-
 /* Dict for case-insensitive search using null terminated C strings.
  * The keys stored in dict are sds though. */
 dictType stringSetDictType = {
@@ -900,7 +889,6 @@ const char *strChildType(int type) {
     case CHILD_TYPE_AOF: return "AOF";
     case CHILD_TYPE_LDB: return "LDB";
     case CHILD_TYPE_MODULE: return "MODULE";
-    case CHILD_TYPE_SLOT_MIGRATION: return "SLOT_MIGRATION";
     default: return "Unknown";
     }
 }
@@ -933,7 +921,7 @@ void resetChildState(void) {
 
 /* Return if child type is mutually exclusive with other fork children */
 int isMutuallyExclusiveChildType(int type) {
-    return type == CHILD_TYPE_RDB || type == CHILD_TYPE_AOF || type == CHILD_TYPE_MODULE || type == CHILD_TYPE_SLOT_MIGRATION;
+    return type == CHILD_TYPE_RDB || type == CHILD_TYPE_AOF || type == CHILD_TYPE_MODULE;
 }
 
 /* Returns true when we're inside a long command that yielded to the event loop. */
@@ -1520,8 +1508,6 @@ void checkChildrenDone(void) {
                 backgroundRewriteDoneHandler(exitcode, bysignal);
             } else if (server.child_type == CHILD_TYPE_MODULE) {
                 ModuleForkDoneHandler(exitcode, bysignal);
-            } else if (server.child_type == CHILD_TYPE_SLOT_MIGRATION) {
-                backgroundSlotMigrationDoneHandler(exitcode, bysignal);
             } else {
                 serverPanic("Unknown child type %d for child pid %d", server.child_type, server.child_pid);
                 exit(1);
@@ -1618,10 +1604,10 @@ long long serverCron(struct aeEventLoop *eventLoop, long long id, void *clientDa
         monotime current_time = getMonotonicUs();
         long long factor = 1000000; // us
         trackInstantaneousMetric(STATS_METRIC_COMMAND, server.stat_numcommands, current_time, factor);
-        trackInstantaneousMetric(STATS_METRIC_NET_INPUT, server.stat_net_input_bytes + server.stat_net_repl_input_bytes + server.bio_stat_net_repl_input_bytes + server.stat_net_cluster_slot_import_bytes,
+        trackInstantaneousMetric(STATS_METRIC_NET_INPUT, server.stat_net_input_bytes + server.stat_net_repl_input_bytes + server.bio_stat_net_repl_input_bytes,
                                  current_time, factor);
         trackInstantaneousMetric(STATS_METRIC_NET_OUTPUT,
-                                 server.stat_net_output_bytes + server.stat_net_repl_output_bytes + server.stat_net_cluster_slot_export_bytes, current_time,
+                                 server.stat_net_output_bytes + server.stat_net_repl_output_bytes, current_time,
                                  factor);
         trackInstantaneousMetric(STATS_METRIC_NET_INPUT_REPLICATION, server.stat_net_repl_input_bytes + server.bio_stat_net_repl_input_bytes, current_time,
                                  factor);
@@ -1775,16 +1761,6 @@ long long serverCron(struct aeEventLoop *eventLoop, long long id, void *clientDa
 
     run_with_period(100) throttleRepl_adjustThrottling();
 
-    /* Run the Cluster cron. */
-    if (server.cluster_enabled) {
-        run_with_period(CLUSTER_CRON_PERIOD_MS) clusterCron();
-    }
-
-    /* Cleanup expired MIGRATE cached sockets. */
-    run_with_period(1000) {
-        migrateCloseTimedOutSockets();
-    }
-
     /* Resize tracking keys table if needed. This is also done at every
      * command execution, but we want to be sure that if the last command
      * executed changes the value via CONFIG SET, the server will perform
@@ -1812,7 +1788,7 @@ long long serverCron(struct aeEventLoop *eventLoop, long long id, void *clientDa
 
     /* TLS auto-reload if enabled (only when TLS is built-in). */
 #if defined(USE_OPENSSL) && USE_OPENSSL == 1 /* BUILD_YES */
-    if ((server.tls_port || server.tls_replication || server.tls_cluster) &&
+    if ((server.tls_port || server.tls_replication) &&
         server.tls_ctx_config.auto_reload_interval > 0) {
         run_with_period(1000) {
             tlsReconfigureIfNeeded();
@@ -1987,12 +1963,6 @@ void beforeSleep(struct aeEventLoop *eventLoop) {
         server.el_iteration_active = true;
         if (replStreamHasPendingDecode()) dont_sleep = 1;
     }
-
-    /* Call the Cluster before sleep function. Note that this function
-     * may change the state of Cluster (from ok to fail or vice versa),
-     * so it's a good idea to call it before serving the unblocked clients
-     * later in this function, must be done before blockedBeforeSleep. */
-    if (server.cluster_enabled) clusterBeforeSleep();
 
     /* Release keys from bgIteration before processing unblocked clients. */
     bgIteration_beforeSleep();
@@ -2356,8 +2326,6 @@ void createSharedObjects(void) {
     shared.persist = createSharedString("PERSIST");
     shared.set = createSharedString("SET");
     shared.eval = createSharedString("EVAL");
-    shared.cluster = createSharedString("CLUSTER");
-    shared.syncslots = createSharedString("SYNCSLOTS");
     shared.zadd = createSharedString("ZADD");
 
     /* Shared command argument */
@@ -2476,10 +2444,6 @@ void initServerConfig(void) {
     server.shutdown_asap = 0;
     server.shutdown_flags = 0;
     server.shutdown_mstime = 0;
-    server.cluster_module_flags = CLUSTER_MODULE_FLAG_NONE;
-    atomic_store_explicit(&server.cluster_config_save_status, C_OK, memory_order_relaxed);
-    atomic_store_explicit(&server.cluster_config_last_save_time, time(NULL), memory_order_relaxed);
-    server.migrate_cached_sockets = dictCreate(&migrateCacheDictType);
     server.next_client_id = 1; /* Client IDs, start from 1 .*/
     server.page_size = sysconf(_SC_PAGESIZE);
     server.extended_redis_compat = 0;
@@ -2956,7 +2920,6 @@ void resetServerStats(void) {
     server.stat_fork_rate = 0;
     server.stat_total_forks = 0;
     server.stat_forkless_fallbacks_module = 0;
-    server.stat_forkless_fallbacks_slot_import = 0;
     server.stat_forkless_fallbacks_exclude_data = 0;
     server.stat_forkless_fallbacks_missing_inband_repl = 0;
     server.stat_forkless_fallbacks_compression = 0;
@@ -2988,17 +2951,11 @@ void resetServerStats(void) {
     server.stat_net_repl_input_bytes = 0;
     server.bio_stat_net_repl_input_bytes = 0;
     server.stat_net_repl_output_bytes = 0;
-    server.stat_net_cluster_slot_export_bytes = 0;
-    server.stat_net_cluster_slot_import_bytes = 0;
     server.stat_unexpected_error_replies = 0;
     server.stat_total_error_replies = 0;
     server.stat_dump_payload_sanitizations = 0;
     server.aof_delayed_fsync = 0;
     server.stat_reply_buffer_shrinks = 0;
-    server.stat_cluster_threaded_reads_processed = 0;
-    server.stat_cluster_threaded_writes_processed = 0;
-    server.stat_cluster_threaded_accepts_processed = 0;
-    server.stat_cluster_io_main_thread_fallbacks = 0;
     server.stat_reply_buffer_expands = 0;
     memset(server.duration_stats, 0, sizeof(durationStats) * EL_DURATION_TYPE_NUM);
     server.el_cmd_cnt_max = 0;
@@ -3039,20 +2996,12 @@ bool dbsHaveNoKeys(void) {
 }
 
 serverDb *createDatabase(int id) {
-    int slot_count_bits = 0;
     int flags = KVSTORE_ALLOCATE_HASHTABLES_ON_DEMAND;
-    if (server.cluster_enabled) {
-        flags |= KVSTORE_FREE_EMPTY_HASHTABLES;
-        slot_count_bits = CLUSTER_SLOT_MASK_BITS;
-    }
 
     serverDb *db = zmalloc(sizeof(serverDb));
-    db->keys = kvstoreCreate(&kvstoreKeysHashtableType, slot_count_bits, flags);
-    db->expires = kvstoreCreate(&kvstoreExpiresHashtableType, slot_count_bits, flags);
-    db->keys_with_volatile_items = kvstoreCreate(&kvstoreExpiresHashtableType, slot_count_bits, flags);
-    if (clusterIsAnySlotImporting()) {
-        clusterMarkImportingSlotsInDb(db);
-    }
+    db->keys = kvstoreCreate(&kvstoreKeysHashtableType, 0, flags);
+    db->expires = kvstoreCreate(&kvstoreExpiresHashtableType, 0, flags);
+    db->keys_with_volatile_items = kvstoreCreate(&kvstoreExpiresHashtableType, 0, flags);
     db->blocking_keys = dictCreate(&keylistDictType);
     db->blocking_keys_unblock_on_nokey = dictCreate(&objectKeyPointerValueDictType);
     db->ready_keys = dictCreate(&objectKeyPointerValueDictType);
@@ -3089,8 +3038,6 @@ void initServer(void) {
     server.in_fork_child = CHILD_TYPE_NONE;
     server.rdb_pipe_read = -1;
     server.rdb_child_exit_pipe = -1;
-    server.slot_migration_pipe_read = -1;
-    server.slot_migration_child_exit_pipe = -1;
     server.main_thread_id = pthread_self();
     server.current_client = NULL;
     server.errors = raxNew();
@@ -3120,11 +3067,6 @@ void initServer(void) {
     server.blocked_last_cron = 0;
     server.blocking_op_nesting = 0;
     server.thp_enabled = 0;
-    server.cluster_drop_packet_filter = -1;
-    server.debug_cluster_disable_random_ping = 0;
-    server.debug_cluster_disable_reconnection = 0;
-    server.debug_cluster_failover_delay = -1;
-    server.debug_cluster_failover_epoch = -1;
     server.reply_buffer_peak_reset_time = REPLY_BUFFER_DEFAULT_PEAK_RESET_TIME;
     server.reply_buffer_resizing_enabled = 1;
     server.client_mem_usage_buckets = NULL;
@@ -3163,7 +3105,7 @@ void initServer(void) {
         serverLog(LL_NOTICE, "QoS event prioritization not supported on %s multiplexer, falling back to standard event processing",
                   aeGetApiName());
     }
-    server.dbnum = server.cluster_enabled ? server.config_databases_cluster : server.config_databases;
+    server.dbnum = server.config_databases;
     server.db = zcalloc(sizeof(serverDb *) * server.dbnum);
 
     /* Set object metadata size before creating any database key objects */
@@ -3183,7 +3125,7 @@ void initServer(void) {
      * (which has to be kvstore), see pubsubtype.serverPubSubChannels */
     server.pubsub_channels = kvstoreCreate(&kvstoreChannelHashtableType, 0, KVSTORE_ALLOCATE_HASHTABLES_ON_DEMAND);
     server.pubsub_patterns = dictCreate(&objToHashtableDictType);
-    server.pubsubshard_channels = kvstoreCreate(&kvstoreChannelHashtableType, server.cluster_enabled ? CLUSTER_SLOT_MASK_BITS : 0,
+    server.pubsubshard_channels = kvstoreCreate(&kvstoreChannelHashtableType, 0,
                                                 KVSTORE_ALLOCATE_HASHTABLES_ON_DEMAND | KVSTORE_FREE_EMPTY_HASHTABLES);
     server.pubsub_clients = 0;
     server.watching_clients = 0;
@@ -3226,14 +3168,8 @@ void initServer(void) {
     server.stat_rdb_cow_bytes = 0;
     server.stat_aof_cow_bytes = 0;
     server.stat_module_cow_bytes = 0;
-    server.stat_slot_migration_cow_bytes = 0;
     server.stat_module_progress = 0;
     for (int j = 0; j < CLIENT_TYPE_COUNT; j++) server.stat_clients_type_memory[j] = 0;
-    server.stat_cluster_links_memory = 0;
-    server.stat_cluster_threaded_reads_processed = 0;
-    server.stat_cluster_threaded_writes_processed = 0;
-    server.stat_cluster_threaded_accepts_processed = 0;
-    server.stat_cluster_io_main_thread_fallbacks = 0;
     server.cron_malloc_stats.zmalloc_used = 0;
     server.cron_malloc_stats.process_rss = 0;
     server.cron_malloc_stats.allocator_allocated = 0;
@@ -3334,7 +3270,7 @@ void initListeners(void) {
         listener->ct = ct;
     }
 
-    if (server.tls_port || server.tls_replication || server.tls_cluster) {
+    if (server.tls_port || server.tls_replication) {
         ConnectionType *ct_tls = connectionTypeTls();
         if (!ct_tls) {
             serverLog(LL_WARNING, "Failed finding TLS support.");
@@ -3639,7 +3575,7 @@ void resetErrorTableStats(void) {
 
 /* ========================== OP Array API ============================ */
 
-int serverOpArrayAppend(serverOpArray *oa, int dbid, robj **argv, int argc, int target, int slot) {
+int serverOpArrayAppend(serverOpArray *oa, int dbid, robj **argv, int argc, int target) {
     serverOp *op;
     int prev_capacity = oa->capacity;
 
@@ -3655,7 +3591,6 @@ int serverOpArrayAppend(serverOpArray *oa, int dbid, robj **argv, int argc, int 
     op->argv = argv;
     op->argc = argc;
     op->target = target;
-    op->slot = slot;
     oa->numops++;
     return oa->numops;
 }
@@ -3774,7 +3709,7 @@ struct serverCommand *lookupCommandOrOriginal(robj **argv, int argc) {
 
 /* Determines if commands on this client are replicated from some source */
 int isReplicatedClient(client *c) {
-    return c->flag.primary || (c->slot_migration_job && isImportSlotMigrationJob(c->slot_migration_job));
+    return c->flag.primary;
 }
 
 /* Commands arriving from the primary client or AOF client, should never be rejected. */
@@ -3783,7 +3718,7 @@ int mustObeyClient(client *c) {
 }
 
 bool clientSupportStandAloneRedirect(client *c) {
-    return !server.cluster_enabled && server.primary_host && c->capa & CLIENT_CAPA_REDIRECT;
+    return server.primary_host && c->capa & CLIENT_CAPA_REDIRECT;
 }
 
 static int shouldPropagate(int target) {
@@ -3793,7 +3728,6 @@ static int shouldPropagate(int target) {
         if (server.aof_state != AOF_OFF) return 1;
     }
     if (target & PROPAGATE_REPL) {
-        if (clusterIsAnySlotExporting()) return 1;
         if (server.primary_host == NULL && (server.repl_backlog || listLength(server.replicas) != 0)) return 1;
     }
 
@@ -3806,7 +3740,7 @@ static int shouldPropagate(int target) {
  * flags are an xor between:
  * + PROPAGATE_NONE (no propagation of command at all)
  * + PROPAGATE_AOF (propagate into the AOF file if is enabled)
- * + PROPAGATE_REPL (propagate into replication links, including slot migration jobs)
+ * + PROPAGATE_REPL (propagate into replication links)
  *
  * This is an internal low-level function and should not be called!
  *
@@ -3815,7 +3749,7 @@ static int shouldPropagate(int target) {
  * dbid value of -1 is saved to indicate that the called do not want
  * to replicate SELECT for this command (used for database neutral commands).
  */
-static void propagateNow(int dbid, robj **argv, int argc, int target, int slot) {
+static void propagateNow(int dbid, robj **argv, int argc, int target) {
     if (!shouldPropagate(target)) return;
 
     /* This needs to be unreachable since the dataset should be fixed during
@@ -3826,21 +3760,8 @@ static void propagateNow(int dbid, robj **argv, int argc, int target, int slot) 
      * 1. We allow write commands that were queued up before and after to
      *    execute, if a CLIENT PAUSE executed during a transaction, we will
      *    track the state, the CLIENT PAUSE takes effect only after a transaction
-     *    has finished.
-     * 2. Primary loses a slot during the pause, deletes all keys and replicates
-     *    DEL to its replicas. In this case, we will track the state, the dirty
-     *    slots will be deleted in the end without affecting the data consistency.
-     *
-     * Note that case 2 can happen in one of the following scenarios:
-     * 1) The primary waits for the replica to replicate before exiting, see
-     *    shutdown-timeout in conf for more details. In this case, primary lost
-     *    a slot during the SIGTERM waiting.
-     * 2) The primary waits for the replica to replicate during a manual failover.
-     *    In this case, primary lost a slot during the pausing.
-     * 3) The primary was paused by CLIENT PAUSE, and lost a slot during the
-     *    pausing. */
-    serverAssert(!isPausedActions(PAUSE_ACTION_REPLICA) || server.client_pause_in_transaction ||
-                 server.server_del_keys_in_slot);
+     *    has finished. */
+    serverAssert(!isPausedActions(PAUSE_ACTION_REPLICA) || server.client_pause_in_transaction);
 
     int propagate_to_aof = server.aof_state != AOF_OFF && target & PROPAGATE_AOF;
 
@@ -3851,11 +3772,9 @@ static void propagateNow(int dbid, robj **argv, int argc, int target, int slot) 
     if (propagate_to_repl && !propagate_to_aof) {
         propagate_to_repl = server.primary_host == NULL && (server.repl_backlog || listLength(server.replicas) != 0);
     }
-    int propagate_to_slot_migration = target & PROPAGATE_REPL && clusterIsAnySlotExporting();
 
     if (propagate_to_aof) feedAppendOnlyFile(dbid, argv, argc);
     if (propagate_to_repl) replicationFeedReplicas(dbid, argv, argc);
-    if (propagate_to_slot_migration) clusterFeedSlotExportJobs(dbid, argv, argc, slot);
 }
 
 /* BgIteration requires that replication is sent after each command, however the
@@ -3921,7 +3840,7 @@ static void propagateToBgIteration(int dbid, int argc, robj **argv, int target) 
  * so it is up to the caller to release the passed argv (but it is usually
  * stack allocated).  The function automatically increments ref count of
  * passed objects, so the caller does not need to. */
-void alsoPropagate(int dbid, robj **argv, int argc, int target, int slot) {
+void alsoPropagate(int dbid, robj **argv, int argc, int target) {
     propagateToBgIteration(dbid, argc, argv, target);
 
     robj **argvcopy;
@@ -3929,33 +3848,12 @@ void alsoPropagate(int dbid, robj **argv, int argc, int target, int slot) {
 
     if (!shouldPropagate(target)) return;
 
-    /* Don't propagate what executing a command of a slot import client produces,
-     * the stream of that client will be proxied in commandProcessed().
-     *
-     * Only suppress it while a command is executing: call() sets executing_client
-     * for the whole call tree. Anything propagated while the import client is the
-     * current client but no command is executing (e.g. the evictions done by
-     * performEvictions() in processCommand()) is a decision of this node that is
-     * not part of the proxied stream, so it must reach our replicas like any other
-     * eviction. Note that c->flag.executing_command can't be used instead, it is
-     * cleared before call() propagates the command.
-     *
-     * However, if we need to propagate to AOF, we should still do that. */
-    bool propagate_aof = (target & PROPAGATE_AOF) && server.aof_state != AOF_OFF;
-    client *cc = server.current_client;
-    if (cc != NULL && cc->slot_migration_job && isImportSlotMigrationJob(cc->slot_migration_job) &&
-        server.executing_client != NULL) {
-        if (!propagate_aof) return;
-        /* Disable propagation to replication (just do the AOF) */
-        target &= ~PROPAGATE_REPL;
-    }
-
     argvcopy = zmalloc(sizeof(robj *) * argc);
     for (j = 0; j < argc; j++) {
         argvcopy[j] = argv[j];
         incrRefCount(argv[j]);
     }
-    serverOpArrayAppend(&server.also_propagate, dbid, argvcopy, argc, target, slot);
+    serverOpArrayAppend(&server.also_propagate, dbid, argvcopy, argc, target);
 }
 
 /* It is possible to call the function forceCommandPropagation() inside a
@@ -4027,18 +3925,18 @@ static void propagatePendingCommands(void) {
     if (transaction) {
         /* We use dbid=-1 to indicate we do not want to replicate SELECT.
          * It'll be inserted together with the next command (inside the MULTI) */
-        propagateNow(-1, &shared.multi, 1, PROPAGATE_AOF | PROPAGATE_REPL, -1);
+        propagateNow(-1, &shared.multi, 1, PROPAGATE_AOF | PROPAGATE_REPL);
     }
 
     for (j = 0; j < server.also_propagate.numops; j++) {
         rop = &server.also_propagate.ops[j];
         serverAssert(rop->target);
-        propagateNow(rop->dbid, rop->argv, rop->argc, rop->target, rop->slot);
+        propagateNow(rop->dbid, rop->argv, rop->argc, rop->target);
     }
 
     if (transaction) {
         /* We use dbid=-1 to indicate we do not want to replicate select */
-        propagateNow(-1, &shared.exec, 1, PROPAGATE_AOF | PROPAGATE_REPL, -1);
+        propagateNow(-1, &shared.exec, 1, PROPAGATE_AOF | PROPAGATE_REPL);
     }
 
     serverOpArrayFree(&server.also_propagate);
@@ -4353,7 +4251,6 @@ void call(client *c, int flags) {
         real_cmd->microseconds += c->duration;
         if (server.latency_tracking_enabled)
             updateCommandLatencyHistogram(&(real_cmd->latency_histogram), c->duration * 1000);
-        clusterSlotStatsAddCpuDuration(c, c->duration);
     }
 
     /* The duration needs to be reset after each call except for a blocked command,
@@ -4389,7 +4286,7 @@ void call(client *c, int flags) {
 
         /* Call alsoPropagate() only if at least one of AOF / replication
          * propagation is needed. */
-        if (propagate_flags != PROPAGATE_NONE) alsoPropagate(c->db->id, c->argv, c->argc, propagate_flags, c->slot);
+        if (propagate_flags != PROPAGATE_NONE) alsoPropagate(c->db->id, c->argv, c->argc, propagate_flags);
     }
 
     /* Restore the old replication flags, since call() can be executed
@@ -4504,10 +4401,7 @@ void afterCommand(client *c) {
      * Unlike the shared hasPostExecutionUnitPendingWork() conditions, the
      * unlikely() hint here is safe: this is the single call site reached
      * from a plain top-level command, where "nothing pending" genuinely
-     * dominates. clusterSlotStatsAddNetworkBytesOutForUserClient() is
-     * intentionally excluded from the gate: it is not deferred/queued
-     * work, it must run for every command whenever slot-stats accounting
-     * is enabled. */
+     * dominates. */
     if (server.execution_nesting == 0 &&
         unlikely(hasPostExecutionUnitPendingWork() || trackingHasPendingKeyInvalidations() ||
                  listLength(server.pending_push_messages))) {
@@ -4522,8 +4416,6 @@ void afterCommand(client *c) {
          * transaction response since we're already outside nesting here. */
         listJoin(c->reply, server.pending_push_messages);
     }
-
-    clusterSlotStatsAddNetworkBytesOutForUserClient(c);
 }
 
 /* Check if c->cmd exists, fills `err` with details in case it doesn't.
@@ -4586,10 +4478,10 @@ uint64_t getCommandFlags(client *c) {
 }
 
 /* Helper for prepareCommand() and prepareCommandQueue(). Prepares a command for
- * processing, including looking up the command, checking arity and calculating
- * cluster slot. This should be done before calling processCommand() and can be
- * done by I/O threads to offload the main-thread. */
-static void prepareCommandGeneric(robj **argv, int argc, int *read_flags, struct serverCommand **cmd, int *slot) {
+ * processing, including looking up the command and checking arity. This should
+ * be done before calling processCommand() and can be done by I/O threads to
+ * offload the main-thread. */
+static void prepareCommandGeneric(robj **argv, int argc, int *read_flags, struct serverCommand **cmd) {
     if (!(*read_flags & READ_FLAGS_PARSING_COMPLETED) || argc == 0) return;
     /* Make sure we don't do this twice. */
     debugServerAssert(*cmd == NULL && !(*read_flags & READ_FLAGS_COMMAND_NOT_FOUND));
@@ -4598,17 +4490,12 @@ static void prepareCommandGeneric(robj **argv, int argc, int *read_flags, struct
         *read_flags |= READ_FLAGS_COMMAND_NOT_FOUND;
     } else if (!commandCheckArity(*cmd, argc, NULL)) {
         *read_flags |= READ_FLAGS_BAD_ARITY;
-    } else if (server.cluster_enabled) {
-        debugServerAssert(*slot == -1 &&
-                          !(*read_flags & READ_FLAGS_CROSSSLOT) &&
-                          !(*read_flags & READ_FLAGS_NO_KEYS));
-        *slot = clusterSlotByCommand(*cmd, argv, argc, read_flags);
     }
 }
 
 /* Prepare the client's current command. See prepareCommandGeneric(). */
 void prepareCommand(client *c) {
-    prepareCommandGeneric(c->argv, c->argc, &c->read_flags, &c->parsed_cmd, &c->slot);
+    prepareCommandGeneric(c->argv, c->argc, &c->read_flags, &c->parsed_cmd);
 }
 
 /* Prepare all parsed commands in the client's queue. See prepareCommand(). */
@@ -4619,7 +4506,7 @@ void prepareCommandQueue(client *c) {
     /* Commands in client's command queue. */
     for (int i = c->cmd_queue.off; i < c->cmd_queue.len; i++) {
         parsedCommand *p = &c->cmd_queue.cmds[i];
-        prepareCommandGeneric(p->argv, p->argc, &p->read_flags, &p->cmd, &p->slot);
+        prepareCommandGeneric(p->argv, p->argc, &p->read_flags, &p->cmd);
     }
 }
 
@@ -4627,10 +4514,7 @@ void prepareCommandQueue(client *c) {
 void unprepareCommand(client *c) {
     c->parsed_cmd = NULL;
     c->read_flags &= ~(READ_FLAGS_COMMAND_NOT_FOUND |
-                       READ_FLAGS_BAD_ARITY |
-                       READ_FLAGS_CROSSSLOT |
-                       READ_FLAGS_NO_KEYS);
-    c->slot = -1;
+                       READ_FLAGS_BAD_ARITY);
 }
 
 /* If this function gets called we already read a whole
@@ -4779,56 +4663,8 @@ int processCommand(client *c) {
         return C_OK;
     }
 
-    /* If cluster is enabled perform the cluster redirection here.
-     * However we don't perform the redirection if:
-     * 1) The sender of this command is our primary.
-     * 2) The command has no key arguments. */
-    int is_keyless = (c->read_flags & READ_FLAGS_NO_KEYS) && c->cmd->proc != execCommand;
-    if (server.cluster_enabled && !obey_client && !is_keyless) {
-        int error_code;
-        clusterNode *n = getNodeByQuery(c, &error_code);
-        if (n == NULL || !clusterNodeIsMyself(n)) {
-            if (c->cmd->proc == execCommand) {
-                discardTransaction(c);
-            } else {
-                flagTransaction(c);
-            }
-            clusterRedirectClient(c, n, c->slot, error_code);
-            c->duration = 0;
-            c->cmd->rejected_calls++;
-            moduleFireCommandRejectedEvent(c, NULL);
-            return C_OK;
-        }
-    }
-
-    /* If the client has the redirect capability, redirect keyless
-     * commands to the primary when this is a replica and the client
-     * has not opted into replica reads with READONLY. EXEC with all-keyless
-     * queued commands is also considered keyless (c->slot remains -1 as set
-     * by prepareCommand when no keys are found). */
-    int is_keyless_exec = is_exec && c->slot == -1;
-    if (server.cluster_enabled && !obey_client && (is_keyless || is_keyless_exec) && (is_read_command || is_write_command) &&
-        (c->capa & CLIENT_CAPA_REDIRECT) && !c->flag.readonly) {
-        clusterNode *myself = getMyClusterNode();
-        if (clusterNodeIsReplica(myself)) {
-            clusterNode *primary = clusterNodeGetPrimary(myself);
-            if (is_keyless_exec) {
-                discardTransaction(c);
-            } else {
-                flagTransaction(c);
-            }
-            int port = clusterNodeClientPort(primary, connIsTLS(c->conn), c);
-            addReplyErrorSds(c, sdscatprintf(sdsempty(), "-REDIRECT %s:%d",
-                                             clusterNodePreferredEndpoint(primary, c), port));
-            c->duration = 0;
-            c->cmd->rejected_calls++;
-            moduleFireCommandRejectedEvent(c, "-REDIRECT");
-            return C_OK;
-        }
-    }
-
     if (clientSupportStandAloneRedirect(c) && !obey_client &&
-        (is_write_command || (is_read_command && !c->flag.readonly))) {
+        (is_write_command || is_read_command)) {
         if (server.failover_state == FAILOVER_IN_PROGRESS) {
             /* During the FAILOVER process, when conditions are met (such as
              * when the force time is reached or the primary and replica offsets
@@ -4893,11 +4729,6 @@ int processCommand(client *c) {
         if (server.current_client == NULL) return C_ERR;
 
         if (out_of_memory && is_denyoom_command) {
-            if (c->slot_migration_job != NULL) {
-                clusterHandleSlotMigrationClientOOM(c->slot_migration_job);
-                return C_ERR;
-            }
-
             rejectCommand(c, shared.oomerr, 1);
             return C_OK;
         }
@@ -5022,9 +4853,9 @@ int processCommand(client *c) {
         return C_OK;
     }
 
-    /* If the server is paused, block the client until the pause has ended. Replicas and slot
-     * export clients are never paused to allow failover/slot migration to succeed. */
-    if (!c->flag.replica && (!c->slot_migration_job || isImportSlotMigrationJob(c->slot_migration_job)) &&
+    /* If the server is paused, block the client until the pause has ended. Replicas
+     * are never paused to allow failover to succeed. */
+    if (!c->flag.replica &&
         ((isPausedActions(PAUSE_ACTION_CLIENT_ALL)) || ((isPausedActions(PAUSE_ACTION_CLIENT_WRITE)) && is_may_replicate_command))) {
         blockPostponeClient(c);
         return C_OK;
@@ -5074,8 +4905,6 @@ void closeListeningSockets(int unlink_unix_socket) {
         for (j = 0; j < listener->count; j++) close(listener->fd[j]);
     }
 
-    if (server.cluster_enabled)
-        for (j = 0; j < server.clistener.count; j++) close(server.clistener.fd[j]);
     if (unlink_unix_socket && server.unixsocket) {
         serverLog(LL_NOTICE, "Removing the unix socket file.");
         if (unlink(server.unixsocket) != 0)
@@ -5100,12 +4929,6 @@ void closeListeningSockets(int unlink_unix_socket) {
  *
  * - SHUTDOWN_FORCE: Ignore errors writing AOF and RDB files on disk, which
  *   would normally prevent a shutdown.
- *
- * - SHUTDOWN_SAFE: Shut down only when safe. Note that safe cannot prevent force,
- *   in the case of force, safe will print the relevant logs. The definition of
- *   safe may be different in different modes. Here are the definitions:
- *   * In cluster mode, it is unsafe to shut down a primary with slots, and may
- *     cause the cluster to go down.
  *
  * Unless SHUTDOWN_NOW is set and if any replicas are lagging behind, C_ERR is
  * returned and server.shutdown_mstime is set to a timestamp to allow a grace
@@ -5202,8 +5025,6 @@ int finishShutdown(void) {
     bool save = (server.shutdown_flags & SHUTDOWN_SAVE) != 0;
     bool nosave = (server.shutdown_flags & SHUTDOWN_NOSAVE) != 0;
     bool force = (server.shutdown_flags & SHUTDOWN_FORCE) != 0;
-    bool safe = (server.shutdown_flags & SHUTDOWN_SAFE) != 0;
-    bool failover = (server.shutdown_flags & SHUTDOWN_FAILOVER) != 0;
 
     /* Log a warning for each replica that is lagging. */
     listIter replicas_iter;
@@ -5224,17 +5045,6 @@ int finishShutdown(void) {
     if (num_replicas > 0) {
         serverLog(LL_NOTICE, "%d of %d replicas are in sync when shutting down.", num_replicas - num_lagging_replicas,
                   num_replicas);
-    }
-
-    if (safe && server.cluster_enabled && clusterNodeIsVotingPrimary(getMyClusterNode())) {
-        if (force) {
-            serverLog(LL_WARNING, "This is a voting primary. Shutting down may cause the cluster to go down. Exit anyway.");
-        } else {
-            serverLog(LL_WARNING, "This is a voting primary. Shutting down may cause the cluster to go down. Can't exit.");
-            if (server.supervised_mode == SUPERVISED_SYSTEMD)
-                serverCommunicateSystemd("This is a voting primary. Shutting down may cause the cluster to go down. Can't exit.\n");
-            goto error;
-        }
     }
 
     /* Kill all the Lua debugger forked sessions. */
@@ -5292,11 +5102,6 @@ int finishShutdown(void) {
         }
     }
 
-    if (server.child_type == CHILD_TYPE_SLOT_MIGRATION) {
-        serverLog(LL_WARNING, "There is a slot migration child. Killing it!");
-        killSlotMigrationChild();
-    }
-
     /* Create a new RDB file before exiting. */
     if ((server.saveparamslen > 0 && !nosave) || save) {
         serverLog(LL_NOTICE, "Saving the final RDB snapshot before exiting.");
@@ -5334,9 +5139,6 @@ int finishShutdown(void) {
         serverLog(LL_NOTICE, "Removing the pid file.");
         unlink(server.pidfile);
     }
-
-    /* Handle cluster-related matters when shutdown. */
-    if (server.cluster_enabled) clusterHandleServerShutdown(failover);
 
     /* Best effort flush of replica output buffers, so that we hopefully
      * send them pending writes. */
@@ -5470,7 +5272,6 @@ void addReplyFlagsForCommand(client *c, struct serverCommand *cmd) {
                                   {CMD_STALE, "stale"},
                                   {CMD_SKIP_MONITOR, "skip_monitor"},
                                   {CMD_SKIP_COMMANDLOG, "skip_commandlog"},
-                                  {CMD_ASKING, "asking"},
                                   {CMD_FAST, "fast"},
                                   {CMD_NO_AUTH, "no_auth"},
                                   /* {CMD_MAY_REPLICATE,     "may_replicate"},, Hidden on purpose */
@@ -6418,7 +6219,6 @@ dict *genInfoSectionDict(robj **argv, int argc, char **defaults, int *out_all, i
         "cpu",
         "module_list",
         "errorstats",
-        "cluster",
         "keyspace",
         NULL,
     };
@@ -6489,10 +6289,7 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
         char *mode;
         char *supervised;
 
-        if (server.cluster_enabled)
-            mode = "cluster";
-        else
-            mode = "standalone";
+        mode = "standalone";
 
         if (server.supervised) {
             if (server.supervised_mode == SUPERVISED_UPSTART)
@@ -6621,7 +6418,6 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
             "# Clients\r\n" FMTARGS(
                 "connected_clients:%lu\r\n", listLength(server.clients) - listLength(server.replicas),
                 "connected_priority_clients:%lld\r\n", server.stat_num_active_priority_clients,
-                "cluster_connections:%lu\r\n", getClusterConnectionsCount(),
                 "maxclients:%u\r\n", server.maxclients,
                 "client_recent_max_input_buffer:%zu\r\n", maxin,
                 "client_recent_max_output_buffer:%zu\r\n", maxout,
@@ -6725,9 +6521,6 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                 "mem_replicas_repl_buffer:%zu\r\n", server.pending_repl_data.mem,
                 "mem_clients_slaves:%zu\r\n", mh->clients_replicas,
                 "mem_clients_normal:%zu\r\n", mh->clients_normal,
-                "mem_cluster_links:%zu\r\n", mh->cluster_links,
-                "mem_cluster_slot_import:%zu\r\n", mh->cluster_slot_import,
-                "mem_cluster_slot_export:%zu\r\n", mh->cluster_slot_export,
                 "mem_aof_buffer:%zu\r\n", mh->aof_buffer,
                 "mem_allocator:%s\r\n", ZMALLOC_LIB,
                 "mem_overhead_db_hashtable_rehashing:%zu\r\n", mh->overhead_db_hashtable_rehashing,
@@ -6798,8 +6591,7 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                 "aof_last_write_status:%s\r\n", (server.aof_last_write_status == C_OK && aof_bio_fsync_status == C_OK) ? "ok" : "err",
                 "aof_last_cow_size:%zu\r\n", server.stat_aof_cow_bytes,
                 "module_fork_in_progress:%d\r\n", server.child_type == CHILD_TYPE_MODULE,
-                "module_fork_last_cow_size:%zu\r\n", server.stat_module_cow_bytes,
-                "slot_migration_fork_in_progress:%d\r\n", server.child_type == CHILD_TYPE_SLOT_MIGRATION));
+                "module_fork_last_cow_size:%zu\r\n", server.stat_module_cow_bytes));
 
         if (server.aof_enabled) {
             info = sdscatprintf(
@@ -6866,12 +6658,10 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                 "total_connections_received:%lld\r\n", server.stat_numconnections,
                 "total_commands_processed:%lld\r\n", server.stat_numcommands,
                 "instantaneous_ops_per_sec:%lld\r\n", getInstantaneousMetric(STATS_METRIC_COMMAND),
-                "total_net_input_bytes:%lld\r\n", server.stat_net_input_bytes + server.stat_net_repl_input_bytes + server.bio_stat_net_repl_input_bytes + server.stat_net_cluster_slot_import_bytes,
-                "total_net_output_bytes:%lld\r\n", server.stat_net_output_bytes + server.stat_net_repl_output_bytes + server.stat_net_cluster_slot_export_bytes,
+                "total_net_input_bytes:%lld\r\n", server.stat_net_input_bytes + server.stat_net_repl_input_bytes + server.bio_stat_net_repl_input_bytes,
+                "total_net_output_bytes:%lld\r\n", server.stat_net_output_bytes + server.stat_net_repl_output_bytes,
                 "total_net_repl_input_bytes:%lld\r\n", server.stat_net_repl_input_bytes + server.bio_stat_net_repl_input_bytes,
                 "total_net_repl_output_bytes:%lld\r\n", server.stat_net_repl_output_bytes,
-                "total_net_cluster_slot_import_bytes:%lld\r\n", server.stat_net_cluster_slot_import_bytes,
-                "total_net_cluster_slot_export_bytes:%lld\r\n", server.stat_net_cluster_slot_export_bytes,
                 "instantaneous_input_kbps:%.2f\r\n", (float)getInstantaneousMetric(STATS_METRIC_NET_INPUT) / 1024,
                 "instantaneous_output_kbps:%.2f\r\n", (float)getInstantaneousMetric(STATS_METRIC_NET_OUTPUT) / 1024,
                 "instantaneous_input_repl_kbps:%.2f\r\n", (float)getInstantaneousMetric(STATS_METRIC_NET_INPUT_REPLICATION) / 1024,
@@ -6899,7 +6689,6 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                 "pubsubshard_channels:%llu\r\n", kvstoreSize(server.pubsubshard_channels),
                 "latest_fork_usec:%lld\r\n", server.stat_fork_time,
                 "total_forks:%lld\r\n", server.stat_total_forks,
-                "migrate_cached_sockets:%zu\r\n", dictSize(server.migrate_cached_sockets),
                 "slave_expires_tracked_keys:%zu\r\n", getReplicaKeyWithExpireCount(),
                 "active_defrag_hits:%lld\r\n", server.stat_active_defrag_hits,
                 "active_defrag_misses:%lld\r\n", server.stat_active_defrag_misses,
@@ -7152,22 +6941,6 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
         }
     }
 
-    /* Cluster */
-    if (all_sections || (dictFind(section_dict, "cluster") != NULL)) {
-        if (sections++) info = sdscat(info, "\r\n");
-        info = sdscatprintf(info,
-                            "# Cluster\r\n"
-                            "cluster_enabled:%d\r\n",
-                            server.cluster_enabled);
-    }
-
-    /* Cluster Info */
-    if (all_sections || (dictFind(section_dict, "cluster_info") != NULL)) {
-        if (sections++) info = sdscat(info, "\r\n");
-        info = sdscatprintf(info, "# Cluster Info\r\n");
-        if (server.cluster_enabled) info = genClusterInfoString(info);
-    }
-
     /* Scripting engines */
     if (all_sections || (dictFind(section_dict, "scriptingengines") != NULL)) {
         if (sections++) info = sdscat(info, "\r\n");
@@ -7230,7 +7003,6 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                 "io_threaded_reads_pending:%lld\r\n", server.stat_io_reads_pending,
                 "io_threaded_writes_pending:%lld\r\n", server.stat_io_writes_pending,
                 "forkless_fallbacks_module:%lld\r\n", server.stat_forkless_fallbacks_module,
-                "forkless_fallbacks_slot_import:%lld\r\n", server.stat_forkless_fallbacks_slot_import,
                 "forkless_fallbacks_exclude_data:%lld\r\n", server.stat_forkless_fallbacks_exclude_data,
                 "forkless_fallbacks_missing_inband_repl:%lld\r\n", server.stat_forkless_fallbacks_missing_inband_repl,
                 "forkless_fallbacks_compression:%lld\r\n", server.stat_forkless_fallbacks_compression));
@@ -7386,10 +7158,7 @@ void serverAsciiArt(void) {
     char *buf = zmalloc(1024 * 16);
     char *mode;
 
-    if (server.cluster_enabled)
-        mode = "cluster";
-    else
-        mode = "standalone";
+    mode = "standalone";
 
     /* Show the ASCII logo if: log file is stdout AND stdout is a
      * tty AND syslog logging is disabled. Also show logo if the user
@@ -7519,8 +7288,6 @@ void setupChildSignalHandlers(void) {
  * parent restarts it can bind/lock despite the child possibly still running. */
 void closeChildUnusedResourceAfterFork(void) {
     closeListeningSockets(0);
-    if (server.cluster_enabled && server.cluster_config_file_lock_fd != -1)
-        close(server.cluster_config_file_lock_fd); /* don't care if this fails */
 
     /* Clear server.pidfile, this is the parent pidfile which should not
      * be touched (or deleted) by the child (on exit / crash) */
@@ -7576,8 +7343,6 @@ int serverFork(int purpose) {
             latencyTraceIfNeeded(rdb, fork, server.stat_fork_time);
         } else if (purpose == CHILD_TYPE_AOF) {
             latencyTraceIfNeeded(aof, fork, server.stat_fork_time);
-        } else if (purpose == CHILD_TYPE_SLOT_MIGRATION) {
-            latencyTraceIfNeeded(cluster, fork, server.stat_fork_time);
         }
 
         /* The child_pid and child_type are only for mutually exclusive children.
@@ -7757,11 +7522,6 @@ static sds serverProcTitleGetVariable(const_sds varname, void *arg) {
                                 server.port ? server.port : server.tls_port);
         else
             return sdscatprintf(sdsempty(), "unixsocket:%s", server.unixsocket);
-    } else if (!strcmp(varname, "server-mode")) {
-        if (server.cluster_enabled)
-            return sdsnew("[cluster]");
-        else
-            return sdsempty();
     } else if (!strcmp(varname, "config-file")) {
         return sdsnew(server.configfile ? server.configfile : "-");
     } else if (!strcmp(varname, "port")) {
@@ -7885,8 +7645,7 @@ int serverIsSupervised(int mode) {
 }
 
 int iAmPrimary(void) {
-    return ((!server.cluster_enabled && server.primary_host == NULL) ||
-            (server.cluster_enabled && clusterNodeIsPrimary(getMyClusterNode())));
+    return server.primary_host == NULL;
 }
 
 /* Initialize thread attribute with a guarded stack size.
@@ -8129,16 +7888,10 @@ __attribute__((weak)) int main(int argc, char **argv) {
     if (server.set_proc_title) serverSetProcTitle(NULL);
     serverAsciiArt();
     checkTcpBacklogSettings();
-    if (server.cluster_enabled) {
-        clusterInit();
-    }
     moduleInitModulesSystemLast();
     moduleLoadFromQueue();
     ACLLoadUsersAtStartup();
     initListeners();
-    if (server.cluster_enabled) {
-        clusterInitLast();
-    }
 
 #if defined(LUA_ENABLED) && STATIC_LUA
     /* Initialize the LUA scripting engine on-startup only when LUA is built statically. */
@@ -8162,9 +7915,6 @@ __attribute__((weak)) int main(int argc, char **argv) {
     loadDataFromDisk();
     aofOpenIfNeededOnServerStart();
     aofDelHistoryFiles();
-    if (server.cluster_enabled) {
-        serverAssert(verifyClusterConfigWithData() == C_OK);
-    }
 
     for (j = 0; j < CONN_TYPE_MAX; j++) {
         connListener *listener = &server.listeners[j];

@@ -515,9 +515,9 @@ start_server {tags {"introspection"}} {
     # Test CLIENT LIST with NOT-FLAGS filter
     test {CLIENT LIST with NOT-FLAGS filter} {
         set c1 [valkey_client]
-        $c1 readonly
-        set cl [r client list not-flags r not-flags N]
-        assert_match "*flags=r*" $cl
+        $c1 client no-evict on
+        set cl [r client list not-flags e not-flags N]
+        assert_match "*flags=e*" $cl
         assert_no_match "*flags=N*" $cl
         catch {$c1 close}
     }
@@ -710,7 +710,7 @@ start_server {tags {"introspection"}} {
         # Create a client and set its name
         set c1 [valkey_client]
         $c1 client setname "killme-not-flags"
-        $c1 readonly
+        $c1 client no-evict on
 
         # Kill the client by not-flag
         r client kill not-flags N not-flags N
@@ -1082,15 +1082,9 @@ start_server {tags {"introspection"}} {
         $rd monitor
         $rd read ; # Discard the OK
 
-        r migrate [srv 0 host] [srv 0 port] key 9 5000
-        r migrate [srv 0 host] [srv 0 port] key 9 5000 AUTH user
-        r migrate [srv 0 host] [srv 0 port] key 9 5000 AUTH2 user password
         catch {r auth not-real} _
         catch {r auth not-real not-a-password} _
 
-        assert_match {*"key"*"9"*"5000"*} [$rd read]
-        assert_match {*"key"*"9"*"5000"*"(redacted)"*} [$rd read]
-        assert_match {*"key"*"9"*"5000"*"(redacted)"*"(redacted)"*} [$rd read]
         assert_match {*"auth"*"(redacted)"*} [$rd read]
         assert_match {*"auth"*"(redacted)"*"(redacted)"*} [$rd read]
 
@@ -1114,9 +1108,8 @@ start_server {tags {"introspection"}} {
         catch {r hello 4 AUTH not-real not-a-password} _
         catch {r hello 3 AUTH not-a-password} _
         catch {r auth not-real not-a-password extra} _
-        catch {r migrate [srv 0 host] [srv 0 port] key 9 5000 bogus AUTH not-a-password} _
 
-        for {set i 0} {$i < 4} {incr i} {
+        for {set i 0} {$i < 3} {incr i} {
             assert_no_match {*not-a-password*} [$rd read]
         }
         $rd close
@@ -1331,7 +1324,6 @@ start_server {tags {"introspection"}} {
             repl-mptcp
             always-show-logo
             syslog-enabled
-            cluster-enabled
             disable-thp
             aclfile
             unixsocket
@@ -1343,7 +1335,6 @@ start_server {tags {"introspection"}} {
             supervised
             syslog-facility
             databases
-            cluster-databases
             io-threads
             logfile
             unixsocketperm
@@ -1360,8 +1351,6 @@ start_server {tags {"introspection"}} {
             aof_rewrite_cpulist
             bgsave_cpulist
             set-proc-title
-            cluster-config-file
-            cluster-port
             oom-score-adj
             oom-score-adj-values
             enable-protected-configs
@@ -2114,13 +2103,13 @@ test {CONFIG REWRITE keeps a replicaof host with a newline on one line} {
 
 test {SIGNED MEMORY CONFIG allows negative number} {
     start_server {tags {"introspection"}} {
-        r config set slot-migration-max-failover-repl-bytes -1
-        assert_equal [lindex [r config get slot-migration-max-failover-repl-bytes] 1] -1
-        assert_error {*argument must be between -1 and *} {r config set slot-migration-max-failover-repl-bytes -2}
+        r config set commandlog-request-larger-than -1
+        assert_equal [lindex [r config get commandlog-request-larger-than] 1] -1
+        assert_error {*argument must be between -1 and *} {r config set commandlog-request-larger-than -2}
 
         r config rewrite
         restart_server 0 true false
-        assert_equal [lindex [r config get slot-migration-max-failover-repl-bytes] 1] -1
+        assert_equal [lindex [r config get commandlog-request-larger-than] 1] -1
     }
 } {} {external:skip}
 

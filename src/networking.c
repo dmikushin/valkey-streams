@@ -28,9 +28,6 @@
  */
 
 #include "server.h"
-#include "cluster.h"
-#include "cluster_slot_stats.h"
-#include "cluster_migrateslots.h"
 #include "script.h"
 #include "forkless.h"
 #include "bgiteration.h"
@@ -122,7 +119,6 @@ typedef enum {
 typedef struct __attribute__((__packed__)) payloadHeader {
     size_t payload_len;       /* payload length in a reply buffer */
     size_t reply_len;         /* actual reply length for non-plain payloads */
-    int16_t slot;             /* to report network-bytes-out for BULK_STR_REF chunks */
     uint8_t payload_type : 1; /* one of payloadType */
     uint8_t track_bytes : 1;  /* 1 if net bytes tracking was enabled when reply was added */
     uint8_t reserved : 6;     /* reserved */
@@ -382,11 +378,9 @@ client *createClient(connection *conn) {
     c->raw_flag1 = 0;
     c->raw_flag2 = 0;
     c->capa = 0;
-    c->slot = -1;
     c->ctime = c->last_interaction = server.unixtime;
     c->duration = 0;
     clientSetDefaultAuth(c);
-    c->slot_migration_job = NULL;
     c->reply = listCreate();
     c->deferred_reply = NULL;
     c->deferred_reply_errors = NULL;
@@ -461,8 +455,7 @@ void putClientInPendingWriteQueue(client *c) {
     if (!c->flag.pending_write &&
         (!c->repl_data ||
          c->repl_data->repl_state == REPL_STATE_NONE ||
-         (isReplicaReadyForReplData(c) && !c->repl_data->repl_start_cmd_stream_on_ack)) &&
-        clusterSlotMigrationShouldInstallWriteHandler(c)) {
+         (isReplicaReadyForReplData(c) && !c->repl_data->repl_start_cmd_stream_on_ack))) {
         /* Here instead of installing the write handler, we just flag the
          * client and put it into a list of clients that have something
          * to write to the socket. This way before re-entering the event
@@ -598,7 +591,6 @@ static size_t upsertPayloadHeader(char *buf,
                                   payloadHeader **last_header,
                                   uint8_t type,
                                   size_t len,
-                                  int slot,
                                   int track_bytes,
                                   size_t available) {
     /* Enforce min len for BULK_STR_REF chunks as whole pointers must be written to the buffer */
@@ -606,11 +598,8 @@ static size_t upsertPayloadHeader(char *buf,
     if (min_len > available) return 0;
     size_t allowed_len = min(available, len);
 
-    // If cluster slots stats disabled set slot to -1 to prevent excessive per slot headers
-    if (!clusterSlotStatsEnabled(slot)) slot = -1;
-
     /* Try to add payload to last chunk if possible */
-    if (*last_header != NULL && (*last_header)->payload_type == type && (*last_header)->slot == slot &&
+    if (*last_header != NULL && (*last_header)->payload_type == type &&
         (*last_header)->track_bytes == track_bytes &&
         !atomic_load_explicit(&(*last_header)->tracked_for_cob, memory_order_acquire)) {
         (*last_header)->payload_len += allowed_len;
@@ -627,7 +616,6 @@ static size_t upsertPayloadHeader(char *buf,
 
     (*last_header)->payload_type = type;
     (*last_header)->payload_len = allowed_len;
-    (*last_header)->slot = slot;
     (*last_header)->reply_len = 0;
     (*last_header)->track_bytes = track_bytes;
     (*last_header)->tracked_for_cob = 0;
@@ -656,7 +644,7 @@ static size_t _addReplyPayloadToBuffer(client *c, const void *payload, size_t le
     size_t reply_len = min(available, len);
     if (c->flag.buf_encoded) {
         int track_bytes = (server.commandlog[COMMANDLOG_TYPE_LARGE_REPLY].threshold != -1);
-        reply_len = upsertPayloadHeader(c->buf, &c->bufpos, &c->last_header, payload_type, len, c->slot, track_bytes, available);
+        reply_len = upsertPayloadHeader(c->buf, &c->bufpos, &c->last_header, payload_type, len, track_bytes, available);
     }
     if (!reply_len) return 0;
 
@@ -707,7 +695,7 @@ static void _addReplyPayloadToList(client *c, list *reply_list, const char *payl
 
         if (tail->flag.buf_encoded) {
             int track_bytes = (server.commandlog[COMMANDLOG_TYPE_LARGE_REPLY].threshold != -1);
-            copy = upsertPayloadHeader(tail->buf, &tail->used, &tail->last_header, payload_type, len, c->slot, track_bytes, avail);
+            copy = upsertPayloadHeader(tail->buf, &tail->used, &tail->last_header, payload_type, len, track_bytes, avail);
         } else if (encoded) {
             /* If encoded buffer is required but tail is unencoded then pretend nothing can be added to it
              * and, as consequence, cause addition of a new tail */
@@ -736,7 +724,7 @@ static void _addReplyPayloadToList(client *c, list *reply_list, const char *payl
         tail->last_header = NULL;
         if (tail->flag.buf_encoded) {
             int track_bytes = (server.commandlog[COMMANDLOG_TYPE_LARGE_REPLY].threshold != -1);
-            upsertPayloadHeader(tail->buf, &tail->used, &tail->last_header, payload_type, len, c->slot, track_bytes, tail->size);
+            upsertPayloadHeader(tail->buf, &tail->used, &tail->last_header, payload_type, len, track_bytes, tail->size);
         }
         memcpy(tail->buf + tail->used, payload, len);
         tail->used += len;
@@ -943,7 +931,7 @@ void afterErrorReply(client *c, const char *s, size_t len, int flags) {
      * the commands sent by the primary. However it is useful to log such events since
      * they are rare and may hint at errors in a script or a bug in the server. */
     int ctype = getClientType(c);
-    if (ctype == CLIENT_TYPE_PRIMARY || ctype == CLIENT_TYPE_REPLICA || c->id == CLIENT_ID_AOF || ctype == CLIENT_TYPE_SLOT_IMPORT || ctype == CLIENT_TYPE_SLOT_EXPORT) {
+    if (ctype == CLIENT_TYPE_PRIMARY || ctype == CLIENT_TYPE_REPLICA || c->id == CLIENT_ID_AOF) {
         char *to, *from;
 
         if (c->id == CLIENT_ID_AOF) {
@@ -955,12 +943,6 @@ void afterErrorReply(client *c, const char *s, size_t len, int flags) {
         } else if (ctype == CLIENT_TYPE_REPLICA) {
             to = "replica";
             from = "primary";
-        } else if (ctype == CLIENT_TYPE_SLOT_IMPORT) {
-            to = "slot-import-source";
-            from = "slot-import-target";
-        } else if (ctype == CLIENT_TYPE_SLOT_EXPORT) {
-            to = "slot-export-target";
-            from = "slot-export-source";
         } else {
             serverAssert(0);
         }
@@ -997,9 +979,6 @@ void afterErrorReply(client *c, const char *s, size_t len, int flags) {
             serverPanic("This %s panicked sending an error to its %s"
                         " after processing the command '%s'",
                         from, to, cmdname ? cmdname : "<unknown>");
-        }
-        if (ctype == CLIENT_TYPE_SLOT_IMPORT || ctype == CLIENT_TYPE_SLOT_EXPORT) {
-            clusterHandleSlotMigrationErrorResponse(c->slot_migration_job);
         }
     }
 }
@@ -1683,28 +1662,20 @@ void addReplyVerbatim(client *c, const char *s, size_t len, const char *ext) {
     }
 }
 
-/* This function is similar to the addReplyHelp function but adds the
- * ability to pass in two arrays of strings. Some commands have
- * some additional subcommands based on the specific feature implementation
- * the server is compiled with (currently just clustering). This function allows
- * to pass is the common subcommands in `help` and any implementation
- * specific subcommands in `extended_help`.
- */
-void addExtendedReplyHelp(client *c, const char **help, const char **extended_help) {
+/* Add an array of C strings as status replies with a heading.
+ * This function is typically invoked by commands that support
+ * subcommands in response to the 'help' subcommand. The help array
+ * is terminated by NULL sentinel. */
+void addReplyHelp(client *c, const char **help) {
     sds cmd = sdsnew((char *)objectGetVal(c->argv[0]));
     void *blenp = addReplyDeferredLen(c);
     int blen = 0;
-    int idx = 0;
 
     sdstoupper(cmd);
     addReplyStatusFormat(c, "%s <subcommand> [<arg> [value] [opt] ...]. Subcommands are:", cmd);
     sdsfree(cmd);
 
     while (help[blen]) addReplyStatus(c, help[blen++]);
-    if (extended_help) {
-        while (extended_help[idx]) addReplyStatus(c, extended_help[idx++]);
-    }
-    blen += idx;
 
     addReplyStatus(c, "HELP");
     addReplyStatus(c, "    Print this help.");
@@ -1712,14 +1683,6 @@ void addExtendedReplyHelp(client *c, const char **help, const char **extended_he
     blen += 1; /* Account for the header. */
     blen += 2; /* Account for the footer. */
     setDeferredArrayLen(c, blenp, blen);
-}
-
-/* Add an array of C strings as status replies with a heading.
- * This function is typically invoked by commands that support
- * subcommands in response to the 'help' subcommand. The help array
- * is terminated by NULL sentinel. */
-void addReplyHelp(client *c, const char **help) {
-    addExtendedReplyHelp(c, help, NULL);
 }
 
 /* Add a suggestive error reply.
@@ -2034,8 +1997,7 @@ int updatePrioritySubnets(const char *subnets_str) {
  * 4. maxclients-reserved connection slots are guaranteed for priority clients.
  */
 static bool hasMaxClientsLimitReached(bool is_prioritized) {
-    long long total_clients = (long long)listLength(server.clients) +
-                              (long long)getClusterConnectionsCount();
+    long long total_clients = (long long)listLength(server.clients);
     if (total_clients >= (long long)server.maxclients) {
         return true;
     }
@@ -2080,12 +2042,7 @@ void acceptCommonHandler(connection *conn, struct ClientFlags flags, char *ip) {
     bool is_prioritized = (server.priority_subnets_count > 0 && ip != NULL &&
                            anetMatchIpSubnet(ip, server.priority_subnets_array, server.priority_subnets_count));
     if (hasMaxClientsLimitReached(is_prioritized)) {
-        char *err;
-        if (server.cluster_enabled)
-            err = "-ERR max number of clients + cluster "
-                  "connections reached\r\n";
-        else
-            err = "-ERR max number of clients reached\r\n";
+        char *err = "-ERR max number of clients reached\r\n";
 
         /* That's a best effort error message, don't check write errors.
          * Note that for TLS connections, no handshake was done yet so nothing
@@ -2250,13 +2207,6 @@ void unlinkClient(client *c) {
                 killRDBChild();
             }
         }
-        /* Check if this is the slot migration client we are writing to in a
-         * child process*/
-        if (server.slot_migration_pipe_conn == c->conn) {
-            server.slot_migration_pipe_conn = NULL;
-            serverLog(LL_NOTICE, "Slot migration target dropped, killing fork child.");
-            killSlotMigrationChild();
-        }
         /* Only use shutdown when the fork is active and we are the parent. */
         if (server.child_type && !c->flag.repl_rdb_channel) {
             connShutdown(c->conn);
@@ -2311,7 +2261,7 @@ void clearClientConnectionState(client *c) {
         c->flag.replica = 0;
     }
 
-    serverAssert(!(c->flag.replica || c->flag.primary || c->slot_migration_job));
+    serverAssert(!(c->flag.replica || c->flag.primary));
 
     if (c->flag.tracking) disableTracking(c);
     selectDb(c, 0);
@@ -2335,8 +2285,6 @@ void clearClientConnectionState(client *c) {
      * represent the client library behind the connection. */
 
     /* Selectively clear state flags not covered above */
-    c->flag.asking = 0;
-    c->flag.readonly = 0;
     c->flag.reply_off = 0;
     c->flag.reply_skip_next = 0;
     c->flag.no_touch = 0;
@@ -2417,11 +2365,6 @@ int freeClient(client *c) {
             dualChannelServerLog(LL_NOTICE, "Replica %s rdb channel disconnected.", replicationGetReplicaName(c));
         else
             serverLog(LL_NOTICE, "Connection with replica %s lost.", replicationGetReplicaName(c));
-    }
-
-    /* Handle slot migration connection closed. */
-    if (c->slot_migration_job) {
-        clusterHandleSlotMigrationClientClose(c->slot_migration_job);
     }
 
     /* Free the query buffer */
@@ -3086,7 +3029,7 @@ static void addEncodedBufferToReplyIOV(char *buf, size_t bufpos, replyIOV *reply
         } else {
             uint64_t data_len = metadata->data_len;
             addBulkStringToReplyIOV(ptr, header->payload_len, reply, metadata);
-            /* Store actual reply len for cluster slot stats */
+            /* Store actual reply len for output buffer accounting */
             header->reply_len = metadata->data_len - data_len;
         }
         ptr += header->payload_len;
@@ -3383,14 +3326,6 @@ static void releaseBufReferences(char *buf, size_t bufpos, client *c) {
                 atomic_fetch_sub_explicit(&c->io_tracked_reply_len, header->reply_len, memory_order_relaxed);
             }
 
-            /* When net byte tracking was disabled in the main thread (commandlog-reply-larger-than -1)
-             * at the time this reply was added, we account for cluster slot stats here in the IO thread
-             * after writing the reply. When tracking was enabled, it's already accounted in the main thread
-             * via afterCommand() -> clusterSlotStatsAddNetworkBytesOutForUserClient(). */
-            if (!header->track_bytes) {
-                clusterSlotStatsAddNetworkBytesOutForSlot(header->slot, header->reply_len);
-            }
-
             bulkStrRef *str_ref = (bulkStrRef *)ptr;
             size_t len = header->payload_len;
             while (len > 0) {
@@ -3425,11 +3360,7 @@ void releaseReplyReferences(client *c) {
 
 static void _postWriteToClient(client *c) {
     if (c->nwritten <= 0) return;
-    if (getClientType(c) == CLIENT_TYPE_SLOT_EXPORT) {
-        server.stat_net_cluster_slot_export_bytes += c->nwritten;
-    } else {
-        server.stat_net_output_bytes += c->nwritten;
-    }
+    server.stat_net_output_bytes += c->nwritten;
 
     int last_written = 0;
     if (c->bufpos > 0) {
@@ -3609,11 +3540,7 @@ int handleReadResult(client *c) {
         /* A reader-active primary link advances read_reploff with decoded
          * bytes (replDecodeToQueryBuf); c->nread counts wire bytes here. */
         if (!(c->flag.primary && server.repl_stream_reader)) c->repl_data->read_reploff += c->nread;
-        if (getClientType(c) == CLIENT_TYPE_PRIMARY) {
-            server.stat_net_repl_input_bytes += c->nread;
-        } else {
-            server.stat_net_cluster_slot_import_bytes += c->nread;
-        }
+        server.stat_net_repl_input_bytes += c->nread;
     } else {
         server.stat_net_input_bytes += c->nread;
     }
@@ -3663,15 +3590,9 @@ void handleParseError(client *c) {
         addReplyError(c, "Protocol error: invalid CRLF in request");
         setProtocolError("invalid CRLF in request", c);
     } else if (flags & READ_FLAGS_ERROR_UNEXPECTED_INLINE_FROM_REPLICATED_CLIENT) {
-        if (getClientType(c) == CLIENT_TYPE_SLOT_IMPORT) {
-            serverLog(LL_WARNING, "WARNING: Receiving inline protocol from slot import, import stream corruption? Closing the "
-                                  "slot import connection.");
-            setProtocolError("Import using the inline protocol. Desync?", c);
-        } else {
-            serverLog(LL_WARNING, "WARNING: Receiving inline protocol from primary, primary stream corruption? Closing the "
-                                  "primary connection and discarding the cached primary.");
-            setProtocolError("Master using the inline protocol. Desync?", c);
-        }
+        serverLog(LL_WARNING, "WARNING: Receiving inline protocol from primary, primary stream corruption? Closing the "
+                              "primary connection and discarding the cached primary.");
+        setProtocolError("Master using the inline protocol. Desync?", c);
     } else {
         serverAssertWithInfo(c, NULL, "Unknown parsing error");
     }
@@ -3820,7 +3741,6 @@ int handleClientsWithPendingWrites(void) {
 
 /* resetClient prepare the client to process the next command */
 void resetClient(client *c) {
-    serverCommandProc *prevcmd = c->cmd ? c->cmd->proc : NULL;
     serverCommandProc *prevParentCmd = c->cmd && c->cmd->parent ? c->cmd->parent->proc : NULL;
 
     freeClientArgv(c);
@@ -3828,7 +3748,6 @@ void resetClient(client *c) {
     c->redact_arg_bitmap = 0;
     c->cur_script = NULL;
     c->net_input_bytes_curr_cmd = 0;
-    c->slot = -1;
     c->flag.executing_command = 0;
     c->flag.replication_done = 0;
     c->flag.buffered_reply = 0;
@@ -3846,13 +3765,9 @@ void resetClient(client *c) {
     c->deferred_reply_errors = NULL;
     commitDeferredReplyBuffer(c, 1);
 
-    /* We clear the ASKING flag as well if we are not inside a MULTI, and
-     * if what we just executed is not the ASKING command itself. */
-    if (!c->flag.multi && prevcmd != askingCommand) c->flag.asking = 0;
-
-    /* We do the same for the CACHING command as well. It also affects
-     * the next command or transaction executed, in a way very similar
-     * to ASKING. */
+    /* We clear the CACHING flag if we are not inside a MULTI, and if what we
+     * just executed is not the CLIENT CACHING command itself: it only affects
+     * the next command or transaction executed. */
     if (!c->flag.multi && prevParentCmd != clientCommand) c->flag.tracking_caching = 0;
 
     /* Remove the CLIENT_REPLY_SKIP flag if any so that the reply
@@ -3905,7 +3820,6 @@ int isSharedQueryBufRegistered(int tid) {
  *
  * * DEBUG RELOAD and similar.
  * * When a Lua script is in -BUSY state.
- * * A cluster replica executing CLUSTER SETSLOT during slot migration.
  *
  * So the function will protect the client by doing two things:
  *
@@ -4011,11 +3925,10 @@ void parseInlineBuffer(client *c) {
     }
     zfree(argv);
 
-    /* Per-slot network bytes-in calculation.
+    /* Network bytes-in calculation.
      *
      * We calculate and store the current command's ingress bytes under
-     * c->net_input_bytes_curr_cmd, for which its per-slot aggregation is deferred
-     * until c->slot is parsed later within processCommand().
+     * c->net_input_bytes_curr_cmd, which is reported by the commandlog.
      *
      * Calculation: For inline buffer, every whitespace is of length 1,
      * with the exception of the trailing '\r\n' being length 2.
@@ -4082,8 +3995,7 @@ void parseMultibulkBuffer(client *c) {
     c->read_flags |= flag;
 
     /* Record qb_pos for commandProcessed(). Written unconditionally because a
-     * client may become replicated mid-command (e.g. CLUSTER SYNCSLOTS ESTABLISH
-     * installs slot_migration_job inside its own handler). */
+     * client may become replicated mid-command (e.g. REPLICAOF NO ONE). */
     if (c->read_flags & READ_FLAGS_PARSING_COMPLETED) c->qb_applied = c->qb_pos;
 
     if (c->read_flags & READ_FLAGS_AUTH_REQUIRED) {
@@ -4115,7 +4027,6 @@ void parseMultibulkBuffer(client *c) {
         flag = parseMultibulk(c, &p->argc, &p->argv, &p->argv_len,
                               &p->argv_len_sum, &p->input_bytes);
         p->read_flags = flag;
-        p->slot = -1;
     }
 }
 
@@ -4192,11 +4103,10 @@ static int parseMultibulk(client *c,
         *argv = zmalloc(sizeof(robj *) * *argv_len);
         *argv_len_sum = 0;
 
-        /* Per-slot network bytes-in calculation.
+        /* Network bytes-in calculation.
          *
          * We calculate and store the current command's ingress bytes under
-         * c->net_input_bytes_curr_cmd, for which its per-slot aggregation is deferred
-         * until c->slot is parsed later within processCommand().
+         * c->net_input_bytes_curr_cmd, which is reported by the commandlog.
          *
          * Calculation: For multi bulk buffer, we accumulate four factors, namely;
          *
@@ -4361,7 +4271,6 @@ void commandProcessed(client *c) {
 
     c->flag.pending_command = 0;
     reqresAppendResponse(c);
-    clusterSlotStatsAddNetworkBytesInForUserClient(c);
     resetClient(c);
 
     if (!c->repl_data) return;
@@ -4390,14 +4299,7 @@ void commandProcessed(client *c) {
         long long applied = c->repl_data->reploff - prev_offset;
         if (applied) {
             char *stream = c->querybuf + c->repl_data->repl_applied;
-            if (c->slot_migration_job) {
-                /* What was applied ends with a command (or EXEC), so the db
-                 * of the client is the one the proxied stream ends in. */
-                replicationFeedStreamFromSlotImport(c->repl_data->repl_applied_dbid, c->db->id, stream, applied);
-                c->repl_data->repl_applied_dbid = c->db->id;
-            } else {
-                replicationFeedStreamFromPrimaryStream(stream, applied);
-            }
+            replicationFeedStreamFromPrimaryStream(stream, applied);
             c->repl_data->repl_applied += applied;
         }
     }
@@ -4589,7 +4491,6 @@ static bool consumeCommandQueue(client *c) {
     c->argv_len_sum = p->argv_len_sum;
     c->net_input_bytes_curr_cmd = p->input_bytes;
     c->parsed_cmd = p->cmd;
-    c->slot = p->slot;
     c->qb_applied += p->input_bytes;
     if (queue->off == queue->len) {
         /* The queue is empty. Don't free it here, because if parsing is done in
@@ -4626,12 +4527,7 @@ static int addKeysToIncrFindBatch(client *c,
     initGetKeysResult(&result);
     int numkeys = getKeysFromCommand(cmd, argv, argc, &result);
     if (numkeys) {
-        int kvstore_idx = 0;
-        if (server.cluster_enabled) {
-            robj *first_key = argv[result.keys[0].pos];
-            kvstore_idx = keyHashSlot(objectGetVal(first_key), sdslen(objectGetVal(first_key)));
-        }
-        hashtable *ht = kvstoreGetHashtable(c->db->keys, kvstore_idx);
+        hashtable *ht = kvstoreGetHashtable(c->db->keys, 0);
         if (ht != NULL) {
             for (int i = 0; i < numkeys && num < max; i++) {
                 hashtableIncrementalFindState *incr_state = &incr_states[num++];
@@ -5018,13 +4914,10 @@ sds catClientInfoString(sds s, client *client, int hide_user_data) {
     if (client->flag.unblocked) *p++ = 'u';
     if (clientIsClosing(client)) *p++ = 'A';
     if (client->flag.unix_socket) *p++ = 'U';
-    if (client->flag.readonly) *p++ = 'r';
     if (client->flag.no_evict) *p++ = 'e';
     if (client->flag.no_touch) *p++ = 'T';
     if (client->flag.throttled) *p++ = 'h';
     if (client->flag.import_source) *p++ = 'I';
-    if (client->slot_migration_job && isImportSlotMigrationJob(client->slot_migration_job)) *p++ = 'i';
-    if (client->slot_migration_job && !isImportSlotMigrationJob(client->slot_migration_job)) *p++ = 'E';
     if (connIsPriority(client->conn)) *p++ = 'H';
     if (p == flags) *p++ = 'N';
     *p++ = '\0';
@@ -5249,7 +5142,7 @@ void resetCommand(client *c) {
         flags.replica = 0;
     }
 
-    if (flags.replica || flags.primary || flags.module || c->slot_migration_job) {
+    if (flags.replica || flags.primary || flags.module) {
         addReplyError(c, "can only reset normal client connections");
         return;
     }
@@ -5696,9 +5589,6 @@ static int clientMatchesFlagFilter(client *c, sds flag_filter) {
         case 'U': /* client is connected via a Unix domain socket */
             if (!c->flag.unix_socket) return 0;
             break;
-        case 'r': /* client is in readonly mode against a cluster node */
-            if (!c->flag.readonly) return 0;
-            break;
         case 'e': /* client is excluded from the client eviction mechanism */
             if (!c->flag.no_evict) return 0;
             break;
@@ -5711,12 +5601,6 @@ static int clientMatchesFlagFilter(client *c, sds flag_filter) {
         case 'I': /* Import source flag */
             if (!c->flag.import_source) return 0;
             break;
-        case 'i': /* Slot migration import flag */
-            if (!c->slot_migration_job || !isImportSlotMigrationJob(c->slot_migration_job)) return 0;
-            break;
-        case 'E': /* Slot migration export flag */
-            if (!c->slot_migration_job || isImportSlotMigrationJob(c->slot_migration_job)) return 0;
-            break;
         case 'H': /* High priority connection */
             if (!connIsPriority(c->conn)) return 0;
             break;
@@ -5726,9 +5610,9 @@ static int clientMatchesFlagFilter(client *c, sds flag_filter) {
                 c->flag.tracking_broken_redir || c->flag.tracking_bcast ||
                 c->flag.dirty_cas || c->flag.close_after_reply ||
                 c->flag.unblocked || clientIsClosing(c) ||
-                c->flag.unix_socket || c->flag.readonly ||
+                c->flag.unix_socket ||
                 c->flag.no_evict || c->flag.no_touch || c->flag.throttled ||
-                c->flag.import_source || c->slot_migration_job ||
+                c->flag.import_source ||
                 connIsPriority(c->conn)) {
                 return 0;
             }
@@ -6476,10 +6360,7 @@ void helloCommand(client *c) {
     addReplyLongLong(c, c->id);
 
     addReplyBulkCString(c, "mode");
-    if (server.cluster_enabled)
-        addReplyBulkCString(c, "cluster");
-    else
-        addReplyBulkCString(c, "standalone");
+    addReplyBulkCString(c, "standalone");
 
     addReplyBulkCString(c, "role");
     addReplyBulkCString(c, server.primary_host ? "replica" : "master");
@@ -6766,8 +6647,6 @@ char *getClientTypeName(int client_class) {
     case CLIENT_TYPE_REPLICA: return "slave";
     case CLIENT_TYPE_PUBSUB: return "pubsub";
     case CLIENT_TYPE_PRIMARY: return "master";
-    case CLIENT_TYPE_SLOT_IMPORT: return "slot-import";
-    case CLIENT_TYPE_SLOT_EXPORT: return "slot-export";
     default: return NULL;
     }
 }
@@ -6791,12 +6670,6 @@ int checkClientOutputBufferLimits(client *c) {
     /* For the purpose of output buffer limiting, primaries are handled
      * like normal clients. */
     if (class == CLIENT_TYPE_PRIMARY) class = CLIENT_TYPE_NORMAL;
-
-    /* Slot import clients are treated as normal as well */
-    if (class == CLIENT_TYPE_SLOT_IMPORT) class = CLIENT_TYPE_NORMAL;
-
-    /* Slot export clients are treated as replicas */
-    if (class == CLIENT_TYPE_SLOT_EXPORT) class = CLIENT_TYPE_REPLICA;
 
     /* Note that it doesn't make sense to set the replica clients output buffer
      * limit lower than the repl-backlog-size config (partial sync will succeed
@@ -6921,8 +6794,6 @@ char *getPausedReason(pause_purpose purpose) {
         return "shutdown_in_progress";
     case PAUSE_DURING_FAILOVER:
         return "failover_in_progress";
-    case PAUSE_DURING_SLOT_MIGRATION:
-        return "slot_migration_in_progress";
     case NUM_PAUSE_PURPOSES:
         return "none";
     default:
@@ -7003,9 +6874,6 @@ static void pauseClientsByClient(mstime_t endTime, int isPauseClientAll) {
  * A main use case of this function is to allow pausing replication traffic
  * so that a failover without data loss to occur. Replicas will continue to receive
  * traffic to facilitate this functionality.
- *
- * This function is also internally used by Cluster for the manual
- * failover procedure implemented by CLUSTER FAILOVER.
  *
  * The function always succeed, even if there is already a pause in progress.
  * The new paused_actions of a given 'purpose' will override the old ones and
@@ -7342,8 +7210,8 @@ void testOnlyBackupAndUpdateClientArgv(client *c, int new_argc, robj **new_argv)
     backupAndUpdateClientArgv(c, new_argc, new_argv);
 }
 
-size_t testOnlyUpsertPayloadHeader(char *buf, size_t *bufpos, payloadHeader **last_header, uint8_t type, size_t len, int slot, size_t available) {
-    return upsertPayloadHeader(buf, bufpos, last_header, type, len, slot, 0, available);
+size_t testOnlyUpsertPayloadHeader(char *buf, size_t *bufpos, payloadHeader **last_header, uint8_t type, size_t len, size_t available) {
+    return upsertPayloadHeader(buf, bufpos, last_header, type, len, 0, available);
 }
 
 int testOnlyIsCopyAvoidPreferred(client *c, robj *obj) {

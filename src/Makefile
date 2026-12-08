@@ -505,7 +505,6 @@ SERVER_NAME=$(ENGINE_NAME)-server$(PROG_SUFFIX)
 ENGINE_TRACE_OBJ = \
     trace/trace.o \
     trace/trace_aof.o \
-    trace/trace_cluster.o \
     trace/trace_commands.o \
     trace/trace_db.o \
     trace/trace_rdb.o \
@@ -523,10 +522,6 @@ ENGINE_SERVER_OBJ = \
     blocked.o \
     call_reply.o \
     childinfo.o \
-    cluster.o \
-    cluster_legacy.o \
-    cluster_migrateslots.o \
-    cluster_slot_stats.o \
     commandlog.o \
     commands.o \
     compression.o \
@@ -535,8 +530,6 @@ ENGINE_SERVER_OBJ = \
     compression_stream.o \
     config.o \
     connection.o \
-    crc16.o \
-    crc16_slottable.o \
     crc64.o \
     crccombine.o \
     crcspeed.o \
@@ -645,7 +638,6 @@ ENGINE_CLI_OBJ = \
     anet.o \
     cli_commands.o \
     cli_common.o \
-    crc16.o \
     crc64.o \
     crccombine.o \
     crcspeed.o \
@@ -862,9 +854,6 @@ $(ENGINE_UNIT_GTESTS): $(ENGINE_LIB_NAME)
 
 test-modules: $(SERVER_NAME)
 	@(cd ..; ./runtest-moduleapi $(TEST_OPTIONS))
-
-test-cluster: $(SERVER_NAME) $(ENGINE_CLI_NAME)
-	@(cd ..; ./runtest-cluster $(TEST_OPTIONS))
 
 check: test
 

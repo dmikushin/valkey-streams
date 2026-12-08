@@ -837,7 +837,6 @@ start_server {tags {"tls"}} {
 
             $plain_client CONFIG SET tls-port $tls_port
             $plain_client CONFIG SET tls-replication yes
-            $plain_client CONFIG SET tls-cluster yes
             if {$::tls_module} {
                 # Force TLS module to refresh cert info after re-enable.
                 set cert [lindex [$plain_client config get tls-cert-file] 1]
@@ -863,7 +862,6 @@ start_server {tags {"tls"}} {
             $tls_client close
 
             $plain_client CONFIG SET tls-replication no
-            $plain_client CONFIG SET tls-cluster no
             $plain_client CONFIG SET tls-port 0
 
             wait_for_condition 50 100 {
@@ -915,7 +913,6 @@ start_server {tags {"tls"}} {
             $plain_client CONFIG SET port $plain_port
 
             $plain_client CONFIG SET tls-replication no
-            $plain_client CONFIG SET tls-cluster no
             $plain_client CONFIG SET tls-port 0
 
             wait_for_condition 50 100 {
@@ -931,7 +928,6 @@ start_server {tags {"tls"}} {
 
             $plain_client CONFIG SET tls-port $tls_port
             $plain_client CONFIG SET tls-replication yes
-            $plain_client CONFIG SET tls-cluster yes
             if {$::tls_module} {
                 # Force TLS module to refresh cert info after re-enable.
                 set cert [lindex [$plain_client config get tls-cert-file] 1]

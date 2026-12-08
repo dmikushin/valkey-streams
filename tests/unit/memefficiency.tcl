@@ -713,7 +713,6 @@ run_solo {defrag} {
     }
 
     set standalone_tags [list defrag external:skip standalone]
-    set cluster_tags [list defrag external:skip cluster]
     set aof_overrides [list appendonly yes auto-aof-rewrite-percentage 0 save "" lazyfree-lazy-user-del no]
     set std_overrides [list appendonly no save "" lazyfree-lazy-user-del no]
 
@@ -730,18 +729,6 @@ run_solo {defrag} {
     lappend tests [list test_tracking_table standalone $std_overrides]
     lappend tests [list test_defrag_later_type_change standalone $std_overrides]
 
-    lappend tests [list test_main_dictionary cluster $std_overrides]
-    lappend tests [list test_eval_scripts cluster $std_overrides]
-    lappend tests [list test_big_hash cluster $std_overrides]
-    lappend tests [list test_big_list cluster $std_overrides]
-    lappend tests [list test_big_set cluster $std_overrides]
-    lappend tests [list test_big_zset_random_score cluster $std_overrides]
-    lappend tests [list test_big_zset_fixed_score cluster $std_overrides]
-    lappend tests [list test_stream cluster $std_overrides]
-    lappend tests [list test_pubsub cluster $std_overrides]
-    lappend tests [list test_tracking_table cluster $std_overrides]
-    lappend tests [list test_defrag_later_type_change cluster $std_overrides]
-
     # set ::verbose 1
 
     set have_defrag 0
@@ -757,13 +744,6 @@ run_solo {defrag} {
             if {$type == "standalone"} {
                 start_server [list tags $standalone_tags overrides $overrides] {
                     $test_proc $type
-                }
-            }
-            if {$type == "cluster"} {
-                start_cluster 1 0 [list tags $cluster_tags overrides $overrides] {
-                    # Note: `start_cluster` passes the code through to another level which requires us
-                    #  to do an uplevel here.  Otherwise, `test_proc` isn't recognized.
-                    uplevel 1 {$test_proc $type}
                 }
             }
         }

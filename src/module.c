@@ -57,20 +57,17 @@
  * -------------------------------------------------------------------------- */
 #include "server.h"
 #include "ordered_index.h"
-#include "cluster.h"
 #include "entry.h"
 #include "commandlog.h"
 #include "rdb.h"
 #include "monotonic.h"
 #include "script.h"
 #include "hdr_histogram.h"
-#include "crc16_slottable.h"
 #include "valkeymodule.h"
 #include "module.h"
 #include "call_reply.h"
 #include "io_threads.h"
 #include "scripting_engine.h"
-#include "cluster_migrateslots.h"
 #include "bgiteration.h"
 #include "forkless.h"
 #include <dlfcn.h>
@@ -1330,7 +1327,6 @@ int64_t commandFlagsFromString(char *s) {
         else if (!strcasecmp(t,"may-replicate")) flags |= CMD_MAY_REPLICATE;
         else if (!strcasecmp(t,"getkeys-api")) flags |= CMD_MODULE_GETKEYS;
         else if (!strcasecmp(t,"getchannels-api")) flags |= CMD_MODULE_GETCHANNELS;
-        else if (!strcasecmp(t,"no-cluster")) flags |= CMD_MODULE_NO_CLUSTER;
         else if (!strcasecmp(t,"no-mandatory-keys")) flags |= CMD_NO_MANDATORY_KEYS;
         else if (!strcasecmp(t,"allow-busy")) flags |= CMD_ALLOW_BUSY;
         else if (!strcasecmp(t,"all-dbs")) flags |= CMD_ALL_DBS;
@@ -1410,11 +1406,6 @@ ValkeyModuleCommand *moduleCreateCommandProxy(struct ValkeyModule *module,
  * * **"getkeys-api"**: The command implements the interface to return
  *                      the arguments that are keys. Used when start/stop/step
  *                      is not enough because of the command syntax.
- * * **"no-cluster"**: The command should not register in Cluster
- *                     since is not designed to work with it because, for
- *                     example, is unable to report the position of the
- *                     keys, programmatically creates key names, or any
- *                     other reason.
  * * **"no-auth"**:    This command can be run by an un-authenticated client.
  *                     Normally this is used by a command that is used
  *                     to authenticate a client.
@@ -1460,7 +1451,6 @@ int VM_CreateCommand(ValkeyModuleCtx *ctx,
     if (!ctx->module->onload) return VALKEYMODULE_ERR;
     int64_t flags = strflags ? commandFlagsFromString((char *)strflags) : 0;
     if (flags == -1) return VALKEYMODULE_ERR;
-    if ((flags & CMD_MODULE_NO_CLUSTER) && server.cluster_enabled) return VALKEYMODULE_ERR;
 
     /* Check if the command name is valid. */
     if (!isCommandNameValid(name)) return VALKEYMODULE_ERR;
@@ -1596,7 +1586,6 @@ int VM_CreateSubcommand(ValkeyModuleCommand *parent,
     if (!parent->module->onload) return VALKEYMODULE_ERR;
     int64_t flags = strflags ? commandFlagsFromString((char *)strflags) : 0;
     if (flags == -1) return VALKEYMODULE_ERR;
-    if ((flags & CMD_MODULE_NO_CLUSTER) && server.cluster_enabled) return VALKEYMODULE_ERR;
 
     struct serverCommand *parent_cmd = parent->serverCmd;
 
@@ -3822,22 +3811,15 @@ int VM_Replicate(ValkeyModuleCtx *ctx, const char *cmdname, const char *fmt, ...
     robj **argv = NULL;
     int argc = 0, flags = 0, j;
     va_list ap;
-    int slot = -1;
 
     /* Reject replication when the server is paused for replica traffic. */
     if (isPausedActions(PAUSE_ACTION_REPLICA)) return VALKEYMODULE_ERR;
 
     bool skip_validation = ctx->module &&
                            (ctx->module->options & VALKEYMODULE_OPTIONS_SKIP_COMMAND_VALIDATION);
-    bool slot_export_in_progress = clusterIsAnySlotExporting();
-    if (!skip_validation || slot_export_in_progress) {
+    if (!skip_validation) {
         cmd = lookupCommandByCString((char *)cmdname);
-        if (!cmd) {
-            if (!skip_validation) return VALKEYMODULE_ERR;
-            /* For modules that skip validation, instead of making them fail
-             * only when a slot migration is active, we just fail the migration. */
-            clusterFailAllSlotExportsWithMessage("A module replicated an unknown command");
-        }
+        if (!cmd) return VALKEYMODULE_ERR;
     }
 
     /* Create the client and dispatch the command. */
@@ -3846,14 +3828,6 @@ int VM_Replicate(ValkeyModuleCtx *ctx, const char *cmdname, const char *fmt, ...
     va_end(ap);
     if (argv == NULL) return VALKEYMODULE_ERR;
 
-    if (cmd && slot_export_in_progress) {
-        int read_flags;
-        slot = clusterSlotByCommand(cmd, argv, argc, &read_flags);
-        if (slot == -1 && read_flags & READ_FLAGS_CROSSSLOT) {
-            clusterFailAllSlotExportsWithMessage("A module replicated a cross-slot command");
-        }
-    }
-
     /* Select the propagation target. Usually is AOF + replicas, however
      * the caller can exclude one or the other using the "A" or "R"
      * modifiers. */
@@ -3861,7 +3835,7 @@ int VM_Replicate(ValkeyModuleCtx *ctx, const char *cmdname, const char *fmt, ...
     if (!(flags & VALKEYMODULE_CALL_ARGV_NO_AOF)) target |= PROPAGATE_AOF;
     if (!(flags & VALKEYMODULE_CALL_ARGV_NO_REPLICAS)) target |= PROPAGATE_REPL;
 
-    alsoPropagate(ctx->client->db->id, argv, argc, target, slot);
+    alsoPropagate(ctx->client->db->id, argv, argc, target);
 
     /* Release the argv. */
     for (j = 0; j < argc; j++) decrRefCount(argv[j]);
@@ -3887,7 +3861,7 @@ int VM_ReplicateVerbatim(ValkeyModuleCtx *ctx) {
     /* Reject replication when the server is paused for replica traffic. */
     if (isPausedActions(PAUSE_ACTION_REPLICA)) return VALKEYMODULE_ERR;
 
-    alsoPropagate(ctx->client->db->id, ctx->client->argv, ctx->client->argc, PROPAGATE_AOF | PROPAGATE_REPL, ctx->client->slot);
+    alsoPropagate(ctx->client->db->id, ctx->client->argv, ctx->client->argc, PROPAGATE_AOF | PROPAGATE_REPL);
     server.dirty++;
     return VALKEYMODULE_OK;
 }
@@ -3970,7 +3944,6 @@ int modulePopulateClientInfoStructure(void *ci, client *client, int structver) {
     if (client->flag.tracking) ci1->flags |= VALKEYMODULE_CLIENTINFO_FLAG_TRACKING;
     if (client->flag.blocked) ci1->flags |= VALKEYMODULE_CLIENTINFO_FLAG_BLOCKED;
     if (client->conn->type == connectionTypeTls()) ci1->flags |= VALKEYMODULE_CLIENTINFO_FLAG_SSL;
-    if (client->flag.readonly) ci1->flags |= VALKEYMODULE_CLIENTINFO_FLAG_READONLY;
     if (client->flag.primary) ci1->flags |= VALKEYMODULE_CLIENTINFO_FLAG_PRIMARY;
     if (client->flag.replica) ci1->flags |= VALKEYMODULE_CLIENTINFO_FLAG_REPLICA;
     if (client->flag.monitor) ci1->flags |= VALKEYMODULE_CLIENTINFO_FLAG_MONITOR;
@@ -4118,13 +4091,13 @@ int VM_SetClientNameById(uint64_t id, ValkeyModuleString *name) {
 /* Publish a message to subscribers (see PUBLISH command). */
 int VM_PublishMessage(ValkeyModuleCtx *ctx, ValkeyModuleString *channel, ValkeyModuleString *message) {
     UNUSED(ctx);
-    return pubsubPublishMessageAndPropagateToCluster(channel, message, 0);
+    return pubsubPublishMessage(channel, message, 0);
 }
 
 /* Publish a message to shard-subscribers (see SPUBLISH command). */
 int VM_PublishMessageShard(ValkeyModuleCtx *ctx, ValkeyModuleString *channel, ValkeyModuleString *message) {
     UNUSED(ctx);
-    return pubsubPublishMessageAndPropagateToCluster(channel, message, 1);
+    return pubsubPublishMessage(channel, message, 1);
 }
 
 /* Return the currently selected DB.
@@ -4218,15 +4191,10 @@ int VM_GetContextFlags(ValkeyModuleCtx *ctx) {
     if (ctx) {
         if (ctx->client) {
             if (ctx->client->flag.deny_blocking) flags |= VALKEYMODULE_CTX_FLAGS_DENY_BLOCKING;
-            /* Module command received from PRIMARY or slot import, is replicated. */
+            /* Module command received from PRIMARY is replicated. */
             if (isReplicatedClient(ctx->client)) flags |= VALKEYMODULE_CTX_FLAGS_REPLICATED;
             if (ctx->client->resp == 3) {
                 flags |= VALKEYMODULE_CTX_FLAGS_RESP3;
-            }
-            if (ctx->client->slot_migration_job && isImportSlotMigrationJob(ctx->client->slot_migration_job)) {
-                flags |= VALKEYMODULE_CTX_FLAGS_SLOT_IMPORT_CLIENT;
-            } else if (ctx->client->slot_migration_job) {
-                flags |= VALKEYMODULE_CTX_FLAGS_SLOT_EXPORT_CLIENT;
             }
         }
 
@@ -4240,8 +4208,6 @@ int VM_GetContextFlags(ValkeyModuleCtx *ctx) {
     if (scriptIsRunning()) flags |= VALKEYMODULE_CTX_FLAGS_LUA;
 
     if (server.in_exec) flags |= VALKEYMODULE_CTX_FLAGS_MULTI;
-
-    if (server.cluster_enabled) flags |= VALKEYMODULE_CTX_FLAGS_CLUSTER;
 
     if (server.async_loading)
         flags |= VALKEYMODULE_CTX_FLAGS_ASYNC_LOADING;
@@ -6972,40 +6938,6 @@ static void moduleCallCommandHelper(ValkeyModuleCtx *ctx, client *c, robj **argv
         }
     }
 
-    /* If this is a Cluster node, we need to make sure the module is not
-     * trying to access non-local keys, with the exception of commands
-     * received from our primary. */
-    if (server.cluster_enabled && !mustObeyClient(ctx->client)) {
-        int error_code;
-        /* Duplicate relevant flags in the module client. */
-        c->flag.readonly = ctx->client->flag.readonly;
-        c->flag.asking = ctx->client->flag.asking;
-        c->slot = clusterSlotByCommand(c->cmd, c->argv, c->argc, &c->read_flags);
-        if (getNodeByQuery(c, &error_code) != getMyClusterNode()) {
-            serverAssert(reply_error_msg == NULL);
-            if (error_code == CLUSTER_REDIR_DOWN_RO_STATE) {
-                if (error_as_call_replies) {
-                    reply_error_msg = sdscatfmt(sdsempty(),
-                                                "Can not execute a write command '%S' while the cluster is down and readonly",
-                                                c->cmd->fullname);
-                }
-                errno = EROFS;
-            } else if (error_code == CLUSTER_REDIR_DOWN_STATE) {
-                if (error_as_call_replies) {
-                    reply_error_msg = sdscatfmt(sdsempty(), "Can not execute a command '%S' while the cluster is down",
-                                                c->cmd->fullname);
-                }
-                errno = ENETDOWN;
-            } else {
-                if (error_as_call_replies) {
-                    reply_error_msg = sdsnew("Attempted to access a non local key in a cluster node");
-                }
-                errno = EPERM;
-            }
-            goto cleanup;
-        }
-    }
-
     /* Script mode tests */
     if (flags & VALKEYMODULE_CALL_ARGV_SCRIPT_MODE) {
         /* A write command, on an RO command or an RO script is rejected ASAP.
@@ -7071,21 +7003,6 @@ static void moduleCallCommandHelper(ValkeyModuleCtx *ctx, client *c, robj **argv
             goto cleanup;
         }
 
-        if (is_running_script && server.cluster_enabled && !mustObeyClient(ctx->client)) {
-            if (c->slot != -1 && !scriptAllowsCrossSlot()) {
-                if (scriptGetSlot() == -1) {
-                    scriptSetSlot(c->slot);
-                } else if (scriptGetSlot() != c->slot) {
-                    errno = ESPIPE;
-                    if (error_as_call_replies) {
-                        reply_error_msg = sdsnew("Script attempted to access keys that do not hash to the same slot");
-                    }
-                    goto cleanup;
-                }
-            }
-
-            scriptSetOriginalClientSlot(c->slot);
-        }
     }
 
     if (flags & VALKEYMODULE_CALL_ARGV_DRY_RUN) {
@@ -7181,9 +7098,6 @@ cleanup:
     }
 
     if (ctx->module) ctx->module->in_call--;
-    if (is_running_script) {
-        scriptClusterSlotStatsInvalidateSlotIfApplicable();
-    }
 }
 
 /* Low-level API to call any command from modules.
@@ -7889,26 +7803,6 @@ int moduleAllModulesHandleReplAsyncLoad(void) {
         }
     }
     return 1;
-}
-
-int moduleVerifyAllAllowAtomicSlotMigrationOrReply(client *c) {
-    if (listLength(modules) == 0) return C_OK;
-
-    listIter li;
-    listNode *ln;
-
-    listRewind(modules, &li);
-    while ((ln = listNext(&li)) != NULL) {
-        struct ValkeyModule *module = listNodeValue(ln);
-        if (!(module->options & VALKEYMODULE_OPTIONS_HANDLE_ATOMIC_SLOT_MIGRATION)) {
-            addReplyErrorFormat(c, "The module %s does not support atomic slot migrations. "
-                                   "Please ensure all modules have declared support for "
-                                   "atomic slot migration and try again",
-                                module->name);
-            return C_ERR;
-        }
-    }
-    return C_OK;
 }
 
 /* Returns 0 if any loaded module did not declare
@@ -9868,316 +9762,6 @@ void moduleUnsubscribeNotifications(ValkeyModule *module) {
 }
 
 /* --------------------------------------------------------------------------
- * ## Modules Cluster API
- * -------------------------------------------------------------------------- */
-
-/* The Cluster message callback function pointer type. */
-typedef void (*ValkeyModuleClusterMessageReceiver)(ValkeyModuleCtx *ctx,
-                                                   const char *sender_id,
-                                                   uint8_t type,
-                                                   const unsigned char *payload,
-                                                   uint32_t len);
-
-/* This structure identifies a registered caller: it must match a given module
- * ID, for a given message type. The callback function is just the function
- * that was registered as receiver. */
-typedef struct moduleClusterReceiver {
-    uint64_t module_id;
-    ValkeyModuleClusterMessageReceiver callback;
-    struct ValkeyModule *module;
-    struct moduleClusterReceiver *next;
-} moduleClusterReceiver;
-
-typedef struct moduleClusterNodeInfo {
-    int flags;
-    char ip[NET_IP_STR_LEN];
-    int port;
-    char primary_id[40]; /* Only if flags & VALKEYMODULE_NODE_PRIMARY is true. */
-} moduleClusterNodeInfo;
-
-/* We have an array of message types: each bucket is a linked list of
- * configured receivers. The array covers the full uint8_t range, so
- * every valid cluster message type (0..255) has a bucket. */
-#define NUM_CLUSTER_MESSAGE_TYPES (UINT8_MAX + 1)
-static moduleClusterReceiver *clusterReceivers[NUM_CLUSTER_MESSAGE_TYPES];
-
-/* Dispatch the message to the right module receiver. */
-void moduleCallClusterReceivers(const char *sender_id,
-                                uint64_t module_id,
-                                uint8_t type,
-                                const unsigned char *payload,
-                                uint32_t len) {
-    moduleClusterReceiver *r = clusterReceivers[type];
-    while (r) {
-        if (r->module_id == module_id) {
-            ValkeyModuleCtx ctx;
-            moduleCreateContext(&ctx, r->module, VALKEYMODULE_CTX_TEMP_CLIENT);
-            r->callback(&ctx, sender_id, type, payload, len);
-            moduleFreeContext(&ctx);
-            return;
-        }
-        r = r->next;
-    }
-}
-
-/* Register a callback receiver for cluster messages of type 'type'. If there
- * was already a registered callback, this will replace the callback function
- * with the one provided; otherwise, if the callback is set to NULL and there
- * is already a callback for this function, the callback is unregistered
- * (so this API call is also used in order to delete the receiver).
- *
- * When a message of this type is received, the registered callback function
- * will be invoked with details, including the 40-byte node ID of the sender.
- *
- * In Valkey 8.1 and later, the node ID is null-terminated. Prior to 8.1, it was
- * not null-terminated.
- *
- * Note: Old versions of Valkey could not handle type 255. This was fixed in
- * 9.1.2, 9.0.6, 8.1.10, 8.0.11 and 7.2.15. */
-void VM_RegisterClusterMessageReceiver(ValkeyModuleCtx *ctx,
-                                       uint8_t type,
-                                       ValkeyModuleClusterMessageReceiver callback) {
-    if (!server.cluster_enabled) return;
-
-    uint64_t module_id = moduleTypeEncodeId(ctx->module->name, 0);
-    moduleClusterReceiver *r = clusterReceivers[type], *prev = NULL;
-    while (r) {
-        if (r->module_id == module_id) {
-            /* Found! Set or delete. */
-            if (callback) {
-                r->callback = callback;
-            } else {
-                /* Delete the receiver entry if the user is setting
-                 * it to NULL. Just unlink the receiver node from the
-                 * linked list. */
-                if (prev)
-                    prev->next = r->next;
-                else
-                    clusterReceivers[type] = r->next;
-                zfree(r);
-            }
-            return;
-        }
-        prev = r;
-        r = r->next;
-    }
-
-    /* Not found, let's add it. */
-    if (callback) {
-        r = zmalloc(sizeof(*r));
-        r->module_id = module_id;
-        r->module = ctx->module;
-        r->callback = callback;
-        r->next = clusterReceivers[type];
-        clusterReceivers[type] = r;
-    }
-}
-
-/* Send a message to all the nodes in the cluster if `target` is NULL; otherwise,
- * at the specified target, which is a VALKEYMODULE_NODE_ID_LEN bytes node ID, as
- * returned by the receiver callback or by the nodes iteration functions.
- *
- * In Valkey 8.1 and later, the cluster protocol overhead for this message is
- * ~30B, to compare with earlier versions where it's ~2KB.
- *
- * The function returns VALKEYMODULE_OK if the message was successfully sent,
- * otherwise if the node is not connected or such node ID does not map to any
- * known cluster node, VALKEYMODULE_ERR is returned. */
-int VM_SendClusterMessage(ValkeyModuleCtx *ctx, const char *target_id, uint8_t type, const char *msg, uint32_t len) {
-    if (!server.cluster_enabled) return VALKEYMODULE_ERR;
-    uint64_t module_id = moduleTypeEncodeId(ctx->module->name, 0);
-    if (clusterSendModuleMessageToTarget(target_id, module_id, type, msg, len) == C_OK)
-        return VALKEYMODULE_OK;
-    else
-        return VALKEYMODULE_ERR;
-}
-
-/* Return an array of string pointers, each string pointer points to a cluster
- * node ID of exactly VALKEYMODULE_NODE_ID_LEN bytes (without any null term).
- * The number of returned node IDs is stored into `*numnodes`.
- * However if this function is called by a module not running an an
- * instance with Cluster enabled, NULL is returned instead.
- *
- * The IDs returned can be used with ValkeyModule_GetClusterNodeInfo() in order
- * to get more information about single node.
- *
- * The array returned by this function must be freed using the function
- * ValkeyModule_FreeClusterNodesList().
- *
- * Example:
- *
- *     size_t count, j;
- *     char **ids = ValkeyModule_GetClusterNodesList(ctx,&count);
- *     for (j = 0; j < count; j++) {
- *         ValkeyModule_Log(ctx,"notice","Node %.*s",
- *             VALKEYMODULE_NODE_ID_LEN,ids[j]);
- *     }
- *     ValkeyModule_FreeClusterNodesList(ids);
- */
-char **VM_GetClusterNodesList(ValkeyModuleCtx *ctx, size_t *numnodes) {
-    UNUSED(ctx);
-
-    if (!server.cluster_enabled) return NULL;
-    return getClusterNodesList(numnodes);
-}
-
-/* Free the node list obtained with ValkeyModule_GetClusterNodesList. */
-void VM_FreeClusterNodesList(char **ids) {
-    if (ids == NULL) return;
-    for (int j = 0; ids[j]; j++) zfree(ids[j]);
-    zfree(ids);
-}
-
-/* Return this node ID (VALKEYMODULE_CLUSTER_ID_LEN bytes) or NULL if the cluster
- * is disabled. */
-const char *VM_GetMyClusterID(void) {
-    if (!server.cluster_enabled) return NULL;
-    return clusterNodeGetName(getMyClusterNode());
-}
-
-/* Return the number of nodes in the cluster, regardless of their state
- * (handshake, noaddress, ...) so that the number of active nodes may actually
- * be smaller, but not greater than this number. If the instance is not in
- * cluster mode, zero is returned. */
-size_t VM_GetClusterSize(void) {
-    if (!server.cluster_enabled) return 0;
-    return getClusterSize();
-}
-
-int moduleGetClusterNodeInfoForClient(ValkeyModuleCtx *ctx,
-                                      client *c,
-                                      const char *node_id,
-                                      char *ip,
-                                      char *primary_id,
-                                      int *port,
-                                      int *flags);
-
-/* Populate the specified info for the node having as ID the specified 'id',
- * then returns VALKEYMODULE_OK. Otherwise, if the format of node ID is invalid
- * or the node ID does not exist from the POV of this local node, VALKEYMODULE_ERR
- * is returned.
- *
- * The arguments `ip`, `primary_id`, `port` and `flags` can be NULL in case we don't
- * need to populate back certain info. If an `ip` and `primary_id` (only populated
- * if the instance is a replica) are specified, they point to buffers holding
- * at least VALKEYMODULE_NODE_ID_LEN bytes. The strings written back as `ip`
- * and `primary_id` are not null terminated.
- *
- * The list of flags reported is the following:
- *
- * * VALKEYMODULE_NODE_MYSELF:       This node
- * * VALKEYMODULE_NODE_PRIMARY:      The node is a primary
- * * VALKEYMODULE_NODE_REPLICA:      The node is a replica
- * * VALKEYMODULE_NODE_PFAIL:        We see the node as failing
- * * VALKEYMODULE_NODE_FAIL:         The cluster agrees the node is failing
- * * VALKEYMODULE_NODE_NOFAILOVER:   The replica is configured to never failover
- */
-int VM_GetClusterNodeInfo(ValkeyModuleCtx *ctx, const char *id, char *ip, char *primary_id, int *port, int *flags) {
-    return moduleGetClusterNodeInfoForClient(ctx, NULL, id, ip, primary_id, port, flags);
-}
-
-/* Like VM_GetClusterNodeInfo(), but returns IP address specifically for the given
- * client, depending on whether the client is connected over IPv4 or IPv6.
- *
- * See also VM_GetClientId(). */
-int VM_GetClusterNodeInfoForClient(ValkeyModuleCtx *ctx,
-                                   uint64_t client_id,
-                                   const char *node_id,
-                                   char *ip,
-                                   char *primary_id,
-                                   int *port,
-                                   int *flags) {
-    client *c = lookupClientByID(client_id);
-    if (c == NULL) return VALKEYMODULE_ERR;
-    return moduleGetClusterNodeInfoForClient(ctx, c, node_id, ip, primary_id, port, flags);
-}
-
-
-int moduleGetClusterNodeInfoForClient(ValkeyModuleCtx *ctx,
-                                      client *c,
-                                      const char *node_id,
-                                      char *ip,
-                                      char *primary_id,
-                                      int *port,
-                                      int *flags) {
-    UNUSED(ctx);
-
-    clusterNode *node = clusterLookupNode(node_id, strlen(node_id));
-    if (node == NULL || clusterNodePending(node)) {
-        return VALKEYMODULE_ERR;
-    }
-
-    if (ip) valkey_strlcpy(ip, clusterNodeIp(node, c), NET_IP_STR_LEN);
-
-    if (primary_id) {
-        /* If the information is not available, the function will set the
-         * field to zero bytes, so that when the field can't be populated the
-         * function kinda remains predictable. */
-        if (clusterNodeIsReplica(node) && clusterNodeGetPrimary(node))
-            memcpy(primary_id, clusterNodeGetName(clusterNodeGetPrimary(node)), VALKEYMODULE_NODE_ID_LEN);
-        else
-            memset(primary_id, 0, VALKEYMODULE_NODE_ID_LEN);
-    }
-    if (port) *port = clusterNodeClientPort(node, server.tls_cluster, c);
-
-    /* As usually we have to remap flags for modules, in order to ensure
-     * we can provide binary compatibility. */
-    if (flags) {
-        *flags = 0;
-        if (clusterNodeIsMyself(node)) *flags |= VALKEYMODULE_NODE_MYSELF;
-        if (clusterNodeIsPrimary(node)) *flags |= VALKEYMODULE_NODE_PRIMARY;
-        if (clusterNodeIsReplica(node)) *flags |= VALKEYMODULE_NODE_REPLICA;
-        if (clusterNodeTimedOut(node)) *flags |= VALKEYMODULE_NODE_PFAIL;
-        if (clusterNodeIsFailing(node)) *flags |= VALKEYMODULE_NODE_FAIL;
-        if (clusterNodeIsNoFailover(node)) *flags |= VALKEYMODULE_NODE_NOFAILOVER;
-    }
-    return VALKEYMODULE_OK;
-}
-
-/* Set Cluster flags in order to change the normal behavior of
- * Cluster, especially with the goal of disabling certain functions.
- * This is useful for modules that use the Cluster API in order to create
- * a different distributed system, but still want to use the Cluster
- * message bus. Flags that can be set:
- *
- * * CLUSTER_MODULE_FLAG_NO_FAILOVER
- * * CLUSTER_MODULE_FLAG_NO_REDIRECTION
- *
- * With the following effects:
- *
- * * NO_FAILOVER: prevent Cluster replicas from failing over a dead primary.
- *                Also disables the replica migration feature.
- *
- * * NO_REDIRECTION: Every node will accept any key, without trying to perform
- *                   partitioning according to the Cluster algorithm.
- *                   Slots information will still be propagated across the
- *                   cluster, but without effect. */
-void VM_SetClusterFlags(ValkeyModuleCtx *ctx, uint64_t flags) {
-    UNUSED(ctx);
-    if (flags & VALKEYMODULE_CLUSTER_FLAG_NO_FAILOVER) server.cluster_module_flags |= CLUSTER_MODULE_FLAG_NO_FAILOVER;
-    if (flags & VALKEYMODULE_CLUSTER_FLAG_NO_REDIRECTION)
-        server.cluster_module_flags |= CLUSTER_MODULE_FLAG_NO_REDIRECTION;
-}
-
-/* Returns the cluster slot of a key, similar to the `CLUSTER KEYSLOT` command.
- * This function works even if cluster mode is not enabled. */
-unsigned int VM_ClusterKeySlotC(const char *key, size_t keylen) {
-    return keyHashSlot(key, keylen);
-}
-
-/* Like VM_ClusterKeySlotC() but gets the key as a ValkeyModuleString. */
-unsigned int VM_ClusterKeySlot(ValkeyModuleString *key) {
-    return VM_ClusterKeySlotC(objectGetVal(key), sdslen(objectGetVal(key)));
-}
-
-/* Returns a short string that can be used as a key or as a hash tag in a key,
- * such that the key maps to the given cluster slot. Returns NULL if slot is not
- * a valid slot. */
-const char *VM_ClusterCanonicalKeyNameInSlot(unsigned int slot) {
-    return (slot < CLUSTER_SLOTS) ? crc16_slot_table[slot] : NULL;
-}
-
-/* --------------------------------------------------------------------------
  * ## Modules Timers API
  *
  * Module timers are a high precision "green timers" abstraction where
@@ -11918,7 +11502,7 @@ void moduleCallCommandFilters(client *c) {
     const bool argc_changed = (c->argc != pre_filter_argc);
 
     if (command_changed || argc_changed) {
-        /* Reset and lookup the command and cluster slot again. */
+        /* Reset and lookup the command again. */
         unprepareCommand(c);
         prepareCommand(c);
     }
@@ -13804,30 +13388,6 @@ void moduleUnregisterCommands(struct ValkeyModule *module) {
     invalidateCommandCache();
 }
 
-/* Remove every cluster message receiver that belongs to the given module. */
-static void moduleUnregisterClusterReceivers(ValkeyModule *module) {
-    if (!server.cluster_enabled) return;
-
-    for (int type = 0; type < NUM_CLUSTER_MESSAGE_TYPES; type++) {
-        moduleClusterReceiver *r = clusterReceivers[type], *prev = NULL;
-        while (r) {
-            if (r->module == module) {
-                /* Unlink the receiver node from the linked list. A module
-                 * registers at most one receiver per type, so we can stop
-                 * scanning this type as soon as we removed it. */
-                if (prev)
-                    prev->next = r->next;
-                else
-                    clusterReceivers[type] = r->next;
-                zfree(r);
-                break;
-            }
-            prev = r;
-            r = r->next;
-        }
-    }
-}
-
 /* We parse argv to add sds "NAME VALUE" pairs to the server.module_configs_queue list of configs.
  * We also increment the module_argv pointer to just after ARGS if there are args; otherwise,
  * we set it to NULL */
@@ -13880,7 +13440,6 @@ void moduleUnregisterCleanup(ValkeyModule *module) {
     moduleUnsubscribeAllServerEvents(module);
     moduleRemoveConfigs(module);
     moduleUnregisterAuthCBs(module);
-    moduleUnregisterClusterReceivers(module);
 }
 
 /* Common helper for moduleLoad and moduleLoadStatic.
@@ -14001,12 +13560,6 @@ int moduleLoad(const char *path, void **module_argv, int module_argc, int is_loa
     if (server.async_loading) {
         serverLog(LL_WARNING, "Module %s failed to load: cannot load during async replication.", path);
         if (errmsg) *errmsg = "cannot load module during async replication";
-        return C_ERR;
-    }
-
-    if (clusterIsAnySlotImporting() || clusterIsAnySlotExporting()) {
-        serverLog(LL_WARNING, "Module %s failed to load: cannot load during slot migration.", path);
-        if (errmsg) *errmsg = "cannot load module during slot migration";
         return C_ERR;
     }
 
@@ -14331,8 +13884,6 @@ sds genModulesInfoStringRenderModuleOptions(struct ValkeyModule *module) {
         output = sdscat(output, "handle-repl-async-load|");
     if (module->options & VALKEYMODULE_OPTION_NO_IMPLICIT_SIGNAL_MODIFIED)
         output = sdscat(output, "no-implicit-signal-modified|");
-    if (module->options & VALKEYMODULE_OPTIONS_HANDLE_ATOMIC_SLOT_MIGRATION)
-        output = sdscat(output, "handle-atomic-slot-migration|");
     output = sdstrim(output, "|");
     output = sdscat(output, "]");
     return output;
@@ -14953,10 +14504,6 @@ int VM_RdbLoad(ValkeyModuleCtx *ctx, ValkeyModuleRdbStream *stream, int flags) {
      * will prevent COW memory issue. */
     if (isForkBgsaveInProgress()) killRDBChild();
     if (isForklessSaveInProgress()) forklessSaveCancel();
-
-    /* Kill existing slot migration fork as it is saving outdated data. Also killing it
-     * will prevent COW memory issue. */
-    if (server.child_type == CHILD_TYPE_SLOT_MIGRATION) killSlotMigrationChild();
 
     /* rdbLoad() can go back to the networking and process network events. If
      * VM_RdbLoad() is called inside a command callback, we don't want to
@@ -15979,26 +15526,14 @@ void moduleRegisterCoreAPI(void) {
     REGISTER_API(GetNotifyKeyspaceEvents);
     REGISTER_API(SubscribeToKeyspaceEvents);
     REGISTER_API(AddPostNotificationJob);
-    REGISTER_API(RegisterClusterMessageReceiver);
-    REGISTER_API(SendClusterMessage);
-    REGISTER_API(GetClusterNodeInfo);
-    REGISTER_API(GetClusterNodeInfoForClient);
-    REGISTER_API(GetClusterNodesList);
-    REGISTER_API(FreeClusterNodesList);
     REGISTER_API(CreateTimer);
     REGISTER_API(StopTimer);
     REGISTER_API(GetTimerInfo);
-    REGISTER_API(GetMyClusterID);
-    REGISTER_API(GetClusterSize);
     REGISTER_API(GetRandomBytes);
     REGISTER_API(GetRandomHexChars);
     REGISTER_API(BlockedClientDisconnected);
     REGISTER_API(SetDisconnectCallback);
     REGISTER_API(GetBlockedClientHandle);
-    REGISTER_API(SetClusterFlags);
-    REGISTER_API(ClusterKeySlotC);
-    REGISTER_API(ClusterKeySlot);
-    REGISTER_API(ClusterCanonicalKeyNameInSlot);
     REGISTER_API(CreateDict);
     REGISTER_API(FreeDict);
     REGISTER_API(DictSize);

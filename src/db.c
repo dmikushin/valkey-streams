@@ -31,8 +31,6 @@
 #include "listpack.h"
 #include "hotkeys.h"
 #include "ordered_index.h"
-#include "cluster.h"
-#include "cluster_migrateslots.h"
 #include "latency.h"
 #include "script.h"
 #include "functions.h"
@@ -42,7 +40,6 @@
 #include "expire.h"
 #include "bgiteration.h"
 #include "forkless.h"
-#include "crc16_slottable.h"
 #include "bgiteration.h"
 
 /*-----------------------------------------------------------------------------
@@ -85,7 +82,7 @@ static robj *dbFindWithDictIndex(serverDb *db, sds key, int dict_index);
  * expired on replicas even if the primary is lagging expiring our key via DELs
  * in the replication link. */
 robj *lookupKey(serverDb *db, robj *key, int flags) {
-    int dict_index = getKVStoreIndexUsingCachedSlot(objectGetVal(key));
+    int dict_index = 0;
     robj *val = dbFindWithDictIndex(db, objectGetVal(key), dict_index);
     if (val) {
         /* Forcing deletion of expired keys on a replica makes the replica
@@ -210,7 +207,7 @@ void dbUpdateObjectWithVolatileItemsTracking(serverDb *db, robj *o) {
  * If the update_if_existing argument is false, the program is aborted
  * if the key already exists; otherwise, it can fall back to dbOverwrite. */
 static void dbAddInternal(serverDb *db, robj *key, robj **valref, int update_if_existing) {
-    int dict_index = getKVStoreIndexUsingCachedSlot(objectGetVal(key));
+    int dict_index = 0;
     void **oldref = NULL;
     if (update_if_existing) {
         oldref = kvstoreHashtableFindRef(db->keys, dict_index, objectGetVal(key));
@@ -239,50 +236,6 @@ void dbAdd(serverDb *db, robj *key, robj **valref) {
     dbAddInternal(db, key, valref, 0);
 }
 
-/* Returns which dict index should be used with kvstore for a given key, computed from the key itself. */
-int getKVStoreIndexForKey(sds key) {
-    return server.cluster_enabled ? (int)keyHashSlot(key, (int)sdslen(key)) : 0;
-}
-
-/* Same as getKVStoreIndexForKey(), but reuses the slot cached on the client rather than hashing the key.
- * Only valid for keys the currently executing command declared, since the cached slot is that command's. */
-int getKVStoreIndexUsingCachedSlot(sds key) {
-    return server.cluster_enabled ? getCachedKeySlot(key) : 0;
-}
-
-/* Returns the slot cached on the client for the currently executing command, computing it from the key
- * when no cached slot is available. Only valid for keys that command declared: any other key can hash to
- * a different slot, so use keyHashSlot() or getKVStoreIndexForKey() for those. */
-int getCachedKeySlot(sds key) {
-    serverAssert(server.cluster_enabled);
-    /* This is performance optimization that uses pre-set slot id from the current command,
-     * in order to avoid calculation of the key hash.
-     *
-     * This optimization is only used when current_client flag `CLIENT_EXECUTING_COMMAND` is set.
-     * It only gets set during the execution of command under `call` method. Other flows requesting
-     * the key slot would fall back to keyHashSlot.
-     *
-     * Modules and scripts executed on the primary may get replicated as multi-execs that operate on multiple slots,
-     * so we must always recompute the slot for commands coming from the primary or AOF.
-     */
-    if (server.current_client && server.current_client->slot >= 0 && server.current_client->flag.executing_command &&
-        !mustObeyClient(server.current_client) &&
-        server.current_client->cmd &&
-        !(server.current_client->cmd->flags & (CMD_MODULE | CMD_TOUCHES_ARBITRARY_KEYS))) {
-        debugServerAssertWithInfo(server.current_client, NULL,
-                                  (int)keyHashSlot(key, (int)sdslen(key)) == server.current_client->slot);
-        return server.current_client->slot;
-    }
-    int slot = keyHashSlot(key, (int)sdslen(key));
-    /* For the case of commands from clients we must obey, getNodeByQuery() never gets called,
-     * and thus c->slot never gets populated. That said, if this command ends up accessing
-     * a key, we are able to backfill c->slot here, where the key's hash calculation is made. */
-    if (server.current_client && mustObeyClient(server.current_client)) {
-        server.current_client->slot = slot;
-    }
-    return slot;
-}
-
 /* This is a special version of dbAdd() that is used only when loading
  * keys from the RDB file: the key is passed as an SDS string that is
  * copied by the function and freed by the caller.
@@ -294,7 +247,7 @@ int getCachedKeySlot(sds key) {
  * The function returns 1 if the key was added to the database; otherwise, 0 is returned.
  */
 int dbAddRDBLoad(serverDb *db, sds key, robj **valref) {
-    int dict_index = getKVStoreIndexForKey(key);
+    int dict_index = 0;
     hashtablePosition pos;
     if (!kvstoreHashtableFindPositionForInsert(db->keys, dict_index, key, &pos, NULL)) {
         return 0;
@@ -337,7 +290,7 @@ int dbAddRDBLoad(serverDb *db, sds key, robj **valref) {
 static void dbSetValue(serverDb *db, robj *key, robj **valref, int overwrite, void **oldref) {
     robj *val = *valref;
     if (oldref == NULL) {
-        int dict_index = getKVStoreIndexUsingCachedSlot(objectGetVal(key));
+        int dict_index = 0;
         oldref = kvstoreHashtableFindRef(db->keys, dict_index, objectGetVal(key));
     }
     serverAssertWithInfo(NULL, key, oldref != NULL);
@@ -384,7 +337,7 @@ static void dbSetValue(serverDb *db, robj *key, robj **valref, int overwrite, vo
         *oldref = new;
         /* Replace the old value at its location in the expire space. */
         if (expire >= 0) {
-            int dict_index = getKVStoreIndexUsingCachedSlot(objectGetVal(key));
+            int dict_index = 0;
             void **expireref = kvstoreHashtableFindRef(db->expires, dict_index, objectGetVal(key));
             serverAssert(expireref != NULL);
             *expireref = new;
@@ -541,7 +494,7 @@ int dbGenericDeleteWithDictIndex(serverDb *db, robj *key, int async, int flags, 
 
 /* Helper for sync and async delete. */
 int dbGenericDelete(serverDb *db, robj *key, int async, int flags) {
-    int dict_index = getKVStoreIndexForKey(objectGetVal(key));
+    int dict_index = 0;
     return dbGenericDeleteWithDictIndex(db, key, async, flags, dict_index);
 }
 
@@ -549,7 +502,7 @@ int dbGenericDelete(serverDb *db, robj *key, int async, int flags) {
 void dbTrackKeyWithVolatileItems(serverDb *db, robj *o) {
     serverAssert(objectGetKey(o));
     if (objectGetType(o) == OBJ_HASH && hashTypeHasVolatileFields(o)) {
-        int dict_index = getKVStoreIndexForKey(objectGetKey(o));
+        int dict_index = 0;
         kvstoreHashtableAdd(db->keys_with_volatile_items, dict_index, o);
     }
 }
@@ -557,7 +510,7 @@ void dbTrackKeyWithVolatileItems(serverDb *db, robj *o) {
 /* Delete a key from the keys with volatile entries tracking kvstore */
 void dbUntrackKeyWithVolatileItems(serverDb *db, robj *o) {
     serverAssert(objectGetKey(o));
-    int dict_index = getKVStoreIndexForKey(objectGetKey(o));
+    int dict_index = 0;
     kvstoreHashtableDelete(db->keys_with_volatile_items, dict_index, objectGetKey(o));
 }
 
@@ -698,14 +651,6 @@ long long emptyData(int dbnum, int flags, void(callback)(hashtable *)) {
      * Note that we need to call the function while the keys are still
      * there. */
     signalFlushedDb(dbnum, async);
-
-    if (clusterIsAnySlotImporting() || clusterIsAnySlotExporting()) {
-        /* On flush, in progress migrations will be cancelled, and should be
-         * retried by operators. We also may emptyData when reloading an RDB, in
-         * which case we will remove active slot imports. Replicas will get a
-         * new set of slot imports from their primary. */
-        clusterHandleFlushDuringSlotMigration();
-    }
 
     /* Empty the database structure. */
     removed = emptyDbStructure(server.db, dbnum, async, callback);
@@ -851,7 +796,6 @@ void flushAllDataAndResetRDB(int flags) {
     server.dirty += emptyData(-1, flags, NULL);
     if (isForkBgsaveInProgress()) killRDBChild();
     if (isForklessSaveInProgress()) forklessSaveCancel();
-    if (server.child_type == CHILD_TYPE_SLOT_MIGRATION) killSlotMigrationChild();
     if (server.saveparamslen > 0) {
         rdbSaveInfo rsi, *rsiptr;
         rsiptr = rdbPopulateSaveInfo(&rsi);
@@ -976,27 +920,13 @@ void randomkeyCommand(client *c) {
 
 void keysCommand(client *c) {
     sds pattern = objectGetVal(c->argv[1]);
-    int plen = sdslen(pattern), allkeys, pslot = -1;
+    int plen = sdslen(pattern), allkeys;
     unsigned long numkeys = 0;
     void *replylen = addReplyDeferredLen(c);
     allkeys = (pattern[0] == '*' && plen == 1);
-    if (server.cluster_enabled && !allkeys) {
-        pslot = patternHashSlot(pattern, plen);
-        if (pslot != -1 && clusterIsSlotImporting(pslot)) {
-            /* Short circuit if requested slot is being imported. */
-            setDeferredArrayLen(c, replylen, 0);
-            return;
-        }
-    }
-    kvstoreHashtableIterator *kvs_di = NULL;
-    kvstoreIterator *kvs_it = NULL;
-    if (pslot != -1) {
-        kvs_di = kvstoreGetHashtableIterator(c->db->keys, pslot, HASHTABLE_ITER_SAFE);
-    } else {
-        kvs_it = kvstoreIteratorInit(c->db->keys, HASHTABLE_ITER_SAFE);
-    }
+    kvstoreIterator *kvs_it = kvstoreIteratorInit(c->db->keys, HASHTABLE_ITER_SAFE);
     void *next;
-    while (kvs_di ? kvstoreHashtableIteratorNext(kvs_di, &next) : kvstoreIteratorNext(kvs_it, &next)) {
+    while (kvstoreIteratorNext(kvs_it, &next)) {
         robj *val = next;
         sds key = objectGetKey(val);
         if (allkeys || stringmatchlen(pattern, plen, key, sdslen(key), 0)) {
@@ -1007,8 +937,7 @@ void keysCommand(client *c) {
         }
         if (c->flag.close_asap) break;
     }
-    if (kvs_di) kvstoreReleaseHashtableIterator(kvs_di);
-    if (kvs_it) kvstoreIteratorRelease(kvs_it);
+    kvstoreIteratorRelease(kvs_it);
     setDeferredArrayLen(c, replylen, numkeys);
 }
 
@@ -1186,14 +1115,12 @@ char *getObjectTypeName(robj *o) {
     }
 }
 
-/* Parse options for SCAN, HSCAN, SSCAN, ZSCAN and CLUSTERSCAN commands,
+/* Parse options for SCAN, HSCAN, SSCAN and ZSCAN commands,
  * replying with an error on invalid input. */
-int parseScanOptionsOrReply(client *c, robj *o, int start_idx, bool allow_slot, scanOptions *opts) {
+int parseScanOptionsOrReply(client *c, robj *o, int start_idx, scanOptions *opts) {
     *opts = (scanOptions){
         .count = DEFAULT_SCAN_COMMAND_COUNT,
         .type = LLONG_MAX,
-        .input_slot = -1,
-        .match_slot = -1,
     };
 
     for (int i = start_idx; i < c->argc;) {
@@ -1210,7 +1137,6 @@ int parseScanOptionsOrReply(client *c, robj *o, int start_idx, bool allow_slot, 
             opts->pat = objectGetVal(c->argv[i + 1]);
             opts->patlen = sdslen(opts->pat);
             opts->use_pattern = !(opts->patlen == 1 && opts->pat[0] == '*');
-            opts->match_slot = opts->use_pattern && server.cluster_enabled ? patternHashSlot(opts->pat, opts->patlen) : -1;
             i += 2;
         } else if (!strcasecmp(opt, "type") && o == NULL && j >= 2) {
             /* TYPE filter applies to key names only, not to object fields. */
@@ -1235,13 +1161,6 @@ int parseScanOptionsOrReply(client *c, robj *o, int start_idx, bool allow_slot, 
             }
             opts->only_keys = 1;
             i++;
-        } else if (allow_slot && !strcasecmp(opt, "slot") && j >= 2) {
-            if (opts->input_slot != -1) {
-                addReplyError(c, "SLOT option can only be specified once");
-                return C_ERR;
-            }
-            if ((opts->input_slot = getSlotOrReply(c, c->argv[i + 1])) == -1) return C_ERR;
-            i += 2;
         } else {
             addReplyErrorObject(c, shared.syntaxerr);
             return C_ERR;
@@ -1250,20 +1169,15 @@ int parseScanOptionsOrReply(client *c, robj *o, int start_idx, bool allow_slot, 
     return C_OK;
 }
 
-/* This command implements SCAN, HSCAN, SSCAN and CLUSTERSCAN commands.
+/* This command implements SCAN, HSCAN, SSCAN and ZSCAN commands.
  * If object 'o' is passed, then it must be a Hash, Set or Zset object; otherwise,
  * if 'o' is NULL the command will operate on the dictionary associated with
  * the current database.
  *
  * In the case of a Hash object the function returns both the field and value
  * of every element on the Hash.
- *
- * cluster_ctx is used during CLUSTERSCAN to scan a specific slot or range of
- * slots and to return the valid cursor to advance the scan.
  */
-void scanGenericCommandWithOptions(client *c, robj *o, unsigned long long cursor, const scanOptions *opts, const clusterScanCtx *cluster_ctx) {
-    int slot = cluster_ctx ? cluster_ctx->slot : -1;
-    int final_slot = cluster_ctx ? cluster_ctx->final_slot : -1;
+void scanGenericCommandWithOptions(client *c, robj *o, unsigned long long cursor, const scanOptions *opts) {
     vector result;
 
     /* Object must be NULL (to iterate keys names), or the type of the object
@@ -1330,21 +1244,9 @@ void scanGenericCommandWithOptions(client *c, robj *o, unsigned long long cursor
             .only_keys = opts->only_keys,
         };
 
-        /* For regular SCAN in cluster mode, derive the slot from the pattern's hashtag. */
-        if (slot == -1 && o == NULL && opts->use_pattern && server.cluster_enabled) {
-            slot = opts->match_slot;
-            final_slot = slot;
-        }
-        if (slot >= 0) {
-            serverAssert(final_slot >= slot && final_slot < CLUSTER_SLOTS);
-        } else {
-            serverAssert(final_slot == -1);
-        }
         do {
-            /* In cluster mode there is a separate dictionary for each slot.
-             * If cursor is empty, we should try exploring next non-empty slot. */
             if (o == NULL) {
-                cursor = kvstoreScan(c->db->keys, cursor, slot, final_slot, keysScanCallback, NULL, &data);
+                cursor = kvstoreScan(c->db->keys, cursor, -1, -1, keysScanCallback, NULL, &data);
             } else {
                 cursor = hashtableScan(ht, cursor,
                                        use_zset_item_refs ? zsetScanReferenceCallback : hashtableScanCallback, &data);
@@ -1407,20 +1309,7 @@ void scanGenericCommandWithOptions(client *c, robj *o, unsigned long long cursor
     /* Reply to the client. */
     addReplyArrayLen(c, 2);
 
-    /* Handle CLUSTERSCAN prefixing. */
-    if (cursor == 0 && cluster_ctx && cluster_ctx->advance_to_next_slot && final_slot + 1 < CLUSTER_SLOTS) {
-        /* Range mode: advance to next slot outside the current node's range. */
-        sds new_cursor = sdscatfmt(sdsempty(), "0-{%s}-0", crc16_slot_table[final_slot + 1]);
-        addReplyBulkSds(c, new_cursor);
-    } else if (cluster_ctx && cursor != 0) {
-        /* Derive hashtag from the cursor's actual slot for resharding safety.
-         * Works for single slot mode as well. */
-        int actual_slot = (int)(cursor & (CLUSTER_SLOTS - 1));
-        sds new_cursor = sdscatfmt(sdsempty(), "%s-{%s}-%U", cluster_ctx->fp, crc16_slot_table[actual_slot], cursor);
-        addReplyBulkSds(c, new_cursor);
-    } else {
-        addReplyBulkLongLong(c, cursor);
-    }
+    addReplyBulkLongLong(c, cursor);
 
     if (use_zset_item_refs) {
         addReplyArrayLen(c, (long)vectorLen(&result) * (opts->only_keys ? 1 : 2));
@@ -1450,8 +1339,8 @@ void scanGenericCommandWithOptions(client *c, robj *o, unsigned long long cursor
 void scanGenericCommand(client *c, robj *o, unsigned long long cursor) {
     scanOptions opts;
     int start_idx = (o == NULL) ? 2 : 3; /* Skip the key argument if needed. */
-    if (parseScanOptionsOrReply(c, o, start_idx, false, &opts) != C_OK) return;
-    scanGenericCommandWithOptions(c, o, cursor, &opts, NULL);
+    if (parseScanOptionsOrReply(c, o, start_idx, &opts) != C_OK) return;
+    scanGenericCommandWithOptions(c, o, cursor, &opts);
 }
 
 /* The SCAN command completely relies on scanGenericCommand. */
@@ -1490,10 +1379,6 @@ void shutdownCommand(client *c) {
             flags |= SHUTDOWN_FORCE;
         } else if (!strcasecmp(objectGetVal(c->argv[i]), "abort")) {
             abort = 1;
-        } else if (!strcasecmp(objectGetVal(c->argv[i]), "safe")) {
-            flags |= SHUTDOWN_SAFE;
-        } else if (!strcasecmp(objectGetVal(c->argv[i]), "failover")) {
-            flags |= SHUTDOWN_FAILOVER;
         } else {
             addReplyErrorObject(c, shared.syntaxerr);
             return;
@@ -1502,11 +1387,6 @@ void shutdownCommand(client *c) {
     if ((abort && flags != SHUTDOWN_NOFLAGS) || (flags & SHUTDOWN_NOSAVE && flags & SHUTDOWN_SAVE)) {
         /* Illegal combo. */
         addReplyErrorObject(c, shared.syntaxerr);
-        return;
-    }
-
-    if (flags & SHUTDOWN_FAILOVER && !server.cluster_enabled) {
-        addReplyError(c, "SHUTDOWN FAILOVER is only supported in cluster mode.");
         return;
     }
 
@@ -1926,12 +1806,6 @@ void swapMainDbWithTempDb(serverDb **tempDb) {
 void swapdbCommand(client *c) {
     int id1, id2;
 
-    /* Not allowed in cluster mode: atomicity cross shards is challenging in cluster mode. */
-    if (server.cluster_enabled) {
-        addReplyError(c, "SWAPDB is not allowed in cluster mode");
-        return;
-    }
-
     /* Get the two DBs indexes. */
     if (getIntFromObjectOrReply(c, c->argv[1], &id1, "invalid first DB index") != C_OK) return;
 
@@ -1954,7 +1828,7 @@ void swapdbCommand(client *c) {
  *----------------------------------------------------------------------------*/
 
 int removeExpire(serverDb *db, robj *key) {
-    int dict_index = getKVStoreIndexUsingCachedSlot(objectGetVal(key));
+    int dict_index = 0;
     void *popped;
     if (kvstoreHashtablePop(db->expires, dict_index, objectGetVal(key), &popped)) {
         robj *val = popped;
@@ -1980,7 +1854,7 @@ robj *setExpire(client *c, serverDb *db, robj *key, long long when) {
     /* Reuse the object from the main dict in the expire dict. When setting
      * expire in an robj, it's potentially reallocated. We need to updates the
      * pointer(s) to it. */
-    int dict_index = getKVStoreIndexUsingCachedSlot(objectGetVal(key));
+    int dict_index = 0;
     void **valref = kvstoreHashtableFindRef(db->keys, dict_index, objectGetVal(key));
     serverAssertWithInfo(NULL, key, valref != NULL);
     val = *valref;
@@ -1989,7 +1863,7 @@ robj *setExpire(client *c, serverDb *db, robj *key, long long when) {
     robj *newval = objectSetExpire(val, when);
     if (objectGetType(newval) == OBJ_HASH && hashTypeHasVolatileFields(newval)) {
         /* Replace the pointer in the keys_with_volatile_items table without accessing the old pointer. */
-        int dict_index = getKVStoreIndexUsingCachedSlot(objectGetKey(newval));
+        int dict_index = 0;
         hashtable *volatile_items_ht = kvstoreGetHashtable(db->keys_with_volatile_items, dict_index);
         bool replaced = hashtableReplaceReallocatedEntry(volatile_items_ht, val, newval);
         serverAssert(replaced);
@@ -2027,7 +1901,7 @@ long long getExpireWithDictIndex(serverDb *db, robj *key, int dict_index) {
 /* Return the expire time of the specified key, or -1 if no expire
  * is associated with this key (i.e. the key is non volatile) */
 long long getExpire(serverDb *db, robj *key) {
-    int dict_index = getKVStoreIndexForKey(objectGetVal(key));
+    int dict_index = 0;
     return getExpireWithDictIndex(db, key, dict_index);
 }
 
@@ -2046,7 +1920,7 @@ void deleteExpiredKeyAndPropagateWithDictIndex(serverDb *db, robj *keyobj, int d
     latencyTraceIfNeeded(db, expire_del, expire_latency);
     notifyKeyspaceEvent(NOTIFY_EXPIRED, "expired", keyobj, db->id);
     signalModifiedKey(NULL, db, keyobj);
-    propagateDeletion(db, keyobj, server.lazyfree_lazy_expire, dict_index);
+    propagateDeletion(db, keyobj, server.lazyfree_lazy_expire);
     server.stat_expiredkeys++;
 }
 
@@ -2079,12 +1953,12 @@ void deleteExpiredKeyFromOverwriteAndPropagate(client *c, robj *keyobj) {
  * 1. Within call(): Example: Lazy-expire on key access.
  *    In this case the caller doesn't have to do anything
  *    because call() handles server.also_propagate(); or
- * 2. Outside of call(): Example: Active-expire, eviction, slot ownership changed.
+ * 2. Outside of call(): Example: Active-expire, eviction.
  *    In this the caller must remember to call
  *    postExecutionUnitOperations, preferably just after a
  *    single deletion batch, so that DEL/UNLINK will NOT be wrapped
  *    in MULTI/EXEC */
-void propagateDeletion(serverDb *db, robj *key, int lazy, int slot) {
+void propagateDeletion(serverDb *db, robj *key, int lazy) {
     robj *argv[2];
 
     argv[0] = lazy ? shared.unlink : shared.del;
@@ -2094,7 +1968,7 @@ void propagateDeletion(serverDb *db, robj *key, int lazy, int slot) {
      * Even if module executed a command without asking for propagation. */
     int prev_replication_allowed = server.replication_allowed;
     server.replication_allowed = 1;
-    alsoPropagate(db->id, argv, 2, PROPAGATE_AOF | PROPAGATE_REPL, slot);
+    alsoPropagate(db->id, argv, 2, PROPAGATE_AOF | PROPAGATE_REPL);
     server.replication_allowed = prev_replication_allowed;
 }
 
@@ -2106,7 +1980,7 @@ void propagateDeletion(serverDb *db, robj *key, int lazy, int slot) {
  * for the given hash object `o`. It temporarily enables replication (if needed),
  * constructs the command using the field names, and sends it via alsoPropagate().
  * Returns how many fields where propagated */
-int propagateFieldsDeletion(serverDb *db, robj *o, size_t n_fields, robj *fields[], int didx) {
+int propagateFieldsDeletion(serverDb *db, robj *o, size_t n_fields, robj *fields[]) {
     int prev_replication_allowed = server.replication_allowed;
     server.replication_allowed = 1;
 
@@ -2122,7 +1996,7 @@ int propagateFieldsDeletion(serverDb *db, robj *o, size_t n_fields, robj *fields
         argv[argc++] = fields[i];
     }
 
-    alsoPropagate(db->id, argv, argc, PROPAGATE_AOF | PROPAGATE_REPL, didx);
+    alsoPropagate(db->id, argv, argc, PROPAGATE_AOF | PROPAGATE_REPL);
     server.replication_allowed = prev_replication_allowed;
     for (int i = 0; i < argc; i++) {
         decrRefCount(argv[i]);
@@ -2140,7 +2014,7 @@ int propagateFieldsDeletion(serverDb *db, robj *o, size_t n_fields, robj *fields
  *
  * Batching avoids large stack allocations while allowing max_entries to be arbitrarily large.
  * Returns the total number of expired fields removed. */
-size_t dbReclaimExpiredFields(robj *o, serverDb *db, mstime_t now, unsigned long max_entries, int didx) {
+size_t dbReclaimExpiredFields(robj *o, serverDb *db, mstime_t now, unsigned long max_entries) {
     size_t total_expired = 0;
     bool deleteKey = false;
 
@@ -2163,11 +2037,11 @@ size_t dbReclaimExpiredFields(robj *o, serverDb *db, mstime_t now, unsigned long
         robj *keyobj = createStringObjectFromSds(objectGetKey(o));
         /* Note that even though if might have been more efficient to only propagate del in case the key has no more items left,
          * we must keep consistency in order to allow the replica to report hdel notifications before del. */
-        propagateFieldsDeletion(db, o, expired, entries, didx);
+        propagateFieldsDeletion(db, o, expired, entries);
         notifyKeyspaceEvent(NOTIFY_EXPIRED, "hexpired", keyobj, db->id);
         if (deleteKey) {
             dbDelete(db, keyobj);
-            propagateDeletion(db, keyobj, server.lazyfree_lazy_expire, didx);
+            propagateDeletion(db, keyobj, server.lazyfree_lazy_expire);
             notifyKeyspaceEvent(NOTIFY_GENERIC, "del", keyobj, db->id);
             server.dirty++;
         } else {
@@ -2217,7 +2091,7 @@ static int keyIsExpiredWithDictIndex(serverDb *db, robj *key, int dict_index) {
 
 /* Check if the key is expired. */
 int keyIsExpired(serverDb *db, robj *key) {
-    int dict_index = getKVStoreIndexForKey(objectGetVal(key));
+    int dict_index = 0;
     return keyIsExpiredWithDictIndex(db, key, dict_index);
 }
 
@@ -2284,20 +2158,12 @@ static keyStatus expireIfNeededWithDictIndex(serverDb *db, robj *key, robj *val,
  * or returns KEY_DELETED if the key is expired and deleted. */
 static keyStatus expireIfNeeded(serverDb *db, robj *key, robj *val, int flags) {
     if (val != NULL && !objectIsExpired(val)) return KEY_VALID; /* shortcut */
-    int dict_index = getKVStoreIndexForKey(objectGetVal(key));
+    int dict_index = 0;
     return expireIfNeededWithDictIndex(db, key, val, flags, dict_index);
-}
-
-/* CB passed to kvstoreExpand.
- * The purpose is to skip expansion of unused dicts in cluster mode (all
- * dicts not mapped to *my* slots) */
-static int dbExpandSkipSlot(int slot) {
-    return !clusterNodeCoversSlot(clusterNodeGetPrimary(getMyClusterNode()), slot);
 }
 
 /*
  * This function increases size of the main/expires db to match desired number.
- * In cluster mode resizes all individual dictionaries for slots that this node owns.
  *
  * Based on the parameter `try_expand`, appropriate dict expand API is invoked.
  * if try_expand is non-zero, `hashtableTryExpand` is used else `hashtableExpand`.
@@ -2307,19 +2173,7 @@ static int dbExpandSkipSlot(int slot) {
  * signifies that no expansion was performed.
  */
 static int dbExpandGeneric(kvstore *kvs, uint64_t db_size, int try_expand) {
-    bool ret;
-    if (server.cluster_enabled) {
-        /* We don't know exact number of keys that would fall into each slot, but we can
-         * approximate it, assuming even distribution, divide it by the number of slots. */
-        int slots = getMyShardSlotCount();
-        if (slots == 0) return C_OK;
-        db_size = db_size / slots;
-        ret = kvstoreExpand(kvs, db_size, try_expand, dbExpandSkipSlot);
-    } else {
-        ret = kvstoreExpand(kvs, db_size, try_expand, NULL);
-    }
-
-    return ret ? C_OK : C_ERR;
+    return kvstoreExpand(kvs, db_size, try_expand, NULL) ? C_OK : C_ERR;
 }
 
 int dbExpand(serverDb *db, uint64_t db_size, int try_expand) {
@@ -2337,7 +2191,7 @@ static robj *dbFindWithDictIndex(serverDb *db, sds key, int dict_index) {
 }
 
 robj *dbFind(serverDb *db, sds key) {
-    int dict_index = getKVStoreIndexForKey(key);
+    int dict_index = 0;
     return dbFindWithDictIndex(db, key, dict_index);
 }
 
@@ -2348,7 +2202,7 @@ robj *dbFindExpiresWithDictIndex(serverDb *db, sds key, int dict_index) {
 }
 
 robj *dbFindExpires(serverDb *db, sds key) {
-    int dict_index = getKVStoreIndexForKey(key);
+    int dict_index = 0;
     return dbFindExpiresWithDictIndex(db, key, dict_index);
 }
 
@@ -2927,52 +2781,6 @@ int sortGetKeys(struct serverCommand *cmd, robj **argv, int argc, getKeysResult 
     }
     result->numkeys = num + found_store;
     return result->numkeys;
-}
-
-/* This command declares incomplete keys, so the flags are correctly set for this function */
-int migrateGetKeys(struct serverCommand *cmd, robj **argv, int argc, getKeysResult *result) {
-    int i, j, num, first;
-    keyReference *keys;
-    UNUSED(cmd);
-
-    /* Assume the obvious form. */
-    first = 3;
-    num = 1;
-
-    /* But check for the extended one with the KEYS option. */
-    struct {
-        char *name;
-        int skip;
-    } skip_keywords[] = {{"copy", 0}, {"replace", 0}, {"auth", 1}, {"auth2", 2}, {NULL, 0}};
-    if (argc > 6) {
-        for (i = 6; i < argc; i++) {
-            if (!strcasecmp(objectGetVal(argv[i]), "keys")) {
-                if (sdslen(objectGetVal(argv[3])) > 0) {
-                    /* This is a syntax error. So ignore the keys and leave
-                     * the syntax error to be handled by migrateCommand. */
-                    num = 0;
-                } else {
-                    first = i + 1;
-                    num = argc - first;
-                }
-                break;
-            }
-            for (j = 0; skip_keywords[j].name != NULL; j++) {
-                if (!strcasecmp(objectGetVal(argv[i]), skip_keywords[j].name)) {
-                    i += skip_keywords[j].skip;
-                    break;
-                }
-            }
-        }
-    }
-
-    keys = getKeysPrepareResult(result, num);
-    for (i = 0; i < num; i++) {
-        keys[i].pos = first + i;
-        keys[i].flags = CMD_KEY_RW | CMD_KEY_ACCESS | CMD_KEY_DELETE;
-    }
-    result->numkeys = num;
-    return num;
 }
 
 /* Helper function to extract keys from following commands:

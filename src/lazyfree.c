@@ -2,7 +2,6 @@
 #include "ordered_index.h"
 #include "bio.h"
 #include "functions.h"
-#include "cluster.h"
 #include "module.h"
 
 #include <stdatomic.h>
@@ -211,16 +210,11 @@ void freeObjAsync(robj *key, robj *obj, int dbid) {
  * create a new empty set of hash tables and scheduling the old ones for
  * lazy freeing. */
 void emptyDbAsync(serverDb *db) {
-    int slot_count_bits = 0;
     int flags = KVSTORE_ALLOCATE_HASHTABLES_ON_DEMAND;
-    if (server.cluster_enabled) {
-        slot_count_bits = CLUSTER_SLOT_MASK_BITS;
-        flags |= KVSTORE_FREE_EMPTY_HASHTABLES;
-    }
     kvstore *oldkeys = db->keys, *oldexpires = db->expires, *oldkeyswithexpires = db->keys_with_volatile_items;
-    db->keys = kvstoreCreate(&kvstoreKeysHashtableType, slot_count_bits, flags);
-    db->expires = kvstoreCreate(&kvstoreExpiresHashtableType, slot_count_bits, flags);
-    db->keys_with_volatile_items = kvstoreCreate(&kvstoreExpiresHashtableType, slot_count_bits, flags);
+    db->keys = kvstoreCreate(&kvstoreKeysHashtableType, 0, flags);
+    db->expires = kvstoreCreate(&kvstoreExpiresHashtableType, 0, flags);
+    db->keys_with_volatile_items = kvstoreCreate(&kvstoreExpiresHashtableType, 0, flags);
     atomic_fetch_add_explicit(&lazyfree_objects, kvstoreSize(oldkeys), memory_order_relaxed);
     bioCreateLazyFreeJob(lazyfreeFreeDatabase, 3, oldkeys, oldexpires, oldkeyswithexpires);
 }

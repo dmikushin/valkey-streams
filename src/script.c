@@ -29,7 +29,6 @@
 
 #include "server.h"
 #include "script.h"
-#include "cluster_slot_stats.h"
 
 scriptFlag scripts_flags_def[] = {
     {.flag = VMSE_SCRIPT_FLAG_NO_WRITES, .str = "no-writes"},
@@ -142,11 +141,6 @@ int scriptPrepareForRun(scriptRunCtx *run_ctx,
     int obey_client = mustObeyClient(caller);
 
     if (!(script_flags & SCRIPT_FLAG_EVAL_COMPAT_MODE)) {
-        if ((script_flags & SCRIPT_FLAG_NO_CLUSTER) && server.cluster_enabled) {
-            addReplyError(caller, "Can not run script on cluster, 'no-cluster' flag is set.");
-            return C_ERR;
-        }
-
         if (running_stale && !(script_flags & SCRIPT_FLAG_ALLOW_STALE)) {
             addReplyError(caller, "-MASTERDOWN Link with MASTER is down, "
                                   "replica-serve-stale-data is set to 'no' "
@@ -218,7 +212,6 @@ int scriptPrepareForRun(scriptRunCtx *run_ctx,
 
     run_ctx->original_client = caller;
     run_ctx->funcname = funcname;
-    run_ctx->slot = caller->slot;
     run_ctx->original_db = caller->db;
 
     run_ctx->start_time = getMonotonicUs();
@@ -260,8 +253,6 @@ void scriptResetRun(scriptRunCtx *run_ctx) {
     }
 
     run_ctx->original_client->db = run_ctx->original_db;
-
-    run_ctx->slot = -1;
 
     preventCommandPropagation(run_ctx->original_client);
 
@@ -341,34 +332,7 @@ void scriptSetWriteDirtyFlag(void) {
     curr_run_ctx->flags |= SCRIPT_WRITE_DIRTY;
 }
 
-int scriptAllowsCrossSlot(void) {
-    serverAssert(scriptIsRunning());
-    return curr_run_ctx->flags & SCRIPT_ALLOW_CROSS_SLOT;
-}
-
-int scriptGetSlot(void) {
-    serverAssert(scriptIsRunning());
-    return curr_run_ctx->slot;
-}
-
-void scriptSetSlot(int slot) {
-    serverAssert(scriptIsRunning());
-    curr_run_ctx->slot = slot;
-}
-
-void scriptSetOriginalClientSlot(int slot) {
-    serverAssert(scriptIsRunning());
-    curr_run_ctx->original_client->slot = slot;
-}
-
 sds scriptGetRunningEngineName(void) {
     serverAssert(scriptIsRunning());
     return scriptingEngineGetName(curr_run_ctx->engine);
-}
-
-/* For cross-slot scripting, its caller client's slot must be invalidated,
- * such that its slot-stats aggregation is bypassed. */
-void scriptClusterSlotStatsInvalidateSlotIfApplicable(void) {
-    if (!scriptAllowsCrossSlot()) return;
-    curr_run_ctx->original_client->slot = -1;
 }

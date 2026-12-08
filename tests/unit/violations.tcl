@@ -150,7 +150,7 @@ start_server [list overrides [list save ""] ] {
         r mset D1 1 D2 2
         r sort myset by D* get S* store mylist
         r llen mylist
-    } {2} {cluster:skip}
+    } {2} {}
 }
 
 # SORT BY substitution with a set member >= 2^31 bytes.
@@ -167,6 +167,6 @@ start_server [list overrides [list save ""] tags {"sort large-memory"}] {
         # weight_<member> does not exist; the important thing is no crash.
         r sort bigset by weight_* limit 0 0
         r ping
-    } {PONG} {cluster:skip}
+    } {PONG} {}
 }
 } ;# run_solo

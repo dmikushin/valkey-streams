@@ -43,7 +43,6 @@ typedef struct PrefetchCommandsBatch {
     size_t client_count;            /* Number of clients in the current batch */
     size_t max_prefetch_size;       /* Maximum number of keys to prefetch in a batch */
     size_t executed_commands;       /* Number of commands executed in the current batch */
-    int *slots;                     /* Array of slots for each key */
     void **keys;                    /* Array of keys to prefetch in the current batch */
     client **clients;               /* Array of clients in the current batch */
     robj **key_members;             /* Member to prefetch for each key (NULL = no nested prefetch) */
@@ -62,7 +61,6 @@ void freePrefetchCommandsBatch(void) {
     zfree(batch->key_members);
     zfree(batch->keys);
     zfree(batch->keys_tables);
-    zfree(batch->slots);
     zfree(batch->prefetch_info);
     zfree(batch);
     batch = NULL;
@@ -82,7 +80,6 @@ void prefetchCommandsBatchInit(void) {
     batch->key_members = zcalloc(max_prefetch_size * sizeof(robj *));
     batch->keys = zcalloc(max_prefetch_size * sizeof(void *));
     batch->keys_tables = zcalloc(max_prefetch_size * sizeof(hashtable *));
-    batch->slots = zcalloc(max_prefetch_size * sizeof(int));
     batch->prefetch_info = zcalloc(max_prefetch_size * sizeof(KeyPrefetchInfo));
 }
 
@@ -350,7 +347,7 @@ void processClientsCommandsBatch(void) {
 }
 
 /* Get a command's keys and add them to the current prefetching batch. */
-static void addCommandToBatch(struct serverCommand *cmd, robj **argv, int argc, serverDb *db, int slot) {
+static void addCommandToBatch(struct serverCommand *cmd, robj **argv, int argc, serverDb *db) {
     getKeysResult result;
     initGetKeysResult(&result);
     int num_keys = getKeysFromCommand(cmd, argv, argc, &result);
@@ -358,8 +355,7 @@ static void addCommandToBatch(struct serverCommand *cmd, robj **argv, int argc, 
     robj *member = (member_idx > 0 && member_idx < argc) ? argv[member_idx] : NULL;
     for (int i = 0; i < num_keys && batch->key_count < batch->max_prefetch_size; i++) {
         batch->keys[batch->key_count] = argv[result.keys[i].pos];
-        batch->slots[batch->key_count] = slot >= 0 ? slot : 0;
-        batch->keys_tables[batch->key_count] = kvstoreGetHashtable(db->keys, batch->slots[batch->key_count]);
+        batch->keys_tables[batch->key_count] = kvstoreGetHashtable(db->keys, 0);
         batch->key_members[batch->key_count] =
             (result.keys[i].flags & CMD_KEY_OW) && !(result.keys[i].flags & CMD_KEY_ACCESS) ? NULL : member;
         batch->key_count++;
@@ -379,7 +375,7 @@ int addCommandToBatchAndProcessIfFull(client *c) {
     /* Client's next command */
     if (c->parsed_cmd && !(c->read_flags & READ_FLAGS_BAD_ARITY)) {
         c->read_flags |= READ_FLAGS_PREFETCHED;
-        addCommandToBatch(c->parsed_cmd, c->argv, c->argc, c->db, c->slot);
+        addCommandToBatch(c->parsed_cmd, c->argv, c->argc, c->db);
     }
 
     /* Commands in the queue. */
@@ -389,7 +385,7 @@ int addCommandToBatchAndProcessIfFull(client *c) {
          * skipped because getKeysFromCommand() assumes the arity check has already passed. */
         if (!p->cmd || p->read_flags & READ_FLAGS_BAD_ARITY) continue;
         p->read_flags |= READ_FLAGS_PREFETCHED;
-        addCommandToBatch(p->cmd, p->argv, p->argc, c->db, p->slot);
+        addCommandToBatch(p->cmd, p->argv, p->argc, c->db);
     }
 
     /* If the batch is full, process it.

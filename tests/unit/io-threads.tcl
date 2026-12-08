@@ -158,7 +158,7 @@ start_server {config "minimal.conf" tags {"external:skip" "valgrind:skip"} overr
         $rd ping
         $rd get
         $rd eval x
-        $rd migrate a b
+        $rd set a
         $rd flush
         resume_process $server_pid
 

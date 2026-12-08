@@ -35,13 +35,10 @@
 
 #include "server.h"
 #include "sds.h"
-#include "cluster.h"
-#include "cluster_slot_stats.h"
 #include "bio.h"
 #include "functions.h"
 #include "connection.h"
 #include "module.h"
-#include "cluster_migrateslots.h"
 #include "io_threads.h"
 #include "rdb_transcoder.h"
 #include "bgiteration.h"
@@ -699,8 +696,6 @@ void feedReplicationBuffer(char *s, size_t len) {
 
     if (server.repl_backlog == NULL) return;
 
-    clusterSlotStatsIncrNetworkBytesOutForReplication(len);
-
     while (len > 0) {
         size_t start_pos = 0;        /* The position of referenced block to start sending. */
         listNode *start_node = NULL; /* Replica/backlog starts referenced node. */
@@ -825,11 +820,6 @@ static void replicationFeedSelectDb(int dictid) {
 
     robj *selectcmd = generateSelectCommand(dictid);
     feedReplicationBufferWithObject(selectcmd);
-
-    /* Although the SELECT command is not associated with any slot,
-     * its per-slot network-bytes-out accumulation is made by the above function call.
-     * To cancel-out this accumulation, below adjustment is made. */
-    clusterSlotStatsDecrNetworkBytesOutForReplication(sdslen(objectGetVal(selectcmd)));
 
     decrRefCount(selectcmd);
 
@@ -973,29 +963,6 @@ void replicationFeedStreamFromPrimaryStream(char *buf, size_t buflen) {
          * replication stream. */
         prepareReplicasToWrite();
         feedReplicationBuffer(buf, buflen);
-    }
-}
-
-/* Proxy what a slot import client applied to our replicas. The proxied
- * stream assumes the replicas are in 'start_dbid' (the db the import client
- * was in before applying it), and leaves them in 'end_dbid'. As a primary we
- * also feed our replicas with our own commands (e.g. our clients' writes and
- * our evictions), so make sure the replicas are in the db the proxied stream
- * expects, and keep track of the db it leaves them in. */
-void replicationFeedStreamFromSlotImport(int start_dbid, int end_dbid, char *buf, size_t buflen) {
-    /* Only primaries import slots: when we are demoted, the import client is
-     * unlinked from its job (see clusterUpdateSlotImportsOnOwnershipChange()). */
-    serverAssert(server.primary_host == NULL);
-
-    /* There must be replication backlog if having attached replicas. */
-    if (listLength(server.replicas)) serverAssert(server.repl_backlog != NULL);
-    if (server.repl_backlog) {
-        /* Must install write handler for all replicas first before feeding
-         * replication stream. */
-        prepareReplicasToWrite();
-        replicationFeedSelectDb(start_dbid);
-        feedReplicationBuffer(buf, buflen);
-        server.replicas_eldb = end_dbid;
     }
 }
 
@@ -1491,11 +1458,7 @@ void syncCommand(client *c) {
         }
 
         if (!strcasecmp(objectGetVal(c->argv[1]), server.replid)) {
-            if (server.cluster_enabled) {
-                clusterPromoteSelfToPrimary();
-            } else {
-                replicationUnsetPrimary();
-            }
+            replicationUnsetPrimary();
             sds client = catClientInfoShortString(sdsempty(), c, server.hide_user_data_from_log);
             serverLog(LL_NOTICE, "PRIMARY MODE enabled (failover request from '%s')", client);
             sdsfree(client);
@@ -1763,7 +1726,6 @@ void freeClientReplicationData(client *c) {
     }
     if (c->flag.primary) replicationHandlePrimaryDisconnection();
     sdsfree(c->repl_data->replica_addr);
-    sdsfree(c->repl_data->replica_nodeid);
     zfree(c->repl_data);
     c->repl_data = NULL;
 }
@@ -1822,9 +1784,6 @@ void freeClientReplicationData(client *c) {
  * - set-rdb-client-id <client-id>
  * Used to identify the current replica main channel with existing rdb-connection
  * with the given id.
- *
- * - set-cluster-node-id <node-id>
- * Used to inform the primary of the node-id of the replica in cluster mode.
  * */
 void replconfCommand(client *c) {
     int j;
@@ -1989,21 +1948,6 @@ void replconfCommand(client *c) {
                 return;
             }
             c->repl_data->associated_rdb_client_id = (uint64_t)client_id;
-        } else if (!strcasecmp(objectGetVal(c->argv[j]), "set-cluster-node-id")) {
-            /* REPLCONF SET-CLUSTER-NODE-ID <node-id> */
-            if (!server.cluster_enabled) {
-                addReplyError(c, "This instance has cluster support disabled");
-                return;
-            }
-
-            clusterNode *n = clusterLookupNode(objectGetVal(c->argv[j + 1]), sdslen(objectGetVal(c->argv[j + 1])));
-            if (!n) {
-                addReplyErrorFormat(c, "Unknown node %s", (char *)objectGetVal(c->argv[j + 1]));
-                return;
-            }
-
-            if (c->repl_data->replica_nodeid) sdsfree(c->repl_data->replica_nodeid);
-            c->repl_data->replica_nodeid = sdsdup(objectGetVal(c->argv[j + 1]));
         } else {
             addReplyErrorFormat(c, "Unrecognized REPLCONF option: %s", (char *)objectGetVal(c->argv[j]));
             return;
@@ -2063,8 +2007,7 @@ static void replicaStartCommandStream(client *replica) {
     replica->repl_data->repl_start_cmd_stream_on_ack = 0;
 
     /* If the replication stream is empty, send a PING so that replication
-     * offset becomes non-zero. In cluster mode, this allows replicas to be
-     * reported as available in CLUSTER SLOTS/SHARDS right away. */
+     * offset becomes non-zero. */
     if (server.primary_repl_offset == 0) {
         robj *ping_argv[1] = {shared.ping};
         replicationFeedReplicas(-1, ping_argv, 1);
@@ -2342,96 +2285,6 @@ void rdbPipeReadHandler(struct aeEventLoop *eventLoop, int fd, void *clientData,
         if (server.rdb_pipe_numconns_writing) {
             aeDeleteFileEvent(server.el, server.rdb_pipe_read, AE_READABLE);
             break;
-        }
-    }
-}
-
-/* Called in slot migration source during transfer of data from the slot migration pipe, when
- * the target becomes writable again. */
-void slotMigrationPipeWriteHandler(struct connection *conn) {
-    serverAssert(server.slot_migration_pipe_bufflen > 0);
-    client *target = connGetPrivateData(conn);
-    ssize_t nwritten;
-    if ((nwritten = connWrite(conn, server.slot_migration_pipe_buff + target->repl_data->repldboff,
-                              server.slot_migration_pipe_bufflen - target->repl_data->repldboff)) == -1) {
-        if (connGetState(conn) == CONN_STATE_CONNECTED) return; /* equivalent to EAGAIN */
-        serverLog(LL_WARNING, "Write error sending slot migration snapshot to target: %s", connGetLastError(conn));
-        freeClient(target);
-        return;
-    } else {
-        target->repl_data->repldboff += nwritten;
-        server.stat_net_cluster_slot_export_bytes += nwritten;
-        if (target->repl_data->repldboff < server.slot_migration_pipe_bufflen) {
-            target->repl_data->repl_last_partial_write = server.unixtime;
-            return; /* more data to write.. */
-        }
-    }
-
-    /* Remove the write handler and set up the pipe read handler. */
-    connSetWriteHandler(conn, NULL);
-    target->repl_data->repl_last_partial_write = 0;
-    if (aeCreateFileEvent(server.el, server.slot_migration_pipe_read, AE_READABLE, slotMigrationPipeReadHandler, NULL) == AE_ERR) {
-        serverPanic("Unrecoverable error creating server.slot_migration_pipe_read file event.");
-    }
-}
-
-/* Called in slot migration source, when there's data to read from the child's slot migration pipe. */
-void slotMigrationPipeReadHandler(struct aeEventLoop *eventLoop, int fd, void *clientData, int mask) {
-    UNUSED(mask);
-    UNUSED(clientData);
-    UNUSED(eventLoop);
-    if (!server.slot_migration_pipe_buff) server.slot_migration_pipe_buff = zmalloc(PROTO_IOBUF_LEN);
-
-    /* No work to do if our connection has been closed. */
-    if (!server.slot_migration_pipe_conn) return;
-
-    while (1) {
-        server.slot_migration_pipe_bufflen = read(fd, server.slot_migration_pipe_buff, PROTO_IOBUF_LEN);
-        if (server.slot_migration_pipe_bufflen < 0) {
-            if (errno == EAGAIN || errno == EWOULDBLOCK) return;
-            serverLog(LL_WARNING, "Slot migration, read error sending snapshot to target: %s", strerror(errno));
-            client *target = connGetPrivateData(server.slot_migration_pipe_conn);
-            freeClient(target); /* Free client will kill the slot migration child */
-            server.slot_migration_pipe_conn = NULL;
-            return;
-        }
-
-        if (server.slot_migration_pipe_bufflen == 0) {
-            /* EOF - write end was closed. */
-            aeDeleteFileEvent(server.el, server.slot_migration_pipe_read, AE_READABLE);
-            /* Now that the target have finished reading, notify the child that it's safe to exit.
-             * When the server detects the child has exited, it can mark the target as online, and
-             * start streaming the slot replication buffers. */
-            close(server.slot_migration_child_exit_pipe);
-            server.slot_migration_child_exit_pipe = -1;
-            return;
-        }
-
-        ssize_t nwritten;
-        connection *conn = server.slot_migration_pipe_conn;
-        client *target = connGetPrivateData(conn);
-        if ((nwritten = connWrite(conn, server.slot_migration_pipe_buff, server.slot_migration_pipe_bufflen)) == -1) {
-            if (connGetState(conn) != CONN_STATE_CONNECTED) {
-                serverLog(LL_WARNING, "Slot migration transfer, write error sending DB to target: %s",
-                          connGetLastError(conn));
-                freeClient(target); /* Free client will kill the slot migration child */
-                server.slot_migration_pipe_conn = NULL;
-                return;
-            }
-            /* An error and still in connected state, is equivalent to EAGAIN */
-            target->repl_data->repldboff = 0;
-        } else {
-            /* Note: when use diskless replication, 'repldboff' is the offset
-             * of 'slot_migration_pipe_buff' sent rather than the offset of entire snapshot. */
-            target->repl_data->repldboff = nwritten;
-            server.stat_net_cluster_slot_export_bytes += nwritten;
-        }
-        /* If we were unable to write all the data to the target,
-         * setup write handler and disable pipe read handler. */
-        if (nwritten != server.slot_migration_pipe_bufflen) {
-            connSetWriteHandler(conn, slotMigrationPipeWriteHandler);
-            aeDeleteFileEvent(server.el, server.slot_migration_pipe_read, AE_READABLE);
-            return;
         }
     }
 }
@@ -2730,9 +2583,6 @@ void replicationAttachToNewPrimary(void) {
      * primary structure. */
     serverAssert(server.primary == NULL);
     replicationDiscardCachedPrimary();
-
-    /* Cancel any in progress imports (we will now use the primary's) */
-    clusterCleanSlotImportsOnFullSync();
 
     disconnectReplicas();     /* Force our replicas to resync with us as well. */
     freeReplicationBacklog(); /* Don't allow our chained replicas to PSYNC. */
@@ -4528,14 +4378,6 @@ int syncWithPrimaryHandleSendHandshakeState(connection *conn) {
     err = sendCommand(conn, "REPLCONF", "version", VALKEY_VERSION, NULL);
     if (err) goto err;
 
-    /* Inform the primary of our (replica) node name. */
-    if (server.cluster_enabled) {
-        char *argv[] = {"REPLCONF", "SET-CLUSTER-NODE-ID", server.cluster->myself->name};
-        size_t lens[] = {strlen(argv[0]), strlen(argv[1]), CLUSTER_NAMELEN};
-        err = sendCommandArgv(conn, 3, argv, lens);
-        if (err) goto err;
-    }
-
     return C_OK;
 
 err:
@@ -4613,20 +4455,6 @@ int syncWithPrimaryHandleReceiveVersionReplyState(connection *conn) {
         serverLog(LL_NOTICE,
                   "(Non critical) Primary does not understand "
                   "REPLCONF VERSION: %s",
-                  err);
-    }
-    sdsfree(err);
-    return C_OK;
-}
-
-int syncWithPrimaryHandleReceiveNodeIDReplyState(connection *conn) {
-    sds err = receiveSynchronousResponse(conn);
-    if (err == NULL) return C_ERR;
-    /* Ignore the error if any, we don't care if it failed, it is best effort. */
-    if (err[0] == '-') {
-        serverLog(LL_NOTICE,
-                  "(Non critical) Primary does not understand "
-                  "REPLCONF SET-CLUSTER-NODE-ID: %s",
                   err);
     }
     sdsfree(err);
@@ -4824,19 +4652,6 @@ void syncWithPrimary(connection *conn) {
             syncWithPrimaryHandleError(&conn);
             return;
         }
-        if (server.cluster_enabled) {
-            server.repl_state = REPL_STATE_RECEIVE_NODEID_REPLY;
-            return;
-        } else {
-            server.repl_state = REPL_STATE_SEND_PSYNC;
-            goto case_send_psync;
-        }
-    /* Receive REPLCONF SET-CLUSTER-NODE-ID reply. */
-    case REPL_STATE_RECEIVE_NODEID_REPLY:
-        if (syncWithPrimaryHandleReceiveNodeIDReplyState(conn) == C_ERR) {
-            syncWithPrimaryHandleError(&conn);
-            return;
-        }
         server.repl_state = REPL_STATE_SEND_PSYNC;
         /* fall through */
     /* Try a partial resynchronization. If we don't have a cached primary
@@ -4845,7 +4660,6 @@ void syncWithPrimary(connection *conn) {
      * and the global offset, to try a partial resync at the next
      * reconnection attempt. */
     case REPL_STATE_SEND_PSYNC:
-    case_send_psync:
         if (syncWithPrimaryHandleSendPsyncState(conn) == C_ERR) {
             syncWithPrimaryHandleError(&conn);
             return;
@@ -5234,9 +5048,6 @@ void replicationUnsetPrimary(void) {
     /* Restart the AOF subsystem in case we shut it down during a sync when
      * we were still a replica. */
     if (server.aof_enabled && server.aof_state == AOF_OFF) restartAOFAfterSYNC();
-
-    /* Cancel any ongoing atomic slot migrations */
-    clusterCleanSlotImportsOnPromotion();
 }
 
 /* This function is called when the replica lose the connection with the
@@ -5284,13 +5095,6 @@ void replicationHandlePrimaryDisconnection(void) {
 }
 
 void replicaofCommand(client *c) {
-    /* REPLICAOF is not allowed in cluster mode as replication is automatically
-     * configured using the current address of the primary node. */
-    if (server.cluster_enabled) {
-        addReplyError(c, "REPLICAOF not allowed in cluster mode.");
-        return;
-    }
-
     if (server.failover_state != NO_FAILOVER) {
         addReplyError(c, "REPLICAOF not allowed while failing over.");
         return;
@@ -6007,12 +5811,10 @@ void replicationCron(void) {
     /* First, send PING according to ping_replica_period. */
     if ((replication_cron_loops % server.repl_ping_replica_period) == 0 && listLength(server.replicas)) {
         /* Note that we don't send the PING if the clients are paused during
-         * a Cluster manual failover: the PING we send will otherwise
-         * alter the replication offsets of primary and replica, and will no longer
-         * match the one stored into 'mf_primary_offset' state. */
+         * a manual failover: the PING we send will otherwise alter the
+         * replication offsets of primary and replica. */
         int manual_failover_in_progress =
-            ((server.cluster_enabled && clusterManualFailoverTimeLimit()) || server.failover_end_time) &&
-            isPausedActionsWithUpdate(PAUSE_ACTION_REPLICA);
+            server.failover_end_time && isPausedActionsWithUpdate(PAUSE_ACTION_REPLICA);
 
         if (!manual_failover_in_progress) {
             ping_argv[0] = shared.ping;
@@ -6297,10 +6099,6 @@ void abortFailover(const char *err) {
  * will attempt forever and must be manually aborted.
  */
 void failoverCommand(client *c) {
-    if (!clusterAllowFailoverCmd(c)) {
-        return;
-    }
-
     /* Handle special case for abort */
     if ((c->argc == 2) && !strcasecmp(objectGetVal(c->argv[1]), "abort")) {
         if (server.failover_state == NO_FAILOVER) {
@@ -6390,7 +6188,7 @@ void failoverCommand(client *c) {
 
     server.force_failover = force_flag;
     server.failover_state = FAILOVER_WAIT_FOR_SYNC;
-    /* Cluster failover will unpause eventually */
+    /* Failover will unpause eventually */
     pauseActions(PAUSE_DURING_FAILOVER, LLONG_MAX, PAUSE_ACTIONS_CLIENT_WRITE_SET);
     addReply(c, shared.ok);
 }

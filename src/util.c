@@ -1150,9 +1150,8 @@ void getRandomSeedCString(char *buff, size_t len) {
  *
  * This function is not thread safe, since the state is global.
  *
- * This is the non-secret entry point: run ids, replication ids, cluster node
- * names and shard ids, the RDB EOF mark, migrate slot job names, the sentinel
- * id, and ValkeyModule_GetRandomBytes(). Secret material uses
+ * This is the non-secret entry point: run ids, replication ids, the RDB EOF
+ * mark, and ValkeyModule_GetRandomBytes(). Secret material uses
  * getSecureRandomBytes() below. */
 void getRandomBytes(unsigned char *p, size_t len) {
     static uint64_t counter = 0; /* The counter we hash with the seed. */

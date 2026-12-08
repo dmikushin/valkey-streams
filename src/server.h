@@ -173,7 +173,7 @@ struct ValkeyModule;
     {"*", "-::*"}
 #define CONFIG_BINDADDR_MAX 16
 #define CONFIG_MIN_RESERVED_FDS 32
-#define CONFIG_DEFAULT_PROC_TITLE_TEMPLATE "{title} {listen-addr} {server-mode}"
+#define CONFIG_DEFAULT_PROC_TITLE_TEMPLATE "{title} {listen-addr}"
 #define DEFAULT_WAIT_BEFORE_RDB_CLIENT_FREE 5       /* Grace period in seconds for replica main \
                                                      * channel to establish psync. */
 #define LOADING_PROCESS_EVENTS_INTERVAL_DEFAULT 100 /* Default: 0.1 seconds */
@@ -377,9 +377,7 @@ typedef enum blocking_type {
 #define CLIENT_TYPE_REPLICA 1     /* Replicas. */
 #define CLIENT_TYPE_PUBSUB 2      /* Clients subscribed to PubSub channels. */
 #define CLIENT_TYPE_PRIMARY 3     /* Primary. */
-#define CLIENT_TYPE_SLOT_IMPORT 4 /* Slot import. */
-#define CLIENT_TYPE_SLOT_EXPORT 5 /* Slot export. */
-#define CLIENT_TYPE_COUNT 6       /* Total number of client types. */
+#define CLIENT_TYPE_COUNT 4       /* Total number of client types. */
 #define CLIENT_TYPE_OBUF_COUNT 3  /* Number of clients to expose to output \
                                      buffer configuration. Just the first  \
                                      three: normal, replica, pubsub. */
@@ -414,7 +412,6 @@ typedef enum {
     REPL_STATE_RECEIVE_IP_REPLY,      /* Wait for REPLCONF reply */
     REPL_STATE_RECEIVE_CAPA_REPLY,    /* Wait for REPLCONF reply */
     REPL_STATE_RECEIVE_VERSION_REPLY, /* Wait for REPLCONF reply */
-    REPL_STATE_RECEIVE_NODEID_REPLY,  /* Wait for REPLCONF reply */
     REPL_STATE_SEND_PSYNC,            /* Send PSYNC */
     REPL_STATE_RECEIVE_PSYNC_REPLY,   /* Wait for PSYNC reply */
     /* --- End of handshake states --- */
@@ -584,8 +581,6 @@ typedef enum {
 #define SHUTDOWN_NOSAVE (1 << 1)   /* Don't SAVE on SHUTDOWN. */
 #define SHUTDOWN_NOW (1 << 2)      /* Don't wait for replicas to catch up. */
 #define SHUTDOWN_FORCE (1 << 3)    /* Don't let errors prevent shutdown. */
-#define SHUTDOWN_SAFE (1 << 4)     /* Shutdown only when safe. */
-#define SHUTDOWN_FAILOVER (1 << 5) /* Trigger failover when shutting down a primary. */
 
 /* Command call flags, see call() function */
 #define CMD_CALL_NONE 0
@@ -662,7 +657,6 @@ typedef enum {
     PAUSE_BY_CLIENT_COMMAND = 0,
     PAUSE_DURING_SHUTDOWN,
     PAUSE_DURING_FAILOVER,
-    PAUSE_DURING_SLOT_MIGRATION,
     NUM_PAUSE_PURPOSES /* This value is the number of purposes above. */
 } pause_purpose;
 
@@ -670,19 +664,6 @@ typedef struct {
     uint32_t paused_actions; /* Bitmask of actions */
     mstime_t end;
 } pause_event;
-
-/* Ways that a clusters endpoint can be described */
-typedef enum {
-    CLUSTER_ENDPOINT_TYPE_IP = 0,          /* Show IP address */
-    CLUSTER_ENDPOINT_TYPE_HOSTNAME,        /* Show hostname */
-    CLUSTER_ENDPOINT_TYPE_UNKNOWN_ENDPOINT /* Show NULL or empty */
-} cluster_endpoint_type;
-
-/* Cluster persist config mode. */
-typedef enum {
-    CLUSTER_CONFIGFILE_SAVE_BEHAVIOR_SYNC = 0,    /* Perform a synchronous save, exit the process if it fails. */
-    CLUSTER_CONFIGFILE_SAVE_BEHAVIOR_BEST_EFFORT, /* Save asynchronously via BIO thread on a "best-effort" basis, process will not exit if it fails. */
-} cluster_persist_config_mode;
 
 /* RDB write target type. */
 typedef enum {
@@ -703,13 +684,6 @@ typedef enum {
     FORKLESS_POLICY_REQUIRE_FORK,   /* Always fork; never use forkless. */
     FORKLESS_POLICY_PREFER_FORKLESS /* Forkless, falling back to fork when it cannot be served. */
 } forklessPolicy;
-
-/* Replica failover policy for server.cluster_replica_no_failover. */
-typedef enum {
-    CLUSTER_REPLICA_NO_FAILOVER_NO = 0,   /* Allow automatic failover (default). */
-    CLUSTER_REPLICA_NO_FAILOVER_YES,      /* Never start a failover; sets CLUSTER_NODE_NOFAILOVER. */
-    CLUSTER_REPLICA_NO_FAILOVER_IF_EMPTY, /* Refuse automatic failover only while the replica is empty. */
-} cluster_replica_no_failover_policy;
 
 /* Keyspace changes notification classes. Every class is associated with a
  * character for configuration purposes. */
@@ -732,9 +706,6 @@ typedef enum {
 #define NOTIFY_ALL                                                                                            \
     (NOTIFY_GENERIC | NOTIFY_STRING | NOTIFY_LIST | NOTIFY_SET | NOTIFY_HASH | NOTIFY_ZSET | NOTIFY_EXPIRED | \
      NOTIFY_EVICTED | NOTIFY_STREAM | NOTIFY_MODULE | NOTIFY_PATH_HASH) /* A flag */
-
-/* Period in milliseconds between successive clusterCron() executions */
-#define CLUSTER_CRON_PERIOD_MS 100
 
 /* Using the following macro you can run code inside serverCron() with the
  * specified period, specified in milliseconds.
@@ -1016,7 +987,6 @@ typedef struct multiCmd {
     int argv_len;
     int argc;
     struct serverCommand *cmd;
-    int slot;
 } multiCmd;
 
 typedef struct multiState {
@@ -1212,7 +1182,6 @@ typedef struct ClientFlags {
     uint64_t close_after_reply : 1;        /* Close after writing entire reply. */
     uint64_t unblocked : 1;                /* This client was unblocked and is stored in server.unblocked_clients */
     uint64_t script : 1;                   /* This is a non connected client used by Lua */
-    uint64_t asking : 1;                   /* Client issued the ASKING command */
     uint64_t close_asap : 1;               /* Close this client ASAP */
     uint64_t unix_socket : 1;              /* Client connected via Unix domain socket */
     uint64_t dirty_exec : 1;               /* EXEC will fail for errors while queueing */
@@ -1220,7 +1189,6 @@ typedef struct ClientFlags {
     uint64_t force_aof : 1;                /* Force AOF propagation of current cmd. */
     uint64_t force_repl : 1;               /* Force replication of current cmd. */
     uint64_t pre_psync : 1;                /* Instance don't understand PSYNC. */
-    uint64_t readonly : 1;                 /* Cluster client is in read-only state. */
     uint64_t pubsub : 1;                   /* Client is in Pub/Sub mode. */
     uint64_t prevent_aof_prop : 1;         /* Don't propagate to AOF. */
     uint64_t prevent_repl_prop : 1;        /* Don't propagate to replicas. */
@@ -1366,7 +1334,6 @@ typedef struct ClientReplicationData {
                                            see the definition of replBufBlock. */
     size_t ref_block_pos;                /* Access position of referenced buffer block,
                                            i.e. the next offset to send. */
-    sds replica_nodeid;                  /* Node id in cluster mode. */
 
     replicaCompressionState *repl_compression; /* Primary-side compression state for this link, or NULL for plaintext. */
 } ClientReplicationData;
@@ -1395,7 +1362,6 @@ typedef struct parsedCommand {
     int argc;
     robj **argv;
     int argv_len;
-    int slot;
     size_t argv_len_sum;
     unsigned long long input_bytes;
     struct serverCommand *cmd;
@@ -1416,9 +1382,6 @@ typedef struct LastWrittenBuf {
     size_t data_len; /* The actual reply length written from this buffer
                       * This length differs from bufpos in case of copy avoidance */
 } LastWrittenBuf;
-
-/* Forward declaration of slotMigrationJob */
-typedef struct slotMigrationJob slotMigrationJob;
 
 typedef struct client {
     /* Basic client information and connection. */
@@ -1476,8 +1439,6 @@ typedef struct client {
         };
         struct ClientFlags flag;
     };
-    /* Cache Locality: Grouped with 'flag' for getClientType() hot path. */
-    slotMigrationJob *slot_migration_job; /* Pointer to the slot migration job, or NULL. */
     uint16_t write_flags;                 /* Client Write flags - used to communicate the client write state. */
     volatile uint8_t io_read_state;       /* Indicate the IO read state of the client */
     volatile uint8_t io_write_state;      /* Indicate the IO write state of the client */
@@ -1501,7 +1462,6 @@ typedef struct client {
     int nwritten;                                 /* Number of bytes of the last write. */
     int nread;                                    /* Number of bytes of the last read. */
     int read_flags;                               /* Client Read flags - used to communicate the client read state. */
-    int slot;                                     /* The slot the client is executing against. Set to -1 if no slot is being used */
     listNode *mem_usage_bucket_node;
     clientMemUsageBucket *mem_usage_bucket;
     /* In updateClientMemoryUsage() we track the memory usage of
@@ -1537,9 +1497,6 @@ typedef struct client {
 #endif
 } client;
 
-/* Forward declaration */
-bool isImportSlotMigrationJob(slotMigrationJob *job);
-
 /* Absolute postpone mask from client IO offload state and forkless ownership (not artificial READ hold). */
 static inline int clientConnPostponeMaskFromIOState(client *c) {
     int mask = 0;
@@ -1564,7 +1521,6 @@ static inline int getClientType(client *c) {
      * want the expose them as normal clients. */
     if (unlikely(c->flag.replica) && !c->flag.monitor) return CLIENT_TYPE_REPLICA;
     if (c->flag.pubsub) return CLIENT_TYPE_PUBSUB;
-    if (unlikely(c->slot_migration_job)) return isImportSlotMigrationJob(c->slot_migration_job) ? CLIENT_TYPE_SLOT_IMPORT : CLIENT_TYPE_SLOT_EXPORT;
     return CLIENT_TYPE_NORMAL;
 }
 
@@ -1598,7 +1554,7 @@ struct sharedObjectsStruct {
         *execaborterr, *noautherr, *noreplicaserr, *busykeyerr, *oomerr, *plus, *messagebulk, *pmessagebulk,
         *subscribebulk, *unsubscribebulk, *psubscribebulk, *punsubscribebulk, *del, *unlink, *rpop, *lpop, *lpush, *zadd,
         *rpoplpush, *lmove, *blmove, *zpopmin, *zpopmax, *emptyscan, *multi, *exec, *left, *right, *hset, *hsetex, *hdel, *hpexpireat, *hpersist, *srem,
-        *xgroup, *xclaim, *xdel, *xack, *script, *replconf, *eval, *cluster, *syncslots, *persist, *set, *pexpireat, *pexpire, *time, *pxat, *absttl,
+        *xgroup, *xclaim, *xdel, *xack, *script, *replconf, *eval, *persist, *set, *pexpireat, *pexpire, *time, *pxat, *absttl,
         *retrycount, *force, *justid, *entriesread, *lastid, *ping, *setid, *keepttl, *load, *createconsumer, *getack,
         *special_asterisk, *special_equals, *default_username, *redacted, *ssubscribebulk, *sunsubscribebulk, *fields,
         *finish, *state, *success, *failed, *name, *message,
@@ -1657,7 +1613,7 @@ extern clientBufferLimitsConfig clientBufferLimitsDefaults[CLIENT_TYPE_OBUF_COUN
  * after the propagation of the executed command. */
 typedef struct serverOp {
     robj **argv;
-    int argc, dbid, target, slot;
+    int argc, dbid, target;
 } serverOp;
 
 /* Defines an array of Operations. There is an API to add to this
@@ -1682,9 +1638,6 @@ struct serverMemOverhead {
     size_t replicas_repl_buffer;
     size_t clients_replicas;
     size_t clients_normal;
-    size_t cluster_links;
-    size_t cluster_slot_import;
-    size_t cluster_slot_export;
     size_t aof_buffer;
     size_t lua_caches;
     size_t functions_caches;
@@ -1854,14 +1807,12 @@ typedef struct {
 #define CHILD_TYPE_AOF 2
 #define CHILD_TYPE_LDB 3
 #define CHILD_TYPE_MODULE 4
-#define CHILD_TYPE_SLOT_MIGRATION 5
 
 typedef enum childInfoType {
     CHILD_INFO_TYPE_CURRENT_INFO,
     CHILD_INFO_TYPE_AOF_COW_SIZE,
     CHILD_INFO_TYPE_RDB_COW_SIZE,
     CHILD_INFO_TYPE_MODULE_COW_SIZE,
-    CHILD_INFO_TYPE_SLOT_MIGRATION_COW_SIZE,
     CHILD_INFO_TYPE_REPL_OUTPUT_BYTES
 } childInfoType;
 
@@ -1902,7 +1853,6 @@ struct valkeyServer {
     const char *busy_module_yield_reply;              /* When non-null, we are inside RM_Yield. */
     char *ignore_warnings;                            /* Config: warnings that should be ignored. */
     int client_pause_in_transaction;                  /* Was a client pause executed during this Exec? */
-    int server_del_keys_in_slot;                      /* The server is deleting the keys in the dirty slot. */
     int thp_enabled;                                  /* If true, THP is enabled. */
     size_t page_size;                                 /* The page size of OS. */
     /* Modules */
@@ -1928,7 +1878,6 @@ struct valkeyServer {
     char *unixsocket;                      /* UNIX socket path */
     connListener listeners[CONN_TYPE_MAX]; /* TCP/Unix/TLS even more types */
     uint32_t socket_mark_id;               /* ID for listen socket marking */
-    connListener clistener;                /* Cluster bus listener */
     list *clients;                         /* List of active clients */
     list *clients_to_close;                /* Clients to close asynchronously */
     list *clients_pending_write;           /* There is to write or install handler. */
@@ -1959,7 +1908,6 @@ struct valkeyServer {
     list *postponed_clients;    /* List of postponed clients */
     pause_event client_pause_per_purpose[NUM_PAUSE_PURPOSES];
     char neterr[ANET_ERR_LEN];                /* Error buffer for anet.c */
-    dict *migrate_cached_sockets;             /* MIGRATE cached sockets */
     _Atomic(uint64_t) next_client_id;         /* Next client unique ID. Incremental. */
     int protected_mode;                       /* Don't accept external connections. */
     int io_threads_num;                       /* Number of IO threads to use. */
@@ -2018,7 +1966,6 @@ struct valkeyServer {
     double stat_fork_rate;                                 /* Fork rate in GB/sec. */
     long long stat_total_forks;                            /* Total count of fork. */
     long long stat_forkless_fallbacks_module;              /* Forkless fallbacks caused by loaded modules. */
-    long long stat_forkless_fallbacks_slot_import;         /* Forkless fallbacks caused by slot imports. */
     long long stat_forkless_fallbacks_exclude_data;        /* Forkless fallbacks caused by data-excluding RDB requests. */
     long long stat_forkless_fallbacks_missing_inband_repl; /* Forkless fallbacks caused by missing inline replication support. */
     long long stat_forkless_fallbacks_compression;         /* Forkless fallbacks caused by stream compression. */
@@ -2035,8 +1982,6 @@ struct valkeyServer {
     long long stat_net_repl_input_bytes;                   /* Bytes read during replication, added to stat_net_input_bytes in 'info'. */
     /* Bytes written during replication, added to stat_net_output_bytes in 'info'. */
     long long stat_net_repl_output_bytes;
-    long long stat_net_cluster_slot_import_bytes;       /* Bytes read from slot import sources. */
-    long long stat_net_cluster_slot_export_bytes;       /* Bytes written to slot export sources. */
     size_t stat_current_cow_peak;                       /* Peak size of copy on write bytes. */
     size_t stat_current_cow_bytes;                      /* Copy on write bytes while child is active. */
     monotime stat_current_cow_updated;                  /* Last update time of stat_current_cow_bytes */
@@ -2045,14 +1990,8 @@ struct valkeyServer {
     size_t stat_rdb_cow_bytes;                          /* Copy on write bytes during RDB saving. */
     size_t stat_aof_cow_bytes;                          /* Copy on write bytes during AOF rewrite. */
     size_t stat_module_cow_bytes;                       /* Copy on write bytes during module fork. */
-    size_t stat_slot_migration_cow_bytes;               /* Copy on write bytes during slot migration fork. */
     double stat_module_progress;                        /* Module save progress. */
     size_t stat_clients_type_memory[CLIENT_TYPE_COUNT]; /* Mem usage by type */
-    size_t stat_cluster_links_memory;                   /* Mem usage by cluster links */
-    long long stat_cluster_threaded_reads_processed;    /* Cluster reads completed by I/O threads */
-    long long stat_cluster_threaded_writes_processed;   /* Cluster writes completed by I/O threads */
-    long long stat_cluster_threaded_accepts_processed;  /* Cluster accepts completed by I/O threads */
-    long long stat_cluster_io_main_thread_fallbacks;    /* Cluster I/O ops handled on the main thread because dispatch failed */
     long long
         stat_unexpected_error_replies;                 /* Number of unexpected (aof-loading, replica to primary, etc.) error replies */
     long long stat_total_error_replies;                /* Total number of issued error replies ( command + rejected errors ) */
@@ -2119,7 +2058,6 @@ struct valkeyServer {
                                                     within the main dict scan */
     size_t client_max_querybuf_len;              /* Limit for client query buffer length */
     int config_databases;                        /* Total number of configured DBs in standalone */
-    int config_databases_cluster;                /* Total number of configured DBs in cluster mode */
     int dbnum;                                   /* Total number of initialized DBs */
     int supervised;                              /* 1 if supervised, 0 otherwise. */
     int supervised_mode;                         /* See SUPERVISED_* */
@@ -2417,76 +2355,7 @@ struct valkeyServer {
     kvstore *pubsubshard_channels; /* Map shard channels in every slot to list of subscribed clients */
     unsigned int pubsub_clients;   /* # of clients in Pub/Sub mode */
     unsigned int watching_clients; /* # of clients are watching keys */
-    /* Cluster */
-    int cluster_enabled;                                   /* Is cluster enabled? */
-    int cluster_port;                                      /* Set the cluster port for a node. */
-    mstime_t cluster_node_timeout;                         /* Cluster node timeout. */
-    mstime_t cluster_ping_interval;                        /* A debug configuration for setting how often cluster nodes send ping messages. */
-    int cluster_message_gossip_perc;                       /* A configuration for setting the percentage of peer nodes to be gossiped in ping/pong messages. */
-    char *cluster_configfile;                              /* Cluster auto-generated config file name. */
-    int cluster_configfile_save_behavior;                  /* Cluster config file save behavior. */
-    _Atomic(int) cluster_config_save_status;               /* Status of cluster config save. */
-    _Atomic(time_t) cluster_config_last_save_time;         /* Unix time of last successful cluster config save. */
-    struct clusterState *cluster;                          /* State of the cluster */
-    int cluster_migration_barrier;                         /* Cluster replicas migration barrier. */
-    int cluster_allow_replica_migration;                   /* Automatic replica migrations to orphaned primaries and from empty primaries */
-    int cluster_replica_validity_factor;                   /* Replica max data age for failover. */
-    int cluster_require_full_coverage;                     /* If true, put the cluster down if
-                                                              there is at least an uncovered slot.*/
-    int cluster_replica_no_failover;                       /* Replica failover policy (NO/YES/IF_EMPTY). */
-    char *cluster_announce_ip;                             /* IP address to announce on cluster bus. */
-    char *cluster_announce_client_ipv4;                    /* IPv4 for clients, to announce on cluster bus. */
-    char *cluster_announce_client_ipv6;                    /* IPv6 for clients, to announce on cluster bus. */
-    char *cluster_announce_hostname;                       /* hostname to announce on cluster bus. */
-    char *cluster_announce_human_nodename;                 /* Human readable node name assigned to a node. */
-    int cluster_preferred_endpoint_type;                   /* Use the announced hostname when available. */
-    int cluster_announce_port;                             /* base port to announce on cluster bus. */
-    int cluster_announce_tls_port;                         /* TLS port to announce on cluster bus. */
-    int cluster_announce_bus_port;                         /* bus port to announce on cluster bus. */
-    int cluster_announce_client_port;                      /* TCP port for clients to announce on cluster bus. */
-    int cluster_announce_client_tls_port;                  /* TLS port for clients to announce on cluster bus. */
-    int cluster_module_flags;                              /* Set of flags that modules are able
-                                                              to set in order to suppress certain
-                                                              native Redis Cluster features. Check the
-                                                              VALKEYMODULE_CLUSTER_FLAG_*. */
-    int cluster_allow_reads_when_down;                     /* Are reads allowed when the cluster
-                                                            is down? */
-    int cluster_config_file_lock_fd;                       /* cluster config fd, will be flocked. */
-    unsigned long long cluster_link_msg_queue_limit_bytes; /* Memory usage limit on individual link msg queue */
-    int cluster_drop_packet_filter;                        /* Debug config that allows tactically
-                                                            * dropping packets of a specific type */
-    unsigned long cluster_blacklist_ttl;                   /* Duration in seconds that a node is denied re-entry into
-                                                            * the cluster after it is forgotten with CLUSTER FORGET. */
     sds hash_seed;                                         /* Configurable DB hash seed */
-    int cluster_slot_stats_enabled;                        /* Cluster slot usage statistics tracking enabled. */
-    mstime_t cluster_mf_timeout;                           /* Milliseconds to do a manual failover. */
-    unsigned int cluster_replica_priority;                 /* Replica priority from cluster-replica-priority. */
-    unsigned long cluster_slot_migration_log_max_len;      /* Maximum count of migrations to display in the
-                                                            * migration log, after which we will clear finished
-                                                            * migrations. */
-    ssize_t slot_migration_max_failover_repl_bytes;        /* Maximum amount of in flight bytes for a slot migration
-                                                            * failover to be attempted. */
-    int slot_migration_pipe_read;                          /* Slot migration pipe used to transfer the slots data */
-    int slot_migration_child_exit_pipe;                    /* Used by the slot migration parent allow child exit. */
-    connection *slot_migration_pipe_conn;                  /* Connection of the slot migration target client. The slot
-                                                            * snapshot data read from the pipe is written to it. */
-    char *slot_migration_pipe_buff;                        /* In slot migration, this buffer holds slot snapshot data. */
-    ssize_t slot_migration_pipe_bufflen;                   /* that was read from the slot migration pipe. */
-    /* Debug config that goes along with cluster_drop_packet_filter. When set, the link is closed on packet drop. */
-    uint32_t debug_cluster_close_link_on_packet_drop : 1;
-    /* Debug config to control the random ping. When set, we will disable the random ping in clusterCron. */
-    uint32_t debug_cluster_disable_random_ping : 1;
-    /* Debug config to control the reconnection. When set, we will disable the reconnection in clusterCron. */
-    uint32_t debug_cluster_disable_reconnection : 1;
-    /* Debug config to expose intermediary slot migration states. */
-    uint32_t debug_slot_migration_prevent_pause : 1;
-    uint32_t debug_slot_migration_prevent_failover : 1;
-    /* Debug config to override the failover delay (in ms). */
-    int debug_cluster_failover_delay;
-    /* Debug config to force the next failover election to run in a specific
-     * epoch (testing only). -1 means don't override; consumed once. */
-    long long debug_cluster_failover_epoch;
-    sds cached_cluster_slot_info[CACHE_CONN_TYPE_MAX]; /* Index in array is a bitwise or of CACHE_CONN_TYPE_* */
     /* Scripting */
     mstime_t busy_reply_threshold;  /* Script / module timeout in milliseconds */
     int pre_command_oom_state;      /* OOM before command (script?) was started */
@@ -2515,7 +2384,6 @@ struct valkeyServer {
     /* System hardware info */
     size_t system_memory_size; /* Total memory in system as reported by OS */
     /* TLS Configuration */
-    int tls_cluster;
     int tls_replication;
     int tls_auth_clients;
     serverTLSContextConfig tls_ctx_config;
@@ -2534,7 +2402,6 @@ struct valkeyServer {
     char *bio_cpulist;            /* cpu affinity list of bio thread. */
     char *aof_rewrite_cpulist;    /* cpu affinity list of aof rewrite process. */
     char *bgsave_cpulist;         /* cpu affinity list of bgsave process. */
-    char *slot_migration_cpulist; /* cpu affinity list of slot migration process. */
     /* Coordinate failover info */
     mstime_t failover_end_time;              /* Deadline for failover command. */
     int force_failover;                      /* If true then failover will be forced at the
@@ -2543,8 +2410,6 @@ struct valkeyServer {
                                               * failover then any replica can be used. */
     int target_replica_port;                 /* Failover target port */
     int failover_state;                      /* Failover state */
-    int cluster_allow_pubsubshard_when_down; /* Is pubsubshard allowed when the cluster
-                                                is down, doesn't affect pubsub global. */
     long reply_buffer_peak_reset_time;       /* The amount of time (in milliseconds) to wait between reply buffer peak resets */
     int reply_buffer_resizing_enabled;       /* Is reply buffer resizing enabled (1 by default) */
     sds availability_zone;                   /* When run in a cloud environment we can configure the availability zone it is running in */
@@ -2719,7 +2584,6 @@ typedef enum {
     COMMAND_GROUP_SERVER,
     COMMAND_GROUP_SCRIPTING,
     COMMAND_GROUP_HYPERLOGLOG,
-    COMMAND_GROUP_CLUSTER,
     COMMAND_GROUP_GEO,
     COMMAND_GROUP_STREAM,
     COMMAND_GROUP_BITMAP,
@@ -2788,10 +2652,6 @@ typedef int *commandDbIdArgs(robj **argv, int argc, int *count);
  *
  * CMD_SKIP_COMMANDLOG:  Do not automatically propagate the command to the commandlog.
  *
- * CMD_ASKING:      Perform an implicit ASKING for this command, so the
- *                  command will be accepted in cluster mode if the slot is marked
- *                  as 'importing'.
- *
  * CMD_FAST:        Fast command: O(1) or O(log(N)) command that should never
  *                  delay its execution as long as the kernel scheduler is giving
  *                  us time. Note that commands that may trigger a DEL as a side
@@ -2816,8 +2676,6 @@ typedef int *commandDbIdArgs(robj **argv, int argc, int *count);
  * CMD_PROTECTED: The command is a protected command, see enable-debug-command for more details.
  *
  * CMD_MODULE_GETKEYS: Use the modules getkeys interface.
- *
- * CMD_MODULE_NO_CLUSTER: Deny on cluster.
  *
  * CMD_NO_MULTI: The command is not allowed inside a transaction
  *
@@ -2880,8 +2738,7 @@ struct serverCommand {
     commandDbIdArgs *get_dbid_args; /* Function to get database IDs used by this command */
     keySpec *key_specs;
     int key_specs_num;
-    /* Use a function to determine keys arguments in a command line.
-     * Used for Cluster redirect (may be NULL) */
+    /* Use a function to determine keys arguments in a command line (may be NULL) */
     serverGetKeysProc *getkeys_proc;
     int num_args; /* Length of args array. */
     /* Nested prefetch: argv index of the field/member used for the inner hashtable
@@ -2996,16 +2853,7 @@ typedef struct scanOptions {
     int patlen;      /* MATCH pattern length. */
     int use_pattern; /* MATCH is active. */
     int only_keys;   /* NOVALUES/NOSCORES option. */
-    int input_slot;  /* SLOT option, or -1. */
-    int match_slot;  /* MATCH hashtag slot, or -1. */
 } scanOptions;
-
-typedef struct clusterScanCtx {
-    int slot;
-    int final_slot;
-    bool advance_to_next_slot;
-    const char *fp;
-} clusterScanCtx;
 
 #include "stream.h" /* Stream data type header file. */
 
@@ -3181,7 +3029,6 @@ void addReplySetLen(client *c, long length);
 void addReplyAttributeLen(client *c, long length);
 void addReplyPushLen(client *c, long length);
 void addReplyHelp(client *c, const char **help);
-void addExtendedReplyHelp(client *c, const char **help, const char **extended_help);
 void addReplySubcommandSyntaxError(client *c);
 void addReplyLoadedModules(client *c);
 void copyReplicaOutputBuffer(client *dst, client *src);
@@ -3195,6 +3042,9 @@ char *getClientPeerId(client *c);
 char *getClientSockname(client *c);
 int isClientConnIpV6(client *c);
 sds catClientInfoString(sds s, client *client, int hide_user_data);
+client *createCachedResponseClient(int resp);
+void deleteCachedResponseClient(client *recording_client);
+sds aggregateClientOutputBuffer(client *c);
 sds catClientInfoShortString(sds s, client *client, int hide_user_data);
 sds getAllClientsInfoString(int type, int hide_user_data);
 int clientSetName(client *c, robj *name, const char **err);
@@ -3434,7 +3284,6 @@ ssize_t syncReadLine(int fd, char *ptr, ssize_t size, long long timeout);
 int prepareReplicasToWrite(void);
 void replicationFeedReplicas(int dictid, robj **argv, int argc);
 void replicationFeedStreamFromPrimaryStream(char *buf, size_t buflen);
-void replicationFeedStreamFromSlotImport(int start_dbid, int end_dbid, char *buf, size_t buflen);
 void resetReplicationBuffer(void);
 void feedReplicationBuffer(char *buf, size_t len);
 void freeReplicaReferencedReplBuffer(client *replica);
@@ -3471,7 +3320,6 @@ void showLatestBacklog(void);
 void rdbPipeReadHandler(struct aeEventLoop *eventLoop, int fd, void *clientData, int mask);
 void rdbPipeWriteHandlerConnRemoved(struct connection *conn);
 int rdbRegisterAuxField(char *auxfield, rdbAuxFieldEncoder encoder, rdbAuxFieldDecoder decoder);
-void slotMigrationPipeReadHandler(struct aeEventLoop *eventLoop, int fd, void *clientData, int mask);
 void clearFailoverState(bool success);
 void updateFailoverStatus(void);
 void abortFailover(const char *err);
@@ -3717,7 +3565,7 @@ int commandCheckArity(struct serverCommand *cmd, int argc, sds *err);
 void startCommandExecution(void);
 int incrCommandStatsOnError(struct serverCommand *cmd, int flags);
 void call(client *c, int flags);
-void alsoPropagate(int dbid, robj **argv, int argc, int target, int slot);
+void alsoPropagate(int dbid, robj **argv, int argc, int target);
 void postExecutionUnitOperations(void);
 void serverOpArrayFree(serverOpArray *oa);
 void forceCommandPropagation(client *c, int flags);
@@ -3778,12 +3626,8 @@ long long getInstantaneousMetric(int metric);
 #define RESTART_SERVER_GRACEFULLY (1 << 0)     /* Do proper shutdown. */
 #define RESTART_SERVER_CONFIG_REWRITE (1 << 1) /* CONFIG REWRITE before restart.*/
 int restartServer(client *c, int flags, mstime_t delay);
-int getCachedKeySlot(sds key);
-int calculateKeySlot(sds key);
 
 /* kvstore wrappers */
-int getKVStoreIndexForKey(sds key);
-int getKVStoreIndexUsingCachedSlot(sds key);
 int dbExpand(serverDb *db, uint64_t db_size, int try_expand);
 int dbExpandExpires(serverDb *db, uint64_t db_size, int try_expand);
 robj *dbFind(serverDb *db, sds key);
@@ -3882,10 +3726,8 @@ void phpathcountCommand(client *c);
 /* Pub / Sub */
 int pubsubUnsubscribeAllChannels(client *c, int notify);
 int pubsubUnsubscribeShardAllChannels(client *c, int notify);
-void pubsubShardUnsubscribeAllChannelsInSlot(unsigned int slot);
 int pubsubUnsubscribeAllPatterns(client *c, int notify);
 int pubsubPublishMessage(robj *channel, robj *message, int sharded);
-int pubsubPublishMessageAndPropagateToCluster(robj *channel, robj *message, int sharded);
 void addReplyPubsubMessage(client *c, robj *channel, robj *msg, robj *message_bulk);
 int serverPubsubSubscriptionCount(void);
 int serverPubsubShardSubscriptionCount(void);
@@ -4004,9 +3846,9 @@ int setModuleUnsignedNumericConfig(ModuleConfig *config, unsigned long long val,
 int removeExpire(serverDb *db, robj *key);
 void deleteExpiredKeyAndPropagateWithDictIndex(serverDb *db, robj *keyobj, int dict_index);
 void deleteExpiredKeyFromOverwriteAndPropagate(client *c, robj *keyobj);
-void propagateDeletion(serverDb *db, robj *key, int lazy, int slot);
-int propagateFieldsDeletion(serverDb *db, robj *o, size_t n_fields, robj *fields[], int slot);
-size_t dbReclaimExpiredFields(robj *o, serverDb *db, mstime_t now, unsigned long max_entries, int didx);
+void propagateDeletion(serverDb *db, robj *key, int lazy);
+int propagateFieldsDeletion(serverDb *db, robj *o, size_t n_fields, robj *fields[]);
+size_t dbReclaimExpiredFields(robj *o, serverDb *db, mstime_t now, unsigned long max_entries);
 int keyIsExpired(serverDb *db, robj *key);
 long long getExpire(serverDb *db, robj *key);
 robj *setExpire(client *c, serverDb *db, robj *key, long long when);
@@ -4062,9 +3904,9 @@ void discardTempDb(serverDb **tempDb);
 int selectDb(client *c, int id);
 void signalModifiedKey(client *c, serverDb *db, robj *key);
 void signalFlushedDb(int dbid, int async);
-int parseScanOptionsOrReply(client *c, robj *o, int start_idx, bool allow_slot, scanOptions *opts);
+int parseScanOptionsOrReply(client *c, robj *o, int start_idx, scanOptions *opts);
 void scanGenericCommand(client *c, robj *o, unsigned long long cursor);
-void scanGenericCommandWithOptions(client *c, robj *o, unsigned long long cursor, const scanOptions *opts, const clusterScanCtx *cluster_ctx);
+void scanGenericCommandWithOptions(client *c, robj *o, unsigned long long cursor, const scanOptions *opts);
 int parseScanCursorOrReply(client *c, sds buf, unsigned long long *cursor);
 int dbAsyncDelete(serverDb *db, robj *key);
 void emptyDbAsync(serverDb *db);
@@ -4102,7 +3944,6 @@ int evalGetKeys(struct serverCommand *cmd, robj **argv, int argc, getKeysResult 
 int functionGetKeys(struct serverCommand *cmd, robj **argv, int argc, getKeysResult *result);
 int sortGetKeys(struct serverCommand *cmd, robj **argv, int argc, getKeysResult *result);
 int sortROGetKeys(struct serverCommand *cmd, robj **argv, int argc, getKeysResult *result);
-int migrateGetKeys(struct serverCommand *cmd, robj **argv, int argc, getKeysResult *result);
 int georadiusGetKeys(struct serverCommand *cmd, robj **argv, int argc, getKeysResult *result);
 int xreadGetKeys(struct serverCommand *cmd, robj **argv, int argc, getKeysResult *result);
 int lmpopGetKeys(struct serverCommand *cmd, robj **argv, int argc, getKeysResult *result);
@@ -4112,7 +3953,6 @@ int bzmpopGetKeys(struct serverCommand *cmd, robj **argv, int argc, getKeysResul
 int setGetKeys(struct serverCommand *cmd, robj **argv, int argc, getKeysResult *result);
 int bitfieldGetKeys(struct serverCommand *cmd, robj **argv, int argc, getKeysResult *result);
 
-unsigned short crc16(const char *buf, int len);
 
 /* valkey-check-rdb & aof */
 int redis_check_rdb(char *rdbfilename, FILE *fp);
@@ -4416,15 +4256,7 @@ void ssubscribeCommand(client *c);
 void sunsubscribeCommand(client *c);
 void watchCommand(client *c);
 void unwatchCommand(client *c);
-void clusterCommand(client *c);
-void clusterKeySlotCommand(client *c);
-void clusterSlotStatsCommand(client *c);
-void clusterscanCommand(client *c);
 void restoreCommand(client *c);
-void migrateCommand(client *c);
-void askingCommand(client *c);
-void readonlyCommand(client *c);
-void readwriteCommand(client *c);
 int verifyDumpPayload(unsigned char *p, size_t len, uint16_t *rdbver_ptr);
 void dumpCommand(client *c);
 void objectCommand(client *c);

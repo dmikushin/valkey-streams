@@ -249,7 +249,7 @@ start_server {tags {"multi"}} {
         r multi
         r ping
         r exec
-    } {} {cluster:skip}
+    } {} {}
 
     test {EXEC fail on lazy expired WATCHed key} {
         r del key
@@ -394,7 +394,7 @@ start_server {tags {"multi"}} {
         r multi
         r ping
         r exec
-    } {} {cluster:skip}
+    } {} {}
 
     test {SWAPDB is able to touch the watched keys that do not exist} {
         r flushall
@@ -406,7 +406,7 @@ start_server {tags {"multi"}} {
         r multi
         r ping
         r exec
-    } {} {singledb:skip cluster:skip}
+    } {} {singledb:skip}
 
     test {SWAPDB does not touch watched stale keys} {
         r flushall
@@ -420,7 +420,7 @@ start_server {tags {"multi"}} {
         r ping
         assert_equal {PONG} [r exec]
         r debug set-active-expire 1
-    } {OK} {singledb:skip cluster:skip needs:debug}
+    } {OK} {singledb:skip needs:debug}
 
     test {SWAPDB does not touch non-existing key replaced with stale key} {
         r flushall
@@ -435,7 +435,7 @@ start_server {tags {"multi"}} {
         r ping
         assert_equal {PONG} [r exec]
         r debug set-active-expire 1
-    } {OK} {singledb:skip cluster:skip needs:debug}
+    } {OK} {singledb:skip needs:debug}
 
     test {SWAPDB does not touch stale key replaced with another stale key} {
         r flushall
@@ -452,7 +452,7 @@ start_server {tags {"multi"}} {
         r ping
         assert_equal {PONG} [r exec]
         r debug set-active-expire 1
-    } {OK} {singledb:skip cluster:skip needs:debug}
+    } {OK} {singledb:skip needs:debug}
 
     test {WATCH is able to remember the DB a key belongs to} {
         r select 5
@@ -701,7 +701,7 @@ start_server {tags {"multi"}} {
         }
         close_replication_stream $repl
         r replicaof no one
-    } {OK} {needs:repl cluster:skip}
+    } {OK} {needs:repl}
 
     test {DISCARD should not fail during OOM} {
         set rd [valkey_deferring_client]
@@ -863,7 +863,7 @@ start_server {tags {"multi"}} {
         # make sure that the INCR was executed
         assert { $xx == 1 }
         $r1 close
-    } {0} {needs:repl cluster:skip}
+    } {0} {needs:repl}
 
     test {EXEC with only read commands should not be rejected when OOM} {
         set r2 [valkey_client]
@@ -932,7 +932,7 @@ start_server {tags {"multi"}} {
             {publish bla bla}
         }
         close_replication_stream $repl
-    } {} {needs:repl cluster:skip}
+    } {} {needs:repl}
 
     test {MULTI propagation of SCRIPT LOAD} {
         set repl [attach_to_replication_stream]
@@ -1163,38 +1163,6 @@ start_server {overrides {appendonly {yes} appendfilename {appendonly.aof} append
         }
         r get foo
     } {}
-}
-
-start_cluster 1 0 {tags {"external:skip cluster"}} {
-    test "Regression test for multi-exec with RANDOMKEY accessing the wrong per-slot dictionary" {
-        R 0 SETEX FOO 10000 BAR
-        R 0 SETEX FIZZ 10000 BUZZ
-
-        R 0 MULTI
-        R 0 DEL FOO
-        R 0 RANDOMKEY
-        assert_equal [R 0 EXEC] {1 FIZZ}
-    }
-}
-
-start_cluster 1 0 {tags {"external:skip cluster needs:debug"} overrides {appendonly yes}} {
-    test "Regression test for #2995: MULTI/EXEC with different slot keys should not duplicate on AOF reload" {
-        R 0 SET k0 a
-        R 0 BGREWRITEAOF
-        waitForBgrewriteaof [srv 0 client]
-
-        R 0 SET k1 b
-        R 0 MULTI
-        R 0 SET k0 c
-        R 0 APPEND k0 d
-        assert_equal [R 0 EXEC] {OK 2}
-
-        R 0 DEBUG LOADAOF
-
-        assert_equal [llength [R 0 KEYS *]] 2
-        assert_equal [R 0 GET k0] "cd"
-        assert_equal [R 0 GET k1] "b"
-    }
 }
 
 start_server {tags {"multi repl external:skip"}} {

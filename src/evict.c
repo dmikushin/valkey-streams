@@ -33,7 +33,6 @@
 #include "server.h"
 #include "bio.h"
 #include "script.h"
-#include "cluster_migrateslots.h"
 #include "forkless.h"
 #include "bgiteration.h"
 #include <math.h>
@@ -233,10 +232,6 @@ size_t freeMemoryGetNotCountedMemory(void) {
         overhead += sdsAllocSize(server.aof_buf);
     }
 
-    if (clusterIsAnySlotExporting()) {
-        overhead += clusterGetTotalSlotExportBufferMemory();
-    }
-
     if (forklessIteratorOwnsIncomingReplication()) {
         overhead += bgIteration_memoryInuseForReplication();
     }
@@ -386,7 +381,7 @@ static unsigned long evictionTimeLimitUs(void) {
 /* Evict a single key from the database. This function handles the deletion,
  * memory tracking, propagation, and notification for a single evicted key.
  * Returns the amount of memory freed (in bytes). */
-static long long evictSingleKey(serverDb *db, robj *keyobj, int slot) {
+static long long evictSingleKey(serverDb *db, robj *keyobj) {
     long long delta;
     mstime_t eviction_latency;
 
@@ -415,7 +410,7 @@ static long long evictSingleKey(serverDb *db, robj *keyobj, int slot) {
     server.stat_evictedkeys++;
     signalModifiedKey(NULL, db, keyobj);
     notifyKeyspaceEvent(NOTIFY_EVICTED, "evicted", keyobj, db->id);
-    propagateDeletion(db, keyobj, server.lazyfree_lazy_eviction, slot);
+    propagateDeletion(db, keyobj, server.lazyfree_lazy_eviction);
     exitExecutionUnit();
     postExecutionUnitOperations();
 
@@ -485,7 +480,6 @@ int performEvictions(void) {
         static unsigned int next_db = 0;
         sds bestkey = NULL;
         int bestdbid;
-        int bestslot;
         serverDb *db;
         robj *valkey;
 
@@ -551,7 +545,6 @@ int performEvictions(void) {
                     if (found) {
                         valkey = entry;
                         bestkey = objectGetKey(valkey);
-                        bestslot = pool[k].slot;
                         break;
                     } else {
                         /* Ghost... Iterate again. */
@@ -582,7 +575,6 @@ int performEvictions(void) {
                 if (kvstoreHashtableRandomEntry(kvs, slot, &entry)) {
                     bestkey = objectGetKey((robj *)entry);
                     bestdbid = j;
-                    bestslot = slot;
                     break;
                 }
             }
@@ -592,7 +584,7 @@ int performEvictions(void) {
         if (bestkey) {
             db = server.db[bestdbid];
             robj *keyobj = createStringObject(bestkey, sdslen(bestkey));
-            delta = evictSingleKey(db, keyobj, bestslot);
+            delta = evictSingleKey(db, keyobj);
             mem_freed += delta;
             decrRefCount(keyobj);
             keys_freed++;

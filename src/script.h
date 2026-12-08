@@ -81,7 +81,6 @@ struct scriptRunCtx {
     int flags;
     int repl_flags;
     monotime start_time;
-    int slot;
 };
 
 /* Scripts flags */
@@ -121,11 +120,6 @@ int scriptAllowsOOM(void);
 int scriptIsReadOnly(void);
 int scriptIsWriteDirty(void);
 void scriptSetWriteDirtyFlag(void);
-int scriptAllowsCrossSlot(void);
-int scriptGetSlot(void);
-void scriptSetSlot(int slot);
-void scriptSetOriginalClientSlot(int slot);
-void scriptClusterSlotStatsInvalidateSlotIfApplicable(void);
 
 sds scriptGetRunningEngineName(void);
 

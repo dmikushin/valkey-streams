@@ -763,7 +763,7 @@ start_server {tags {"qos external:skip"}} {
     }
 }
 
-start_server {tags {"qos repl needs:repl external:skip cluster:skip"}} {
+start_server {tags {"qos repl needs:repl external:skip"}} {
     test {CONFIG SET priority-subnets does not demote replication link (Issue #4674)} {
         set primary [srv 0 client]
         set primary_host [srv 0 host]

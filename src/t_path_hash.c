@@ -676,7 +676,7 @@ static sds pathHashEncodeCursor(const unsigned char *path, size_t len) {
 
 /* Validate both scan commands before looking up the key or path. */
 static int pathHashParseScanOptions(client *c, int start, int paths, scanOptions *opts, robj **prefix) {
-    *opts = (scanOptions){.count = 10, .type = LLONG_MAX, .input_slot = -1, .match_slot = -1};
+    *opts = (scanOptions){.count = 10, .type = LLONG_MAX};
     *prefix = NULL;
     int count_seen = 0, filter_seen = 0;
     for (int i = start; i < c->argc; i += 2) {
@@ -720,7 +720,7 @@ void phscanCommand(client *c) {
         addReply(c, shared.emptyscan);
         return;
     }
-    scanGenericCommandWithOptions(c, payload, cursor, &opts, NULL);
+    scanGenericCommandWithOptions(c, payload, cursor, &opts);
 }
 
 void phpathscanCommand(client *c) {

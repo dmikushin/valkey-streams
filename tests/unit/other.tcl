@@ -244,7 +244,7 @@ start_server {tags {"other"}} {
     test {SELECT an out of range DB} {
         catch {r select 1000000} err
         set _ $err
-    } {*index is out of range*} {cluster:skip}
+    } {*index is out of range*} {}
 
     tags {consistency} {
         proc check_consistency {dumpname code} {
@@ -631,73 +631,6 @@ start_server {tags {"other external:skip"}} {
             assert_match {*template format is invalid*} $err
         }
     }
-}
-
-start_cluster 1 0 {tags {"other external:skip cluster slow"}} {
-    r config set hz 500
-    test "Server can trigger resizing" {
-        r flushall
-        # hashslot(foo) is 12182
-        for {set j 1} {$j <= 128} {incr j} {
-            r set "{foo}$j" a
-        }
-        set table_size [main_hash_table_size]
-
-        # disable resizing, the reason for not using slow bgsave is because
-        # it will hit the dict_force_resize_ratio.
-        r debug dict-resizing 0
-
-        # delete data to have lot's (96%) of empty buckets
-        for {set j 1} {$j <= 123} {incr j} {
-            r del "{foo}$j"
-        }
-        assert_equal $table_size [main_hash_table_size]
-
-        # enable resizing
-        r debug dict-resizing 1
-
-        # waiting for serverCron to resize the tables
-        wait_for_condition 1000 10 {
-            [main_hash_table_size] < $table_size
-        } else {
-            puts [r debug HTSTATS 0]
-            fail "hash tables weren't resize."
-        }
-    } {} {needs:debug}
-
-    test "Server can rewind and trigger smaller slot resizing" {
-        # hashslot(foo) is 12182
-        # hashslot(alice) is 749, smaller than hashslot(foo),
-        # attempt to trigger a resize on it, see details in #12802.
-        for {set j 1} {$j <= 128} {incr j} {
-            r set "{alice}$j" a
-        }
-        set table_size [main_hash_table_size]
-
-        # disable resizing, the reason for not using slow bgsave is because
-        # it will hit the dict_force_resize_ratio.
-        r debug dict-resizing 0
-
-        for {set j 1} {$j <= 123} {incr j} {
-            r del "{alice}$j"
-        }
-
-        # enable resizing
-        r debug dict-resizing 1
-
-        # waiting for serverCron to resize the tables
-        wait_for_condition 1000 10 {
-            [main_hash_table_size] < $table_size
-        } else {
-            puts [r debug HTSTATS 0]
-            fail "hash tables weren't resize."
-        }
-    } {} {needs:debug}
-
-    test "CLUSTER FORGET with invalid node ID" {
-         catch {r cluster forget 1} err
-         set _ $err
-    } {*ERR Unknown node*}
 }
 
 start_server {tags {"other external:skip"}} {

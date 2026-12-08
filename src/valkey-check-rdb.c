@@ -32,7 +32,6 @@
 #include "ordered_index.h"
 #include "rdb.h"
 #include "module.h"
-#include "cluster.h"
 #include "hdr_histogram.h"
 #include "fpconv_dtoa.h"
 
@@ -761,34 +760,6 @@ int redis_check_rdb(char *rdbfilename, FILE *fp) {
             rdbstate.doing = RDB_CHECK_DOING_READ_LEN;
             if ((db_size = rdbLoadLen(rdb, NULL)) == RDB_LENERR) goto eoferr;
             if ((expires_size = rdbLoadLen(rdb, NULL)) == RDB_LENERR) goto eoferr;
-            continue; /* Read type again. */
-        } else if (type == RDB_OPCODE_SLOT_INFO) {
-            /* Hint used in foreign RDB versions. */
-            if (rdbLoadLen(rdb, NULL) == RDB_LENERR) goto eoferr;
-            if (rdbLoadLen(rdb, NULL) == RDB_LENERR) goto eoferr;
-            if (rdbLoadLen(rdb, NULL) == RDB_LENERR) goto eoferr;
-            continue; /* Read type again. */
-        } else if (type == RDB_OPCODE_SLOT_IMPORT) {
-            robj *job_name;
-            if ((job_name = rdbLoadStringObject(rdb)) == NULL) goto eoferr;
-            if (sdslen(objectGetVal(job_name)) != CLUSTER_NAMELEN) {
-                rdbCheckError("Invalid slot import job name length in RDB");
-                decrRefCount(job_name);
-                goto err;
-            }
-            decrRefCount(job_name);
-            uint64_t num_slot_ranges;
-            if ((num_slot_ranges = rdbLoadLen(rdb, NULL)) == RDB_LENERR) goto eoferr;
-            for (uint64_t i = 0; i < num_slot_ranges; i++) {
-                uint64_t start_slot, end_slot;
-                if ((start_slot = rdbLoadLen(rdb, NULL)) == RDB_LENERR) goto eoferr;
-                if ((end_slot = rdbLoadLen(rdb, NULL)) == RDB_LENERR) goto eoferr;
-                if (start_slot >= CLUSTER_SLOTS || end_slot >= CLUSTER_SLOTS || start_slot > end_slot) {
-                    rdbCheckError("Invalid slot import range in RDB: start=%llu end=%llu",
-                                  (unsigned long long)start_slot, (unsigned long long)end_slot);
-                    goto err;
-                }
-            }
             continue; /* Read type again. */
         } else if (type == RDB_OPCODE_AUX) {
             /* AUX: generic string-string fields. Use to add state to RDB

@@ -2151,7 +2151,7 @@ if {!$::tls} {
     }
 }
 
-start_server {tags {"repl external:skip cluster:skip"}} {
+start_server {tags {"repl external:skip"}} {
     set primary [srv 0 client]
     set primary_host [srv 0 host]
     set primary_port [srv 0 port]

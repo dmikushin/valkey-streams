@@ -1570,13 +1570,6 @@ struct serverMemOverhead *getMemoryOverheadData(void) {
                          server.stat_clients_type_memory[CLIENT_TYPE_NORMAL];
     mem_total += mh->clients_normal;
 
-    mh->cluster_slot_import = server.stat_clients_type_memory[CLIENT_TYPE_SLOT_IMPORT];
-    mh->cluster_slot_export = server.stat_clients_type_memory[CLIENT_TYPE_SLOT_EXPORT];
-    mem_total += mh->cluster_slot_import + mh->cluster_slot_export;
-
-    mh->cluster_links = server.stat_cluster_links_memory;
-    mem_total += mh->cluster_links;
-
     mem = 0;
     if (server.aof_state != AOF_OFF) {
         mem += sdsAllocSize(server.aof_buf);
@@ -1957,7 +1950,7 @@ void memoryCommand(client *c) {
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "stats") && c->argc == 2) {
         struct serverMemOverhead *mh = getMemoryOverheadData();
 
-        addReplyMapLen(c, 34 + mh->num_dbs);
+        addReplyMapLen(c, 31 + mh->num_dbs);
 
         addReplyBulkCString(c, "peak.allocated");
         addReplyLongLong(c, mh->peak_allocated);
@@ -1979,15 +1972,6 @@ void memoryCommand(client *c) {
 
         addReplyBulkCString(c, "clients.normal");
         addReplyLongLong(c, mh->clients_normal);
-
-        addReplyBulkCString(c, "cluster.links");
-        addReplyLongLong(c, mh->cluster_links);
-
-        addReplyBulkCString(c, "cluster.slot_import");
-        addReplyLongLong(c, mh->cluster_slot_import);
-
-        addReplyBulkCString(c, "cluster.slot_export");
-        addReplyLongLong(c, mh->cluster_slot_export);
 
         addReplyBulkCString(c, "aof.buffer");
         addReplyLongLong(c, mh->aof_buffer);

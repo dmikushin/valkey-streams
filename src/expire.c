@@ -36,8 +36,6 @@
  */
 
 #include "server.h"
-#include "cluster.h"
-#include "cluster_migrateslots.h"
 #include "util.h"
 #include "bgiteration.h"
 
@@ -165,6 +163,7 @@ void expireScanCallback(void *privdata, void *entry, int didx) {
 /* Expires up to `max_entries` fields from a hash with volatile fields.
  * Sets `has_more_expired_entries` if more remain. Updates stats. */
 void fieldExpireScanCallback(void *privdata, void *volaKey, int didx) {
+    UNUSED(didx);
     expireScanData *data = privdata;
     robj *o = volaKey;
     serverAssert(o);
@@ -176,7 +175,7 @@ void fieldExpireScanCallback(void *privdata, void *volaKey, int didx) {
     if (bgIteration_isEntryInuse(o)) return;
 
     mstime_t now = server.mstime;
-    size_t expired_fields = dbReclaimExpiredFields(o, data->db, now, data->max_entries, didx);
+    size_t expired_fields = dbReclaimExpiredFields(o, data->db, now, data->max_entries);
     if (expired_fields) {
         data->has_more_expired_entries = (expired_fields == data->max_entries);
         data->expired++;
@@ -569,7 +568,7 @@ void expireReplicaKeys(void) {
         while (dbids && dbid < server.dbnum) {
             if ((dbids & 1) != 0) {
                 serverDb *db = server.db[dbid];
-                int didx = getKVStoreIndexForKey(keyname);
+                int didx = 0;
                 robj *expire = db == NULL ? NULL : dbFindExpiresWithDictIndex(db, keyname, didx);
                 int expired = 0;
 
@@ -674,11 +673,7 @@ int checkAlreadyExpired(mstime_t when) {
      * (possibly in the past) and wait for an explicit DEL from the primary.
      *
      * If the server is a primary and in the import mode, we also add the already
-     * expired key and wait for an explicit DEL from the import source.
-     *
-     * If the server is receiving the key from a slot migration, we will accept
-     * expired keys and wait for the source to propagate deletion. */
-    if (server.current_client && server.current_client->slot_migration_job) return 0;
+     * expired key and wait for an explicit DEL from the import source. */
     return (when <= commandTimeSnapshot() && !server.loading && !server.primary_host && !server.import_mode);
 }
 
@@ -1002,9 +997,6 @@ expirationPolicy getExpirationPolicyWithFlags(int flags) {
     if (server.primary_host != NULL) {
         if (server.current_client && (server.current_client->flag.primary)) return POLICY_IGNORE_EXPIRE;
         if (!(flags & EXPIRE_FORCE_DELETE_EXPIRED)) return POLICY_KEEP_EXPIRED;
-    } else if (server.current_client && server.current_client->slot_migration_job) {
-        /* Slot migration client should be treated like a primary */
-        return POLICY_IGNORE_EXPIRE;
     } else if (server.import_mode) {
         /* If we are running in the import mode on a primary, instead of
          * evicting the expired key from the database, we return ASAP:

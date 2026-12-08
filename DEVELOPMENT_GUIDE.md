@@ -63,7 +63,6 @@ For example, most changes to data structures should include corresponding unit t
 
 Integration tests are located in the `tests/` directory, and are intended to test end-to-end functionality.
 Adding new commands should come with corresponding integration tests.
-When writing cluster mode tests, do not use the legacy `tests/cluster` framework, which has been deprecated, and instead write tests in `unit/cluster`.
 
 ## Documentation
 Valkey keeps most of the user documentation in the [valkey-doc](https://github.com/valkey-io/valkey-doc) repository in a few areas:

@@ -35,7 +35,6 @@
 #include "bio.h"
 #include "quicklist.h"
 #include "fpconv_dtoa.h"
-#include "cluster.h"
 #include "threads_mngr.h"
 #include "io_threads.h"
 #include "sds.h"
@@ -448,23 +447,6 @@ void debugCommand(client *c) {
             "    Show low level info about `key` and associated value.",
             "    Some fields of the default behavior may be time consuming to fetch,",
             "    and `fast` can be passed to avoid fetching them.",
-            "DROP-CLUSTER-PACKET-FILTER <packet-type>",
-            "    Drop all packets that match the filtered type. Set to -1 allow all packets or -2 to drop all packets.",
-            "CLOSE-CLUSTER-LINK-ON-PACKET-DROP <0|1>",
-            "    This is valid only when DROP-CLUSTER-PACKET-FILTER is set to a valid packet type.",
-            "    When set to 1, the cluster link is closed after dropping a packet based on the filter.",
-            "DISABLE-CLUSTER-RANDOM-PING <0|1>",
-            "    Disable sending cluster ping to a random node every second.",
-            "DISABLE-CLUSTER-RECONNECTION <0|1>",
-            "    Disable cluster reconnection of cluster nodes.",
-            "CLUSTER-FAILOVER-DELAY <delay-ms>",
-            "    Override the failover delay. -1 is the default value, meaning don't",
-            "    override, values >= 0 will be used for the failover delay.",
-            "CLUSTER-FAILOVER-EPOCH <epoch>",
-            "    Force the next failover election started by this replica to run in",
-            "    the given epoch instead of currentEpoch+1. -1 (default) disables the",
-            "    override. It is consumed once: subsequent retries use currentEpoch+1",
-            "    again. Useful to make several replicas contend in the same epoch.",
             "OOM",
             "    Crash the server simulating an out-of-memory error.",
             "PANIC",
@@ -472,8 +454,7 @@ void debugCommand(client *c) {
             "POPULATE <count> [<prefix>] [<size>]",
             "    Create <count> string keys named key:<num>. If <prefix> is specified then",
             "    it is used instead of the 'key' prefix. These are not propagated to",
-            "    replicas. Cluster slots are not respected so keys not belonging to the",
-            "    current node can be created in cluster mode.",
+            "    replicas.",
             "PROTOCOL <type>",
             "    Reply with a test value of the specified type. <type> can be: string,",
             "    integer, double, bignum, null, array, set, map, attrib, push, verbatim,",
@@ -547,22 +528,16 @@ void debugCommand(client *c) {
             "CLIENT-ENFORCE-REPLY-LIST <0|1>",
             "    When set to 1, it enforces the use of the client reply list directly",
             "    and avoids using the client's static buffer.",
-            "SLOTMIGRATION PREVENT-PAUSE <0|1>",
-            "    When set to 1, slot migrations will be prevented from pausing on the source node.",
-            "SLOTMIGRATION PREVENT-FAILOVER <0|1>",
-            "    When set to 1, slot migrations will be prevented from performing the slot-level failover on the target node.",
             "FORCE-FREE-PRIMARY-ASYNC <0|1>",
             "    Force freeClient on primary to use async path.",
             "PROTECT-CLIENT <id>",
             "    Protect a client from being freed, forcing deferred close.",
             "FORCE-TLS-WRITE-ERROR <0|1>",
             "    Force TLS write error for testing.",
-            "BIO-DRAIN <type>",
-            "    Wait for the specified bio job queue to become empty.",
             "SET-CLOSE-AFTER-REPLY <id>",
             "    Mark a client to be closed after its pending replies are written.",
             NULL};
-        addExtendedReplyHelp(c, help, clusterDebugCommandExtendedHelp());
+        addReplyHelp(c, help);
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "segfault")) {
         /* Compiler gives warnings about writing to a random address
          * e.g "*((char*)-1) = 'x';". As a workaround, we map a read-only area
@@ -665,50 +640,6 @@ void debugCommand(client *c) {
         }
         server.dirty = 0; /* Prevent AOF / replication */
         serverLog(LL_NOTICE, "Append Only File loaded by DEBUG LOADAOF");
-        addReply(c, shared.ok);
-    } else if (!strcasecmp(objectGetVal(c->argv[1]), "drop-cluster-packet-filter") && c->argc == 3) {
-        long packet_type;
-        if (getLongFromObjectOrReply(c, c->argv[2], &packet_type, NULL) != C_OK) return;
-        server.cluster_drop_packet_filter = packet_type;
-        serverLog(LL_NOTICE, "Setting drop-cluster-packet-filter to %ld", packet_type);
-        addReply(c, shared.ok);
-    } else if (!strcasecmp(objectGetVal(c->argv[1]), "close-cluster-link-on-packet-drop") && c->argc == 3) {
-        server.debug_cluster_close_link_on_packet_drop = (atoi(objectGetVal(c->argv[2])) != 0);
-        serverLog(LL_NOTICE, "Setting close-cluster-link-on-packet-drop to %d", (atoi(objectGetVal(c->argv[2])) != 0));
-        addReply(c, shared.ok);
-    } else if (!strcasecmp(objectGetVal(c->argv[1]), "disable-cluster-random-ping") && c->argc == 3) {
-        server.debug_cluster_disable_random_ping = (atoi(objectGetVal(c->argv[2])) != 0);
-        addReply(c, shared.ok);
-    } else if (!strcasecmp(objectGetVal(c->argv[1]), "disable-cluster-reconnection") && c->argc == 3) {
-        server.debug_cluster_disable_reconnection = (atoi(objectGetVal(c->argv[2])) != 0);
-        addReply(c, shared.ok);
-    } else if (!strcasecmp(objectGetVal(c->argv[1]), "cluster-failover-delay") && c->argc == 3) {
-        int delay_ms;
-        if (getIntFromObjectOrReply(c, c->argv[2], &delay_ms, NULL) != C_OK) return;
-        if (delay_ms < -1) {
-            addReplyError(c, "delay-ms must be -1 (default) or a non-negative value in ms");
-            return;
-        }
-        server.debug_cluster_failover_delay = delay_ms;
-        addReply(c, shared.ok);
-    } else if (!strcasecmp(objectGetVal(c->argv[1]), "cluster-failover-epoch") && c->argc == 3) {
-        long long epoch;
-        if (getLongLongFromObjectOrReply(c, c->argv[2], &epoch, NULL) != C_OK) return;
-        if (epoch < -1) {
-            addReplyError(c, "epoch must be -1 (default) or a non-negative value");
-            return;
-        }
-        server.debug_cluster_failover_epoch = epoch;
-        addReply(c, shared.ok);
-    } else if (!strcasecmp(objectGetVal(c->argv[1]), "slotmigration") && c->argc == 4) {
-        if (!strcasecmp(objectGetVal(c->argv[2]), "prevent-pause")) {
-            server.debug_slot_migration_prevent_pause = (atoi(objectGetVal(c->argv[3])) != 0);
-        } else if (!strcasecmp(objectGetVal(c->argv[2]), "prevent-failover")) {
-            server.debug_slot_migration_prevent_failover = (atoi(objectGetVal(c->argv[3])) != 0);
-        } else {
-            addReplySubcommandSyntaxError(c);
-            return;
-        }
         addReply(c, shared.ok);
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "object") && (c->argc == 3 || c->argc == 4)) {
         robj *val;
@@ -1174,17 +1105,6 @@ void debugCommand(client *c) {
 #else
         addReplyError(c, "TLS is not enabled");
 #endif
-    } else if (!strcasecmp(objectGetVal(c->argv[1]), "bio-drain") && c->argc == 3) {
-        int type;
-        const char *name = objectGetVal(c->argv[2]);
-        if (!strcasecmp(name, "BIO_CLUSTER_SAVE")) {
-            type = BIO_CLUSTER_SAVE;
-        } else {
-            addReplySubcommandSyntaxError(c);
-            return;
-        }
-        bioDrainWorker(type);
-        addReply(c, shared.ok);
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "set-close-after-reply") && c->argc == 3) {
         long long target_id;
         if (getLongLongFromObjectOrReply(c, c->argv[2], &target_id, NULL) != C_OK) return;
@@ -1196,7 +1116,7 @@ void debugCommand(client *c) {
         /* Queue the reply first, so it is not dropped when targeting ourselves. */
         addReply(c, shared.ok);
         target->flag.close_after_reply = 1;
-    } else if (!handleDebugClusterCommand(c)) {
+    } else {
         addReplySubcommandSyntaxError(c);
         return;
     }
@@ -2173,21 +2093,6 @@ __attribute__((noinline)) void logStackTrace(void *eip, int uplevel, int current
 
 #endif /* HAVE_BACKTRACE */
 
-sds genClusterDebugString(sds infostring) {
-    sds cluster_info = genClusterInfoString(sdsempty());
-    sds cluster_nodes = clusterGenNodesDescription(NULL, 0, 0);
-
-    infostring = sdscatprintf(infostring, "\r\n# Cluster info\r\n");
-    infostring = sdscatsds(infostring, cluster_info);
-    infostring = sdscatprintf(infostring, "\n------ CLUSTER NODES OUTPUT ------\n");
-    infostring = sdscatsds(infostring, cluster_nodes);
-
-    sdsfree(cluster_info);
-    sdsfree(cluster_nodes);
-
-    return infostring;
-}
-
 /* Log global server info */
 void logServerInfo(void) {
     sds infostring, clients;
@@ -2197,9 +2102,6 @@ void logServerInfo(void) {
     argv[0] = createStringObject("all", strlen("all"));
     dict *section_dict = genInfoSectionDict(argv, 1, NULL, &all, &everything);
     infostring = genValkeyInfoString(section_dict, all, everything);
-    if (server.cluster_enabled) {
-        infostring = genClusterDebugString(infostring);
-    }
     serverLogRaw(LL_WARNING | LL_RAW, infostring);
     serverLogRaw(LL_WARNING | LL_RAW, "\n------ CLIENT LIST OUTPUT ------\n");
     clients = getAllClientsInfoString(-1, server.hide_user_data_from_log);

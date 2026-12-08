@@ -261,11 +261,6 @@ proc tags_acceptable {tags err_return} {
         return 0
     }
 
-    if {$::cluster_mode && [lsearch -exact $tags "cluster:skip"] >= 0} {
-        set err "Not supported in cluster mode"
-        return 0
-    }
-
     if {$::tls && [lsearch -exact $tags "tls:skip"] >= 0} {
         set err "Not supported in tls mode"
         return 0
@@ -611,7 +606,6 @@ proc start_server {options {code undefined}} {
         set pport [find_available_port $::baseport $::portcount]
         dict set config "port" $pport
         dict set config "tls-port" $port
-        dict set config "tls-cluster" "yes"
         dict set config "tls-replication" "yes"
     } else {
         dict set config port $port

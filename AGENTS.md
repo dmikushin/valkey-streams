@@ -31,8 +31,6 @@
 - Run the full integration suite: `make test` (from the repo root).
 - Run a single test file: `./runtest --single <path/to/test.tcl>`
 - Additional specialized suites:
-  - Cluster tests: `./runtest-cluster`
-  - Sentinel tests: `./runtest-sentinel`
   - Module API tests: `./runtest-moduleapi`
 - For targeted validation, run the smallest relevant test scope first before broader suites.
 

@@ -45,8 +45,6 @@
 #include "bio.h"
 #include "zmalloc.h"
 #include "module.h"
-#include "cluster.h"
-#include "cluster_migrateslots.h"
 #include "compression.h"
 #include "compression_stream.h"
 #include "forkless.h"
@@ -1593,9 +1591,6 @@ static int rdbSaveRioInternal(int req, int rdbver, rio *rdb, int *error, int rdb
 
     /* save all databases, skip this if we're in functions-only mode */
     if (!(req & REPLICA_REQ_RDB_EXCLUDE_DATA)) {
-        /* RDB slot import info is encoded in a required opcode since exposing
-         * importing slots is a consistency problem. */
-        if (clusterRDBSaveSlotImports(rdb, rdbver) == C_ERR) goto werr;
         for (j = 0; j < server.dbnum; j++) {
             if (rdbSaveDb(rdb, j, rdbflags, rdbver, &key_counter) == -1) goto werr;
         }
@@ -1870,12 +1865,6 @@ int resolveBgsaveType(void) {
         server.stat_forkless_fallbacks_module++;
         serverLog(LL_WARNING, "Falling back to fork-based save: forkless is configured but a loaded "
                               "module has not declared VALKEYMODULE_OPTIONS_HANDLE_FORKLESS");
-        return RDB_BGSAVE_TYPE_FORK;
-    }
-    /* A forkless save currently doesn't include slot import state or importing keys. */
-    if (clusterIsAnySlotImporting()) {
-        server.stat_forkless_fallbacks_slot_import++;
-        serverLog(LL_NOTICE, "Falling back to fork-based save: a slot import is in progress");
         return RDB_BGSAVE_TYPE_FORK;
     }
     return RDB_BGSAVE_TYPE_FORKLESS;
@@ -3402,9 +3391,6 @@ void startLoading(size_t size, int rdbflags, int async) {
     server.rdb_last_load_keys_loaded = 0;
     blockingOperationStarts();
 
-    /* Cleanup slot migrations (we need a clean state for the incoming load) */
-    clusterCleanSlotImportsBeforeLoad();
-
     /* Fire the loading modules start event. */
     int subevent;
     if (rdbflags & RDBFLAGS_AOF_PREAMBLE)
@@ -3905,22 +3891,6 @@ static int rdbLoadRioInternal(rio *rdb, int rdbflags, rdbSaveInfo *rsi, rdbLoadi
             if ((expires_size = rdbLoadLen(rdb, NULL)) == RDB_LENERR) goto eoferr;
             should_expand_db = 1;
             continue; /* Read next opcode. */
-        } else if (type == RDB_OPCODE_SLOT_INFO) {
-            /* RDB slot info size annotations used in pre-8.0 and foreign RDB.
-             * See the aux field "slot-info". */
-            uint64_t slot_id, slot_size, expires_slot_size;
-            if ((slot_id = rdbLoadLen(rdb, NULL)) == RDB_LENERR) goto eoferr;
-            if ((slot_size = rdbLoadLen(rdb, NULL)) == RDB_LENERR) goto eoferr;
-            if ((expires_slot_size = rdbLoadLen(rdb, NULL)) == RDB_LENERR) goto eoferr;
-            if (server.cluster_enabled && slot_id < CLUSTER_SLOTS) {
-                if (slot_size) kvstoreHashtableExpand(db->keys, slot_id, slot_size);
-                if (expires_slot_size) kvstoreHashtableExpand(db->expires, slot_id, expires_slot_size);
-                should_expand_db = 0;
-            }
-            continue; /* Read next opcode. */
-        } else if (type == RDB_OPCODE_SLOT_IMPORT) {
-            if (clusterRDBLoadSlotImport(rdb) == C_ERR) goto eoferr;
-            continue; /* Read next opcode. */
         } else if (type == RDB_OPCODE_AUX) {
             /* AUX: generic string-string fields. Use to add state to RDB
              * which is backward compatible. Implementations of RDB loading
@@ -3970,37 +3940,6 @@ static int rdbLoadRioInternal(rio *rdb, int rdbflags, rdbSaveInfo *rsi, rdbLoadi
                 if (isbase) serverLog(LL_NOTICE, "RDB is base AOF");
             } else if (!strcasecmp(objectGetVal(auxkey), "redis-bits")) {
                 /* Just ignored. */
-            } else if (!strcasecmp(objectGetVal(auxkey), "slot-info")) {
-                int slot_id;
-                unsigned long slot_size = 0, expires_slot_size = 0, keys_with_volatile_items_slot_size = 0;
-                /* Try to parse the slot information. In case the number of parsed arguments is smaller than expected
-                 * we'll fail the RDB load. The use of sscanf was originally introduced in 8.0 to allow extending
-                 * the optional saved slot information in future versions without having to bump the rdb version.
-                 * This implementation should work in both upgrade and downgrade scenarios.
-                 * In case of upgrade, missing data will just be ignored an untouched by sscanf.
-                 * In case of relaxed rdb downgrade, trailing unknown data will simply be ignored.
-                 * The verification only verifies we read the fields known to exist when we first introduced the slot-info AUX field,
-                 * which are the slot number, number of keys in slot and the number of volatile keys. */
-                if (sscanf(objectGetVal(auxval), "%i,%lu,%lu,%lu",
-                           &slot_id, &slot_size, &expires_slot_size,
-                           &keys_with_volatile_items_slot_size) < 3) {
-                    decrRefCount(auxkey);
-                    decrRefCount(auxval);
-                    goto eoferr;
-                }
-
-                if (server.cluster_enabled && slot_id >= 0 && slot_id < CLUSTER_SLOTS) {
-                    /* In cluster mode we resize individual slot specific dictionaries based on the number of keys that
-                     * slot holds. */
-                    if (slot_size) kvstoreHashtableExpand(db->keys, slot_id, slot_size);
-                    if (expires_slot_size) kvstoreHashtableExpand(db->expires, slot_id, expires_slot_size);
-                    if (keys_with_volatile_items_slot_size) {
-                        kvstoreHashtableExpand(db->keys_with_volatile_items,
-                                               slot_id,
-                                               keys_with_volatile_items_slot_size);
-                    }
-                    should_expand_db = 0;
-                }
             } else {
                 /* Check if this is a dynamic aux field */
                 int handled = 0;
@@ -4102,8 +4041,7 @@ static int rdbLoadRioInternal(rio *rdb, int rdbflags, rdbSaveInfo *rsi, rdbLoadi
             continue;
         }
 
-        /* If there is no slot info, it means that it's either not cluster mode or we are trying to load legacy RDB
-         * file. In this case we want to estimate number of keys per slot and resize accordingly. */
+        /* Resize the DB according to the RESIZEDB hint. */
         if (should_expand_db) {
             dbExpand(db, db_size, 0);
             dbExpandExpires(db, expires_size, 0);
@@ -4777,24 +4715,6 @@ ssize_t rdbSaveDbSizeHints(rio *rdb, serverDb *db, int include_importing) {
     }
     written += res;
 
-    if (server.cluster_enabled) {
-        int slot = kvstoreGetFirstNonEmptyHashtableIndex(db->keys);
-        while (slot != -1) {
-            sds slot_info = sdscatprintf(sdsempty(), "%i,%lu,%lu,%lu", slot,
-                                         kvstoreHashtableSize(db->keys, slot),
-                                         kvstoreHashtableSize(db->expires, slot),
-                                         kvstoreHashtableSize(db->keys_with_volatile_items, slot));
-            if ((res = rdbSaveAuxFieldStrStr(rdb, "slot-info", slot_info)) < 0) {
-                serverLog(LL_WARNING, "rdbSaveDbSizeHints: error writing slot-info for slot %d", slot);
-                sdsfree(slot_info);
-                return -1;
-            }
-            written += res;
-            sdsfree(slot_info);
-            slot = kvstoreGetNextNonEmptyHashtableIndex(db->keys, slot);
-        }
-    }
-
     return written;
 }
 
@@ -4873,4 +4793,205 @@ void rdbRecordEndMetrics(int bgsave_type, int status, time_t save_end) {
         server.dirty = server.dirty - server.dirty_before_bgsave;
         server.lastsave = save_end;
     }
+}
+
+/* -----------------------------------------------------------------------------
+ * DUMP and RESTORE commands
+ * -------------------------------------------------------------------------- */
+
+/* Generates a DUMP-format representation of the object 'o', adding it to the
+ * io stream pointed by 'rio'. This function can't fail. */
+void createDumpPayload(rio *payload, robj *o, robj *key, int dbid) {
+    unsigned char buf[2];
+    uint64_t crc;
+
+    /* Serialize the object in an RDB-like format. It consist of an object type
+     * byte followed by the serialized object. This is understood by RESTORE. */
+    rioInitWithBuffer(payload, sdsempty());
+    int rdbtype = rdbGetObjectType(o, RDB_VERSION);
+    serverAssert(rdbtype >= 0);
+    serverAssert(rdbSaveType(payload, rdbtype));
+    serverAssert(rdbSaveObject(payload, o, key, dbid, rdbtype));
+
+    /* Write the footer, this is how it looks like:
+     * ----------------+---------------------+---------------+
+     * ... RDB payload | 2 bytes RDB version | 8 bytes CRC64 |
+     * ----------------+---------------------+---------------+
+     * RDB version and CRC are both in little endian.
+     */
+
+    /* RDB version */
+    buf[0] = RDB_VERSION & 0xff;
+    buf[1] = (RDB_VERSION >> 8) & 0xff;
+    payload->io.buffer.ptr = sdscatlen(payload->io.buffer.ptr, buf, 2);
+
+    /* CRC64 */
+    crc = crc64(0, (unsigned char *)payload->io.buffer.ptr, sdslen(payload->io.buffer.ptr));
+    memrev64ifbe(&crc);
+    payload->io.buffer.ptr = sdscatlen(payload->io.buffer.ptr, &crc, 8);
+}
+
+/* Verify that the RDB version of the dump payload matches the one of this
+ * instance and that the checksum is ok.
+ * If the DUMP payload looks valid C_OK is returned; otherwise, C_ERR
+ * is returned. If rdbver_ptr is not NULL, its populated with the value read
+ * from the input buffer. */
+int verifyDumpPayload(unsigned char *p, size_t len, uint16_t *rdbver_ptr) {
+    unsigned char *footer;
+    uint16_t rdbver;
+    uint64_t crc;
+
+    /* At least 2 bytes of RDB version and 8 of CRC64 should be present. */
+    if (len < 10) return C_ERR;
+    footer = p + (len - 10);
+
+    /* Set and verify RDB version. */
+    rdbver = (footer[1] << 8) | footer[0];
+    if (rdbver_ptr) {
+        *rdbver_ptr = rdbver;
+    }
+    if (!rdbIsVersionAccepted(rdbver, false, false)) return C_ERR;
+    if (server.skip_checksum_validation) return C_OK;
+
+    /* Verify CRC64 */
+    crc = crc64(0, p, len - 8);
+    memrev64ifbe(&crc);
+    return (memcmp(&crc, footer + 2, 8) == 0) ? C_OK : C_ERR;
+}
+
+/* DUMP keyname */
+void dumpCommand(client *c) {
+    robj *o;
+    rio payload;
+
+    /* Check if the key is here. */
+    if ((o = lookupKeyRead(c->db, c->argv[1])) == NULL) {
+        addReplyNull(c);
+        return;
+    }
+
+    /* Create the DUMP encoded representation. */
+    createDumpPayload(&payload, o, c->argv[1], c->db->id);
+
+    /* Transfer to the client */
+    addReplyBulkSds(c, payload.io.buffer.ptr);
+    return;
+}
+
+/* RESTORE key ttl serialized-value [REPLACE] [ABSTTL] [IDLETIME seconds] [FREQ frequency] */
+void restoreCommand(client *c) {
+    long long ttl, lfu_freq = -1, lru_idle = -1;
+    uint16_t rdbver = 0;
+    rio payload;
+    int j, type, replace = 0, absttl = 0;
+    robj *obj;
+
+    /* Parse additional options */
+    for (j = 4; j < c->argc; j++) {
+        int additional = c->argc - j - 1;
+        if (!strcasecmp(objectGetVal(c->argv[j]), "replace")) {
+            replace = 1;
+        } else if (!strcasecmp(objectGetVal(c->argv[j]), "absttl")) {
+            absttl = 1;
+        } else if (!strcasecmp(objectGetVal(c->argv[j]), "idletime") && additional >= 1 && lfu_freq == -1) {
+            if (getLongLongFromObjectOrReply(c, c->argv[j + 1], &lru_idle, NULL) != C_OK) return;
+            if (lru_idle < 0) {
+                addReplyError(c, "Invalid IDLETIME value, must be >= 0");
+                return;
+            }
+            j++; /* Consume additional arg. */
+        } else if (!strcasecmp(objectGetVal(c->argv[j]), "freq") && additional >= 1 && lru_idle == -1) {
+            if (getLongLongFromObjectOrReply(c, c->argv[j + 1], &lfu_freq, NULL) != C_OK) return;
+            if (lfu_freq < 0 || lfu_freq > 255) {
+                addReplyError(c, "Invalid FREQ value, must be >= 0 and <= 255");
+                return;
+            }
+            j++; /* Consume additional arg. */
+        } else {
+            addReplyErrorObject(c, shared.syntaxerr);
+            return;
+        }
+    }
+
+    /* Make sure this key does not already exist here... */
+    robj *key = c->argv[1];
+    if (!replace && lookupKeyWrite(c->db, key) != NULL) {
+        addReplyErrorObject(c, shared.busykeyerr);
+        return;
+    }
+
+    /* Check if the TTL value makes sense */
+    if (getLongLongFromObjectOrReply(c, c->argv[2], &ttl, NULL) != C_OK) {
+        return;
+    } else if (ttl < 0) {
+        addReplyError(c, "Invalid TTL value, must be >= 0");
+        return;
+    } else if (!absttl && ttl > LLONG_MAX - commandTimeSnapshot()) {
+        addReplyErrorExpireTime(c);
+        return;
+    }
+
+    /* Verify RDB version and data checksum. */
+    if (verifyDumpPayload(objectGetVal(c->argv[3]), sdslen(objectGetVal(c->argv[3])), &rdbver) == C_ERR) {
+        addReplyError(c, "DUMP payload version or checksum are wrong");
+        return;
+    }
+
+    rioInitWithBuffer(&payload, objectGetVal(c->argv[3]));
+    type = rdbLoadObjectType(&payload);
+    if (type == -1) {
+        addReplyError(c, "Bad data format");
+        return;
+    }
+
+    /* If it's a foreign RDB format, only accept old data types that we know
+     * existed in the past and that don't clash with new types added later. */
+    if (rdbIsForeignVersion(rdbver) && type >= RDB_FOREIGN_TYPE_MIN) {
+        addReplyErrorFormat(c, "Unsupported foreign data type: %d", type);
+        return;
+    }
+
+    obj = rdbLoadObject(type, &payload, objectGetVal(key), c->db->id, NULL, RDBFLAGS_NONE, 0);
+    if (obj == NULL) {
+        addReplyError(c, "Bad data format");
+        return;
+    }
+
+    /* Remove the old key if needed. */
+    int deleted = 0;
+    if (replace) deleted = dbDelete(c->db, key);
+
+    if (ttl && !absttl) ttl += commandTimeSnapshot();
+    if (ttl && checkAlreadyExpired(ttl)) {
+        if (deleted) {
+            /* Here we don't use deleteExpiredKeyFromOverwriteAndPropagate because
+             * strictly speaking, the `delete` is triggered by the `replace`. */
+            robj *aux = server.lazyfree_lazy_server_del ? shared.unlink : shared.del;
+            rewriteClientCommandVector(c, 2, aux, key);
+            signalModifiedKey(c, c->db, key);
+            notifyKeyspaceEvent(NOTIFY_GENERIC, "del", key, c->db->id);
+            server.dirty++;
+        }
+        decrRefCount(obj);
+        addReply(c, shared.ok);
+        return;
+    }
+
+    /* Create the key and set the TTL if any */
+    dbAdd(c->db, key, &obj);
+    if (ttl) {
+        obj = setExpire(c, c->db, key, ttl);
+        if (!absttl) {
+            /* Propagate TTL as absolute timestamp */
+            robj *ttl_obj = createStringObjectFromLongLong(ttl);
+            rewriteClientCommandArgument(c, 2, ttl_obj);
+            decrRefCount(ttl_obj);
+            rewriteClientCommandArgument(c, c->argc, shared.absttl);
+        }
+    }
+    objectSetLRUOrLFU(obj, lfu_freq, lru_idle);
+    signalModifiedKey(c, c->db, key);
+    notifyKeyspaceEvent(NOTIFY_GENERIC, "restore", key, c->db->id);
+    addReply(c, shared.ok);
+    server.dirty++;
 }

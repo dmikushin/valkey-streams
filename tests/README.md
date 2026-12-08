@@ -29,7 +29,6 @@ match different external server configurations. All options are listed by
 | `--singledb`               | Only use database 0, don't assume others are supported. |
 | `--ignore-encoding`        | Skip all checks for specific encoding.  |
 | `--ignore-digest`          | Skip key value digest validations. |
-| `--cluster-mode`           | Run in strict Valkey Cluster compatibility mode. |
 | `--large-memory`           | Enables tests that consume more than 100MB |
 | `--tls`                    | Run tests with TLS. See below. |
 | `--tls-module`             | Run tests with TLS, when TLS support is built as a module. |
@@ -47,8 +46,6 @@ Additional tests
 
 Not all tests are included in the `./runtest` scripts. Some additional entry points are provided by the following scripts, which support a subset of the options listed above:
 
-* `./runtest-cluster` runs more extensive tests for Valkey Cluster.
-  Some cluster tests are included in `./runtest`, but not all.
 * `./runtests-module` runs tests of the module API.
 
 Debugging
@@ -90,8 +87,6 @@ The following compatibility and capability tags are currently used:
 | Tag                       | Indicates |
 | ------------------------- | --------- |
 | `external:skip`           | Not compatible with external servers. |
-| `cluster`                 | Uses cluster with multiple nodes. |
-| `cluster:skip`            | Not compatible with `--cluster-mode`. |
 | `large-memory`            | Test that requires more than 100MB |
 | `tls`                     | Uses TLS. |
 | `tls:skip`                | Not compatible with `--tls`. |
@@ -113,9 +108,6 @@ When using an external server (`--host` and `--port`), filtering using the
 `external:skip` tags is done automatically.
 
 When using `--valgrind`, filtering using the `valgrind:skip` tag is done
-automatically.
-
-When using `--cluster-mode`, filtering using the `cluster:skip` tag is done
 automatically.
 
 When not using `--large-memory`, filtering using the `largemem:skip` tag is done

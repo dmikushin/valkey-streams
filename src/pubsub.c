@@ -28,8 +28,6 @@
  */
 
 #include "server.h"
-#include "cluster.h"
-#include "cluster_slot_stats.h"
 
 /* Structure to hold the pubsub related metadata. Currently used
  * for pubsub and pubsubshard feature. */
@@ -291,7 +289,6 @@ void freeClientPubSubData(client *c) {
 int pubsubSubscribeChannel(client *c, robj *channel, pubsubtype type) {
     hashtable *clients = NULL;
     int retval = 0;
-    unsigned int slot = 0;
 
     if (!c->pubsub_data) initClientPubSubData(c);
 
@@ -301,13 +298,9 @@ int pubsubSubscribeChannel(client *c, robj *channel, pubsubtype type) {
         /* Not yet subscribed to this channel */
         retval = 1;
         /* Add the client to the channel -> list of clients hash table */
-        if (server.cluster_enabled && type.shard) {
-            slot = getCachedKeySlot(objectGetVal(channel));
-        }
-
         hashtablePosition pos;
         void *existing;
-        if (!kvstoreHashtableFindPositionForInsert(*type.serverPubSubChannels, slot, channel, &pos, &existing)) {
+        if (!kvstoreHashtableFindPositionForInsert(*type.serverPubSubChannels, 0, channel, &pos, &existing)) {
             clients = existing;
             channel = *(robj **)hashtableMetadata(clients);
         } else {
@@ -316,7 +309,7 @@ int pubsubSubscribeChannel(client *c, robj *channel, pubsubtype type) {
             *(robj **)hashtableMetadata(clients) = channel;
             incrRefCount(channel);
             /* Insert this dict in the kvstore at the position returned above. */
-            kvstoreHashtableInsertAtPosition(*type.serverPubSubChannels, slot, clients, &pos);
+            kvstoreHashtableInsertAtPosition(*type.serverPubSubChannels, 0, clients, &pos);
         }
 
         serverAssert(hashtableAdd(clients, c));
@@ -334,7 +327,6 @@ int pubsubSubscribeChannel(client *c, robj *channel, pubsubtype type) {
 int pubsubUnsubscribeChannel(client *c, robj *channel, int notify, pubsubtype type) {
     hashtable *clients;
     int retval = 0;
-    int slot = 0;
 
     /* Remove the channel from the client -> channels hash table */
     incrRefCount(channel); /* channel may be just a pointer to the same object
@@ -343,13 +335,8 @@ int pubsubUnsubscribeChannel(client *c, robj *channel, int notify, pubsubtype ty
     if (hashtablePop(type.clientPubSubChannels(c), channel, &popped)) {
         retval = 1;
         /* Remove the client from the channel -> clients list hash table */
-        if (server.cluster_enabled && type.shard) {
-            /* Using keyHashSlot directly because we can't rely on the current_client's slot via getCachedKeySlot() here,
-             * as it might differ from the channel's slot. */
-            slot = keyHashSlot(objectGetVal(channel), (int)sdslen(objectGetVal(channel)));
-        }
         void *found = NULL;
-        kvstoreHashtableFind(*type.serverPubSubChannels, slot, channel, &found);
+        kvstoreHashtableFind(*type.serverPubSubChannels, 0, channel, &found);
         serverAssertWithInfo(c, NULL, found);
         clients = found;
         serverAssertWithInfo(c, NULL, hashtableDelete(clients, c));
@@ -357,7 +344,7 @@ int pubsubUnsubscribeChannel(client *c, robj *channel, int notify, pubsubtype ty
             /* Free the dict and associated hash entry at all if this was
              * the latest client, so that it will be possible to abuse
              * PUBSUB creating millions of channels. */
-            kvstoreHashtableDelete(*type.serverPubSubChannels, slot, channel);
+            kvstoreHashtableDelete(*type.serverPubSubChannels, 0, channel);
         }
         c->pubsub_data->pubsub_object_mem -= getStringObjectMemory(popped);
         decrRefCount(popped);
@@ -368,37 +355,6 @@ int pubsubUnsubscribeChannel(client *c, robj *channel, int notify, pubsubtype ty
     }
     decrRefCount(channel); /* it is finally safe to release it */
     return retval;
-}
-
-/* Unsubscribe all shard channels in a slot. */
-void pubsubShardUnsubscribeAllChannelsInSlot(unsigned int slot) {
-    if (!kvstoreHashtableSize(server.pubsubshard_channels, slot)) return;
-
-    kvstoreHashtableIterator *kvs_di = kvstoreGetHashtableIterator(server.pubsubshard_channels, slot, HASHTABLE_ITER_SAFE);
-    void *element;
-    while (kvstoreHashtableIteratorNext(kvs_di, &element)) {
-        hashtable *clients = element;
-        robj *channel = *(robj **)hashtableMetadata(clients);
-        /* For each client subscribed to the channel, unsubscribe it. */
-        hashtableIterator client_iter;
-        hashtableInitIterator(&client_iter, clients, 0);
-        void *next_client;
-        while (hashtableNext(&client_iter, &next_client)) {
-            client *c = next_client;
-            int retval = hashtableDelete(c->pubsub_data->pubsubshard_channels, channel);
-            serverAssertWithInfo(c, channel, retval);
-            addReplyPubsubUnsubscribed(c, channel, pubSubShardType);
-            /* If the client has no other pubsub subscription,
-             * move out of pubsub mode. */
-            if (clientTotalPubSubSubscriptionCount(c) == 0) {
-                unmarkClientAsPubSub(c);
-            }
-            c->pubsub_data->pubsub_object_mem -= getStringObjectMemory(channel);
-        }
-        hashtableCleanupIterator(&client_iter);
-        kvstoreHashtableDelete(server.pubsubshard_channels, slot, channel);
-    }
-    kvstoreReleaseHashtableIterator(kvs_di);
 }
 
 /* Subscribe a client to a pattern. Returns true if the operation succeeded,
@@ -525,20 +481,15 @@ int pubsubPublishMessageInternal(robj *channel, robj *message, pubsubtype type) 
     void *element;
     dictEntry *de;
     dictIterator *di;
-    int slot = -1;
 
     /* Send to clients listening for that channel */
-    if (server.cluster_enabled && type.shard) {
-        slot = keyHashSlot(objectGetVal(channel), sdslen(objectGetVal(channel)));
-    }
-    if (kvstoreHashtableFind(*type.serverPubSubChannels, (slot == -1) ? 0 : slot, channel, &element)) {
+    if (kvstoreHashtableFind(*type.serverPubSubChannels, 0, channel, &element)) {
         hashtable *clients = element;
         hashtableIterator iter;
         hashtableInitIterator(&iter, clients, 0);
         void *c;
         while (hashtableNext(&iter, &c)) {
             addReplyPubsubMessage(c, channel, message, *type.messageBulk);
-            clusterSlotStatsAddNetworkBytesOutForShardedPubSubInternalPropagation(c, slot);
             updateClientMemUsageAndBucket(c);
             receivers++;
         }
@@ -653,26 +604,10 @@ void punsubscribeCommand(client *c) {
     }
 }
 
-/* This function wraps pubsubPublishMessage and also propagates the message to cluster.
- * Used by the commands PUBLISH/SPUBLISH and their respective module APIs.
- * Returns zero without publishing if the message exceeds the supported cluster
- * bus publish size. */
-int pubsubPublishMessageAndPropagateToCluster(robj *channel, robj *message, int sharded) {
-    if (server.cluster_enabled && !clusterPublishMessageLengthValid(channel, message)) return 0;
-
-    int receivers = pubsubPublishMessage(channel, message, sharded);
-    if (server.cluster_enabled) clusterPropagatePublish(channel, message, sharded);
-    return receivers;
-}
-
 /* PUBLISH <channel> <message> */
 void publishCommand(client *c) {
-    if (server.cluster_enabled && !clusterPublishMessageLengthValid(c->argv[1], c->argv[2])) {
-        addReplyError(c, "Publish message is too large for the cluster bus");
-        return;
-    }
-    int receivers = pubsubPublishMessageAndPropagateToCluster(c->argv[1], c->argv[2], 0);
-    if (!server.cluster_enabled) forceCommandPropagation(c, PROPAGATE_REPL);
+    int receivers = pubsubPublishMessage(c->argv[1], c->argv[2], 0);
+    forceCommandPropagation(c, PROPAGATE_REPL);
     addReplyLongLong(c, receivers);
 }
 
@@ -721,10 +656,8 @@ void pubsubCommand(client *c) {
         int j;
         addReplyArrayLen(c, (c->argc - 2) * 2);
         for (j = 2; j < c->argc; j++) {
-            sds key = objectGetVal(c->argv[j]);
-            unsigned int slot = server.cluster_enabled ? keyHashSlot(key, (int)sdslen(key)) : 0;
             void *found = NULL;
-            kvstoreHashtableFind(server.pubsubshard_channels, slot, c->argv[j], &found);
+            kvstoreHashtableFind(server.pubsubshard_channels, 0, c->argv[j], &found);
             hashtable *clients = found;
             addReplyBulk(c, c->argv[j]);
             addReplyLongLong(c, clients ? hashtableSize(clients) : 0);
@@ -761,12 +694,8 @@ void channelList(client *c, sds pat, kvstore *pubsub_channels) {
 
 /* SPUBLISH <shardchannel> <message> */
 void spublishCommand(client *c) {
-    if (server.cluster_enabled && !clusterPublishMessageLengthValid(c->argv[1], c->argv[2])) {
-        addReplyError(c, "Publish message is too large for the cluster bus");
-        return;
-    }
-    int receivers = pubsubPublishMessageAndPropagateToCluster(c->argv[1], c->argv[2], 1);
-    if (!server.cluster_enabled) forceCommandPropagation(c, PROPAGATE_REPL);
+    int receivers = pubsubPublishMessage(c->argv[1], c->argv[2], 1);
+    forceCommandPropagation(c, PROPAGATE_REPL);
     addReplyLongLong(c, receivers);
 }
 
