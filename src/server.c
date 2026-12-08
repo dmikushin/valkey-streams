@@ -1848,8 +1848,6 @@ void createSharedObjects(void) {
     shared.exec = createSharedString("EXEC");
     shared.xgroup = createSharedString("XGROUP");
     shared.xclaim = createSharedString("XCLAIM");
-    shared.xdel = createSharedString("XDEL");
-    shared.xack = createSharedString("XACK");
     shared.pexpireat = createSharedString("PEXPIREAT");
     shared.set = createSharedString("SET");
 

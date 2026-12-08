@@ -964,7 +964,7 @@ struct sharedObjectsStruct {
         *execaborterr, *noautherr, *busykeyerr, *oomerr,
         *del, *unlink,
         *multi, *exec,
-        *xgroup, *xclaim, *xdel, *xack, *set, *pexpireat, *time, *pxat,
+        *xgroup, *xclaim, *set, *pexpireat, *time, *pxat,
         *retrycount, *force, *justid, *entriesread, *lastid, *setid, *createconsumer,
         *special_equals, *default_username,
         *integers[OBJ_SHARED_INTEGERS],
@@ -2620,15 +2620,13 @@ void xrevrangeCommand(client *c);
 void xlenCommand(client *c);
 void xreadCommand(client *c);
 void xgroupCommand(client *c);
-void xsetidCommand(client *c);
 void xackCommand(client *c);
 void xpendingCommand(client *c);
 void xclaimCommand(client *c);
 void xautoclaimCommand(client *c);
 void xinfoCommand(client *c);
 void xdelCommand(client *c);
-void xackdelCommand(client *c);
-void xdelexCommand(client *c);
+void xsetidCommand(client *c);
 void xtrimCommand(client *c);
 void aclCommand(client *c);
 void quitCommand(client *c);
