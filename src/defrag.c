@@ -39,7 +39,6 @@
  */
 
 #include "server.h"
-#include "ordered_index.h"
 #include "hashtable.h"
 #include "bgiteration.h"
 #include <stdbool.h>
@@ -237,48 +236,6 @@ robj *activeDefragStringOb(robj *ob) {
     return new_robj;
 }
 
-/* Callback for orderedIndexScanDefrag — when a packed member item is
- * relocated, update the companion hashtable's pointer to it. */
-static void defragZsetItemCallback(OrderedIndexItem *old_item, OrderedIndexItem *new_item, void *privdata) {
-    hashtable *ht = privdata;
-    bool replaced = hashtableReplaceReallocatedEntry(ht, old_item, new_item);
-    serverAssert(replaced);
-    server.stat_active_defrag_scanned++;
-}
-
-static void activeDefragSdsHashtableCallback(void *privdata, void *entry_ref) {
-    UNUSED(privdata);
-    sds *sds_ref = (sds *)entry_ref;
-    sds new_sds = activeDefragSds(*sds_ref);
-    if (new_sds != NULL) *sds_ref = new_sds;
-}
-
-/* Defrag a list of ptr, sds or robj string values */
-static void activeDefragQuickListNode(quicklist *ql, quicklistNode **node_ref) {
-    quicklistNode *newnode, *node = *node_ref;
-    unsigned char *newzl;
-    if ((newnode = activeDefragAlloc(node))) {
-        if (newnode->prev)
-            newnode->prev->next = newnode;
-        else
-            ql->head = newnode;
-        if (newnode->next)
-            newnode->next->prev = newnode;
-        else
-            ql->tail = newnode;
-        *node_ref = node = newnode;
-    }
-    if ((newzl = activeDefragAlloc(node->entry))) node->entry = newzl;
-}
-
-static void activeDefragQuickListNodes(quicklist *ql) {
-    quicklistNode *node = ql->head;
-    while (node) {
-        activeDefragQuickListNode(ql, &node);
-        node = node->next;
-    }
-}
-
 /* when the value has lots of elements, we want to handle it later and not as
  * part of the main dictionary scan. this is needed in order to prevent latency
  * spikes when handling large items */
@@ -292,144 +249,12 @@ static void defragLater(robj *obj) {
     listAddNodeTail(defrag_later, key);
 }
 
-/* returns 0 if no more work needs to be been done, and 1 if time is up and more work is needed. */
-static long scanLaterList(robj *ob, unsigned long *cursor, monotime endtime) {
-    quicklist *ql = objectGetVal(ob);
-    quicklistNode *node;
-    serverAssert(ob->type == OBJ_LIST && ob->encoding == OBJ_ENCODING_QUICKLIST);
-
-    /* Find starting node */
-    if (*cursor == 0) {
-        node = ql->head;
-    } else {
-        node = quicklistBookmarkFind(ql, "_AD");
-        if (!node) {
-            *cursor = 0;
-            return 0; /* either bookmark failed to create or deleted, skip this one and continue with other quicklists*/
-        }
-        node = node->next;
-    }
-
-    /* Process nodes until time expires or list ends */
-    while (node) {
-        activeDefragQuickListNode(ql, &node);
-        server.stat_active_defrag_scanned++;
-
-        /* Check time limit after processing each node */
-        if (getMonotonicUs() > endtime) {
-            if (quicklistBookmarkCreate(&ql, "_AD", node)) {
-                objectSetVal(ob, ql); /* bookmark creation may have re-allocated the quicklist */
-                (*cursor)++;
-                return 1;
-            }
-            break; /* bookmark creation failed - skip this one and continue with other quicklists */
-        }
-        node = node->next;
-    }
-
-    /* Completed processing all nodes */
-    quicklistBookmarkDelete(ql, "_AD");
-    *cursor = 0;
-    return 0;
-}
-
-static void scanLaterZset(robj *ob, unsigned long *cursor) {
-    serverAssert(ob->type == OBJ_ZSET && ob->encoding == OBJ_ENCODING_BTREE);
-    zset *zs = (zset *)objectGetVal(ob);
-    *cursor = orderedIndexScanDefrag(zs->oi, *cursor, defragZsetItemCallback, zs->ht, activeDefragAlloc);
-}
-
 /* Used as hashtable scan callback when all we need is to defrag the hashtable
  * internals (the allocated buckets) and not the elements. */
 static void scanHashtableCallbackCountScanned(void *privdata, void *elemref) {
     UNUSED(privdata);
     UNUSED(elemref);
     server.stat_active_defrag_scanned++;
-}
-
-static void scanLaterSet(robj *ob, unsigned long *cursor) {
-    serverAssert(ob->type == OBJ_SET && ob->encoding == OBJ_ENCODING_HASHTABLE);
-    hashtable *ht = objectGetVal(ob);
-    *cursor = hashtableScanDefrag(ht, *cursor, activeDefragSdsHashtableCallback, NULL, activeDefragAlloc, HASHTABLE_SCAN_EMIT_REF);
-}
-
-static void scanLaterHash(robj *ob, unsigned long *cursor) {
-    serverAssert(ob->type == OBJ_HASH && ob->encoding == OBJ_ENCODING_HASHTABLE);
-    *cursor = hashTypeScanDefrag(ob, *cursor, activeDefragAlloc);
-}
-
-static void defragQuicklist(robj *ob) {
-    quicklist *ql = objectGetVal(ob), *newql;
-    serverAssert(ob->type == OBJ_LIST && ob->encoding == OBJ_ENCODING_QUICKLIST);
-    if ((newql = activeDefragAlloc(ql))) {
-        objectSetVal(ob, newql);
-        ql = newql;
-    }
-    if (ql->len > server.active_defrag_max_scan_fields)
-        defragLater(ob);
-    else
-        activeDefragQuickListNodes(ql);
-}
-
-static void defragZset(robj *ob) {
-    serverAssert(ob->type == OBJ_ZSET && ob->encoding == OBJ_ENCODING_BTREE);
-    zset *zs = (zset *)objectGetVal(ob);
-
-    zset *newzs;
-    if ((newzs = activeDefragAlloc(zs))) {
-        objectSetVal(ob, newzs);
-        zs = newzs;
-    }
-    OrderedIndex *newoi = orderedIndexDefragInternals(zs->oi, activeDefragAlloc);
-    if (newoi) zs->oi = newoi;
-
-    hashtable *newtable;
-    if ((newtable = hashtableDefragTables(zs->ht, activeDefragAlloc))) zs->ht = newtable;
-
-    if (hashtableSize(zs->ht) > server.active_defrag_max_scan_fields)
-        defragLater(ob);
-    else {
-        unsigned long cursor = 0;
-        do {
-            cursor = orderedIndexScanDefrag(zs->oi, cursor, defragZsetItemCallback, zs->ht, activeDefragAlloc);
-        } while (cursor != 0);
-    }
-}
-
-/* Defragment a hash object.
- *
- * Large hashtable-encoded hashes are deferred via `defrag_later`.
- * Smaller ones are defragmented immediately, possibly over multiple passes.
- * Listpack-encoded hashes are always handled in a single pass. */
-static void defragHash(robj *ob) {
-    hashtable *ht = objectGetVal(ob);
-    if (ob->encoding == OBJ_ENCODING_HASHTABLE && hashtableSize(ht) > server.active_defrag_max_scan_fields) {
-        /* Large hashtable-encoded hashes are deferred via `defrag_later` */
-        defragLater(ob);
-    } else {
-        /* Smaller hashtables are defragmented immediately, possibly over multiple passes.
-         * Listpack-encoded hashes are always handled in a single pass in hashTypeScanDefrag. */
-        unsigned long cursor = 0;
-        do {
-            cursor = hashTypeScanDefrag(ob, cursor, activeDefragAlloc);
-        } while (cursor != 0);
-    }
-}
-
-static void defragSet(robj *ob) {
-    serverAssert(ob->type == OBJ_SET && ob->encoding == OBJ_ENCODING_HASHTABLE);
-    hashtable *ht = objectGetVal(ob);
-    if (hashtableSize(ht) > server.active_defrag_max_scan_fields) {
-        defragLater(ob);
-    } else {
-        unsigned long cursor = 0;
-        do {
-            cursor = hashtableScanDefrag(ht, cursor, activeDefragSdsHashtableCallback, NULL, activeDefragAlloc, HASHTABLE_SCAN_EMIT_REF);
-        } while (cursor != 0);
-    }
-    /* defrag the hashtable struct and tables */
-    hashtable *new_hashtable = hashtableDefragTables(ht, activeDefragAlloc);
-    if (new_hashtable) objectSetVal(ob, new_hashtable);
 }
 
 /* Defrag callback for radix tree iterator, called for each node,
@@ -586,7 +411,6 @@ static void defragKey(defragKeysCtx *ctx, robj **elemref) {
     serverDb *db = server.db[ctx->dbid];
     int slot = ctx->kvstate.slot;
     robj *newob, *ob;
-    unsigned char *newzl;
     ob = *elemref;
 
     if (bgIteration_isEntryInuse(ob)) return;
@@ -602,49 +426,13 @@ static void defragKey(defragKeysCtx *ctx, robj **elemref) {
             bool replaced = hashtableReplaceReallocatedEntry(expires_ht, ob, newob);
             serverAssert(replaced);
         }
-        if (newob->type == OBJ_HASH && hashTypeHasVolatileFields(newob)) {
-            /* Check if this is a hash object containing volatile fields.
-             * and update keys_with_volatile_items after defrag. */
-            hashtable *keys_with_volatile_items_ht = kvstoreGetHashtable(db->keys_with_volatile_items, slot);
-            bool replaced = hashtableReplaceReallocatedEntry(keys_with_volatile_items_ht, ob, newob);
-            serverAssert(replaced);
-        }
         ob = newob;
     }
 
     if (ob->type == OBJ_STRING) {
         /* Already handled in activeDefragStringOb. */
-    } else if (ob->type == OBJ_LIST) {
-        if (ob->encoding == OBJ_ENCODING_QUICKLIST) {
-            defragQuicklist(ob);
-        } else if (ob->encoding == OBJ_ENCODING_LISTPACK) {
-            if ((newzl = activeDefragAlloc(objectGetVal(ob)))) objectSetVal(ob, newzl);
-        } else {
-            serverPanic("Unknown list encoding");
-        }
-    } else if (ob->type == OBJ_SET) {
-        if (ob->encoding == OBJ_ENCODING_HASHTABLE) {
-            defragSet(ob);
-        } else if (ob->encoding == OBJ_ENCODING_INTSET || ob->encoding == OBJ_ENCODING_LISTPACK) {
-            void *newptr, *ptr = objectGetVal(ob);
-            if ((newptr = activeDefragAlloc(ptr))) objectSetVal(ob, newptr);
-        } else {
-            serverPanic("Unknown set encoding");
-        }
-    } else if (ob->type == OBJ_ZSET) {
-        if (ob->encoding == OBJ_ENCODING_LISTPACK) {
-            if ((newzl = activeDefragAlloc(objectGetVal(ob)))) objectSetVal(ob, newzl);
-        } else if (ob->encoding == OBJ_ENCODING_BTREE) {
-            defragZset(ob);
-        } else {
-            serverPanic("Unknown sorted set encoding");
-        }
-    } else if (ob->type == OBJ_HASH) {
-        defragHash(ob);
     } else if (ob->type == OBJ_STREAM) {
         defragStream(ob);
-    } else if (ob->type == OBJ_PATH_HASH) {
-        /* Path hash payload defragmentation is intentionally deferred. */
     } else {
         serverPanic("Unknown object type");
     }
@@ -704,15 +492,7 @@ static int defragLaterItem(robj *ob, unsigned long *cursor, monotime endtime) {
             return 0;
         }
 
-        if (ob->type == OBJ_LIST && ob->encoding == OBJ_ENCODING_QUICKLIST) {
-            return scanLaterList(ob, cursor, endtime);
-        } else if (ob->type == OBJ_SET && ob->encoding == OBJ_ENCODING_HASHTABLE) {
-            scanLaterSet(ob, cursor);
-        } else if (ob->type == OBJ_ZSET && ob->encoding == OBJ_ENCODING_BTREE) {
-            scanLaterZset(ob, cursor);
-        } else if (ob->type == OBJ_HASH && ob->encoding == OBJ_ENCODING_HASHTABLE) {
-            scanLaterHash(ob, cursor);
-        } else if (ob->type == OBJ_STREAM && ob->encoding == OBJ_ENCODING_STREAM) {
+        if (ob->type == OBJ_STREAM && ob->encoding == OBJ_ENCODING_STREAM) {
             return scanLaterStreamListpacks(ob, cursor, endtime);
         } else {
             *cursor = 0; /* object type/encoding may have changed since we schedule it for later */
@@ -863,15 +643,6 @@ static doneStatus defragStageExpiresKvstore(monotime endtime, void *target, void
     int dbid = (uintptr_t)target;
     serverDb *db = server.db[dbid];
     return defragStageKvstoreHelper(endtime, db->expires,
-                                    scanHashtableCallbackCountScanned, NULL, NULL);
-}
-
-// Target is a DBID
-static doneStatus defragStageKeysWithvolaItemsKvstore(monotime endtime, void *target, void *privdata) {
-    UNUSED(privdata);
-    int dbid = (uintptr_t)target;
-    serverDb *db = server.db[dbid];
-    return defragStageKvstoreHelper(endtime, db->keys_with_volatile_items,
                                     scanHashtableCallbackCountScanned, NULL, NULL);
 }
 
@@ -1134,7 +905,6 @@ static void beginDefragCycle(void) {
 
         addDefragStage(defragStageDbKeys, (void *)(uintptr_t)dbid, NULL);
         addDefragStage(defragStageExpiresKvstore, (void *)(uintptr_t)dbid, NULL);
-        addDefragStage(defragStageKeysWithvolaItemsKvstore, (void *)(uintptr_t)dbid, NULL);
     }
 
     static getClientChannelsFnWrapper getClientPubSubChannelsFn = {getClientPubSubChannels};

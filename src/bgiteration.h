@@ -189,7 +189,6 @@ typedef enum {
 typedef struct {
     dbEntry *de;
     bool is_cloned;
-    bool is_rehashing_paused;
 } dbEntryData;
 
 typedef struct {

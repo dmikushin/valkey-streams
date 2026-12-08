@@ -17,20 +17,8 @@
 static bool receiveItemsBackFromOneIterator(bgIterator *it);
 
 
-/* Some read commands also change the internal format (not great).  We need to treat these like
- * write commands, blocking them from modifying the format while the background thread might be
- * operating on the item.
- *  - PFCOUNT - modifies the underlying string (and is replicated!)
- *  - SORT_RO may modify the encoding (#4698) */
-static bool isFormatChangingCommand(struct serverCommand *cmd) {
-    return ((cmd->proc == pfcountCommand) ||
-            (cmd->proc == sortroCommand));
-}
-
-/* The PFCOUNT command (which does NOT have the CMD_WRITE flag) modifies the underlying string and
- * is replicated as a write.  So it needs to be detected and handled specially. */
 static bool isWriteCmd(struct serverCommand *cmd) {
-    return ((cmd->flags & CMD_WRITE) || isFormatChangingCommand(cmd) || (cmd->proc == execCommand));
+    return ((cmd->flags & CMD_WRITE) || (cmd->proc == execCommand));
 }
 
 // Returns true if the command is a deletion based command (DEL or UNLINK)
@@ -636,56 +624,6 @@ static genericIterator *fullScanIteratorCreate(void) {
 }
 
 
-/* =============================================================================================
- *                        General iteration support (across all iterators)
- * ============================================================================================= */
-
-/* While an item is potentially in use by a background thread, we can't have rehashing by the main
- * thread.  Returns true if rehashing was paused. */
-static bool pauseRehashing(dbEntry *de) {
-    switch (de->encoding) {
-    case OBJ_ENCODING_HASHTABLE: { // SET or HASH
-        hashtable *ht = objectGetVal(de);
-        hashtablePauseRehashing(ht);
-        return true;
-    }
-    case OBJ_ENCODING_BTREE: { // SORTED SET
-        zset *zs = objectGetVal(de);
-        hashtablePauseRehashing(zs->ht);
-        return true;
-    }
-    case OBJ_ENCODING_PATH_HASH: {
-        pathHashObject *ph = objectGetVal(de);
-        pathHashTypePauseRehashing(ph);
-        return true;
-    }
-    default:
-        return false;
-    }
-}
-
-static void resumeRehashing(dbEntry *de) {
-    switch (de->encoding) {
-    case OBJ_ENCODING_HASHTABLE: { // SET or HASH
-        hashtable *ht = objectGetVal(de);
-        hashtableResumeRehashing(ht);
-        break;
-    }
-    case OBJ_ENCODING_BTREE: { // SORTED SET
-        zset *zs = objectGetVal(de);
-        hashtableResumeRehashing(zs->ht);
-        break;
-    }
-    case OBJ_ENCODING_PATH_HASH: {
-        pathHashObject *ph = objectGetVal(de);
-        pathHashTypeResumeRehashing(ph);
-        break;
-    }
-    default:
-        break;
-    }
-}
-
 // Maintain a list of entries which are currently in-use.  These items should not be modified.
 static void incrementEntryInuse(dbEntry *de) {
     dictEntry *existingEntry;
@@ -769,7 +707,6 @@ static bgIteratorItem *makeDbEntryItem(dbEntry *de, int dbid, bool isCloned) {
     item->dbid = dbid;
     item->u.dbe.de = de;
     item->u.dbe.is_cloned = isCloned;
-    item->u.dbe.is_rehashing_paused = pauseRehashing(de);
 
     return item;
 }
@@ -1400,8 +1337,6 @@ static void processReturnOfItemToMainThread(bgIterator *it, bgIteratorItem *item
                 unblockClientsInUseOnKey(key);
                 decrRefCount(key);
             }
-            // resumeRehashing must be called before decrementEntryInuse, since decrementEntryInuse can free
-            if (item->u.dbe.is_rehashing_paused) resumeRehashing(item->u.dbe.de);
             decrementEntryInuse(item->u.dbe.de);
         }
         break;
@@ -2396,11 +2331,11 @@ void bgIteration_handleCommandReplication(int dbid,
                  *       standard "missing key", we would get the DBID incorrect. */
 
             } else if (listLength(curCmdMissingKeys) > 0 && cmd->proc != multiCommand &&
-                       cmd->proc != execCommand && !isDeleteCmd(cmd) && cmd->proc != hdelCommand) {
+                       cmd->proc != execCommand && !isDeleteCmd(cmd)) {
                 /* MULTI/EXEC are ignored because they are injected around a transaction by
                  * propagateToBgIteration without passing through bgIteration_blockClientIfRequired.
                  * curCmdMissingKeys holds the keys of a command inside the transaction.
-                 * Deletes are ignored because they never create keys.  A DEL/HDEL from a lazy
+                 * Deletes are ignored because they never create keys.  A DEL from a lazy
                  * expiry in a nested READ would otherwise re-process the list of the enclosing
                  * write, adding its new keys to early_iterate_entries a second time. */
                 listIter missingIt;
@@ -2496,20 +2431,6 @@ void bgIteration_handleCommandReplication(int dbid,
                         replicate = true;
                     }
                 }
-            }
-        }
-
-        /* An HDEL that the replication flags don't replicate: active hash field expiry, lazy expiry
-         * on a read (top-level or nested inside a write), or a client HDEL that isn't replicating.
-         * Like a DEL, decide by the key's state: replicate if the iterator has already passed the
-         * key (or sent it early).  Otherwise the iterator will send the key later in its current
-         * state, which already reflects the expired fields.  Unlike a DEL, the key usually still
-         * exists here (the final HDEL is followed by a real DEL, handled above). */
-        if (!replicate && cmd->proc == hdelCommand) {
-            sds key = objectGetVal(argv[1]);
-            if (it->keyset_iter->isKeyInScope(it->keyset_iter, key) &&
-                iteratorHasPassedKey(it, dbid, key, dbFind(server.db[dbid], key))) {
-                replicate = true;
             }
         }
 

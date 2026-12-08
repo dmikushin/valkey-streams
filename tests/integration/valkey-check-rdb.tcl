@@ -1,31 +1,9 @@
 tags {"check-rdb external:skip logreqres:skip"} {
-    # Legacy snapshot: "emptied" has no paths; "kept" contains p -> f = v.
-    test {RDB loading skips a legacy empty Path Hash} {
-        set server_path [tmpdir "server.rdb-path-hash-empty-key"]
-        exec cp tests/assets/path-hash-empty-key.rdb $server_path
-        start_server [list overrides [list dir $server_path dbfilename path-hash-empty-key.rdb]] {
-            r select 0
-            assert_equal 1 [r dbsize]
-            assert_equal 0 [r exists emptied]
-            assert_equal {v} [r phget kept p f]
-            verify_log_message 0 "*skipping empty key: emptied*" 0
-        }
-    }
-
-    foreach fixture {path-hash-empty-key.rdb corrupt_empty_keys.rdb} {
-        test "Check legacy empty containers: $fixture" {
-            set result [exec $::VALKEY_CHECK_RDB_BIN tests/assets/$fixture]
-            assert_match {*RDB looks OK!*} $result
-            set result [exec $::VALKEY_CHECK_RDB_BIN tests/assets/$fixture --stats --format info]
-            assert_match {*RDB looks OK!*} $result
-        }
-    }
-
     test {Check old valid RDB} {
         catch {
             exec $::VALKEY_CHECK_RDB_BIN tests/assets/encodings.rdb
         } result
-        assert_match {*\[offset ???\] \\o/ RDB looks OK! \\o/*} $result
+        assert_match {*\[offset ??\] \\o/ RDB looks OK! \\o/*} $result
     }
 
     test {Check --output without a file name prints usage} {
@@ -58,7 +36,7 @@ tags {"check-rdb external:skip logreqres:skip"} {
             exec $::VALKEY_CHECK_RDB_BIN tests/assets/encodings-rdb987.rdb
         } result
         assert_match {*\[offset ?\] Future RDB version 987 detected*} $result
-        assert_match {*\[offset ???\] \\o/ RDB looks OK, but loading requires config 'rdb-version-check relaxed'*} $result
+        assert_match {*\[offset ??\] \\o/ RDB looks OK, but loading requires config 'rdb-version-check relaxed'*} $result
     }
 
     test {Check future RDB with unknown data} {
@@ -264,10 +242,6 @@ tags {"check-rdb network external:skip logreqres:skip"} {
                 exec $::VALKEY_CHECK_RDB_BIN $dump_rdb --stats --format info
             } result
             assert_match "*db.0.type.string.keys.total:0*" $result
-            assert_match "*db.0.type.list.keys.total:0*" $result
-            assert_match "*db.0.type.set.keys.total:0*" $result
-            assert_match "*db.0.type.zset.keys.total:0*" $result
-            assert_match "*db.0.type.hash.keys.total:0*" $result
             assert_match "*db.0.type.stream.keys.total:0*" $result
         }
 
@@ -279,38 +253,6 @@ tags {"check-rdb network external:skip logreqres:skip"} {
                 r set $key $value
             }
             r select 1
-            for {set i 20} {$i < 30} {incr i} {
-                set key [string repeat "$i" 10]
-                for {set j 0} {$j < 5} {incr j} {
-                    r lpush $key [string repeat "$i" 100]
-                }
-            }
-            r select 2
-            for {set i 30} {$i < 40} {incr i} {
-                set key [string repeat "$i" 10]
-                for {set j 10} {$j < 20} {incr j} {
-                    r sadd $key [string repeat "$j" 100]
-                }
-            }
-            r select 3
-            for {set i 40} {$i < 50} {incr i} {
-                set key [string repeat "$i" 10]
-                for {set j 10} {$j < 20} {incr j} {
-                    set score $j
-                    set member [string repeat "$j" 100]
-                    r zadd $key $score $member
-                }
-            }
-            r select 4
-            for {set i 50} {$i < 60} {incr i} {
-                set key [string repeat "$i" 10]
-                for {set j 10} {$j < 20} {incr j} {
-                    set field [string repeat "$j" 10]
-                    set field_value [string repeat "$j" 10]
-                    r hset $key $field $field_value
-                }
-            }
-            r select 5
             for {set i 60} {$i < 70} {incr i} {
                 set key [string repeat "$i" 10]
                 for {set j 10} {$j < 20} {incr j} {
@@ -327,11 +269,7 @@ tags {"check-rdb network external:skip logreqres:skip"} {
             } result
 
             assert_match "*db.0.type.string.keys.total:10*" $result
-            assert_match "*db.1.type.list.keys.total:10*" $result
-            assert_match "*db.2.type.set.keys.total:10*" $result
-            assert_match "*db.3.type.zset.keys.total:10*" $result
-            assert_match "*db.4.type.hash.keys.total:10*" $result
-            assert_match "*db.5.type.stream.keys.total:10*" $result
+            assert_match "*db.1.type.stream.keys.total:10*" $result
         }
     }
 }

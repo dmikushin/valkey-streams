@@ -19,12 +19,7 @@ proc generate_collections {suffix elements} {
     for {set j 0} {$j < $elements} {incr j} {
         # add both string values and integers
         if {$j % 2 == 0} {set val $j} else {set val "_$j"}
-        $rd hset hash$suffix $j $val
-        $rd lpush list$suffix $val
-        $rd zadd zset$suffix $j $val
-        $rd sadd set$suffix $val
         $rd xadd stream$suffix * item 1 value $val
-        $rd phset pathhash$suffix p/$j FIELDS 1 $j $val
     }
     $rd client reply on
     assert_equal OK [$rd read]
@@ -33,13 +28,9 @@ proc generate_collections {suffix elements} {
 
 # generate keys with various types and encodings
 proc generate_types {} {
-    r config set list-max-ziplist-size 5
-    r config set hash-max-ziplist-entries 5
-    r config set set-max-listpack-entries 5
-    r config set zset-max-ziplist-entries 5
     r config set stream-node-max-entries 5
 
-    # create small (ziplist / listpack encoded) objects with 3 items
+    # create small objects with 3 items
     generate_collections "" 3
 
     # add some metadata to the stream
@@ -52,7 +43,7 @@ proc generate_types {} {
     r incr int
     r set string str
 
-    # create bigger objects with 10 items (more than a single ziplist / listpack)
+    # create bigger objects with 10 items (more than a single listpack)
     generate_collections big 10
 
     # make sure our big stream also has a listpack record that has different

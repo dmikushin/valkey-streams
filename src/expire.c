@@ -132,16 +132,7 @@ typedef struct {
     unsigned long expired; /* num keys expired */
     mstime_t ttl_sum;      /* sum of ttl for key with ttl not yet expired */
     int ttl_samples;       /* num keys with ttl not yet expired */
-
-    /* Entry-specific fields */
-    unsigned long max_entries;     /* Max number of entries (e.g. fields) to expire during this scan */
-    bool has_more_expired_entries; /* True if the hash likely has more fields to expire */
 } expireScanData;
-
-typedef struct activeExpireFieldIterator {
-    int current_db;
-    unsigned long cursor; /* Cursor for keys with volatile items (field-level TTL) */
-} activeExpireFieldIterator;
 
 void expireScanCallback(void *privdata, void *entry, int didx) {
     robj *val = entry;
@@ -158,28 +149,6 @@ void expireScanCallback(void *privdata, void *entry, int didx) {
         data->ttl_samples++;
     }
     data->sampled++;
-}
-
-/* Expires up to `max_entries` fields from a hash with volatile fields.
- * Sets `has_more_expired_entries` if more remain. Updates stats. */
-void fieldExpireScanCallback(void *privdata, void *volaKey, int didx) {
-    UNUSED(didx);
-    expireScanData *data = privdata;
-    robj *o = volaKey;
-    serverAssert(o);
-    serverAssert(hashTypeHasVolatileFields(o));
-
-    data->has_more_expired_entries = false;
-    data->sampled++;
-
-    if (bgIteration_isEntryInuse(o)) return;
-
-    mstime_t now = server.mstime;
-    size_t expired_fields = dbReclaimExpiredFields(o, data->db, now, data->max_entries);
-    if (expired_fields) {
-        data->has_more_expired_entries = (expired_fields == data->max_entries);
-        data->expired++;
-    }
 }
 
 static int expireShouldSkipTableForSamplingCb(hashtable *ht) {
@@ -202,7 +171,7 @@ static int activeExpireEffort(void) {
     return server.active_expire_effort - 1;
 }
 
-static ustime_t activeExpireCycleJob(enum activeExpiryType jobType, int cycleType, ustime_t timelimit_us) {
+static ustime_t activeExpireCycleJob(int cycleType, ustime_t timelimit_us) {
     if (timelimit_us <= 0) return 0;
 
     unsigned long config_cycle_acceptable_stale = ACTIVE_EXPIRE_CYCLE_ACCEPTABLE_STALE - activeExpireEffort();
@@ -215,24 +184,19 @@ static ustime_t activeExpireCycleJob(enum activeExpiryType jobType, int cycleTyp
         unsigned int current_db; /* Next DB to test. */
         bool timelimit_exit;     /* Time limit hit in previous call? */
     } expireState;
-    static expireState _expire_state[ACTIVE_EXPIRY_TYPE_COUNT] = {0}; // [KEYS, FIELDS]
-    expireState *state = &_expire_state[jobType];
-    double *expired_stale_perc[ACTIVE_EXPIRY_TYPE_COUNT] = {
-        &server.stat_expired_keys_stale_perc,
-        &server.stat_expired_keys_with_vola_stale_perc,
-    };
+    static expireState _expire_state = {0};
+    expireState *state = &_expire_state;
 
     int j, iteration = 0;
     int dbs_per_call = CRON_DBS_PER_CALL;
     int dbs_performed = 0;
-    int time_check_mask; /* Check time limit when (i & mask) == 0, i.e. every (X+1)th of the loop. */
     monotime start = getMonotonicUs();
 
     if (cycleType == ACTIVE_EXPIRE_CYCLE_FAST) {
         /* Don't start a fast cycle if the previous cycle did not exit
          * for time limit, unless the percentage of estimated stale keys is
          * too high. */
-        if (!state->timelimit_exit && *expired_stale_perc[jobType] < config_cycle_acceptable_stale) return 0;
+        if (!state->timelimit_exit && server.stat_expired_keys_stale_perc < config_cycle_acceptable_stale) return 0;
     }
 
     /* We usually should test CRON_DBS_PER_CALL per iteration, with
@@ -269,53 +233,26 @@ static ustime_t activeExpireCycleJob(enum activeExpiryType jobType, int cycleTyp
 
         data.ttl_sum = 0;
         data.ttl_samples = 0;
-        data.max_entries = keys_per_loop * 4;
         data.db = db;
 
         int db_done = 0; /* The scan of the current DB is done? */
         int update_avg_ttl_times = 0, repeat = 0;
 
-        kvstoreScanFunction scan_cb;
+        kvstore *kvs = db->expires;
 
-        kvstore *kvs = NULL;
-        if (db) {
-            switch (jobType) {
-            case KEYS:
-                kvs = db->expires;
-                scan_cb = expireScanCallback;
-                time_check_mask = 0xf; /* For regular keys we can check the time condition every 16 loop iterations */
-                break;
-            case FIELDS:
-                kvs = db->keys_with_volatile_items;
-                scan_cb = fieldExpireScanCallback;
-                /* For field-level keys we check the time condition every loop iteration.
-                 * This is required since we might perform much more operation per single key with many fields.
-                 * Limiting the number of fields we scan in each field makes the overall process less efficient.
-                 * So we just perform more clock checks after each iteration. */
-                time_check_mask = 0x0;
-                break;
-            default:
-                serverPanic("Unknown active expiry job type %d.", jobType);
-            }
-        }
-
-        if (db && kvstoreSize(kvs)) dbs_performed++;
+        if (kvstoreSize(kvs)) dbs_performed++;
 
         /* Continue to expire if at the end of the cycle there are still
          * a big percentage of keys to expire, compared to the number of keys
          * we scanned. The percentage, stored in config_cycle_acceptable_stale
          * is not fixed, but depends on the configured "expire effort". */
         do {
-            if (db == NULL) {
-                break; /* DB not allocated since it was never used */
-            }
-
             unsigned long num;
             iteration++;
 
             /* If there is nothing to expire try next DB ASAP. */
             if ((num = kvstoreSize(kvs)) == 0) {
-                db->expiry[jobType].avg_ttl = 0;
+                db->avg_ttl = 0;
                 break;
             }
             data.now = server.mstime;
@@ -343,11 +280,9 @@ static ustime_t activeExpireCycleJob(enum activeExpiryType jobType, int cycleTyp
             int origin_ttl_samples = data.ttl_samples;
 
             while (data.sampled < num && checked_buckets < max_buckets) {
-                unsigned long cursor = db->expiry[jobType].cursor;
-                cursor = kvstoreScan(kvs, cursor, -1, -1, scan_cb,
-                                     expireShouldSkipTableForSamplingCb, &data);
-                if (!data.has_more_expired_entries) db->expiry[jobType].cursor = cursor;
-                if (db->expiry[jobType].cursor == 0 && !data.has_more_expired_entries) {
+                db->expires_cursor = kvstoreScan(kvs, db->expires_cursor, -1, -1, expireScanCallback,
+                                                 expireShouldSkipTableForSamplingCb, &data);
+                if (db->expires_cursor == 0) {
                     db_done = 1;
                     break;
                 }
@@ -373,17 +308,14 @@ static ustime_t activeExpireCycleJob(enum activeExpiryType jobType, int cycleTyp
                 !repeat) { /* Update the average TTL stats every 16 iterations or about to exit. */
                 /* Update the average TTL stats for this database,
                  * because this may reach the time limit. */
-                if (data.ttl_samples && jobType == KEYS) {
-                    /* Average TTL is calculated only for keys, as there's currently
-                     * no reliable way to compute it for fields. */
-
+                if (data.ttl_samples) {
                     mstime_t avg_ttl = data.ttl_sum / data.ttl_samples;
 
                     /* Do a simple running average with a few samples.
                      * We just use the current estimate with a weight of 2%
                      * and the previous estimate with a weight of 98%. */
-                    if (db->expiry[jobType].avg_ttl == 0) {
-                        db->expiry[jobType].avg_ttl = avg_ttl;
+                    if (db->avg_ttl == 0) {
+                        db->avg_ttl = avg_ttl;
                     } else {
                         /* The origin code is as follow.
                          * for (int i = 0; i < update_avg_ttl_times; i++) {
@@ -397,15 +329,15 @@ static ustime_t activeExpireCycleJob(enum activeExpiryType jobType, int cycleTyp
                          *             = avg_ttl +  (db->avg_ttl - avg_ttl) * pow(0.98, update_avg_ttl_times)
                          * Notice that update_avg_ttl_times is between 1 and 16, we use a constant table
                          * to accelerate the calculation of pow(0.98, update_avg_ttl_times).*/
-                        db->expiry[jobType].avg_ttl = avg_ttl + (db->expiry[jobType].avg_ttl - avg_ttl) * avg_ttl_factor[update_avg_ttl_times - 1];
+                        db->avg_ttl = avg_ttl + (db->avg_ttl - avg_ttl) * avg_ttl_factor[update_avg_ttl_times - 1];
                     }
                     update_avg_ttl_times = 0;
                     data.ttl_sum = 0;
                     data.ttl_samples = 0;
                 }
             }
-            /* check time limit for every FIELDS job iteration or every 16 iterations for KEYS. */
-            if ((iteration & time_check_mask) == 0) {
+            /* check time limit every 16 iterations. */
+            if ((iteration & 0xf) == 0) {
                 if (elapsedUs(start) > (uint64_t)timelimit_us) {
                     state->timelimit_exit = 1;
                     server.stat_expired_time_cap_reached_count++;
@@ -416,11 +348,7 @@ static ustime_t activeExpireCycleJob(enum activeExpiryType jobType, int cycleTyp
     }
 
     ustime_t elapsed = (ustime_t)elapsedUs(start);
-    if (jobType == KEYS) {
-        latencyTraceIfNeeded(db, expire_cycle_keys, elapsed);
-    } else if (jobType == FIELDS) {
-        latencyTraceIfNeeded(db, expire_cycle_fields, elapsed);
-    }
+    latencyTraceIfNeeded(db, expire_cycle_keys, elapsed);
 
     /* Update our estimate of keys existing but yet to be expired.
      * Running average with this sample accounting for 5%. */
@@ -429,37 +357,18 @@ static ustime_t activeExpireCycleJob(enum activeExpiryType jobType, int cycleTyp
         current_perc = (double)total_expired / total_sampled;
     } else
         current_perc = 0;
-    *expired_stale_perc[jobType] = (current_perc * 0.05) + (*expired_stale_perc[jobType] * 0.95);
+    server.stat_expired_keys_stale_perc = (current_perc * 0.05) + (server.stat_expired_keys_stale_perc * 0.95);
 
     return elapsed;
 }
 
 /* activeExpireCycle
  *
- * This function performs active expiration of both normal keys (with TTL)
- * and hash fields (with field-level TTL via volatile sets). Its purpose is to
- * reclaim memory from logically expired entries.
+ * This function performs active expiration of keys with a TTL. Its purpose
+ * is to reclaim memory from logically expired keys.
  *
  * The expiry is performed incrementally over multiple databases, respecting
  * a CPU time budget derived from the configured active-expire-effort.
- *
- * There are two separate expiry mechanisms for keys and for hash fields
- * because their iteration models are fundamentally different:
- * - key expiry operates on db->key entries, scanning random keys
- *   with attached TTL entries.
- * - field expiry operates on db->key->volatile_set entries, scanning
- *   fields within a hash that each have their own TTL.
- * This hierarchy and lookup pattern are entirely different, requiring
- * separate cursors, iteration logic, and data structure handling.
- *
- * The function uses an alternating scheme across event loop cycles: on one
- * cycle it will prioritize key expiry first, then hash field expiry if time
- * permits; on the next cycle, it will prioritize hash field expiry first,
- * then key expiry if time permits. This ensures fairness and prevents
- * starvation of either mechanism. Since the memory reclaim pace and iteration
- * model of keys versus hash fields are different and unpredictable,
- * alternating naturally balances the overall expiry effort when both are
- * fully consuming their available time budget.
  *
  * Returns the time spend on active expiration in microseconds. */
 ustime_t activeExpireCycle(int type) {
@@ -492,23 +401,13 @@ ustime_t activeExpireCycle(int type) {
         timelimit_us = config_cycle_slow_time_perc * 1000000 / server.hz / 100;
     }
 
-    static bool expireCycleStartWithFields = 0;
-    ustime_t elapsed = 0;
-
     /* Try to smoke-out bugs (server.also_propagate should be empty here) */
     serverAssert(server.also_propagate.numops == 0);
 
-    if (expireCycleStartWithFields) {
-        elapsed += activeExpireCycleJob(FIELDS, type, timelimit_us - elapsed);
-        elapsed += activeExpireCycleJob(KEYS, type, timelimit_us - elapsed);
-    } else {
-        elapsed += activeExpireCycleJob(KEYS, type, timelimit_us - elapsed);
-        elapsed += activeExpireCycleJob(FIELDS, type, timelimit_us - elapsed);
-    }
+    ustime_t elapsed = activeExpireCycleJob(type, timelimit_us);
     server.stat_expire_cycle_time_used += elapsed;
     latencyAddSampleIfNeeded("expire-cycle", elapsed);
     latencyTraceIfNeeded(db, expire_cycle, elapsed);
-    expireCycleStartWithFields = !expireCycleStartWithFields;
     return elapsed;
 }
 
@@ -564,32 +463,6 @@ int parseExtendedExpireArgumentsOrReply(client *c, int *flags, int max_args) {
         return C_ERR;
     }
 
-    return C_OK;
-}
-
-int convertExpireArgumentToUnixTime(client *c, robj *arg, mstime_t basetime, int unit, mstime_t *unixtime) {
-    mstime_t when;
-    if (getLongLongFromObjectOrReply(c, arg, &when, NULL) != C_OK) return C_ERR;
-
-    if (when < 0) {
-        addReplyErrorExpireTime(c);
-        return C_ERR;
-    }
-
-    if (unit == UNIT_SECONDS) {
-        if (when > LLONG_MAX / 1000 || when < LLONG_MIN / 1000) {
-            addReplyErrorExpireTime(c);
-            return C_ERR;
-        }
-        when *= 1000;
-    }
-    if (when > LLONG_MAX - basetime) {
-        addReplyErrorExpireTime(c);
-        return C_ERR;
-    }
-    when += basetime;
-    debugServerAssert(unixtime);
-    *unixtime = when;
     return C_OK;
 }
 
@@ -820,7 +693,7 @@ bool timestampIsExpired(mstime_t when) {
     return now > when;
 }
 
-/* This function verifies if the current conditions allow expiration of keys and fields.
+/* This function verifies if the current conditions allow expiration of keys.
  * For some cases expiration is not allowed, but we would still like to ignore the key
  * so to treat it as "expired" without actively deleting it. */
 expirationPolicy getExpirationPolicyWithFlags(int flags) {

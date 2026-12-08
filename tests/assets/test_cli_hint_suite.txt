@@ -13,10 +13,6 @@
 # Command with optional arg: INCREX
 "INCREX xyz " "[NX|XX] [EX ex|PX px|EXAT unix-time-seconds|PXAT unix-time-milliseconds|PERSIST] [ENX] [BYINT integer|BYFLOAT float] [LBOUND lowerbound] [UBOUND upperbound] [SATURATE]"
 
-# Command with optional arg: LPOP key [count]
-"LPOP key " "[count]"
-"LPOP key 3 " ""
-
 # Command with optional token arg: XRANGE key start end [COUNT count]
 "XRANGE " "key start end [COUNT count]"
 "XRANGE k 4 2 " "[COUNT count]"
@@ -24,29 +20,52 @@
 "XRANGE k 4 2 COUNT" "[COUNT count]"
 "XRANGE k 4 2 COUNT " "count"
 
-# Command with optional token block arg: BITFIELD_RO key [GET encoding offset [GET encoding offset ...]]
-"BITFIELD_RO k " "[GET encoding offset [GET encoding offset ...]]"
-"BITFIELD_RO k GE" "[GET encoding offset [GET encoding offset ...]]"
-"BITFIELD_RO k GET" "[GET encoding offset [GET encoding offset ...]]"
-"BITFIELD_RO k GET " "encoding offset [GET encoding offset ...]"
-"BITFIELD_RO k GET xyz " "offset [GET encoding offset ...]"
-"BITFIELD_RO k GET xyz 12 " "[GET encoding offset ...]"
-"BITFIELD_RO k GET xyz 12 GET " "encoding offset [GET encoding offset ...]"
-"BITFIELD_RO k GET enc1 12 GET enc2 " "offset [GET encoding offset ...]"
-"BITFIELD_RO k GET enc1 12 GET enc2 34 " "[GET encoding offset ...]"
-
 # Two-word command with multiple non-token block args:  CONFIG SET parameter value [parameter value ...]
 "CONFIG SET param " "value [parameter value ...]"
 "CONFIG SET param val " "[parameter value ...]"
 "CONFIG SET param val param2 val2 " "[parameter value ...]"
 
-# Command with nested optional args:  ZRANDMEMBER key [count [WITHSCORES]]
-"ZRANDMEMBER k " "[count [WITHSCORES]]"
-"ZRANDMEMBER k 3 " "[WITHSCORES]"
-"ZRANDMEMBER k 3 WI" "[WITHSCORES]"
-"ZRANDMEMBER k 3 WITHSCORES " ""
+# Command with nested optional args: XINFO STREAM key [FULL [COUNT count]]
+"XINFO STREAM k " "[FULL [COUNT count]]"
+"XINFO STREAM k FULL " "[COUNT count]"
+"XINFO STREAM k FULL COUNT 3 " ""
+
+# Command with repeated block arg: XADD key ... *|id field value [field value ...]
+"XADD k * " "field value [field value ...]"
+"XADD k * f " "value [field value ...]"
+"XADD k * f v " "[field value ...]"
+"XADD k * f v f2 " "value [field value ...]"
+"XADD k * f v f2 v2 " "[field value ...]"
+
+# Command with nested optional args: XPENDING key group [[IDLE min-idle-time] start end count [consumer]]
+"XPENDING k g " "[[IDLE min-idle-time] start end count [consumer]]"
+"XPENDING k g IDLE 10 " "start end count [consumer]"
+"XPENDING k g - + 10 " "[consumer]"
+"XPENDING k g - + 10 c " ""
+
+# One-of choices: XGROUP CREATE key group id|$ [MKSTREAM] [ENTRIESREAD entries-read]
+"XGROUP CREATE k g " "id|$ [MKSTREAM] [ENTRIESREAD entries-read]"
+"XGROUP CREATE k g $ " "[MKSTREAM] [ENTRIESREAD entries-read]"
+
+# Optional args can be in any order: XREAD [COUNT count] [BLOCK milliseconds] STREAMS key [key ...] id [id ...]
+"XREAD " "[COUNT count] [BLOCK milliseconds] STREAMS key [key ...] id [id ...]"
+"XREAD COUNT 2 " "[BLOCK milliseconds] STREAMS key [key ...] id [id ...]"
+"XREAD BLOCK 10 " "[COUNT count] STREAMS key [key ...] id [id ...]"
+"XREAD BLOCK 10 COUNT 2 " "STREAMS key [key ...] id [id ...]"
 # Wrong data type: count must be an integer. Hinting fails.
-"ZRANDMEMBER k cnt " ""
+"XREAD COUNT x " ""
+
+# Optional parameters followed by mandatory params: XADD key [NOMKSTREAM] [MAXLEN|MINID [=|~] threshold [LIMIT count]] *|id field value [field value ...]
+"XADD k " "[NOMKSTREAM] [MAXLEN|MINID [=|~] threshold [LIMIT count]] *|id field value [field value ...]"
+"XADD k NOMKSTREAM " "[MAXLEN|MINID [=|~] threshold [LIMIT count]] *|id field value [field value ...]"
+"XADD k 1-1 " "field value [field value ...]"
+
+# Reordering partially-matched optional argument: the trimming block of XADD
+"XADD k MAXLEN " "[=|~] threshold [LIMIT count] [NOMKSTREAM] *|id field value [field value ...]"
+"XADD k MAXLEN ~ 10 " "[LIMIT count] [NOMKSTREAM] *|id field value [field value ...]"
+"XADD k MAXLEN ~ 10 LIMIT " "count [NOMKSTREAM] *|id field value [field value ...]"
+# Once the next optional argument is started, the [LIMIT count] hint completing the MAXLEN argument disappears.
+"XADD k MAXLEN ~ 10 NOMKSTREAM " "*|id field value [field value ...]"
 
 # Command ends with repeated arg: MGET key [key ...]
 "MGET " "key [key ...]"
@@ -57,24 +76,12 @@
 "SCAN 2 MATCH " "pattern [COUNT count] [TYPE type]"
 "SCAN 2 COUNT " "count [MATCH pattern] [TYPE type]"
 
-# One-of choices: BLMOVE source destination LEFT|RIGHT LEFT|RIGHT timeout
-"BLMOVE src dst LEFT " "LEFT|RIGHT timeout"
-
 # Mutually exclusive arguments: RESTORE key ttl serialized-value [REPLACE] [ABSTTL] [IDLETIME seconds|FREQ frequency]
 "RESTORE key 0 serialized-value " "[REPLACE] [ABSTTL] [IDLETIME seconds|FREQ frequency]"
 
 # Mutually exclusive arguments: LCS key1 key2 [LEN|IDX] [MINMATCHLEN min-match-len] [WITHMATCHLEN]
 "LCS key1 key2 " "[LEN|IDX] [MINMATCHLEN min-match-len] [WITHMATCHLEN]"
 "LCS key1 key2 LEN " "[MINMATCHLEN min-match-len] [WITHMATCHLEN]"
-
-# Optional args can be in any order: ZRANGE key min max [BYSCORE|BYLEX] [REV] [LIMIT offset count] [WITHSCORES] [XX]
-"ZRANGE k 1 2 " "[BYSCORE|BYLEX] [REV] [LIMIT offset count] [WITHSCORES] [XX]"
-"ZRANGE k 1 2 bylex " "[REV] [LIMIT offset count] [WITHSCORES] [XX]"
-"ZRANGE k 1 2 bylex rev " "[LIMIT offset count] [WITHSCORES] [XX]"
-"ZRANGE k 1 2 limit 2 4 " "[BYSCORE|BYLEX] [REV] [WITHSCORES] [XX]"
-"ZRANGE k 1 2 bylex rev limit 2 4 WITHSCORES XX " ""
-"ZRANGE k 1 2 rev " "[BYSCORE|BYLEX] [LIMIT offset count] [WITHSCORES] [XX]"
-"ZRANGE k 1 2 WITHSCORES " "[BYSCORE|BYLEX] [REV] [LIMIT offset count] [XX]"
 
 # Optional one-of args with parameters: SET key value [NX|XX] [GET] [EX seconds|PX milliseconds|EXAT unix-time-seconds|PXAT unix-time-milliseconds|KEEPTTL]
 "SET key value " "[NX|XX|IFEQ comparison-value|IFNE comparison-not-equal] [GET] [EX seconds|PX milliseconds|EXAT unix-time-seconds|PXAT unix-time-milliseconds|KEEPTTL]"
@@ -94,25 +101,3 @@
 "SET key value FOOBAR " ""
 # Incorrect type for EX 'seconds' parameter - stop hinting.
 "SET key value EX sec " ""
-
-# Reordering partially-matched optional argument: GEORADIUS key longitude latitude radius M|KM|FT|MI [WITHCOORD] [WITHDIST] [WITHHASH] [COUNT count [ANY]] [ASC|DESC] [STORE key|STOREDIST key]
-"GEORADIUS key " "longitude latitude radius M|KM|FT|MI [WITHCOORD] [WITHDIST] [WITHHASH] [COUNT count [ANY]] [ASC|DESC] [STORE key|STOREDIST key]"
-"GEORADIUS key 1 2 3 M " "[WITHCOORD] [WITHDIST] [WITHHASH] [COUNT count [ANY]] [ASC|DESC] [STORE key|STOREDIST key]"
-"GEORADIUS key 1 2 3 M COUNT " "count [ANY] [WITHCOORD] [WITHDIST] [WITHHASH] [ASC|DESC] [STORE key|STOREDIST key]"
-"GEORADIUS key 1 2 3 M COUNT 12 " "[ANY] [WITHCOORD] [WITHDIST] [WITHHASH] [ASC|DESC] [STORE key|STOREDIST key]"
-"GEORADIUS key 1 2 3 M COUNT 12 " "[ANY] [WITHCOORD] [WITHDIST] [WITHHASH] [ASC|DESC] [STORE key|STOREDIST key]"
-"GEORADIUS key 1 -2.345 3 M COUNT 12 " "[ANY] [WITHCOORD] [WITHDIST] [WITHHASH] [ASC|DESC] [STORE key|STOREDIST key]"" ""
-# Wrong data type: latitude must be a double. Hinting fails.
-"GEORADIUS key 1 X " ""
-# Once the next optional argument is started, the [ANY] hint completing the COUNT argument disappears.
-"GEORADIUS key 1 2 3 M COUNT 12 ASC " "[WITHCOORD] [WITHDIST] [WITHHASH] [STORE key|STOREDIST key]"
-
-# Incorrect argument type for double-valued token parameter.
-"GEOSEARCH k FROMLONLAT " "longitude latitude BYRADIUS radius M|KM|FT|MI|BYBOX width height M|KM|FT|MI|BYPOLYGON num-vertices longitude latitude [longitude latitude ...] [ASC|DESC] [COUNT count [ANY]] [WITHCOORD] [WITHDIST] [WITHHASH]"
-"GEOSEARCH k FROMLONLAT 2.34 4.45 BYRADIUS badvalue " ""
-
-# Optional parameters followed by mandatory params: ZADD key [NX|[XX] [GT|LT]] [CH] [INCR] score member [score member ...]
-"ZADD key " "[NX|[XX] [GT|LT]] [CH] [INCR] score member [score member ...]"
-"ZADD key CH XX " "[GT|LT] [INCR] score member [score member ...]"
-"ZADD key NX " "[CH] [INCR] score member [score member ...]"
-"ZADD key 0 " "member [score member ...]"

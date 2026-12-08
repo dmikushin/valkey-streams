@@ -2701,7 +2701,7 @@ static void usage(int err) {
             "  valkey-cli -u valkey://default:PASSWORD@localhost:6379/0\n"
             "  cat /etc/passwd | valkey-cli -x set mypasswd\n"
             "  valkey-cli -D \"\" --raw dump key > key.dump && valkey-cli -X dump_tag restore key2 0 dump_tag replace < key.dump\n"
-            "  valkey-cli -r 100 lpush mylist x\n"
+            "  valkey-cli -r 100 xadd mystream '*' field x\n"
             "  valkey-cli -r 100 -i 1 info | grep used_memory_human:\n"
             "  valkey-cli --quoted-input set '\"null-\\x00-separated\"' value\n"
             "  valkey-cli --scan --pattern '*:12345*'\n"
@@ -3464,10 +3464,6 @@ typedef struct {
 } typeinfo;
 
 typeinfo type_string = {"string", "STRLEN", "bytes"};
-typeinfo type_list = {"list", "LLEN", "items"};
-typeinfo type_set = {"set", "SCARD", "members"};
-typeinfo type_hash = {"hash", "HLEN", "fields"};
-typeinfo type_zset = {"zset", "ZCARD", "members"};
 typeinfo type_stream = {"stream", "XLEN", "entries"};
 typeinfo type_other = {"other", NULL, "?"};
 
@@ -3608,10 +3604,6 @@ static void findBigKeys(int memkeys, unsigned memkeys_samples) {
 
     dict *types_dict = dictCreate(&typeinfoDictType);
     typeinfo_add(types_dict, "string", &type_string);
-    typeinfo_add(types_dict, "list", &type_list);
-    typeinfo_add(types_dict, "set", &type_set);
-    typeinfo_add(types_dict, "hash", &type_hash);
-    typeinfo_add(types_dict, "zset", &type_zset);
     typeinfo_add(types_dict, "stream", &type_stream);
 
     signal(SIGINT, longStatLoopModeStop);

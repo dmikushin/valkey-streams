@@ -30,11 +30,8 @@
 
 #include "hashtable.h"
 #include "server.h"
-#include "ordered_index.h"
 #include "serverassert.h"
-#include "intset.h" /* Compact integer set structure */
 #include "util.h"
-#include "vset.h"
 #include "zmalloc.h"
 #include "sds.h"
 #include "bgiteration.h"
@@ -621,66 +618,6 @@ robj *dupStringObject(const robj *o) {
     }
 }
 
-robj *createQuicklistObject(int fill, int compress) {
-    quicklist *l = quicklistNew(fill, compress);
-    robj *o = createObject(OBJ_LIST, l);
-    objectSetEncoding(o, OBJ_ENCODING_QUICKLIST);
-    return o;
-}
-
-robj *createListListpackObject(void) {
-    unsigned char *lp = lpNew(0);
-    robj *o = createObject(OBJ_LIST, lp);
-    objectSetEncoding(o, OBJ_ENCODING_LISTPACK);
-    return o;
-}
-
-robj *createSetObject(void) {
-    hashtable *ht = hashtableCreate(&setHashtableType);
-    robj *o = createObject(OBJ_SET, ht);
-    objectSetEncoding(o, OBJ_ENCODING_HASHTABLE);
-    return o;
-}
-
-robj *createIntsetObject(void) {
-    intset *is = intsetNew();
-    robj *o = createObject(OBJ_SET, is);
-    objectSetEncoding(o, OBJ_ENCODING_INTSET);
-    return o;
-}
-
-robj *createSetListpackObject(void) {
-    unsigned char *lp = lpNew(0);
-    robj *o = createObject(OBJ_SET, lp);
-    objectSetEncoding(o, OBJ_ENCODING_LISTPACK);
-    return o;
-}
-
-robj *createHashObject(void) {
-    unsigned char *zl = lpNew(0);
-    robj *o = createObject(OBJ_HASH, zl);
-    objectSetEncoding(o, OBJ_ENCODING_LISTPACK);
-    return o;
-}
-
-robj *createZsetObject(void) {
-    zset *zs = zmalloc(sizeof(*zs));
-    robj *o;
-
-    zs->ht = hashtableCreate(&zsetHashtableType);
-    zs->oi = orderedIndexCreate();
-    o = createObject(OBJ_ZSET, zs);
-    objectSetEncoding(o, OBJ_ENCODING_BTREE);
-    return o;
-}
-
-robj *createZsetListpackObject(void) {
-    unsigned char *lp = lpNew(0);
-    robj *o = createObject(OBJ_ZSET, lp);
-    objectSetEncoding(o, OBJ_ENCODING_LISTPACK);
-    return o;
-}
-
 robj *createStreamObject(void) {
     stream *s = streamNew();
     robj *o = createObject(OBJ_STREAM, s);
@@ -691,50 +628,6 @@ robj *createStreamObject(void) {
 void freeStringObject(robj *o) {
     if (objectGetEncoding(o) == OBJ_ENCODING_RAW) {
         sdsfree(objectGetVal(o));
-    }
-}
-
-void freeListObject(robj *o) {
-    if (objectGetEncoding(o) == OBJ_ENCODING_QUICKLIST) {
-        quicklistRelease(objectGetVal(o));
-    } else if (objectGetEncoding(o) == OBJ_ENCODING_LISTPACK) {
-        lpFree(objectGetVal(o));
-    } else {
-        serverPanic("Unknown list encoding type");
-    }
-}
-
-void freeSetObject(robj *o) {
-    switch (objectGetEncoding(o)) {
-    case OBJ_ENCODING_HASHTABLE: hashtableRelease((hashtable *)objectGetVal(o)); break;
-    case OBJ_ENCODING_INTSET:
-    case OBJ_ENCODING_LISTPACK: zfree(objectGetVal(o)); break;
-    default: serverPanic("Unknown set encoding type");
-    }
-}
-
-void freeZsetObject(robj *o) {
-    zset *zs;
-    switch (objectGetEncoding(o)) {
-    case OBJ_ENCODING_BTREE:
-        zs = objectGetVal(o);
-        hashtableRelease(zs->ht);
-        orderedIndexFree(zs->oi);
-        zfree(zs);
-        break;
-    case OBJ_ENCODING_LISTPACK: zfree(objectGetVal(o)); break;
-    default: serverPanic("Unknown sorted set encoding");
-    }
-}
-
-void freeHashObject(robj *o) {
-    switch (objectGetEncoding(o)) {
-    case OBJ_ENCODING_HASHTABLE:
-        hashTypeFreeVolatileSet(o);
-        hashtableRelease((hashtable *)objectGetVal(o));
-        break;
-    case OBJ_ENCODING_LISTPACK: lpFree(objectGetVal(o)); break;
-    default: serverPanic("Unknown hash encoding type"); break;
     }
 }
 
@@ -759,12 +652,7 @@ void decrRefCount(robj *o) {
         if (objectGetVal(o) != NULL) {
             switch (objectGetType(o)) {
             case OBJ_STRING: freeStringObject(o); break;
-            case OBJ_LIST: freeListObject(o); break;
-            case OBJ_SET: freeSetObject(o); break;
-            case OBJ_ZSET: freeZsetObject(o); break;
-            case OBJ_HASH: freeHashObject(o); break;
             case OBJ_STREAM: freeStreamObject(o); break;
-            case OBJ_PATH_HASH: freePathHashObject(o); break;
             default: serverPanic("Unknown object type"); break;
             }
         }
@@ -789,104 +677,6 @@ void dismissSds(sds s) {
 void dismissStringObject(robj *o) {
     if (objectGetEncoding(o) == OBJ_ENCODING_RAW) {
         dismissSds(objectGetVal(o));
-    }
-}
-
-/* See dismissObject() */
-void dismissListObject(robj *o, size_t size_hint) {
-    if (objectGetEncoding(o) == OBJ_ENCODING_QUICKLIST) {
-        quicklist *ql = objectGetVal(o);
-        serverAssert(ql->len != 0);
-        /* We iterate all nodes only when average node size is bigger than a
-         * page size, and there's a high chance we'll actually dismiss something. */
-        if (size_hint / ql->len >= server.page_size) {
-            quicklistNode *node = ql->head;
-            while (node) {
-                if (quicklistNodeIsCompressed(node)) {
-                    dismissMemory(node->entry, ((quicklistLZF *)node->entry)->sz);
-                } else {
-                    dismissMemory(node->entry, node->sz);
-                }
-                node = node->next;
-            }
-        }
-    } else if (objectGetEncoding(o) == OBJ_ENCODING_LISTPACK) {
-        dismissMemory(objectGetVal(o), lpBytes((unsigned char *)objectGetVal(o)));
-    } else {
-        serverPanic("Unknown list encoding type");
-    }
-}
-
-/* See dismissObject() */
-void dismissSetObject(robj *o, size_t size_hint) {
-    if (objectGetEncoding(o) == OBJ_ENCODING_HASHTABLE) {
-        hashtable *ht = objectGetVal(o);
-        serverAssert(hashtableSize(ht) != 0);
-        /* We iterate all nodes only when average member size is bigger than a
-         * page size, and there's a high chance we'll actually dismiss something. */
-        if (size_hint / hashtableSize(ht) >= server.page_size) {
-            hashtableIterator iter;
-            hashtableInitIterator(&iter, ht, 0);
-            void *next;
-            while (hashtableNext(&iter, &next)) {
-                sds item = next;
-                dismissSds(item);
-            }
-            hashtableCleanupIterator(&iter);
-        }
-
-        dismissHashtable(ht);
-    } else if (objectGetEncoding(o) == OBJ_ENCODING_INTSET) {
-        dismissMemory(objectGetVal(o), intsetBlobLen((intset *)objectGetVal(o)));
-    } else if (objectGetEncoding(o) == OBJ_ENCODING_LISTPACK) {
-        dismissMemory(objectGetVal(o), lpBytes((unsigned char *)objectGetVal(o)));
-    } else {
-        serverPanic("Unknown set encoding type");
-    }
-}
-
-/* See dismissObject() */
-void dismissZsetObject(robj *o, size_t size_hint) {
-    if (objectGetEncoding(o) == OBJ_ENCODING_BTREE) {
-        zset *zs = objectGetVal(o);
-        unsigned long len = orderedIndexLength(zs->oi);
-        serverAssert(len != 0);
-        /* We iterate all nodes only when average member size is bigger than a
-         * page size, and there's a high chance we'll actually dismiss something. */
-        if (size_hint / len >= server.page_size) {
-            orderedIndexDismissMemory(zs->oi);
-        }
-
-        dismissHashtable(zs->ht);
-    } else if (objectGetEncoding(o) == OBJ_ENCODING_LISTPACK) {
-        dismissMemory(objectGetVal(o), lpBytes((unsigned char *)objectGetVal(o)));
-    } else {
-        serverPanic("Unknown zset encoding type");
-    }
-}
-
-/* See dismissObject() */
-void dismissHashObject(robj *o, size_t size_hint) {
-    if (objectGetEncoding(o) == OBJ_ENCODING_HASHTABLE) {
-        hashtable *ht = objectGetVal(o);
-        serverAssert(hashtableSize(ht) != 0);
-        /* We iterate all fields only when average field/value size is bigger than
-         * a page size, and there's a high chance we'll actually dismiss something. */
-        if (size_hint / hashtableSize(ht) >= server.page_size) {
-            hashtableIterator iter;
-            hashtableInitIterator(&iter, ht, 0);
-            void *next;
-            while (hashtableNext(&iter, &next)) {
-                entryDismissMemory(next);
-            }
-            hashtableCleanupIterator(&iter);
-        }
-
-        dismissHashtable(ht);
-    } else if (objectGetEncoding(o) == OBJ_ENCODING_LISTPACK) {
-        dismissMemory(objectGetVal(o), lpBytes((unsigned char *)objectGetVal(o)));
-    } else {
-        serverPanic("Unknown hash encoding type");
     }
 }
 
@@ -933,10 +723,6 @@ void dismissObject(robj *o, size_t size_hint) {
     if (objectGetRefcount(o) != 1) return;
     switch (objectGetType(o)) {
     case OBJ_STRING: dismissStringObject(o); break;
-    case OBJ_LIST: dismissListObject(o, size_hint); break;
-    case OBJ_SET: dismissSetObject(o, size_hint); break;
-    case OBJ_ZSET: dismissZsetObject(o, size_hint); break;
-    case OBJ_HASH: dismissHashObject(o, size_hint); break;
     case OBJ_STREAM: dismissStreamObject(o, size_hint); break;
     default: break;
     }
@@ -1065,18 +851,12 @@ robj *getDecodedObject(robj *o) {
     }
 }
 
-/* Compare two string objects via strcmp() or strcoll() depending on flags.
+/* Compare two string objects.
  * Note that the objects may be integer-encoded. In such a case we
  * use ll2string() to get a string representation of the numbers on the stack
  * and compare the strings, it's much faster than calling getDecodedObject().
- *
- * Important note: when STRING_COMPARE_BINARY is used a binary-safe comparison
- * is used. */
-
-#define STRING_COMPARE_BINARY (1 << 0)
-#define STRING_COMPARE_COLL (1 << 1)
-
-int compareStringObjectsWithFlags(const robj *a, const robj *b, int flags) {
+ * The comparison is binary-safe. */
+int compareStringObjects(const robj *a, const robj *b) {
     serverAssertWithInfo(NULL, a, a->type == OBJ_STRING && b->type == OBJ_STRING);
     char bufa[128], bufb[128], *astr, *bstr;
     size_t alen, blen, minlen;
@@ -1096,26 +876,10 @@ int compareStringObjectsWithFlags(const robj *a, const robj *b, int flags) {
         blen = ll2string(bufb, sizeof(bufb), (long)objectGetVal(b));
         bstr = bufb;
     }
-    if (flags & STRING_COMPARE_COLL) {
-        return strcoll(astr, bstr);
-    } else {
-        int cmp;
-
-        minlen = (alen < blen) ? alen : blen;
-        cmp = memcmp(astr, bstr, minlen);
-        if (cmp == 0) return alen - blen;
-        return cmp;
-    }
-}
-
-/* Wrapper for compareStringObjectsWithFlags() using binary comparison. */
-int compareStringObjects(const robj *a, const robj *b) {
-    return compareStringObjectsWithFlags(a, b, STRING_COMPARE_BINARY);
-}
-
-/* Wrapper for compareStringObjectsWithFlags() using collation. */
-int collateStringObjects(const robj *a, const robj *b) {
-    return compareStringObjectsWithFlags(a, b, STRING_COMPARE_COLL);
+    minlen = (alen < blen) ? alen : blen;
+    int cmp = memcmp(astr, bstr, minlen);
+    if (cmp == 0) return alen - blen;
+    return cmp;
 }
 
 /* Equal string objects return 1 if the two objects are the same from the
@@ -1143,39 +907,6 @@ size_t stringObjectLen(robj *o) {
     } else {
         return sdigits10((long)objectGetVal(o));
     }
-}
-
-int getDoubleFromObject(const robj *o, double *target) {
-    double value;
-
-    if (o == NULL) {
-        value = 0;
-    } else {
-        serverAssertWithInfo(NULL, o, objectGetType(o) == OBJ_STRING);
-        if (sdsEncodedObject(o)) {
-            if (!string2d(objectGetVal(o), sdslen(objectGetVal(o)), &value)) return C_ERR;
-        } else if (objectGetEncoding(o) == OBJ_ENCODING_INT) {
-            value = (long)objectGetVal(o);
-        } else {
-            serverPanic("Unknown string encoding");
-        }
-    }
-    *target = value;
-    return C_OK;
-}
-
-int getDoubleFromObjectOrReply(client *c, robj *o, double *target, const char *msg) {
-    double value;
-    if (getDoubleFromObject(o, &value) != C_OK) {
-        if (msg != NULL) {
-            addReplyError(c, (char *)msg);
-        } else {
-            addReplyError(c, "value is not a valid float");
-        }
-        return C_ERR;
-    }
-    *target = value;
-    return C_OK;
 }
 
 int getLongDoubleFromObject(robj *o, long double *target) {
@@ -1294,14 +1025,8 @@ char *strEncoding(int encoding) {
     switch (encoding) {
     case OBJ_ENCODING_RAW: return "raw";
     case OBJ_ENCODING_INT: return "int";
-    case OBJ_ENCODING_HASHTABLE: return "hashtable";
-    case OBJ_ENCODING_QUICKLIST: return "quicklist";
-    case OBJ_ENCODING_LISTPACK: return "listpack";
-    case OBJ_ENCODING_INTSET: return "intset";
-    case OBJ_ENCODING_BTREE: return "btree";
     case OBJ_ENCODING_EMBSTR: return "embstr";
     case OBJ_ENCODING_STREAM: return "stream";
-    case OBJ_ENCODING_PATH_HASH: return "pathhash";
     default: return "unknown";
     }
 }
@@ -1315,7 +1040,7 @@ char *strEncoding(int encoding) {
  * are checked and averaged to estimate the total size. */
 #define OBJ_COMPUTE_SIZE_DEF_SAMPLES 5 /* Default sample size. */
 size_t objectComputeSize(robj *o, size_t sample_size) {
-    size_t elesize = 0, samples = 0;
+    size_t elesize = 0;
     size_t asize = zmalloc_size((void *)o);
 
     if (objectGetType(o) == OBJ_STRING) {
@@ -1323,91 +1048,6 @@ size_t objectComputeSize(robj *o, size_t sample_size) {
             asize += sdsAllocSize(objectGetVal(o));
         } else if (objectGetEncoding(o) != OBJ_ENCODING_INT && objectGetEncoding(o) != OBJ_ENCODING_EMBSTR) {
             serverPanic("Unknown string encoding");
-        }
-    } else if (objectGetType(o) == OBJ_LIST) {
-        if (objectGetEncoding(o) == OBJ_ENCODING_QUICKLIST) {
-            quicklist *ql = objectGetVal(o);
-            quicklistNode *node = ql->head;
-            asize += sizeof(quicklist);
-            do {
-                elesize += sizeof(quicklistNode) + zmalloc_size(node->entry);
-                samples++;
-            } while ((node = node->next) && samples < sample_size);
-            asize += (double)elesize / samples * ql->len;
-        } else if (objectGetEncoding(o) == OBJ_ENCODING_LISTPACK) {
-            asize += zmalloc_size(objectGetVal(o));
-        } else {
-            serverPanic("Unknown list encoding");
-        }
-    } else if (objectGetType(o) == OBJ_SET) {
-        if (objectGetEncoding(o) == OBJ_ENCODING_HASHTABLE) {
-            hashtable *ht = objectGetVal(o);
-            asize += hashtableMemUsage(ht);
-
-            hashtableIterator iter;
-            hashtableInitIterator(&iter, ht, 0);
-            void *next;
-            while (hashtableNext(&iter, &next) && samples < sample_size) {
-                sds element = next;
-                elesize += sdsAllocSize(element);
-                samples++;
-            }
-            hashtableCleanupIterator(&iter);
-            if (samples) asize += (double)elesize / samples * hashtableSize(ht);
-        } else if (objectGetEncoding(o) == OBJ_ENCODING_INTSET) {
-            asize += zmalloc_size(objectGetVal(o));
-        } else if (objectGetEncoding(o) == OBJ_ENCODING_LISTPACK) {
-            asize += zmalloc_size(objectGetVal(o));
-        } else {
-            serverPanic("Unknown set encoding");
-        }
-    } else if (objectGetType(o) == OBJ_ZSET) {
-        if (objectGetEncoding(o) == OBJ_ENCODING_LISTPACK) {
-            asize += zmalloc_size(objectGetVal(o));
-        } else if (objectGetEncoding(o) == OBJ_ENCODING_BTREE) {
-            zset *zs = objectGetVal(o);
-            hashtableIterator iter;
-            hashtableInitIterator(&iter, zs->ht, 0);
-            void *next;
-
-            asize += sizeof(zset) + orderedIndexEstimateStructureMemory(zs->oi) + hashtableMemUsage(zs->ht);
-            /* The hashtable entries are the packed items shared with the
-             * ordered index, so sampling them covers the member payloads. */
-            while (hashtableNext(&iter, &next) && samples < sample_size) {
-                elesize += sdsAllocSize((sds)next);
-                samples++;
-            }
-            hashtableCleanupIterator(&iter);
-            if (samples) asize += (double)elesize / samples * hashtableSize(zs->ht);
-        } else {
-            serverPanic("Unknown sorted set encoding");
-        }
-    } else if (objectGetType(o) == OBJ_HASH) {
-        if (objectGetEncoding(o) == OBJ_ENCODING_LISTPACK) {
-            asize += zmalloc_size(objectGetVal(o));
-        } else if (objectGetEncoding(o) == OBJ_ENCODING_HASHTABLE) {
-            hashtable *ht = objectGetVal(o);
-            hashtableIterator iter;
-            vset *volatile_fields = hashtableMetadata(ht);
-            /* Skip entry validation: fields that have logically expired but
-             * have not been reaped yet still occupy memory, so they must be
-             * sampled like any other entry. hashtableSize() counts them, so
-             * sampling only live fields would also skew the extrapolation.
-             * This also keeps the measurement independent of expiry
-             * evaluation, which consults server state. */
-            hashtableInitIterator(&iter, ht, HASHTABLE_ITER_SKIP_VALIDATION);
-            void *next;
-
-            asize += hashtableMemUsage(ht);
-            while (hashtableNext(&iter, &next) && samples < sample_size) {
-                elesize += entryMemUsage(next);
-                samples++;
-            }
-            hashtableCleanupIterator(&iter);
-            if (samples) asize += (double)elesize / samples * hashtableSize(ht);
-            if (vsetIsValid(volatile_fields)) asize += vsetMemUsage(volatile_fields);
-        } else {
-            serverPanic("Unknown hash encoding");
         }
     } else if (objectGetType(o) == OBJ_STREAM) {
         stream *s = objectGetVal(o);
@@ -1480,8 +1120,6 @@ size_t objectComputeSize(robj *o, size_t sample_size) {
             raxStop(&ri);
             if (samples) asize += (double)elesize / samples * raxSize(s->cgroups);
         }
-    } else if (objectGetType(o) == OBJ_PATH_HASH) {
-        asize += pathHashTypeMemUsage(o, sample_size);
     } else {
         serverPanic("Unknown object type");
     }

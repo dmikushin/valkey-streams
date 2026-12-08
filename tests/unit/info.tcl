@@ -63,15 +63,15 @@ start_server {tags {"info" "external:skip" "debug_defrag:skip"}} {
             set rd [valkey_deferring_client]
             r del list1{t}
 
-            $rd blpop list1{t} 0
+            $rd xread block 0 streams list1{t} $
             wait_for_blocked_client
-            r lpush list1{t} a
-            assert_equal [$rd read] {list1{t} a}
-            $rd blpop list1{t} 0
+            r xadd list1{t} 1-1 f a
+            assert_equal [$rd read] {{list1{t} {{1-1 {f a}}}}}
+            $rd xread block 0 streams list1{t} $
             wait_for_blocked_client
-            r lpush list1{t} b
-            assert_equal [$rd read] {list1{t} b}
-            assert_match {*p50=*,p99=*,p99.9=*} [latency_percentiles_usec blpop]
+            r xadd list1{t} 2-1 f b
+            assert_equal [$rd read] {{list1{t} {{2-1 {f b}}}}}
+            assert_match {*p50=*,p99=*,p99.9=*} [latency_percentiles_usec xread]
             $rd close
         }
 
@@ -234,12 +234,12 @@ start_server {tags {"info" "external:skip" "debug_defrag:skip"}} {
             set rd_id [$rd read]
             r del list1{t}
 
-            $rd blpop list1{t} 0
+            $rd xread block 0 streams list1{t} $
             wait_for_blocked_client
             r client unblock $rd_id error
             assert_error {UNBLOCKED*} {$rd read}
             assert_match {*count=1*} [errorstat UNBLOCKED]
-            assert_match {*calls=1,*,rejected_calls=1,failed_calls=0} [cmdstat blpop]
+            assert_match {*calls=1,*,rejected_calls=1,failed_calls=0} [cmdstat xread]
             assert_equal [s total_error_replies] 1
             $rd close
         }

@@ -329,7 +329,7 @@ TEST_F(BlockedInuseDeathTest, blockingOnKeysNonStringType) {
     robj *key = createObject(OBJ_STRING, sdsnew("foo"));
     robj *keys[] = {key};
 
-    keys[0]->type = OBJ_LIST;
+    keys[0]->type = OBJ_STREAM;
     EXPECT_DEATH(blockClientInUseOnKeys(c, 1, keys), "");
     keys[0]->type = OBJ_STRING;
     decrRefCount(key);

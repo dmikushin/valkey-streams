@@ -330,14 +330,14 @@ start_server {tags {"acl external:skip"}} {
         r ACL setuser psuser reset on nopass +@all allkeys
         $rd AUTH psuser pspass
         $rd read
-        $rd BLPOP list1 0
+        $rd XREAD BLOCK 0 STREAMS list1 $
         wait_for_blocked_client
         r ACL setuser psuser resetkeys
-        r LPUSH list1 foo
+        r XADD list1 * f foo
         assert_error {*NOPERM No permissions to access a key*} {$rd read}
         $rd ping
         $rd close
-        assert_match {*calls=0,usec=0,*,rejected_calls=1,failed_calls=0} [cmdrstat blpop r]
+        assert_match {*calls=0,usec=0,*,rejected_calls=1,failed_calls=0} [cmdrstat xread r]
     }
 
     test {Users can be configured to authenticate with any password} {
@@ -353,10 +353,10 @@ start_server {tags {"acl external:skip"}} {
     } {*NOPERM*ping*}
 
     test {ACLs can include or exclude whole classes of commands} {
-        r ACL setuser newuser -@all +@set +acl
-        r SADD myset a b c; # Should not raise an error
+        r ACL setuser newuser -@all +@stream +acl
+        r XADD myset * f a; # Should not raise an error
         r ACL setuser newuser +@all -@string
-        r SADD myset a b c; # Again should not raise an error
+        r XADD myset * f a; # Again should not raise an error
         # String commands instead should raise an error
         catch {r SET foo bar} e
         r ACL setuser newuser allcommands; # Undo commands ACL
@@ -571,16 +571,16 @@ start_server {tags {"acl external:skip"}} {
     # Test that only lossless compaction of ACLs occur.
     test {ACL GETUSER provides correct results} {
         r ACL SETUSER adv-test
-        r ACL SETUSER adv-test +@all -@hash -@slow +hget
-        assert_equal "+@all -@hash -@slow +hget" [dict get [r ACL getuser adv-test] commands]
+        r ACL SETUSER adv-test +@all -@stream -@slow +xlen
+        assert_equal "+@all -@stream -@slow +xlen" [dict get [r ACL getuser adv-test] commands]
 
         # Categories are re-ordered if re-added
-        r ACL SETUSER adv-test -@hash
-        assert_equal "+@all -@slow +hget -@hash" [dict get [r ACL getuser adv-test] commands]
+        r ACL SETUSER adv-test -@stream
+        assert_equal "+@all -@slow +xlen -@stream" [dict get [r ACL getuser adv-test] commands]
 
         # Inverting categories removes existing categories
-        r ACL SETUSER adv-test +@hash
-        assert_equal "+@all -@slow +hget +@hash" [dict get [r ACL getuser adv-test] commands]
+        r ACL SETUSER adv-test +@stream
+        assert_equal "+@all -@slow +xlen +@stream" [dict get [r ACL getuser adv-test] commands]
 
         # Inverting the all category compacts everything
         r ACL SETUSER adv-test -@all
@@ -589,20 +589,20 @@ start_server {tags {"acl external:skip"}} {
         assert_equal "+@all" [dict get [r ACL getuser adv-test] commands]
 
         # Make sure categories are case-insensitive
-        r ACL SETUSER adv-test -@all +@HASH +@hash +@HaSh
-        assert_equal "-@all +@hash" [dict get [r ACL getuser adv-test] commands]
+        r ACL SETUSER adv-test -@all +@STREAM +@stream +@StReAm
+        assert_equal "-@all +@stream" [dict get [r ACL getuser adv-test] commands]
 
         # Make sure commands are case-insensitive
-        r ACL SETUSER adv-test -@all +HGET +hget +hGeT
-        assert_equal "-@all +hget" [dict get [r ACL getuser adv-test] commands]
+        r ACL SETUSER adv-test -@all +XLEN +xlen +xLeN
+        assert_equal "-@all +xlen" [dict get [r ACL getuser adv-test] commands]
 
         # Arbitrary category additions and removals are handled
-        r ACL SETUSER adv-test -@all +@hash +@slow +@set +@set +@slow +@hash
-        assert_equal "-@all +@set +@slow +@hash" [dict get [r ACL getuser adv-test] commands]
+        r ACL SETUSER adv-test -@all +@stream +@slow +@string +@string +@slow +@stream
+        assert_equal "-@all +@string +@slow +@stream" [dict get [r ACL getuser adv-test] commands]
 
         # Arbitrary command additions and removals are handled
-        r ACL SETUSER adv-test -@all +hget -hset +hset -hget
-        assert_equal "-@all +hset -hget" [dict get [r ACL getuser adv-test] commands]
+        r ACL SETUSER adv-test -@all +xlen -xdel +xdel -xlen
+        assert_equal "-@all +xdel -xlen" [dict get [r ACL getuser adv-test] commands]
 
         # Arbitrary subcommands are compacted
         r ACL SETUSER adv-test -@all +client|list +client|list +config|get +config +acl|list -acl
@@ -1138,7 +1138,7 @@ set server_path [tmpdir "server.acl"]
 exec cp -f tests/assets/user.acl $server_path
 start_server [list overrides [list "dir" $server_path "acl-pubsub-default" "allchannels" "aclfile" "user.acl"] tags [list "external:skip"]] {
     # user alice on allcommands allkeys &* >alice
-    # user bob on -@all +@set +acl ~set* &* >bob
+    # user bob on -@all +@stream +acl ~set* &* >bob
     # user default on nopass ~* &* +@all
 
     test {default: load from include file, can access any channels} {
@@ -1173,10 +1173,10 @@ start_server [list overrides [list "dir" $server_path "acl-pubsub-default" "allc
         r SET key value
     }
 
-    test {Bob: just execute @set and acl command} {
+    test {Bob: just execute @stream and acl command} {
         r AUTH bob bob
         assert_equal "bob" [r acl whoami]
-        assert_equal "3" [r sadd set 1 2 3]
+        assert_equal "1-1" [r xadd set 1-1 f v]
         catch {r SET key value} e
         set e
     } {*NOPERM*set*}
@@ -1611,9 +1611,9 @@ tags {acl external:skip} {
                       rename-command "RainWasHere VPING" \
                       rename-command "INCR VINCR" \
                       rename-command "SET VSET" \
-                      rename-command "SADD VSADD" \
-                      rename-command "HGET VHGET" \
-                      rename-command "HSET VHSET" \
+                      rename-command "XADD VXADD" \
+                      rename-command "XLEN VXLEN" \
+                      rename-command "XDEL VXDEL" \
                       rename-command "CONFIG VCONFIG" ]
     start_server [list config_lines $renames ] {
         test {ACL still denies individual renamed commands} {
@@ -1624,10 +1624,10 @@ tags {acl external:skip} {
         }
 
         test {ACL command classes aren't affected by command renaming} {
-            r ACL setuser newuser -@all +@set +acl
-            r VSADD myset a b c; # Should not raise an error
+            r ACL setuser newuser -@all +@stream +acl
+            r VXADD myset * f a; # Should not raise an error
             r ACL setuser newuser +@all -@string
-            r VSADD myset a b c; # Again should not raise an error
+            r VXADD myset * f a; # Again should not raise an error
             # String commands instead should raise an error
             assert_error {*NOPERM*set*} {r vset foo bar}
             r ACL setuser newuser allcommands; # Undo commands ACL
@@ -1635,32 +1635,32 @@ tags {acl external:skip} {
 
         test {ACL GETUSER provides correct results when commands renamed} {
             r ACL SETUSER adv-test
-            r ACL SETUSER adv-test +@all -@hash -@slow +hget
-            assert_equal "+@all -@hash -@slow +hget" [dict get [r ACL getuser adv-test] commands]
+            r ACL SETUSER adv-test +@all -@stream -@slow +xlen
+            assert_equal "+@all -@stream -@slow +xlen" [dict get [r ACL getuser adv-test] commands]
 
             # Categories are re-ordered if re-added
-            r ACL SETUSER adv-test -@hash
-            assert_equal "+@all -@slow +hget -@hash" [dict get [r ACL getuser adv-test] commands]
+            r ACL SETUSER adv-test -@stream
+            assert_equal "+@all -@slow +xlen -@stream" [dict get [r ACL getuser adv-test] commands]
 
             # Inverting categories removes existing categories
-            r ACL SETUSER adv-test +@hash
-            assert_equal "+@all -@slow +hget +@hash" [dict get [r ACL getuser adv-test] commands]
+            r ACL SETUSER adv-test +@stream
+            assert_equal "+@all -@slow +xlen +@stream" [dict get [r ACL getuser adv-test] commands]
 
             # Make sure categories are case-insensitive
-            r ACL SETUSER adv-test -@all +@HASH +@hash +@HaSh
-            assert_equal "-@all +@hash" [dict get [r ACL getuser adv-test] commands]
+            r ACL SETUSER adv-test -@all +@STREAM +@stream +@StReAm
+            assert_equal "-@all +@stream" [dict get [r ACL getuser adv-test] commands]
 
             # Make sure commands are case-insensitive
-            r ACL SETUSER adv-test -@all +HGET +hget +hGeT
-            assert_equal "-@all +hget" [dict get [r ACL getuser adv-test] commands]
+            r ACL SETUSER adv-test -@all +XLEN +xlen +xLeN
+            assert_equal "-@all +xlen" [dict get [r ACL getuser adv-test] commands]
 
             # Arbitrary category additions and removals are handled
-            r ACL SETUSER adv-test -@all +@hash +@slow +@set +@set +@slow +@hash
-            assert_equal "-@all +@set +@slow +@hash" [dict get [r ACL getuser adv-test] commands]
+            r ACL SETUSER adv-test -@all +@stream +@slow +@string +@string +@slow +@stream
+            assert_equal "-@all +@string +@slow +@stream" [dict get [r ACL getuser adv-test] commands]
 
             # Arbitrary command additions and removals are handled
-            r ACL SETUSER adv-test -@all +hget -hset +hset -hget
-            assert_equal "-@all +hset -hget" [dict get [r ACL getuser adv-test] commands]
+            r ACL SETUSER adv-test -@all +xlen -xdel +xdel -xlen
+            assert_equal "-@all +xdel -xlen" [dict get [r ACL getuser adv-test] commands]
 
             # Arbitrary subcommands are compacted
             r ACL SETUSER adv-test -@all +client|list +client|list +config|get +config +acl|list -acl

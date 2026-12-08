@@ -91,20 +91,12 @@ start_server {tags {"slowlog"} overrides {slowlog-log-slower-than 1000000}} {
     test {SLOWLOG - Rewritten commands are logged as their original command} {
         r config set slowlog-log-slower-than 0
 
-        # Test rewriting client arguments
-        r sadd set a b c d e
+        # Test replacing a client argument
         r slowlog reset
 
-        # SPOP is rewritten as DEL when all keys are removed
-        r spop set 10
-        assert_equal {spop set 10} [lindex [lindex [r slowlog get] 0] 3]
-
-        # Test replacing client arguments
-        r slowlog reset
-
-        # GEOADD is replicated as ZADD
-        r geoadd cool-cities -122.33207 47.60621 Seattle
-        assert_equal {geoadd cool-cities -122.33207 47.60621 Seattle} [lindex [lindex [r slowlog get] 0] 3]
+        # XADD with an auto-generated ID is replicated with the actual ID
+        r xadd mystream * f v
+        assert_equal {xadd mystream * f v} [lindex [lindex [r slowlog get] 0] 3]
 
         # Test replacing a single command argument
         r set A 5
@@ -122,35 +114,36 @@ start_server {tags {"slowlog"} overrides {slowlog-log-slower-than 1000000}} {
         r INCRBYFLOAT A 1.0
         assert_equal {INCRBYFLOAT A 1.0} [lindex [lindex [r slowlog get] 0] 3]
 
-        # blocked BLPOP is replicated as LPOP
+        # blocked XREADGROUP is replicated as XCLAIM
+        r xgroup create l g $ MKSTREAM
         set rd [valkey_deferring_client]
-        $rd blpop l 0
+        $rd xreadgroup group g c block 0 streams l >
         wait_for_blocked_clients_count 1 50 100
         r multi
-        r lpush l foo
+        r xadd l * foo bar
         r slowlog reset
         r exec
         $rd read
         $rd close
-        assert_equal {blpop l 0} [lindex [lindex [r slowlog get] 0] 3]
+        assert_equal {xreadgroup group g c block 0 streams l >} [lindex [lindex [r slowlog get] 0] 3]
     }
 
     test {SLOWLOG - commands with too many arguments are trimmed} {
         r config set slowlog-log-slower-than 0
         r slowlog reset
-        r sadd set 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33
+        r xadd set * 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32
         set e [lindex [r slowlog get] end-1]
         lindex $e 3
-    } {sadd set 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 {... (2 more arguments)}}
+    } {xadd set * 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 {... (2 more arguments)}}
 
     test {SLOWLOG - too long arguments are trimmed} {
         r config set slowlog-log-slower-than 0
         r slowlog reset
         set arg [string repeat A 129]
-        r sadd set foo $arg
+        r xadd set * foo $arg
         set e [lindex [r slowlog get] end-1]
         lindex $e 3
-    } {sadd set foo {AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA... (1 more bytes)}}
+    } {xadd set * foo {AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA... (1 more bytes)}}
 
     test {SLOWLOG - EXEC is logged alongside slow inner commands} {
         r config set slowlog-log-slower-than 100000
@@ -220,9 +213,9 @@ start_server {tags {"slowlog"} overrides {slowlog-log-slower-than 1000000}} {
         r slowlog reset
 
         r set key test
-        r sadd set a b c
+        r xadd stream * f a
         r incr num
-        r lpush list a
+        r xadd stream * f b
 
         assert_equal [r slowlog len] 3
         assert_equal 0 [llength [r slowlog get 0]]
@@ -242,13 +235,13 @@ start_server {tags {"slowlog"} overrides {slowlog-log-slower-than 1000000}} {
         r config set slowlog-max-len 110
         r slowlog reset
         
-        $rd BLPOP mylist 0
+        $rd XREAD BLOCK 0 STREAMS mylist $
         wait_for_blocked_clients_count 1 50 20
-        assert_equal 0 [llength [regexp -all -inline (?=BLPOP) [r slowlog get]]]
+        assert_equal 0 [llength [regexp -all -inline (?=XREAD) [r slowlog get]]]
         
-        r LPUSH mylist 1
+        r XADD mylist * f 1
         wait_for_blocked_clients_count 0 50 20
-        assert_equal 1 [llength [regexp -all -inline (?=BLPOP) [r slowlog get]]]
+        assert_equal 1 [llength [regexp -all -inline (?=XREAD) [r slowlog get]]]
         
         $rd close
     }

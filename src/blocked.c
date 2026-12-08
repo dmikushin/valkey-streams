@@ -1,4 +1,4 @@
-/* blocked.c - generic support for blocking operations like BLPOP & XREADGROUP.
+/* blocked.c - generic support for blocking operations like XREAD & XREADGROUP.
  *
  * Copyright (c) 2009-2012, Redis Ltd.
  * All rights reserved.
@@ -209,8 +209,6 @@ void queueClientForReprocessing(client *c) {
  * of operation the client is blocking for. */
 void unblockClient(client *c, int queue_for_reprocessing) {
     switch (c->bstate->btype) {
-    case BLOCKED_LIST:
-    case BLOCKED_ZSET:
     case BLOCKED_STREAM:
         unblockClientWaitingData(c);
         break;
@@ -250,19 +248,14 @@ void unblockClient(client *c, int queue_for_reprocessing) {
 /* Check if the specified client can be safely timed out using
  * unblockClientOnTimeout(). */
 int blockedClientMayTimeout(client *c) {
-    if (c->bstate->btype == BLOCKED_LIST ||
-        c->bstate->btype == BLOCKED_ZSET ||
-        c->bstate->btype == BLOCKED_STREAM) {
-        return 1;
-    }
-    return 0;
+    return c->bstate->btype == BLOCKED_STREAM;
 }
 
 /* This function gets called when a blocked client timed out in order to
  * send it a reply of some kind. After this function is called,
  * unblockClient() will be called with the same client as argument. */
 void replyToBlockedClientTimedOut(client *c) {
-    if (c->bstate->btype == BLOCKED_LIST || c->bstate->btype == BLOCKED_ZSET || c->bstate->btype == BLOCKED_STREAM) {
+    if (c->bstate->btype == BLOCKED_STREAM) {
         addReplyNullArray(c);
         updateStatsOnUnblock(c, 0, 0, 0);
     } else {
@@ -278,18 +271,11 @@ void replyToBlockedClientTimedOut(client *c) {
  * All the keys with at least one client blocked that are signaled as ready
  * are accumulated into the server.ready_keys list. This function will run
  * the list and will serve clients accordingly.
- * Note that the function will iterate again and again (for example as a result of serving BLMOVE
- * we can have new blocking clients to serve because of the PUSH side of BLMOVE.)
+ * Note that the function will iterate again and again in case serving a
+ * client signals new keys as ready.
  *
- * This function is normally "fair", that is, it will serve clients
- * using a FIFO behavior. However this fairness is violated in certain
- * edge cases, that is, when we have clients blocked at the same time
- * in a sorted set and in a list, for the same key (a very odd thing to
- * do client side, indeed!). Because mismatching clients (blocking for
- * a different type compared to the current key type) are moved in the
- * other side of the linked list. However as long as the key starts to
- * be used only for a single type, like virtually any application will
- * do, the function is already fair. */
+ * This function is "fair", that is, it will serve clients using a FIFO
+ * behavior. */
 void handleClientsBlockedOnKeys(void) {
     /* In case we are already in the process of unblocking clients we should
      * not make a recursive call, in order to prevent breaking fairness. */
@@ -302,15 +288,14 @@ void handleClientsBlockedOnKeys(void) {
     serverAssert(server.also_propagate.numops == 0);
 
     /* If a command being unblocked causes another command to get unblocked,
-     * like a BLMOVE would do, then the new unblocked command will get processed
-     * right away rather than wait for later. */
+     * then the new unblocked command will get processed right away rather
+     * than wait for later. */
     while (listLength(server.ready_keys) != 0) {
         list *l;
 
         /* Point server.ready_keys to a fresh list and save the current one
          * locally. This way as we run the old list we are free to call
-         * signalKeyAsReady() that may push new elements in server.ready_keys
-         * when handling clients blocked into BLMOVE. */
+         * signalKeyAsReady() that may push new elements in server.ready_keys. */
         l = server.ready_keys;
         server.ready_keys = listCreate();
 
@@ -335,8 +320,8 @@ void handleClientsBlockedOnKeys(void) {
 }
 
 /* Set a client in blocking mode for the specified key, with the specified timeout.
- * The 'type' argument is BLOCKED_LIST,BLOCKED_ZSET or BLOCKED_STREAM depending on the kind of operation we are
- * waiting for an empty key in order to awake the client. The client is blocked
+ * The 'btype' argument is BLOCKED_STREAM: we are waiting for new entries in a
+ * stream key in order to awake the client. The client is blocked
  * for all the 'numkeys' keys as in the 'keys' argument.
  * The client will unblocked as soon as one of the keys in 'keys' value was updated.
  * the parameter unblock_on_nokey can be used to force client to be unblocked even in the case the key
@@ -394,7 +379,7 @@ void blockForKeys(client *c, int btype, robj **keys, int numkeys, mstime_t timeo
     blockClient(c, btype);
 }
 
-/* Helper function to unblock a client that's waiting in a blocking operation such as BLPOP.
+/* Helper function to unblock a client that's waiting in a blocking operation such as XREAD.
  * Internal function for unblockClient() */
 static void unblockClientWaitingData(client *c) {
     dictEntry *de;
@@ -413,17 +398,15 @@ static void unblockClientWaitingData(client *c) {
 
 static blocking_type getBlockedTypeByType(int type) {
     switch (type) {
-    case OBJ_LIST: return BLOCKED_LIST;
-    case OBJ_ZSET: return BLOCKED_ZSET;
     case OBJ_STREAM: return BLOCKED_STREAM;
     default: return BLOCKED_NONE;
     }
 }
 
-/* If the specified key has clients blocked waiting for list pushes, this
+/* If the specified key has clients blocked waiting for stream entries, this
  * function will put the key reference into the server.ready_keys list.
  * Note that db->ready_keys is a hash table that allows us to avoid putting
- * the same key again and again in the list in case of multiple pushes
+ * the same key again and again in the list in case of multiple additions
  * made in the context of MULTI/EXEC.
  *
  * The list will be finally processed by handleClientsBlockedOnKeys() */
@@ -590,8 +573,7 @@ static void unblockClientOnKey(client *c, robj *key) {
 
     /* Only in case of blocking API calls, we might be blocked on several keys.
        however we should force unblock the entire blocking keys */
-    serverAssert(c->bstate->btype == BLOCKED_STREAM || c->bstate->btype == BLOCKED_LIST ||
-                 c->bstate->btype == BLOCKED_ZSET);
+    serverAssert(c->bstate->btype == BLOCKED_STREAM);
 
     /* We need to unblock the client before calling processCommandAndResetClient
      * because it checks the CLIENT_BLOCKED flag */

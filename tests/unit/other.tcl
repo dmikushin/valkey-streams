@@ -194,13 +194,11 @@ start_server {tags {"other"}} {
     test {SAVE - make sure there are all the types as values} {
         # Wait for a background saving in progress to terminate
         waitForBgsave r
-        r lpush mysavelist hello
-        r lpush mysavelist world
+        r xadd mysavestream * f hello
+        r xadd mysavestream * f world
         r set myemptykey {}
         r set mynormalkey {blablablba}
-        r zadd mytestzset 10 a
-        r zadd mytestzset 20 b
-        r zadd mytestzset 30 c
+        r xgroup create mysavestream mygroup 0
         r save
     } {OK} {needs:save}
 

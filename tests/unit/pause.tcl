@@ -89,24 +89,16 @@ start_server {tags {"pause network"}} {
     }
 
     test "Test special commands are paused by RO" {
-        r PFADD pause-hll test
         r client PAUSE 100000 WRITE
-
-        # Test that pfcount, which can replicate, is also blocked
-        set rd [valkey_deferring_client]
-        $rd PFCOUNT pause-hll
-        wait_for_blocked_clients_count 1 50 100
 
         # Test that publish, which adds the message to the replication
         # stream is blocked.
         set rd2 [valkey_deferring_client]
         $rd2 publish foo bar
-        wait_for_blocked_clients_count 2 50 100
+        wait_for_blocked_clients_count 1 50 100
 
         r client unpause 
-        assert_match "1" [$rd read]
         assert_match "0" [$rd2 read]
-        $rd close
         $rd2 close
     }
 
@@ -268,9 +260,10 @@ start_server {tags {"pause network"}} {
         set client_id2 [$rd2 read]
 
         r del mylist
+        r xgroup create mylist g $ MKSTREAM
         r client pause 100000 write
-        $rd1 blpop mylist 0
-        $rd2 blpop mylist 0
+        $rd1 xreadgroup group g c1 block 0 streams mylist >
+        $rd2 xreadgroup group g c2 block 0 streams mylist >
         wait_for_blocked_clients_count 2 50 100
 
         # This used to trigger a panic.

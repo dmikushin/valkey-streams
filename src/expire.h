@@ -39,19 +39,6 @@ typedef enum {
     POLICY_DELETE_EXPIRED /* Delete expired keys on access. */
 } expirationPolicy;
 
-/* Types of active expiry jobs. Used to track and orchestrate
- * separate expiry mechanisms within the same database.
- *
- * KEYS:   Expiry of top-level keys via db->expires.
- * FIELDS: Expiry of hash fields stored in volatile sets (e.g., per-field TTLs).
- *
- * ACTIVE_EXPIRY_TYPE_COUNT: Number of expiry types, used for sizing arrays and iteration. */
-enum activeExpiryType {
-    KEYS,
-    FIELDS,
-    ACTIVE_EXPIRY_TYPE_COUNT
-};
-
 /* Forward declarations */
 typedef struct client client;
 typedef struct serverObject robj;
@@ -63,9 +50,8 @@ typedef struct serverDb serverDb;
  * EXPIRE_FORCE_DELETE_EXPIRED - which indicate to delete expired keys even in the import mode */
 expirationPolicy getExpirationPolicyWithFlags(int flags);
 int parseExtendedExpireArgumentsOrReply(client *c, int *flags, int max_args);
-int convertExpireArgumentToUnixTime(client *c, robj *arg, mstime_t basetime, int unit, mstime_t *unixtime);
 
-/* Handling of expired keys and hash fields */
+/* Handling of expired keys */
 ustime_t activeExpireCycle(int type);
 bool timestampIsExpired(mstime_t when);
 

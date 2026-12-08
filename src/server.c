@@ -33,7 +33,6 @@
  */
 #include "server.h"
 #include "hotkeys.h"
-#include "ordered_index.h"
 #include "connection.h"
 #include "monotonic.h"
 #include "commandlog.h"
@@ -91,12 +90,6 @@
 /* Our shared "common" objects */
 
 struct sharedObjectsStruct shared;
-
-/* Global vars that are actually used as constants. The following double
- * values are used for double on-disk serialization, and are initialized
- * at runtime to avoid strange compiler optimizations. */
-
-double R_Zero, R_PosInf, R_NegInf, R_Nan;
 
 /*================================= Globals ================================= */
 
@@ -596,58 +589,6 @@ hashtableType objectHashtableType = {
     .entryDestructor = dictObjectDestructor,
 };
 
-/* Set hashtable type. Items are SDS strings */
-hashtableType setHashtableType = {
-    .hashFunction = sdsHashConfigurableSeed,
-    .keyCompare = dictSdsKeyCompare,
-    .entryDestructor = dictSdsDestructor};
-
-/* Zset hashtable callbacks for fbtree backend.
- * Stored entries are packed [8B score][element]. Lookup keys are plain sds
- * marked via zsetMarkLookupKey. The callbacks extract the element portion
- * based on whether the key is marked (plain sds) or unmarked (packed item). */
-
-#define FBTREE_SCORE_SIZE 8
-
-static const char *zsetExtractElement(const void *key, size_t *len) {
-    const_sds s = (const_sds)key;
-    if (zsetIsLookupKey(s)) {
-        /* Plain sds lookup key — use as-is.
-         * For SDS_TYPE_5 keys that were marked, sdslen is broken (type bits
-         * were overwritten), so read length directly from the flags byte. */
-        unsigned char flags = s[-1];
-        if ((flags & SDS_TYPE_MASK) == ZSET_LOOKUP_TYPE5_MARKER) {
-            *len = flags >> SDS_TYPE_BITS;
-        } else {
-            *len = sdslen(s);
-        }
-        return (const char *)s;
-    }
-    /* Packed fbtree item — skip 8-byte score prefix */
-    *len = sdslen(s) - FBTREE_SCORE_SIZE;
-    return (const char *)s + FBTREE_SCORE_SIZE;
-}
-
-static uint64_t zsetHashFunction(const void *key) {
-    size_t len;
-    const char *ptr = zsetExtractElement(key, &len);
-    return genHashFunctionConfigurableSeed(ptr, len);
-}
-
-static int zsetKeyCompare(const void *a, const void *b) {
-    size_t alen, blen;
-    const char *aptr = zsetExtractElement(a, &alen);
-    const char *bptr = zsetExtractElement(b, &blen);
-    if (alen != blen) return 0;
-    return memcmp(aptr, bptr, alen) == 0;
-}
-
-/* Sorted sets hash (an ordered index is used in addition to the hash table) */
-hashtableType zsetHashtableType = {
-    .hashFunction = zsetHashFunction,
-    .keyCompare = zsetKeyCompare,
-};
-
 uint64_t hashtableSdsHash(const void *key) {
     return hashtableGenHashFunction((const char *)key, sdslen((char *)key));
 }
@@ -716,45 +657,8 @@ hashtableType subcommandSetType = {.entryGetKey = hashtableSubcommandGetKey,
                                    .keyCompare = dictCStrKeyCaseCompare,
                                    .instant_rehashing = 1};
 
-/* Hash type hash table (note that small hashes are represented with listpacks) */
-const void *hashHashtableTypeGetKey(const void *entry) {
-    return (const void *)entryGetField(entry);
-}
-
-void hashHashtableTypeDestructor(void *entry) {
-    entryFree(entry);
-}
-
-size_t hashHashtableTypeMetadataSize(void) {
-    return sizeof(vset);
-}
-
-extern bool hashHashtableTypeValidate(hashtable *ht, void *entry);
-
-hashtableType hashHashtableType = {
-    .hashFunction = sdsHashConfigurableSeed,
-    .entryGetKey = hashHashtableTypeGetKey,
-    .keyCompare = dictSdsKeyCompare,
-    .entryDestructor = hashHashtableTypeDestructor,
-    .getMetadataSize = hashHashtableTypeMetadataSize,
-};
-
-hashtableType hashWithVolatileItemsHashtableType = {
-    .hashFunction = sdsHashConfigurableSeed,
-    .entryGetKey = hashHashtableTypeGetKey,
-    .keyCompare = dictSdsKeyCompare,
-    .entryDestructor = hashHashtableTypeDestructor,
-    .getMetadataSize = hashHashtableTypeMetadataSize,
-    .validateEntry = hashHashtableTypeValidate,
-};
-
-/* Hashtable type without destructor */
-hashtableType sdsReplyHashtableType = {
-    .hashFunction = dictSdsHash,
-    .keyCompare = dictSdsKeyCompare};
-
 /* Keylist hash table type has unencoded Objects as keys and
- * lists as values. It's used for blocking operations (BLPOP) and to
+ * lists as values. It's used for blocking operations (XREAD) and to
  * map swapped keys to a list of clients waiting for this keys to be loaded. */
 dictType keylistDictType = {
     .entryGetKey = dictEntryGetKey,
@@ -853,9 +757,6 @@ void updateDictResizePolicy(void) {
     } else {
         hashtableSetResizePolicy(HASHTABLE_RESIZE_ALLOW);
     }
-    /* Leaf compaction in B+tree sorted sets rewrites node pages the same way
-     * a rehash does, so it follows the same fork-aware policy. */
-    orderedIndexSetCompactionAllowed(server.in_fork_child == CHILD_TYPE_NONE && !hasActiveChildProcess());
 }
 
 const char *strChildType(int type) {
@@ -1335,7 +1236,6 @@ void databasesCron(void) {
             if (db == NULL) continue;
             kvstoreTryResizeHashtables(db->keys, CRON_DICTS_PER_DB);
             kvstoreTryResizeHashtables(db->expires, CRON_DICTS_PER_DB);
-            kvstoreTryResizeHashtables(db->keys_with_volatile_items, CRON_DICTS_PER_DB);
         }
 
         /* Rehash */
@@ -1348,8 +1248,6 @@ void databasesCron(void) {
                     elapsed_us += kvstoreIncrementallyRehash(db->keys, threshold_us - elapsed_us);
                     if (elapsed_us >= threshold_us) break;
                     elapsed_us += kvstoreIncrementallyRehash(db->expires, threshold_us - elapsed_us);
-                    if (elapsed_us >= threshold_us) break;
-                    elapsed_us += kvstoreIncrementallyRehash(db->keys_with_volatile_items, threshold_us - elapsed_us);
                     if (elapsed_us >= threshold_us) break;
                 }
                 rehash_db++;
@@ -2066,22 +1964,8 @@ void createSharedObjects(void) {
     /* Shared command names */
     shared.del = createSharedString("DEL");
     shared.unlink = createSharedString("UNLINK");
-    shared.rpop = createSharedString("RPOP");
-    shared.lpop = createSharedString("LPOP");
-    shared.lpush = createSharedString("LPUSH");
-    shared.rpoplpush = createSharedString("RPOPLPUSH");
-    shared.lmove = createSharedString("LMOVE");
-    shared.blmove = createSharedString("BLMOVE");
-    shared.zpopmin = createSharedString("ZPOPMIN");
-    shared.zpopmax = createSharedString("ZPOPMAX");
     shared.multi = createSharedString("MULTI");
     shared.exec = createSharedString("EXEC");
-    shared.hset = createSharedString("HSET");
-    shared.hsetex = createSharedString("HSETEX");
-    shared.hdel = createSharedString("HDEL");
-    shared.hpexpireat = createSharedString("HPEXPIREAT");
-    shared.hpersist = createSharedString("HPERSIST");
-    shared.srem = createSharedString("SREM");
     shared.xgroup = createSharedString("XGROUP");
     shared.xclaim = createSharedString("XCLAIM");
     shared.xdel = createSharedString("XDEL");
@@ -2090,11 +1974,8 @@ void createSharedObjects(void) {
     shared.pexpire = createSharedString("PEXPIRE");
     shared.persist = createSharedString("PERSIST");
     shared.set = createSharedString("SET");
-    shared.zadd = createSharedString("ZADD");
 
     /* Shared command argument */
-    shared.left = createSharedString("left");
-    shared.right = createSharedString("right");
     shared.pxat = createSharedString("PXAT");
     shared.time = createSharedString("TIME");
     shared.retrycount = createSharedString("RETRYCOUNT");
@@ -2112,7 +1993,6 @@ void createSharedObjects(void) {
     shared.special_asterisk = createSharedString("*");
     shared.special_equals = createSharedString("=");
     shared.redacted = createSharedString("(redacted)");
-    shared.fields = createSharedString("FIELDS");
     shared.finish = createSharedString("FINISH");
     shared.state = createSharedString("STATE");
     shared.success = createSharedString("SUCCESS");
@@ -2134,8 +2014,6 @@ void createSharedObjects(void) {
      * actually used for their value but as a special object meaning
      * respectively the minimum possible string and the maximum possible
      * string in string comparisons for the ZRANGEBYLEX command. */
-    shared.minstring = sdsnew("minstring");
-    shared.maxstring = sdsnew("maxstring");
 }
 
 void initServerClientMemUsageBuckets(void) {
@@ -2239,12 +2117,6 @@ void initServerConfig(void) {
 
     /* Linux OOM Score config */
     for (j = 0; j < CONFIG_OOM_COUNT; j++) server.oom_score_adj_values[j] = configOOMScoreAdjValuesDefaults[j];
-
-    /* Double constants initialization */
-    R_Zero = 0.0;
-    R_PosInf = 1.0 / R_Zero;
-    R_NegInf = -1.0 / R_Zero;
-    R_Nan = R_Zero / R_Zero;
 
     /* Command table -- we initialize it here as it is part of the
      * initial configuration, since command names may be changed via
@@ -2623,9 +2495,7 @@ void resetServerStats(void) {
     server.stat_numcommands = 0;
     server.stat_numconnections = 0;
     server.stat_expiredkeys = 0;
-    server.stat_expiredfields = 0;
     server.stat_expired_keys_stale_perc = 0;
-    server.stat_expired_keys_with_vola_stale_perc = 0;
     server.stat_expired_time_cap_reached_count = 0;
     server.stat_expire_cycle_time_used = 0;
     server.stat_evictedkeys = 0;
@@ -2716,7 +2586,6 @@ static serverDb *createDatabase(int id) {
     serverDb *db = zmalloc(sizeof(serverDb));
     db->keys = kvstoreCreate(&kvstoreKeysHashtableType, 0, flags);
     db->expires = kvstoreCreate(&kvstoreExpiresHashtableType, 0, flags);
-    db->keys_with_volatile_items = kvstoreCreate(&kvstoreExpiresHashtableType, 0, flags);
     db->blocking_keys = dictCreate(&keylistDictType);
     db->blocking_keys_unblock_on_nokey = dictCreate(&objectKeyPointerValueDictType);
     db->ready_keys = dictCreate(&objectKeyPointerValueDictType);
@@ -5627,9 +5496,7 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                 "rejected_connections:%lld\r\n", server.stat_rejected_conn,
                 "rejected_priority_connections:%lld\r\n", server.stat_rejected_priority_conn,
                 "expired_keys:%lld\r\n", server.stat_expiredkeys,
-                "expired_fields:%lld\r\n", server.stat_expiredfields,
                 "expired_stale_perc:%.2f\r\n", server.stat_expired_keys_stale_perc * 100,
-                "expired_keys_with_volatile_items_stale_perc:%.2f\r\n", server.stat_expired_keys_with_vola_stale_perc * 100,
                 "expired_time_cap_reached_count:%lld\r\n", server.stat_expired_time_cap_reached_count,
                 "expire_cycle_cpu_milliseconds:%lld\r\n", server.stat_expire_cycle_time_used / 1000,
                 "evicted_keys:%lld\r\n", server.stat_evictedkeys,
@@ -5760,15 +5627,14 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
         for (j = 0; j < server.dbnum; j++) {
             serverDb *db = server.db[j];
             if (db == NULL) continue;
-            long long keys, vkeys, keysvitems;
+            long long keys, vkeys;
 
             keys = kvstoreSize(db->keys);
             vkeys = kvstoreSize(db->expires);
-            keysvitems = kvstoreSize(db->keys_with_volatile_items);
 
             if (keys || vkeys) {
-                info = sdscatprintf(info, "db%d:keys=%lld,expires=%lld,avg_ttl=%lld,keys_with_volatile_items=%lld\r\n", j, keys, vkeys,
-                                    db->expiry[KEYS].avg_ttl, keysvitems);
+                info = sdscatprintf(info, "db%d:keys=%lld,expires=%lld,avg_ttl=%lld\r\n", j, keys, vkeys,
+                                    db->avg_ttl);
             }
         }
     }

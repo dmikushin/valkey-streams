@@ -56,7 +56,7 @@ int clientsCronHandleTimeout(client *c, mstime_t now_ms) {
         /* This handles the idle clients connection timeout if set. */
         !c->flag.monitor &&   /* No timeout for monitors */
         !mustObeyClient(c) && /* No timeout for AOF */
-        !c->flag.blocked &&   /* No timeout for BLPOP */
+        !c->flag.blocked &&   /* No timeout for XREAD BLOCK */
         !c->flag.pubsub &&    /* No timeout for Pub/Sub clients */
         (now - c->last_interaction > server.maxidletime)) {
         serverLog(LL_VERBOSE, "Closing idle client");

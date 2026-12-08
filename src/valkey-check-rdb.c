@@ -29,10 +29,8 @@
 
 #include "mt19937-64.h"
 #include "server.h"
-#include "ordered_index.h"
 #include "rdb.h"
 #include "hdr_histogram.h"
-#include "fpconv_dtoa.h"
 
 #include <stdarg.h>
 #include <sys/time.h>
@@ -134,36 +132,13 @@ char *rdb_check_doing_string[] = {
 };
 
 char *rdb_type_string[] = {
-    "string",
-    "list-linked",
-    "set-hashtable",
-    "zset-v1",
-    "hash-hashtable",
-    "zset-v2",
-    "", /* 6 and 7 were module values */
-    "",
-    "",
-    "hash-zipmap",
-    "list-ziplist",
-    "set-intset",
-    "zset-ziplist",
-    "hash-ziplist",
-    "quicklist",
-    "stream",
-    "hash-listpack",
-    "zset-listpack",
-    "quicklist-v2",
-    "stream-v2",
-    "set-listpack",
-    "stream-v3",
-    "hash-volatile-items",
-    "pathhash",
+    [RDB_TYPE_STRING] = "string",
+    [RDB_TYPE_STREAM_LISTPACKS] = "stream",
+    [RDB_TYPE_STREAM_LISTPACKS_2] = "stream-v2",
+    [RDB_TYPE_STREAM_LISTPACKS_3] = "stream-v3",
 };
 
-static_assert(sizeof(rdb_type_string) / sizeof(rdb_type_string[0]) == RDB_TYPE_LAST, "Mismatch between enum and string table");
-
-char *type_name[OBJ_TYPE_MAX] = {"string", "list", "set", "zset", "hash", "", /* 5 is unused */
-                                 "stream", "pathhash"};
+char *type_name[OBJ_TYPE_MAX] = {"string", "stream"};
 
 /********************** Rdb stats **********************/
 void statsRecordCount(size_t eleCount, rdbStats *stats) {
@@ -258,7 +233,6 @@ void freeRdbProfile(rdbStats **statss, size_t num) {
 void computeDatasetProfile(int dbid, robj *keyobj, robj *o, long long expiretime) {
     UNUSED(dbid);
     UNUSED(keyobj);
-    char buf[128];
 
     rdbStats *stats = rdbstate.stats[o->type + dbid * OBJ_TYPE_MAX];
 
@@ -274,99 +248,6 @@ void computeDatasetProfile(int dbid, robj *keyobj, robj *o, long long expiretime
     /* Save the key and associated value */
     if (o->type == OBJ_STRING) {
         statsRecordSimple(stringObjectLen(o), 1, stats);
-    } else if (o->type == OBJ_LIST) {
-        listTypeIterator *li = listTypeInitIterator(o, 0, LIST_TAIL);
-        listTypeEntry entry;
-        while (listTypeNext(li, &entry)) {
-            robj *eleobj = listTypeGet(&entry);
-            statsRecordElementSize(stringObjectLen(eleobj), 1, stats);
-            decrRefCount(eleobj);
-        }
-        listTypeReleaseIterator(li);
-        statsRecordCount(listTypeLength(o), stats);
-    } else if (o->type == OBJ_SET) {
-        setTypeIterator *si = setTypeInitIterator(o);
-        sds sdsele;
-        while ((sdsele = setTypeNextObject(si)) != NULL) {
-            statsRecordElementSize(sdslen(sdsele), 1, stats);
-            sdsfree(sdsele);
-        }
-        setTypeReleaseIterator(si);
-        statsRecordCount(setTypeSize(o), stats);
-    } else if (o->type == OBJ_ZSET) {
-        if (o->encoding == OBJ_ENCODING_LISTPACK) {
-            unsigned char *zl = objectGetVal(o);
-            unsigned char *eptr, *sptr;
-            unsigned char *vstr;
-            unsigned int vlen;
-            long long vll;
-            double score;
-
-            eptr = lpSeek(zl, 0);
-            serverAssert(eptr != NULL);
-            sptr = lpNext(zl, eptr);
-            serverAssert(sptr != NULL);
-
-            while (eptr != NULL) {
-                size_t eleLen = 0;
-
-                vstr = lpGetValue(eptr, &vlen, &vll);
-                score = zzlGetScore(sptr);
-
-                if (vstr != NULL) {
-                    eleLen += vlen;
-                } else {
-                    ll2string(buf, sizeof(buf), vll);
-                    eleLen += strlen(buf);
-                }
-                const int len = fpconv_dtoa(score, buf);
-                buf[len] = '\0';
-                eleLen += strlen(buf);
-                statsRecordElementSize(eleLen, 1, stats);
-                zzlNext(zl, &eptr, &sptr);
-            }
-            statsRecordCount(lpLength(objectGetVal(o)), stats);
-        } else if (o->encoding == OBJ_ENCODING_BTREE) {
-            zset *zs = objectGetVal(o);
-            hashtableIterator iter;
-            hashtableInitIterator(&iter, zs->ht, 0);
-
-            void *next;
-            while (hashtableNext(&iter, &next)) {
-                OrderedIndexItem *node = next;
-                size_t eleLen = 0;
-                const char *ele;
-                size_t ele_len;
-                orderedIndexItemGetElement(node, &ele, &ele_len);
-
-                const int len = fpconv_dtoa(orderedIndexItemGetScore(node), buf);
-                buf[len] = '\0';
-                eleLen += ele_len + strlen(buf);
-                statsRecordElementSize(eleLen, 1, stats);
-            }
-            hashtableCleanupIterator(&iter);
-            statsRecordCount(hashtableSize(zs->ht), stats);
-        } else {
-            serverPanic("Unknown sorted set encoding");
-        }
-    } else if (o->type == OBJ_HASH) {
-        hashTypeIterator hi;
-        hashTypeInitIterator(o, &hi);
-        while (hashTypeNext(&hi) != C_ERR) {
-            sds sdsele;
-            size_t eleLen = 0;
-
-            sdsele = hashTypeCurrentObjectNewSds(&hi, OBJ_HASH_FIELD);
-            eleLen += sdslen(sdsele);
-            sdsfree(sdsele);
-            sdsele = hashTypeCurrentObjectNewSds(&hi, OBJ_HASH_VALUE);
-            eleLen += sdslen(sdsele);
-            sdsfree(sdsele);
-
-            statsRecordElementSize(eleLen, 1, stats);
-        }
-        hashTypeResetIterator(&hi);
-        statsRecordCount(hashTypeLength(o), stats);
     } else if (o->type == OBJ_STREAM) {
         streamIterator si;
         streamIteratorStart(&si, objectGetVal(o), NULL, NULL, 0);
@@ -383,27 +264,6 @@ void computeDatasetProfile(int dbid, robj *keyobj, robj *o, long long expiretime
         }
         streamIteratorStop(&si);
         statsRecordCount(streamLength(o), stats);
-    } else if (o->type == OBJ_PATH_HASH) {
-        pathHashObject *path_hash = objectGetVal(o);
-        raxIterator paths;
-        raxStart(&paths, path_hash->index);
-        raxSeek(&paths, "^", NULL, 0);
-        while (raxNext(&paths)) {
-            size_t element_size = paths.key_len;
-            hashTypeIterator fields;
-            hashTypeInitIterator(paths.data, &fields);
-            while (hashTypeNext(&fields) != C_ERR) {
-                sds field = hashTypeCurrentObjectNewSds(&fields, OBJ_HASH_FIELD);
-                sds value = hashTypeCurrentObjectNewSds(&fields, OBJ_HASH_VALUE);
-                element_size += sdslen(field) + sdslen(value);
-                sdsfree(field);
-                sdsfree(value);
-            }
-            hashTypeResetIterator(&fields);
-            statsRecordElementSize(element_size, 1, stats);
-        }
-        raxStop(&paths);
-        statsRecordCount(raxSize(path_hash->index), stats);
     } else {
         serverPanic("Unknown object type");
     }
@@ -788,17 +648,15 @@ int redis_check_rdb(char *rdbfilename, FILE *fp) {
         rdbstate.keys++;
         /* Read value */
         rdbstate.doing = RDB_CHECK_DOING_READ_OBJECT_VALUE;
-        int error = 0;
-        val = rdbLoadObject(type, rdb, &error, RDBFLAGS_NONE, 0);
-        /* Match the server when loading legacy empty containers. */
-        if (val == NULL && error != RDB_LOAD_ERR_EMPTY_KEY) goto eoferr;
-        if (val && rdbCheckStats) computeDatasetProfile(selected_dbid, key, val, expiretime);
+        val = rdbLoadObject(type, rdb, NULL);
+        if (val == NULL) goto eoferr;
+        if (rdbCheckStats) computeDatasetProfile(selected_dbid, key, val, expiretime);
         /* Check if the key already expired. */
         if (expiretime != -1 && expiretime < now) rdbstate.already_expired++;
         if (expiretime != -1) rdbstate.expires++;
         rdbstate.key = NULL;
         decrRefCount(key);
-        if (val) decrRefCount(val);
+        decrRefCount(val);
         rdbstate.key_type = -1;
         expiretime = -1;
     }

@@ -72,35 +72,13 @@ proc write_binary_file {path data} {
     close $fd
 }
 
-# Create keys of all data types with predictable/consistent names for verification
+# Create keys of all data types (strings and streams) with predictable/consistent names for verification
 proc createComplexDatasetForVerification {r count {prefix ""}} {
     for {set i 0} {$i < $count} {incr i} {
         # String keys
         {*}$r set ${prefix}before_$i "value_before_$i"
         {*}$r set ${prefix}int_$i [expr {42 + $i}]
         {*}$r set ${prefix}bits_$i "\x0f"
-        
-        # List keys
-        {*}$r lpush ${prefix}lst_$i "L2" "L1"
-        {*}$r rpush ${prefix}lst_$i "R1" "R2"
-        
-        # Set keys
-        {*}$r sadd ${prefix}set_$i "B1" "B2"
-        {*}$r sadd ${prefix}iset_$i 12 34
-        
-        # Sorted set keys
-        {*}$r zadd ${prefix}zset_$i 1 "Z1" 2 "Z2"
-        
-        # Hash keys
-        {*}$r hset ${prefix}hash_$i "H1" "a"
-        {*}$r hset ${prefix}hash_$i "H2" 1
-        
-        # HyperLogLog
-        {*}$r pfadd ${prefix}hll_$i "PF1"
-        
-        # Geo
-        {*}$r geoadd ${prefix}geo_$i -122.335167 47.608013 "seattle"
-        {*}$r geosearchstore ${prefix}geo_set_$i ${prefix}geo_$i FROMLONLAT -122.335167 47.608013 BYRADIUS 10 mi
         
         # Stream
         {*}$r xadd ${prefix}stream_$i "*" "D1" "V1"
@@ -114,12 +92,6 @@ proc server_rdb_path {client} {
 }
 
 # Useful for some test
-proc zlistAlikeSort {a b} {
-    if {[lindex $a 0] > [lindex $b 0]} {return 1}
-    if {[lindex $a 0] < [lindex $b 0]} {return -1}
-    string compare [lindex $a 1] [lindex $b 1]
-}
-
 # Return all log lines starting with the first line that contains a warning.
 # Generally, this will be an assertion error with a stack trace.
 proc crashlog_from_file {filename} {
@@ -198,25 +170,6 @@ proc waitForBgrewriteaof r {
         } else {
             break
         }
-    }
-}
-
-proc wait_for_sync {r {maxtries 50} {delay 100}} {
-    # A replica that fails to load the payload terminates, so catch the error
-    # from the lost connection and report it as a test failure rather than
-    # letting it surface as an I/O error aborting the whole run.
-    wait_for_condition $maxtries $delay {
-        [catch {status $r master_link_status} res] == 0 && $res eq "up"
-    } else {
-        fail "replica didn't sync in time (master_link_status: '$res')"
-    }
-}
-
-proc wait_for_ofs_sync {r1 r2 {maxtries 50} {delay 100}} {
-    wait_for_condition $maxtries $delay {
-        [status $r1 master_repl_offset] eq [status $r2 master_repl_offset]
-    } else {
-        fail "replica offset didn't match in time ([status $r1 master_repl_offset] vs [status $r2 master_repl_offset])"
     }
 }
 
@@ -373,19 +326,6 @@ proc randomKey {} {
     }
 }
 
-proc findKeyWithType {r type} {
-    for {set j 0} {$j < 20} {incr j} {
-        set k [{*}$r randomkey]
-        if {$k eq {}} {
-            return {}
-        }
-        if {[{*}$r type $k] eq $type} {
-            return $k
-        }
-    }
-    return {}
-}
-
 proc createComplexDataset {r ops {opt {}}} {
     set useexpire [expr {[lsearch -exact $opt useexpire] != -1}]
     if {[lsearch -exact $opt usetag] != -1} {
@@ -405,32 +345,13 @@ proc createComplexDataset {r ops {opt {}}} {
             }
         }
 
-        randpath {
-            set d [expr {rand()}]
-        } {
-            set d [expr {rand()}]
-        } {
-            set d [expr {rand()}]
-        } {
-            set d [expr {rand()}]
-        } {
-            set d [expr {rand()}]
-        } {
-            randpath {set d +inf} {set d -inf}
-        }
         set t [{*}$r type $k]
 
         if {$t eq {none}} {
             randpath {
                 {*}$r set $k $v
             } {
-                {*}$r lpush $k $v
-            } {
-                {*}$r sadd $k $v
-            } {
-                {*}$r zadd $k $d $v
-            } {
-                {*}$r hset $k $f $v
+                {*}$r xadd $k * $f $v
             } {
                 {*}$r del $k
             }
@@ -439,48 +360,14 @@ proc createComplexDataset {r ops {opt {}}} {
 
         switch $t {
             {string} {
-                # Nothing to do
+                randpath {{*}$r append $k $v} \
+                        {{*}$r set $k2 $v}
             }
-            {list} {
-                randpath {{*}$r lpush $k $v} \
-                        {{*}$r rpush $k $v} \
-                        {{*}$r lrem $k 0 $v} \
-                        {{*}$r rpop $k} \
-                        {{*}$r lpop $k}
-            }
-            {set} {
-                randpath {{*}$r sadd $k $v} \
-                        {{*}$r srem $k $v} \
-                        {
-                            set otherset [findKeyWithType {*}$r set]
-                            if {$otherset ne {}} {
-                                randpath {
-                                    {*}$r sunionstore $k2 $k $otherset
-                                } {
-                                    {*}$r sinterstore $k2 $k $otherset
-                                } {
-                                    {*}$r sdiffstore $k2 $k $otherset
-                                }
-                            }
-                        }
-            }
-            {zset} {
-                randpath {{*}$r zadd $k $d $v} \
-                        {{*}$r zrem $k $v} \
-                        {
-                            set otherzset [findKeyWithType {*}$r zset]
-                            if {$otherzset ne {}} {
-                                randpath {
-                                    {*}$r zunionstore $k2 2 $k $otherzset
-                                } {
-                                    {*}$r zinterstore $k2 2 $k $otherzset
-                                }
-                            }
-                        }
-            }
-            {hash} {
-                randpath {{*}$r hset $k $f $v} \
-                        {{*}$r hdel $k $f}
+            {stream} {
+                randpath {{*}$r xadd $k * $f $v} \
+                        {{*}$r xtrim $k maxlen [randomInt 100]} \
+                        {catch {{*}$r xgroup create $k g[randomInt 3] 0}} \
+                        {catch {{*}$r xreadgroup group g[randomInt 3] c[randomInt 3] count [randomInt 5] streams $k >}}
             }
         }
     }
@@ -513,34 +400,12 @@ proc csvdump r {
                 string {
                     append o [csvstring [{*}$r get $k]] "\n"
                 }
-                list {
-                    foreach e [{*}$r lrange $k 0 -1] {
-                        append o [csvstring $e] ,
-                    }
-                    append o "\n"
-                }
-                set {
-                    foreach e [lsort [{*}$r smembers $k]] {
-                        append o [csvstring $e] ,
-                    }
-                    append o "\n"
-                }
-                zset {
-                    foreach e [{*}$r zrange $k 0 -1 withscores] {
-                        append o [csvstring $e] ,
-                    }
-                    append o "\n"
-                }
-                hash {
-                    set fields [{*}$r hgetall $k]
-                    set newfields {}
-                    foreach {k v} $fields {
-                        lappend newfields [list $k $v]
-                    }
-                    set fields [lsort -index 0 $newfields]
-                    foreach kv $fields {
-                        append o [csvstring [lindex $kv 0]] ,
-                        append o [csvstring [lindex $kv 1]] ,
+                stream {
+                    foreach e [{*}$r xrange $k - +] {
+                        append o [csvstring [lindex $e 0]] ,
+                        foreach fv [lindex $e 1] {
+                            append o [csvstring $fv] ,
+                        }
                     }
                     append o "\n"
                 }
@@ -837,14 +702,9 @@ proc latencyrstat_percentiles {cmd r} {
 proc fuzzy_traffic_commands_by_type {} {
     # Commands per type, blocking commands removed
     # TODO: extract these from COMMAND DOCS, and improve to include other types
-    set string_commands {APPEND BITCOUNT BITFIELD BITOP BITPOS DECR DECRBY GET GETBIT GETRANGE GETSET INCR INCRBY INCRBYFLOAT MGET MSET MSETNX PSETEX SET SETBIT SETEX SETNX SETRANGE LCS STRLEN}
-    set hash_commands {HDEL HEXISTS HGET HGETALL HINCRBY HINCRBYFLOAT HKEYS HLEN HMGET HMSET HSCAN HSET HSETNX HSTRLEN HVALS HRANDFIELD}
-    set zset_commands {ZADD ZCARD ZCOUNT ZINCRBY ZINTERSTORE ZLEXCOUNT ZPOPMAX ZPOPMIN ZRANGE ZRANGEBYLEX ZRANGEBYSCORE ZRANK ZREM ZREMRANGEBYLEX ZREMRANGEBYRANK ZREMRANGEBYSCORE ZREVRANGE ZREVRANGEBYLEX ZREVRANGEBYSCORE ZREVRANK ZSCAN ZSCORE ZUNIONSTORE ZRANDMEMBER}
-    set list_commands {LINDEX LINSERT LLEN LPOP LPOS LPUSH LPUSHX LRANGE LREM LSET LTRIM RPOP RPOPLPUSH RPUSH RPUSHX}
-    set set_commands {SADD SCARD SDIFF SDIFFSTORE SINTER SINTERSTORE SISMEMBER SMEMBERS SMOVE SPOP SRANDMEMBER SREM SSCAN SUNION SUNIONSTORE}
+    set string_commands {APPEND DECR DECRBY GET GETRANGE GETSET INCR INCRBY INCRBYFLOAT MGET MSET MSETNX PSETEX SET SETEX SETNX SETRANGE LCS STRLEN}
     set stream_commands {XACK XADD XCLAIM XDEL XGROUP XINFO XLEN XPENDING XRANGE XREAD XREADGROUP XREVRANGE XTRIM}
-    set pathhash_commands {PHPATHCOUNT PHDEL PHPATHDEL PHPATHEXISTS PHGET PHGETALL PHMGET PHMSET PHPREFIXES PHSCAN PHPATHSCAN PHSET}
-    return [dict create string $string_commands hash $hash_commands zset $zset_commands list $list_commands set $set_commands stream $stream_commands pathhash $pathhash_commands]
+    return [dict create string $string_commands stream $stream_commands]
 }
 
 proc generate_fuzzy_traffic_on_key {key duration} {
@@ -902,15 +762,6 @@ proc generate_fuzzy_traffic_on_key {key duration} {
             lappend cmd [randomValue]
             lappend cmd [randomValue]
             incr i 4
-        }
-        if {$cmd == "PHSET"} {
-            lappend cmd $key
-            lappend cmd [randomValue]
-            lappend cmd "FIELDS"
-            lappend cmd 1
-            lappend cmd [randomValue]
-            lappend cmd [randomValue]
-            incr i 6
         }
         for {} {$i < $arity} {incr i} {
             if {$i == $firstkey || $i == $lastkey} {
@@ -1357,13 +1208,6 @@ proc system_backtrace_supported {} {
         }
     }
     return 0
-}
-
-proc generate_largevalue_test_array {} {
-    array set largevalue {}
-    set largevalue(listpack) "hello"
-    set largevalue(quicklist) [string repeat "x" 8192]
-    return [array get largevalue]
 }
 
 proc get_client_id_by_last_cmd {r cmd} {

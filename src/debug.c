@@ -28,13 +28,10 @@
  */
 
 #include "server.h"
-#include "ordered_index.h"
 #include "util.h"
 #include "sha1.h" /* SHA1 is used for DEBUG DIGEST */
 #include "crc64.h"
 #include "bio.h"
-#include "quicklist.h"
-#include "fpconv_dtoa.h"
 #include "threads_mngr.h"
 #include "io_threads.h"
 #include "sds.h"
@@ -157,100 +154,10 @@ void xorObjectDigest(unsigned char *digest, robj *o) {
     uint32_t aux = htonl(objectGetType(o));
     mixDigest(digest, &aux, sizeof(aux));
     long long expiretime = objectGetExpire(o);
-    char buf[128];
 
     /* Save the key and associated value */
     if (objectGetType(o) == OBJ_STRING) {
         mixStringObjectDigest(digest, o);
-    } else if (objectGetType(o) == OBJ_LIST) {
-        listTypeIterator *li = listTypeInitIterator(o, 0, LIST_TAIL);
-        listTypeEntry entry;
-        while (listTypeNext(li, &entry)) {
-            robj *eleobj = listTypeGet(&entry);
-            mixStringObjectDigest(digest, eleobj);
-            decrRefCount(eleobj);
-        }
-        listTypeReleaseIterator(li);
-    } else if (objectGetType(o) == OBJ_SET) {
-        setTypeIterator *si = setTypeInitIterator(o);
-        sds sdsele;
-        while ((sdsele = setTypeNextObject(si)) != NULL) {
-            xorDigest(digest, sdsele, sdslen(sdsele));
-            sdsfree(sdsele);
-        }
-        setTypeReleaseIterator(si);
-    } else if (objectGetType(o) == OBJ_ZSET) {
-        unsigned char eledigest[20];
-
-        if (objectGetEncoding(o) == OBJ_ENCODING_LISTPACK) {
-            unsigned char *zl = objectGetVal(o);
-            unsigned char *eptr, *sptr;
-            unsigned char *vstr;
-            unsigned int vlen;
-            long long vll;
-            double score;
-
-            eptr = lpSeek(zl, 0);
-            serverAssert(eptr != NULL);
-            sptr = lpNext(zl, eptr);
-            serverAssert(sptr != NULL);
-
-            while (eptr != NULL) {
-                vstr = lpGetValue(eptr, &vlen, &vll);
-                score = zzlGetScore(sptr);
-
-                memset(eledigest, 0, 20);
-                if (vstr != NULL) {
-                    mixDigest(eledigest, vstr, vlen);
-                } else {
-                    ll2string(buf, sizeof(buf), vll);
-                    mixDigest(eledigest, buf, strlen(buf));
-                }
-                const int len = fpconv_dtoa(score, buf);
-                buf[len] = '\0';
-                mixDigest(eledigest, buf, strlen(buf));
-                xorDigest(digest, eledigest, 20);
-                zzlNext(zl, &eptr, &sptr);
-            }
-        } else if (objectGetEncoding(o) == OBJ_ENCODING_BTREE) {
-            zset *zs = objectGetVal(o);
-            hashtableIterator iter;
-            hashtableInitIterator(&iter, zs->ht, 0);
-
-            void *next;
-            while (hashtableNext(&iter, &next)) {
-                OrderedIndexItem *node = next;
-                const char *ele;
-                size_t ele_len;
-                orderedIndexItemGetElement(node, &ele, &ele_len);
-                const int len = fpconv_dtoa(orderedIndexItemGetScore(node), buf);
-                buf[len] = '\0';
-                memset(eledigest, 0, 20);
-                mixDigest(eledigest, ele, ele_len);
-                mixDigest(eledigest, buf, strlen(buf));
-                xorDigest(digest, eledigest, 20);
-            }
-            hashtableCleanupIterator(&iter);
-        } else {
-            serverPanic("Unknown sorted set encoding");
-        }
-    } else if (objectGetType(o) == OBJ_HASH) {
-        hashTypeIterator hi;
-        hashTypeInitIterator(o, &hi);
-        while (hashTypeNext(&hi) != C_ERR) {
-            unsigned char eledigest[20];
-            sds sdsele;
-
-            memset(eledigest, 0, 20);
-            sdsele = hashTypeCurrentObjectNewSds(&hi, OBJ_HASH_FIELD);
-            mixDigest(eledigest, sdsele, sdslen(sdsele));
-            sdsfree(sdsele);
-            sdsele = hashTypeCurrentObjectNewSds(&hi, OBJ_HASH_VALUE);
-            mixDigest(eledigest, sdsele, sdslen(sdsele));
-            sdsfree(sdsele);
-            xorDigest(digest, eledigest, 20);
-        }
-        hashTypeResetIterator(&hi);
     } else if (objectGetType(o) == OBJ_STREAM) {
         streamIterator si;
         streamIteratorStart(&si, objectGetVal(o), NULL, NULL, 0);
@@ -271,8 +178,6 @@ void xorObjectDigest(unsigned char *digest, robj *o) {
             }
         }
         streamIteratorStop(&si);
-    } else if (objectGetType(o) == OBJ_PATH_HASH) {
-        pathHashTypeDigest(digest, o);
     } else {
         serverPanic("Unknown object type");
     }
@@ -415,8 +320,6 @@ void debugCommand(client *c) {
             "    Write <message> to the server log.",
             "HTSTATS <dbid> [full]",
             "    Return hash table statistics of the specified database.",
-            "HTSTATS-KEY <key> [full]",
-            "    Like HTSTATS but for the hash table stored at <key>'s value.",
             "LOADAOF",
             "    Flush the AOF buffers on disk and reload the AOF in memory.",
 #ifdef USE_JEMALLOC
@@ -467,9 +370,6 @@ void debugCommand(client *c) {
             "SWEEP-TRACKING-TABLE",
             "    Synchronously sweep the whole tracking table until every ID left in it",
             "    references a connected client.",
-            "QUICKLIST-PACKED-THRESHOLD <size>",
-            "    Sets the threshold for elements to be inserted as plain vs packed nodes",
-            "    Default value is 1GB, allows values up to 4GB. Setting to 0 restores to default.",
             "SET-SKIP-CHECKSUM-VALIDATION <0|1>",
             "    Enables or disables checksum checks for RDB files and RESTORE's payload.",
             "SLEEP <seconds>",
@@ -478,11 +378,6 @@ void debugCommand(client *c) {
             "    Run a fuzz tester against the stringmatchlen() function.",
             "STRUCTSIZE",
             "    Return the size of different core C structures.",
-            "LISTPACK <key>",
-            "    Show low level info about the listpack encoding of <key>.",
-            "QUICKLIST <key> [<0|1>]",
-            "    Show low level info about the quicklist encoding of <key>.",
-            "    The optional argument (0 by default) sets the level of detail",
             "CLIENT-EVICTION",
             "    Show low level client eviction pools info (maxmemory-clients).",
             "PAUSE-CRON <0|1>",
@@ -622,45 +517,6 @@ void debugCommand(client *c) {
         }
         strenc = strEncoding(val->encoding);
 
-        char extra[138] = {0};
-        if (val->encoding == OBJ_ENCODING_QUICKLIST) {
-            char *nextra = extra;
-            int remaining = sizeof(extra);
-            quicklist *ql = objectGetVal(val);
-            /* Add number of quicklist nodes */
-            int used = snprintf(nextra, remaining, " ql_nodes:%lu", ql->len);
-            nextra += used;
-            remaining -= used;
-            /* Add average quicklist fill factor */
-            double avg = (double)ql->count / ql->len;
-            used = snprintf(nextra, remaining, " ql_avg_node:%.2f", avg);
-            nextra += used;
-            remaining -= used;
-            /* Add quicklist fill level / max listpack size */
-            used = snprintf(nextra, remaining, " ql_listpack_max:%d", ql->fill);
-            nextra += used;
-            remaining -= used;
-            /* Add isCompressed? */
-            int compressed = ql->compress != 0;
-            used = snprintf(nextra, remaining, " ql_compressed:%d", compressed);
-            nextra += used;
-            remaining -= used;
-            if (!fast) {
-                /* Add total uncompressed size */
-                unsigned long sz = 0;
-                for (quicklistNode *node = ql->head; node; node = node->next) {
-                    sz += node->sz;
-                }
-                used = snprintf(nextra, remaining, " ql_uncompressed_size:%lu", sz);
-                nextra += used;
-                remaining -= used;
-            }
-        } else if (val->encoding == OBJ_ENCODING_BTREE) {
-            /* Leaf count of the B+tree index, read by tests that check leaf
-             * compaction. */
-            zset *zs = objectGetVal(val);
-            snprintf(extra, sizeof(extra), " btree_leaves:%lu", orderedIndexGetNumLeaves(zs->oi));
-        }
 
         sds s = sdsempty();
         s = sdscatprintf(s, "Value at:%p refcount:%d encoding:%s", (void *)val, val->refcount, strenc);
@@ -671,7 +527,6 @@ void debugCommand(client *c) {
         } else {
             s = sdscatprintf(s, " lru:%d lru_seconds_idle:%u", val->lru, lru_getIdleSecs(val->lru));
         }
-        s = sdscatprintf(s, "%s", extra);
         addReplyStatusLength(c, s, sdslen(s));
         sdsfree(s);
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "sdslen") && c->argc == 3) {
@@ -697,30 +552,6 @@ void debugCommand(client *c) {
                                  (long long)sdslen(key), (long long)sdsavail(key), (long long)obj_alloc,
                                  (long long)sdslen(objectGetVal(val)), (long long)sdsavail(objectGetVal(val)),
                                  (long long)val_alloc);
-        }
-    } else if (!strcasecmp(objectGetVal(c->argv[1]), "listpack") && c->argc == 3) {
-        robj *o;
-
-        if ((o = objectCommandLookupOrReply(c, c->argv[2], shared.nokeyerr)) == NULL) return;
-
-        if (objectGetEncoding(o) != OBJ_ENCODING_LISTPACK) {
-            addReplyError(c, "Not a listpack encoded object.");
-        } else {
-            lpRepr(objectGetVal(o));
-            addReplyStatus(c, "Listpack structure printed on stdout");
-        }
-    } else if (!strcasecmp(objectGetVal(c->argv[1]), "quicklist") && (c->argc == 3 || c->argc == 4)) {
-        robj *o;
-
-        if ((o = objectCommandLookupOrReply(c, c->argv[2], shared.nokeyerr)) == NULL) return;
-
-        int full = 0;
-        if (c->argc == 4) full = atoi(objectGetVal(c->argv[3]));
-        if (objectGetEncoding(o) != OBJ_ENCODING_QUICKLIST) {
-            addReplyError(c, "Not a quicklist encoded object.");
-        } else {
-            quicklistRepr(objectGetVal(o), full);
-            addReplyStatus(c, "Quicklist structure printed on stdout");
         }
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "populate") && c->argc >= 3 && c->argc <= 5) {
         long keys, j;
@@ -864,14 +695,6 @@ void debugCommand(client *c) {
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "sweep-tracking-table") && c->argc == 2) {
         trackingSweepFull();
         addReply(c, shared.ok);
-    } else if (!strcasecmp(objectGetVal(c->argv[1]), "quicklist-packed-threshold") && c->argc == 3) {
-        int memerr;
-        unsigned long long sz = memtoull((const char *)objectGetVal(c->argv[2]), &memerr);
-        if (memerr || !quicklistSetPackedThreshold(sz)) {
-            addReplyError(c, "argument must be a memory value bigger than 1 and smaller than 4gb");
-        } else {
-            addReply(c, shared.ok);
-        }
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "set-skip-checksum-validation") && c->argc == 3) {
         server.skip_checksum_validation = atoi(objectGetVal(c->argv[2]));
         addReply(c, shared.ok);
@@ -929,31 +752,6 @@ void debugCommand(client *c) {
         addReplyVerbatim(c, stats, sdslen(stats), "txt");
 
         sdsfree(stats);
-    } else if (!strcasecmp(objectGetVal(c->argv[1]), "htstats-key") && c->argc >= 3) {
-        int full = 0;
-        if (c->argc >= 4 && !strcasecmp(objectGetVal(c->argv[3]), "full")) full = 1;
-
-        robj *o = objectCommandLookupOrReply(c, c->argv[2], shared.nokeyerr);
-        if (o == NULL) return;
-
-        /* Get the hashtable reference from the object, if possible. */
-        hashtable *ht = NULL;
-        switch (objectGetEncoding(o)) {
-        case OBJ_ENCODING_BTREE: {
-            zset *zs = objectGetVal(o);
-            ht = zs->ht;
-        } break;
-        case OBJ_ENCODING_HASHTABLE: ht = objectGetVal(o); break;
-        }
-
-        if (ht != NULL) {
-            char buf[4096];
-            hashtableGetStats(buf, sizeof(buf), ht, full);
-            addReplyVerbatim(c, buf, strlen(buf), "txt");
-        } else {
-            addReplyError(c, "The value stored at the specified key is not "
-                             "represented using an hash table");
-        }
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "stringmatch-test") && c->argc == 2) {
         stringmatchlen_fuzz_test();
         addReplyStatus(c, "Apparently the server did not crash: test passed");
@@ -1135,9 +933,9 @@ void serverLogObjectDebugInfo(const robj *o) {
     serverLog(LL_WARNING, "Object refcount: %d", objectGetRefcount(o));
 #if defined(UNSAFE_CRASH_REPORT) && UNSAFE_CRASH_REPORT
     /* This code is now disabled. o->ptr may be unreliable to print. in some
-     * cases a ziplist could have already been freed by realloc, but not yet
-     * updated to o->ptr. in other cases the call to ziplistLen may need to
-     * iterate on all the items in the list (and possibly crash again).
+     * cases a listpack could have already been freed by realloc, but not yet
+     * updated to o->ptr. in other cases the call to streamLength may need to
+     * access corrupted structures (and possibly crash again).
      * For some cases it may be ok to crash here again, but these could cause
      * invalid memory access which will bother valgrind and also possibly cause
      * random memory portion to be "leaked" into the logfile. */
@@ -1148,24 +946,8 @@ void serverLogObjectDebugInfo(const robj *o) {
             serverLog(LL_WARNING, "Object raw string content: %s", repr);
             sdsfree(repr);
         }
-    } else if (objectGetType(o) == OBJ_LIST) {
-        serverLog(LL_WARNING, "List length: %d", (int)listTypeLength(o));
-    } else if (objectGetType(o) == OBJ_SET) {
-        serverLog(LL_WARNING, "Set size: %d", (int)setTypeSize(o));
-    } else if (objectGetType(o) == OBJ_HASH) {
-        serverLog(LL_WARNING, "Hash size: %d", (int)hashTypeLength(o));
-    } else if (objectGetType(o) == OBJ_ZSET) {
-        serverLog(LL_WARNING, "Sorted set size: %d", (int)zsetLength(o));
-        if (objectGetEncoding(o) == OBJ_ENCODING_BTREE) {
-            /* Not declared in ordered_index.h — debug-only introspection. */
-            extern int orderedIndexGetHeight(const OrderedIndex *oi);
-            serverLog(LL_WARNING, "Index height: %d", orderedIndexGetHeight(((const zset *)o->ptr)->oi));
-        }
     } else if (objectGetType(o) == OBJ_STREAM) {
         serverLog(LL_WARNING, "Stream size: %d", (int)streamLength(o));
-    } else if (objectGetType(o) == OBJ_PATH_HASH) {
-        serverLog(LL_WARNING, "Path hash path count: %llu",
-                  (unsigned long long)raxSize(((pathHashObject *)objectGetVal(o))->index));
     }
 #endif
 }

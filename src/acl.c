@@ -82,14 +82,7 @@ struct ACLCategoryItem {
     {"keyspace", ACL_CATEGORY_KEYSPACE},
     {"read", ACL_CATEGORY_READ},
     {"write", ACL_CATEGORY_WRITE},
-    {"set", ACL_CATEGORY_SET},
-    {"sortedset", ACL_CATEGORY_SORTEDSET},
-    {"list", ACL_CATEGORY_LIST},
-    {"hash", ACL_CATEGORY_HASH},
     {"string", ACL_CATEGORY_STRING},
-    {"bitmap", ACL_CATEGORY_BITMAP},
-    {"hyperloglog", ACL_CATEGORY_HYPERLOGLOG},
-    {"geo", ACL_CATEGORY_GEO},
     {"stream", ACL_CATEGORY_STREAM},
     {"pubsub", ACL_CATEGORY_PUBSUB},
     {"admin", ACL_CATEGORY_ADMIN},
@@ -99,7 +92,6 @@ struct ACLCategoryItem {
     {"dangerous", ACL_CATEGORY_DANGEROUS},
     {"connection", ACL_CATEGORY_CONNECTION},
     {"transaction", ACL_CATEGORY_TRANSACTION},
-    {"pathhash", ACL_CATEGORY_PATHHASH},
     {NULL, 0} /* Terminator. */
 };
 
@@ -1345,7 +1337,7 @@ static aclSelector *aclCreateSelectorFromOpSet(const char *opset, size_t opsetle
  * -<command>   Disallow the execution of that command.
  *              May be used with `|` for blocking subcommands (e.g "-config|set")
  * +@<category> Allow the execution of all the commands in such category
- *              with valid categories are like @admin, @set, @sortedset, ...
+ *              with valid categories are like @admin, @string, @stream, ...
  *              and so forth, see the full list in the server.c file where
  *              the command table is described and defined.
  *              The special category @all means all the commands, but currently
@@ -1997,36 +1989,6 @@ static int ACLSelectorCheckKey(aclSelector *selector, const char *key, int keyle
     return ACL_DENIED_KEY;
 }
 
-/* Checks if the provided selector has access specified in flags
- * to all keys in the keyspace. For example, CMD_KEY_READ access requires either
- * '%R~*', '~*', or allkeys to be granted to the selector. Returns 1 if all
- * the access flags are satisfied with this selector or 0 otherwise.
- */
-static int ACLSelectorHasUnrestrictedKeyAccess(aclSelector *selector, int flags) {
-    /* The selector can access any key */
-    if (selector->flags & SELECTOR_FLAG_ALLKEYS) return 1;
-
-    listIter li;
-    listNode *ln;
-    listRewind(selector->patterns, &li);
-
-    int access_flags = 0;
-    if (flags & CMD_KEY_ACCESS) access_flags |= ACL_READ_PERMISSION;
-    if (flags & CMD_KEY_INSERT) access_flags |= ACL_WRITE_PERMISSION;
-    if (flags & CMD_KEY_DELETE) access_flags |= ACL_WRITE_PERMISSION;
-    if (flags & CMD_KEY_UPDATE) access_flags |= ACL_WRITE_PERMISSION;
-
-    /* Test this key against every pattern. */
-    while ((ln = listNext(&li))) {
-        keyPattern *pattern = listNodeValue(ln);
-        if ((pattern->flags & access_flags) != access_flags) continue;
-        if (!strcmp(pattern->pattern, "*")) {
-            return 1;
-        }
-    }
-    return 0;
-}
-
 /* Checks a channel against a provided list of channels. The is_pattern
  * argument should only be used when subscribing (not when publishing)
  * and controls whether the input channel is evaluated as a channel pattern
@@ -2250,37 +2212,6 @@ static aclSelector *ACLSelectorIteratorNext(aclSelectorIterator *it) {
         }
         listRewind(((user *)listNodeValue(rln))->selectors, &it->li);
     }
-}
-
-/* Checks if the user can execute the given command with the added restriction
- * it must also have the access specified in flags to any key in the key space.
- * For example, CMD_KEY_READ access requires either '%R~*', '~*', or allkeys to be
- * granted in addition to the access required by the command. Returns 1
- * if the user has access or 0 otherwise.
- */
-int ACLUserCheckCmdWithUnrestrictedKeyAccess(user *u, struct serverCommand *cmd, robj **argv, int argc, int dbid, int flags) {
-    int local_idxptr;
-
-    /* If there is no associated user, the connection can run anything. */
-    if (u == NULL) return 1;
-
-    /* For multiple selectors, we cache the key result in between selector
-     * calls to prevent duplicate lookups. */
-    aclKeyResultCache cache;
-    initACLKeyResultCache(&cache);
-
-    aclSelectorIterator it;
-    aclSelector *s;
-    ACLSelectorIteratorInit(&it, u);
-    while ((s = ACLSelectorIteratorNext(&it))) {
-        int acl_retval = ACLSelectorCheckCmd(s, cmd, argv, argc, &local_idxptr, &cache, dbid);
-        if (acl_retval == ACL_OK && ACLSelectorHasUnrestrictedKeyAccess(s, flags)) {
-            cleanupACLKeyResultCache(&cache);
-            return 1;
-        }
-    }
-    cleanupACLKeyResultCache(&cache);
-    return 0;
 }
 
 /* Lower level API that checks if a specified user is able to execute a given command.

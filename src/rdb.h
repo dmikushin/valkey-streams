@@ -122,33 +122,16 @@ static inline bool rdbUseValkeyMagic(int rdbver) {
 
 /* Map object types to RDB object types. Macros starting with OBJ_ are for
  * memory storage and may change. Instead RDB types must be fixed because
- * we store them on disk. */
+ * we store them on disk. Types not listed here (lists, sets, sorted sets,
+ * hashes, path hashes, module values and their compact encodings) are not
+ * supported: an RDB containing them fails to load. */
 enum RdbType {
     RDB_TYPE_STRING = 0,
-    RDB_TYPE_LIST = 1,
-    RDB_TYPE_SET = 2,
-    RDB_TYPE_ZSET = 3,
-    RDB_TYPE_HASH = 4,
-    RDB_TYPE_ZSET_2 = 5,        /* ZSET version 2 with doubles stored in binary. */
-    /* 6 and 7 were module values; modules are not supported. */
-    RDB_TYPE_HASH_ZIPMAP = 9,
-    RDB_TYPE_LIST_ZIPLIST = 10,
-    RDB_TYPE_SET_INTSET = 11,
-    RDB_TYPE_ZSET_ZIPLIST = 12,
-    RDB_TYPE_HASH_ZIPLIST = 13,
-    RDB_TYPE_LIST_QUICKLIST = 14,
     RDB_TYPE_STREAM_LISTPACKS = 15,
-    RDB_TYPE_HASH_LISTPACK = 16, /* Added in RDB 10 (7.0) */
-    RDB_TYPE_ZSET_LISTPACK = 17,
-    RDB_TYPE_LIST_QUICKLIST_2 = 18,
     RDB_TYPE_STREAM_LISTPACKS_2 = 19,
-    RDB_TYPE_SET_LISTPACK = 20, /* Added in RDB 11 (7.2) */
     RDB_TYPE_STREAM_LISTPACKS_3 = 21,
-    RDB_TYPE_HASH_2 = 22,    /* Hash with field-level expiration, RDB 80 (9.0) */
-    RDB_TYPE_PATH_HASH = 23, /* Path hash paths with field/value payloads, RDB 81 (9.2) */
-    RDB_TYPE_LAST
 };
-/* NOTE: WHEN ADDING NEW RDB TYPE, UPDATE rdb_type_string[] */
+/* NOTE: WHEN ADDING NEW RDB TYPE, UPDATE rdbIsObjectType() and rdb_type_string[] */
 
 /* When our RDB format diverges, we need to reject types/opcodes for which we
  * may have assigned a different meaning compared to other implementations. */
@@ -156,7 +139,9 @@ enum RdbType {
 #define RDB_FOREIGN_TYPE_MAX 243
 
 /* Test if a type is an object type. */
-#define rdbIsObjectType(t) (((t) >= 0 && (t) <= 5) || ((t) >= 9 && (t) < RDB_TYPE_LAST))
+#define rdbIsObjectType(t)                                                                      \
+    ((t) == RDB_TYPE_STRING || (t) == RDB_TYPE_STREAM_LISTPACKS || (t) == RDB_TYPE_STREAM_LISTPACKS_2 || \
+     (t) == RDB_TYPE_STREAM_LISTPACKS_3)
 
 /* Special RDB opcodes (saved/loaded with rdbSaveType/rdbLoadType).
  * These are special RDB types, but they start from 255 and grow down. */
@@ -185,10 +170,8 @@ enum RdbType {
 
 /* When rdbLoadObject() returns NULL, the err flag is
  * set to hold the type of error that occurred */
-#define RDB_LOAD_ERR_EMPTY_KEY 1         /* Error of empty key */
-#define RDB_LOAD_ERR_UNKNOWN_TYPE 2      /* Unknown type in file */
-#define RDB_LOAD_ERR_OTHER 3             /* Any other errors */
-#define RDB_LOAD_ERR_ALL_ITEMS_EXPIRED 4 /* All fields expired */
+#define RDB_LOAD_ERR_UNKNOWN_TYPE 2 /* Unknown type in file */
+#define RDB_LOAD_ERR_OTHER 3        /* Any other errors */
 
 bool rdbIsVersionAccepted(int rdbver, bool is_valkey_magic, bool is_redis_magic);
 /* Recognize plain Redis/Valkey RDB headers and the streaming-compression
@@ -203,7 +186,7 @@ ssize_t rdbSaveMillisecondTime(rio *rdb, long long t);
 long long rdbLoadMillisecondTime(rio *rdb, int rdbver);
 uint64_t rdbLoadLen(rio *rdb, int *isencoded);
 int rdbLoadLenByRef(rio *rdb, int *isencoded, uint64_t *lenptr);
-int rdbGetObjectType(robj *o, int rdbver);
+int rdbGetObjectType(robj *o);
 int rdbLoadObjectType(rio *rdb);
 int rdbLoad(char *filename, int rdbflags);
 int rdbSaveBackground(char *filename, int rdbflags);
@@ -212,17 +195,15 @@ int resolveBgsaveType(void);
 void rdbRemoveTempFile(pid_t childpid, int from_signal);
 compressionAlgo rdbCompressionAlgorithm(rdb_compression_mode mode);
 int rdbSave(char *filename, int rdbflags);
-ssize_t rdbSaveObject(rio *rdb, robj *o, unsigned char type);
+ssize_t rdbSaveObject(rio *rdb, robj *o);
 size_t rdbSavedObjectLen(robj *o);
-robj *rdbLoadObject(int rdbtype, rio *rdb, int *error, int rdbflags, mstime_t now);
+robj *rdbLoadObject(int rdbtype, rio *rdb, int *error);
 void backgroundSaveDoneHandler(int exitcode, int bysignal);
-int rdbSaveKeyValuePair(rio *rdb, robj *key, robj *val, long long expiretime, int dbid, int rdbver);
+int rdbSaveKeyValuePair(rio *rdb, robj *key, robj *val, long long expiretime);
 robj *rdbLoadStringObject(rio *rdb);
 ssize_t rdbSaveStringObject(rio *rdb, robj *obj);
 ssize_t rdbSaveRawString(rio *rdb, unsigned char *s, size_t len);
 void *rdbGenericLoadStringObject(rio *rdb, int flags, size_t *lenptr);
-int rdbSaveBinaryDoubleValue(rio *rdb, double val);
-int rdbLoadBinaryDoubleValue(rio *rdb, double *val);
 int rdbLoadRio(rio *rdb, int rdbflags, const char *filename);
 bool rdbRioHasCorruptCompressedInput(rio *rdb);
 bool rdbRioHasInternalStreamReaderError(rio *rdb);

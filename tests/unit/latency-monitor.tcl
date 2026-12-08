@@ -41,14 +41,14 @@ start_server {tags {"latency-monitor needs:latency"}} {
         r set a b
         r set c d
         r get a
-        r hset f k v
-        r hgetall f
-        set histo [dict create {*}[r latency histogram set hset]]
+        r xadd f * k v
+        r xrange f - +
+        set histo [dict create {*}[r latency histogram set xadd]]
         assert_match {calls 2 histogram_usec *} [dict get $histo set]
-        assert_match {calls 1 histogram_usec *} [dict get $histo hset]
+        assert_match {calls 1 histogram_usec *} [dict get $histo xadd]
         assert_equal [dict size $histo] 2
-        set histo [dict create {*}[r latency histogram hgetall get zadd]]
-        assert_match {calls 1 histogram_usec *} [dict get $histo hgetall]
+        set histo [dict create {*}[r latency histogram xrange get xdel]]
+        assert_match {calls 1 histogram_usec *} [dict get $histo xrange]
         assert_match {calls 1 histogram_usec *} [dict get $histo get]
         assert_equal [dict size $histo] 2
     }
@@ -154,11 +154,15 @@ tags {"needs:debug"} {
         r config set lazyfree-lazy-expire no
         r flushdb
         if {$::valgrind} {set count 100000} else {set count 1000000}
+        # Small stream nodes, so that freeing the key takes many allocations.
+        r config set stream-node-max-entries 10
+        set rd [valkey_deferring_client]
         for {set i 0} {$i < $count} {incr i 10000} {
-            set members {}
-            for {set j $i} {$j < $i + 10000 && $j < $count} {incr j} { lappend members $j }
-            r sadd mybigkey {*}$members
+            for {set j $i} {$j < $i + 10000 && $j < $count} {incr j} { $rd xadd mybigkey * f $j }
+            for {set j $i} {$j < $i + 10000 && $j < $count} {incr j} { $rd read }
         }
+        $rd close
+        r config set stream-node-max-entries 100
         r pexpire mybigkey 50
         wait_for_condition 5 100 {
             [r dbsize] == 0

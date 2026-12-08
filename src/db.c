@@ -30,7 +30,6 @@
 #include "server.h"
 #include "listpack.h"
 #include "hotkeys.h"
-#include "ordered_index.h"
 #include "latency.h"
 #include "io_threads.h"
 #include "vector.h"
@@ -161,18 +160,6 @@ robj *lookupKeyWriteOrReply(client *c, robj *key, robj *reply) {
     return o;
 }
 
-/* For hash keys, checks if they contain volatile items and updates tracking accordingly.
- * Always accesses the tracking kvstore, even if the tracking state doesn't change. */
-void dbUpdateObjectWithVolatileItemsTracking(serverDb *db, robj *o) {
-    if (objectGetType(o) == OBJ_HASH) {
-        if (hashTypeHasVolatileFields(o)) {
-            dbTrackKeyWithVolatileItems(db, o);
-        } else {
-            dbUntrackKeyWithVolatileItems(db, o);
-        }
-    }
-}
-
 /* Add a key-value entry to the DB.
  *
  * A copy of 'key' is stored in the database. The caller must ensure the
@@ -205,9 +192,6 @@ static void dbAddInternal(serverDb *db, robj *key, robj **valref, int update_if_
     /* Not existing. Convert val to valkey object and insert. */
     robj *val = *valref;
     val = objectSetKeyAndExpire(val, objectGetVal(key), -1);
-    /* Track hash object if it has volatile fields (for active expiry).
-     * For example, this is needed when a hash is moved to a new DB (e.g. MOVE). */
-    dbTrackKeyWithVolatileItems(db, val);
     initObjectLRUOrLFU(val);
     kvstoreHashtableAdd(db->keys, dict_index, val);
     signalKeyAsReady(db, key, val->type);
@@ -239,10 +223,6 @@ int dbAddRDBLoad(serverDb *db, sds key, robj **valref) {
     val = objectSetKeyAndExpire(val, key, -1);
     kvstoreHashtableInsertAtPosition(db->keys, dict_index, val, &pos);
     initObjectLRUOrLFU(val);
-
-    /* Track hash objects containing volatile items, created by rdbLoadObject (which lacks DB context). */
-    dbTrackKeyWithVolatileItems(db, val);
-
     *valref = val;
     return 1;
 }
@@ -316,16 +296,6 @@ static void dbSetValue(serverDb *db, robj *key, robj **valref, int overwrite, vo
             *expireref = new;
         }
     }
-
-    /* If overwriting a hash object, un-track it from the volatile items tracking if it contains volatile items.*/
-    if (old->type == OBJ_HASH && hashTypeHasVolatileFields(old)) {
-        /* Some commands create a new value (with NO key) and use setKey to change the value of an existing key.
-         * In this case the old can be replaced with the provided value and be left without a key
-         * however it is still a hashObject with optional volatile items and we need to untrack it. */
-        dbUntrackKeyWithVolatileItems(db, old->hasembkey ? old : new);
-    }
-    /* If the new object is a hash with volatile items we need to track it again */
-    dbTrackKeyWithVolatileItems(db, new);
 
     /* For efficiency, let the I/O thread that allocated an object also deallocate it. */
     if (tryOffloadFreeObjToIOThreads(old) == C_OK) {
@@ -439,11 +409,6 @@ int dbGenericDeleteWithDictIndex(serverDb *db, robj *key, int async, int flags, 
             debugServerAssert(!kvstoreHashtableDelete(db->expires, dict_index, objectGetVal(key)));
         }
 
-        /* If deleting a hash object, un-track it from the volatile items tracking if it contains volatile items.*/
-        if (objectGetType(val) == OBJ_HASH && hashTypeHasVolatileFields(val)) {
-            dbUntrackKeyWithVolatileItems(db, val);
-        }
-
         if (async) {
             freeObjAsync(val);
         } else {
@@ -460,22 +425,6 @@ int dbGenericDeleteWithDictIndex(serverDb *db, robj *key, int async, int flags, 
 int dbGenericDelete(serverDb *db, robj *key, int async, int flags) {
     int dict_index = 0;
     return dbGenericDeleteWithDictIndex(db, key, async, flags, dict_index);
-}
-
-/* Add a key with volatile items to the tracking kvstore. */
-void dbTrackKeyWithVolatileItems(serverDb *db, robj *o) {
-    serverAssert(objectGetKey(o));
-    if (objectGetType(o) == OBJ_HASH && hashTypeHasVolatileFields(o)) {
-        int dict_index = 0;
-        kvstoreHashtableAdd(db->keys_with_volatile_items, dict_index, o);
-    }
-}
-
-/* Delete a key from the keys with volatile entries tracking kvstore */
-void dbUntrackKeyWithVolatileItems(serverDb *db, robj *o) {
-    serverAssert(objectGetKey(o));
-    int dict_index = 0;
-    kvstoreHashtableDelete(db->keys_with_volatile_items, dict_index, objectGetKey(o));
 }
 
 /* Delete a key, value, and associated expiration entry if any, from the DB */
@@ -541,7 +490,8 @@ robj *dbUnshareStringValue(serverDb *db, robj *key, robj *o) {
  *
  * Should be called whenever the database is emptied or reinitialized. */
 void resetDbExpiryState(serverDb *db) {
-    memset(db->expiry, 0, sizeof(db->expiry));
+    db->avg_ttl = 0;
+    db->expires_cursor = 0;
 }
 
 /* Remove all keys from the database(s) structure.
@@ -570,7 +520,6 @@ long long emptyDbStructure(int dbnum, int async) {
         } else {
             kvstoreEmpty(dbarray[j]->keys, NULL);
             kvstoreEmpty(dbarray[j]->expires, NULL);
-            kvstoreEmpty(dbarray[j]->keys_with_volatile_items, NULL);
         }
         /* Because all keys of database are removed, reset average ttl. */
         resetDbExpiryState(dbarray[j]);
@@ -854,30 +803,28 @@ void keysCommand(client *c) {
 #define DEFAULT_SCAN_COMMAND_COUNT 10
 
 /* The SCAN command's default COUNT is 10.
- * Since it may store keys + values, the
- * buffer size is roughly 10 * 2 = 20.
- * Adding a 20% buffer (20 * 1.2) gives 24. */
-#define SCAN_VECTOR_INITIAL_ALLOC 24
+ * Adding a 20% buffer (10 * 1.2) gives 12. */
+#define SCAN_VECTOR_INITIAL_ALLOC 12
 
-/* Data used by the dict scan callback. */
+/* Data used by the keyspace scan callback. */
 typedef struct {
-    vector *result; /* elements that collect from dict */
-    robj *o;        /* o must be a hash/set/zset object, NULL means current db */
+    vector *result; /* key names collected from the keyspace */
     serverDb *db;   /* database currently being scanned */
     long long type; /* the particular type when scan the db */
     sds pattern;    /* pattern string, NULL means no pattern */
     long sampled;   /* cumulative number of keys sampled */
-    int only_keys;  /* set to 1 means to return keys only */
 } scanData;
 
-static void addScanDataItem(vector *result, const char *buf, size_t len) {
-    stringRef *item = vectorPush(result);
-    item->buf = buf;
-    item->len = len;
-}
+/* Options of the SCAN command. */
+typedef struct scanOptions {
+    long count;      /* COUNT option. */
+    sds pat;         /* MATCH pattern. */
+    long long type;  /* TYPE filter. */
+    int use_pattern; /* MATCH is active. */
+} scanOptions;
 
-/* Hashtable scan callback used by scanCallback when scanning the keyspace. */
-void keysScanCallback(void *privdata, void *entry, int didx) {
+/* Hashtable scan callback used when scanning the keyspace. */
+static void keysScanCallback(void *privdata, void *entry, int didx) {
     scanData *data = (scanData *)privdata;
     robj *obj = entry;
     data->sampled++;
@@ -906,70 +853,16 @@ void keysScanCallback(void *privdata, void *entry, int didx) {
     }
 
     /* Keep this key. */
-    addScanDataItem(data->result, (const char *)key, sdslen(key));
-}
-
-/* Collect borrowed keys and values for SET and HASH hashtable scans. */
-void hashtableScanCallback(void *privdata, void *entry) {
-    scanData *data = (scanData *)privdata;
-    stringRef val = {NULL, 0};
-    sds key = NULL;
-
-    robj *o = data->o;
-    data->sampled++;
-
-    /* This callback is only used for scanning elements within a key (hash
-     * fields, set elements, etc.) so o must be set here. */
-    serverAssert(o != NULL);
-
-    /* get key, value */
-    if (o->type == OBJ_SET) {
-        key = (sds)entry;
-    } else if (objectGetType(o) == OBJ_HASH) {
-        key = entryGetField(entry);
-        if (!data->only_keys) {
-            val.buf = entryGetValue(entry, &val.len);
-        }
-    } else {
-        serverPanic("Type not handled in hashtable SCAN callback.");
-    }
-
-    /* Filter element if it does not match the pattern. */
-    if (data->pattern) {
-        if (!stringmatchlen(data->pattern, sdslen(data->pattern), key, sdslen(key), 0)) {
-            return;
-        }
-    }
-
-    addScanDataItem(data->result, (const char *)key, sdslen(key));
-    if (val.buf) {
-        addScanDataItem(data->result, val.buf, val.len);
-    }
-}
-
-/* Keep stable ZSET item pointers until the reply is written, avoiding member
- * and score copies during the scan. */
-static void zsetScanReferenceCallback(void *privdata, void *entry) {
-    scanData *data = privdata;
-    data->sampled++;
-    if (data->pattern) {
-        const char *element;
-        size_t len;
-        orderedIndexItemGetElement(entry, &element, &len);
-        if (data->pattern && !stringmatchlen(data->pattern, sdslen(data->pattern), element, len, 0)) return;
-    } else {
-        /* Warm the item for the reply without loading its length twice. */
-        valkey_prefetch(entry);
-    }
-    OrderedIndexItem **item = vectorPush(data->result);
-    *item = entry;
+    stringRef *item = vectorPush(data->result);
+    item->buf = key;
+    item->len = sdslen(key);
 }
 
 /* Try to parse a SCAN cursor stored at buffer 'buf':
  * if the cursor is valid, store it as unsigned integer into *cursor and
  * returns C_OK. Otherwise, return C_ERR and send an error to the
  * client. */
-int parseScanCursorOrReply(client *c, sds buf, unsigned long long *cursor) {
+static int parseScanCursorOrReply(client *c, sds buf, unsigned long long *cursor) {
     if (!string2ull(buf, sdslen(buf), cursor)) {
         addReplyError(c, "invalid cursor");
         return C_ERR;
@@ -977,13 +870,12 @@ int parseScanCursorOrReply(client *c, sds buf, unsigned long long *cursor) {
     return C_OK;
 }
 
-char *obj_type_name[OBJ_TYPE_MAX] = {"string", "list", "set", "zset", "hash", NULL, /* 5 is unused */
-                                     "stream", "pathhash"};
+static char *obj_type_name[OBJ_TYPE_MAX] = {"string", "stream"};
 
 /* Helper function to get type from a string in scan commands */
-long long getObjectTypeByName(char *name) {
+static long long getObjectTypeByName(char *name) {
     for (long long i = 0; i < OBJ_TYPE_MAX; i++) {
-        if (obj_type_name[i] && !strcasecmp(name, obj_type_name[i])) {
+        if (!strcasecmp(name, obj_type_name[i])) {
             return i;
         }
     }
@@ -1001,15 +893,14 @@ char *getObjectTypeName(robj *o) {
     return obj_type_name[o->type];
 }
 
-/* Parse options for SCAN, HSCAN, SSCAN and ZSCAN commands,
- * replying with an error on invalid input. */
-int parseScanOptionsOrReply(client *c, robj *o, int start_idx, scanOptions *opts) {
+/* Parse options for the SCAN command, replying with an error on invalid input. */
+static int parseScanOptionsOrReply(client *c, scanOptions *opts) {
     *opts = (scanOptions){
         .count = DEFAULT_SCAN_COMMAND_COUNT,
         .type = LLONG_MAX,
     };
 
-    for (int i = start_idx; i < c->argc;) {
+    for (int i = 2; i < c->argc;) {
         int j = c->argc - i;
         char *opt = objectGetVal(c->argv[i]);
         if (!strcasecmp(opt, "count") && j >= 2) {
@@ -1021,11 +912,9 @@ int parseScanOptionsOrReply(client *c, robj *o, int start_idx, scanOptions *opts
             i += 2;
         } else if (!strcasecmp(opt, "match") && j >= 2) {
             opts->pat = objectGetVal(c->argv[i + 1]);
-            opts->patlen = sdslen(opts->pat);
-            opts->use_pattern = !(opts->patlen == 1 && opts->pat[0] == '*');
+            opts->use_pattern = !(sdslen(opts->pat) == 1 && opts->pat[0] == '*');
             i += 2;
-        } else if (!strcasecmp(opt, "type") && o == NULL && j >= 2) {
-            /* TYPE filter applies to key names only, not to object fields. */
+        } else if (!strcasecmp(opt, "type") && j >= 2) {
             char *typename = objectGetVal(c->argv[i + 1]);
             opts->type = getObjectTypeByName(typename);
             if (opts->type == LLONG_MAX) {
@@ -1033,20 +922,6 @@ int parseScanOptionsOrReply(client *c, robj *o, int start_idx, scanOptions *opts
                 return C_ERR;
             }
             i += 2;
-        } else if (!strcasecmp(opt, "novalues")) {
-            if (!o || o->type != OBJ_HASH) {
-                addReplyError(c, "NOVALUES option can only be used in HSCAN");
-                return C_ERR;
-            }
-            opts->only_keys = 1;
-            i++;
-        } else if (!strcasecmp(opt, "noscores")) {
-            if (!o || o->type != OBJ_ZSET) {
-                addReplyError(c, "NOSCORES option can only be used in ZSCAN");
-                return C_ERR;
-            }
-            opts->only_keys = 1;
-            i++;
         } else {
             addReplyErrorObject(c, shared.syntaxerr);
             return C_ERR;
@@ -1055,185 +930,45 @@ int parseScanOptionsOrReply(client *c, robj *o, int start_idx, scanOptions *opts
     return C_OK;
 }
 
-/* This command implements SCAN, HSCAN, SSCAN and ZSCAN commands.
- * If object 'o' is passed, then it must be a Hash, Set or Zset object; otherwise,
- * if 'o' is NULL the command will operate on the dictionary associated with
- * the current database.
- *
- * In the case of a Hash object the function returns both the field and value
- * of every element on the Hash.
- */
-void scanGenericCommandWithOptions(client *c, robj *o, unsigned long long cursor, const scanOptions *opts) {
+/* SCAN cursor [MATCH pattern] [COUNT count] [TYPE type] */
+void scanCommand(client *c) {
+    unsigned long long cursor;
+    scanOptions opts;
     vector result;
 
-    /* Object must be NULL (to iterate keys names), or the type of the object
-     * must be Set, Sorted Set, or Hash. */
-    serverAssert(o == NULL || o->type == OBJ_SET || objectGetType(o) == OBJ_HASH || o->type == OBJ_ZSET);
+    if (parseScanCursorOrReply(c, objectGetVal(c->argv[1]), &cursor) == C_ERR) return;
+    if (parseScanOptionsOrReply(c, &opts) != C_OK) return;
 
-    /* Iterate the collection.
-     *
-     * Note that if the object is encoded with a listpack, intset, or any other
-     * representation that is not a hash table, we are sure that it is also
-     * composed of a small number of elements. So to avoid taking state we
-     * just return everything inside the object in a single call, setting the
-     * cursor to zero to signal the end of the iteration. */
+    vectorInit(&result, SCAN_VECTOR_INITIAL_ALLOC, sizeof(stringRef));
 
-    /* Handle the case of kvstore, dict or hashtable. */
-    hashtable *ht = NULL;
-    int use_zset_item_refs = 0;
-    /* Free temporary strings from compact encodings. */
-    void (*free_callback)(sds) = sdsfree;
-    if (o == NULL) {
-        free_callback = NULL;
-    } else if (o->type == OBJ_SET && o->encoding == OBJ_ENCODING_HASHTABLE) {
-        ht = objectGetVal(o);
-        free_callback = NULL;
-    } else if (objectGetType(o) == OBJ_HASH && o->encoding == OBJ_ENCODING_HASHTABLE) {
-        ht = objectGetVal(o);
-        free_callback = NULL;
-    } else if (o->type == OBJ_ZSET && o->encoding == OBJ_ENCODING_BTREE) {
-        zset *zs = objectGetVal(o);
-        ht = zs->ht;
-        free_callback = NULL;
-        use_zset_item_refs = 1;
-    }
-    vectorInit(&result, SCAN_VECTOR_INITIAL_ALLOC, use_zset_item_refs ? sizeof(OrderedIndexItem *) : sizeof(stringRef));
-
-    /* For main hash table scan or scannable data structure. */
-    if (!o || ht) {
-        /* We set the max number of iterations to ten times the specified
-         * COUNT, so if the hash table is in a pathological state (very
-         * sparsely populated) we avoid to block too much time at the cost
-         * of returning no or very few elements. */
-        unsigned long maxiterations = (unsigned long)opts->count * 10UL;
-
-        /* We pass scanData which have three pointers to the callback:
-         * 1. data.keys: the list to which it will add new elements;
-         * 2. data.o: the object containing the hash table so that
-         * it is possible to fetch more data in a type-dependent way;
-         * 3. data.type: the specified type scan in the db, LLONG_MAX means
-         * type matching is no needed;
-         * 4. data.pattern: the pattern string;
-         * 5. data.sampled: the maxiteration limit is there in case we're
-         * working on an empty dict, one with a lot of empty buckets, and
-         * for the buckets are not empty, we need to limit the sampled number
-         * to prevent a long hang time caused by filtering too many keys;
-         * 6. data.only_keys: to control whether values will be returned or
-         * only keys are returned. */
-        scanData data = {
-            .result = &result,
-            .db = c->db,
-            .o = o,
-            .type = opts->type,
-            .pattern = opts->use_pattern ? opts->pat : NULL,
-            .sampled = 0,
-            .only_keys = opts->only_keys,
-        };
-
-        do {
-            if (o == NULL) {
-                cursor = kvstoreScan(c->db->keys, cursor, -1, -1, keysScanCallback, NULL, &data);
-            } else {
-                cursor = hashtableScan(ht, cursor,
-                                       use_zset_item_refs ? zsetScanReferenceCallback : hashtableScanCallback, &data);
-            }
-        } while (cursor && maxiterations-- && data.sampled < opts->count);
-    } else if (o->type == OBJ_SET) {
-        char *str;
-        char buf[LONG_STR_SIZE];
-        size_t len;
-        int64_t llele;
-        setTypeIterator *si = setTypeInitIterator(o);
-        while (setTypeNext(si, &str, &len, &llele) != -1) {
-            if (str == NULL) {
-                len = ll2string(buf, sizeof(buf), llele);
-            }
-            char *key = str ? str : buf;
-            if (opts->use_pattern && !stringmatchlen(opts->pat, opts->patlen, key, len, 0)) {
-                continue;
-            }
-            sds item = sdsnewlen(key, len);
-            addScanDataItem(&result, (const char *)item, sdslen(item));
-        }
-        setTypeReleaseIterator(si);
-        cursor = 0;
-    } else if ((objectGetType(o) == OBJ_HASH || o->type == OBJ_ZSET) && o->encoding == OBJ_ENCODING_LISTPACK) {
-        unsigned char *zl = objectGetVal(o);
-        unsigned char *p = lpFirst(zl);
-        unsigned char *str;
-        int64_t len;
-        unsigned char intbuf[LP_INTBUF_SIZE];
-
-        while (p) {
-            str = lpGet(p, &len, intbuf);
-            /* point to the value */
-            p = lpNext(objectGetVal(o), p);
-            unsigned char *vptr = p;
-            /* Skip fields not visible in the current context */
-            long long expiry = hashTypeListpackGetExpiry(zl, vptr);
-            int is_valid = hashTypeListpackFieldIsValid(expiry);
-            p = lpNext(zl, vptr);
-            if (!is_valid) continue;
-            if (opts->use_pattern && !stringmatchlen(opts->pat, opts->patlen, (char *)str, len, 0)) {
-                continue;
-            }
-            /* add key object */
-            sds item = sdsnewlen(str, len);
-            addScanDataItem(&result, (const char *)item, sdslen(item));
-            /* add value object */
-            if (!opts->only_keys) {
-                str = lpGet(vptr, &len, intbuf);
-                item = sdsnewlen(str, len);
-                addScanDataItem(&result, (const char *)item, sdslen(item));
-            }
-        }
-        cursor = 0;
-    } else {
-        serverPanic("Not handled encoding in SCAN.");
-    }
+    /* We set the max number of iterations to ten times the specified
+     * COUNT, so if the hash table is in a pathological state (very
+     * sparsely populated) we avoid to block too much time at the cost
+     * of returning no or very few elements. The sampled limit is there
+     * in case we're working on a table with many keys filtered out by
+     * TYPE or MATCH, to prevent a long hang time. */
+    unsigned long maxiterations = (unsigned long)opts.count * 10UL;
+    scanData data = {
+        .result = &result,
+        .db = c->db,
+        .type = opts.type,
+        .pattern = opts.use_pattern ? opts.pat : NULL,
+        .sampled = 0,
+    };
+    do {
+        cursor = kvstoreScan(c->db->keys, cursor, -1, -1, keysScanCallback, NULL, &data);
+    } while (cursor && maxiterations-- && data.sampled < opts.count);
 
     /* Reply to the client. */
     addReplyArrayLen(c, 2);
-
     addReplyBulkLongLong(c, cursor);
-
-    if (use_zset_item_refs) {
-        addReplyArrayLen(c, (long)vectorLen(&result) * (opts->only_keys ? 1 : 2));
-        for (uint32_t i = 0; i < vectorLen(&result); i++) {
-            OrderedIndexItem *item = *(OrderedIndexItem **)vectorGet(&result, i);
-            const char *element;
-            size_t len;
-            orderedIndexItemGetElement(item, &element, &len);
-            addReplyBulkCBuffer(c, element, len);
-            if (opts->only_keys) continue;
-            char buf[MAX_LONG_DOUBLE_CHARS];
-            int score_len = ld2string(buf, sizeof(buf), orderedIndexItemGetScore(item), LD_STR_AUTO);
-            addReplyBulkCBuffer(c, buf, score_len);
-        }
-    } else {
-        addReplyArrayLen(c, vectorLen(&result));
-        for (uint32_t i = 0; i < vectorLen(&result); i++) {
-            stringRef *key = vectorGet(&result, i);
-            addReplyBulkCBuffer(c, key->buf, key->len);
-            if (free_callback) free_callback((sds)(key->buf));
-        }
+    addReplyArrayLen(c, vectorLen(&result));
+    for (uint32_t i = 0; i < vectorLen(&result); i++) {
+        stringRef *key = vectorGet(&result, i);
+        addReplyBulkCBuffer(c, key->buf, key->len);
     }
 
     vectorCleanup(&result);
-}
-
-void scanGenericCommand(client *c, robj *o, unsigned long long cursor) {
-    scanOptions opts;
-    int start_idx = (o == NULL) ? 2 : 3; /* Skip the key argument if needed. */
-    if (parseScanOptionsOrReply(c, o, start_idx, &opts) != C_OK) return;
-    scanGenericCommandWithOptions(c, o, cursor, &opts);
-}
-
-/* The SCAN command completely relies on scanGenericCommand. */
-void scanCommand(client *c) {
-    unsigned long long cursor;
-    if (parseScanCursorOrReply(c, objectGetVal(c->argv[1]), &cursor) == C_ERR) return;
-    scanGenericCommand(c, NULL, cursor);
 }
 
 void dbsizeCommand(client *c) {
@@ -1462,12 +1197,7 @@ void copyCommand(client *c) {
     robj *newobj;
     switch (o->type) {
     case OBJ_STRING: newobj = dupStringObject(o); break;
-    case OBJ_LIST: newobj = listTypeDup(o); break;
-    case OBJ_SET: newobj = setTypeDup(o); break;
-    case OBJ_ZSET: newobj = zsetDup(o); break;
-    case OBJ_HASH: newobj = hashTypeDup(o); break;
     case OBJ_STREAM: newobj = streamDup(o); break;
-    case OBJ_PATH_HASH: newobj = pathHashTypeDup(o); break;
     default: addReplyError(c, "unknown type object"); return;
     }
 
@@ -1533,15 +1263,6 @@ void scanDatabaseForDeletedKeys(serverDb *emptied, serverDb *replaced_with) {
     dictReleaseIterator(di);
 }
 
-/* Copy expiry tracking state from one DB to another.
- *
- * This copies the `expiry` array, which contains per-expiry-type
- * metadata such as the average TTL (for stats) and the active
- * expiry scan cursor. */
-static void copyDbExpiry(serverDb *target, const serverDb *source) {
-    memcpy(target->expiry, source->expiry, sizeof(target->expiry));
-}
-
 /* Swap two databases at runtime so that all clients will magically see
  * the new database even if already connected. Note that the client
  * structure c->db points to a given DB, so we need to be smarter and
@@ -1572,23 +1293,22 @@ int dbSwapDatabases(int id1, int id2) {
      * remain in the same DB they were. */
     db1->keys = db2->keys;
     db1->expires = db2->expires;
-    db1->keys_with_volatile_items = db2->keys_with_volatile_items;
-    copyDbExpiry(db1, db2);
-
+    db1->avg_ttl = db2->avg_ttl;
+    db1->expires_cursor = db2->expires_cursor;
 
     db2->keys = aux.keys;
     db2->expires = aux.expires;
-    db2->keys_with_volatile_items = aux.keys_with_volatile_items;
-    copyDbExpiry(db2, &aux);
+    db2->avg_ttl = aux.avg_ttl;
+    db2->expires_cursor = aux.expires_cursor;
 
-    /* Now we need to handle clients blocked on lists: as an effect
-     * of swapping the two DBs, a client that was waiting for list
+    /* Now we need to handle clients blocked on streams: as an effect
+     * of swapping the two DBs, a client that was waiting for stream
      * X in a given DB, may now actually be unblocked if X happens
      * to exist in the new version of the DB, after the swap.
      *
      * However normally we only do this check for efficiency reasons
-     * in dbAdd() when a list is created. So here we need to rescan
-     * the list of clients blocked on lists and signal lists as ready
+     * in dbAdd() when a stream is created. So here we need to rescan
+     * the list of clients blocked on streams and signal streams as ready
      * if needed. */
     scanDatabaseForReadyKeys(db1);
     scanDatabaseForReadyKeys(db2);
@@ -1650,13 +1370,6 @@ robj *setExpire(serverDb *db, robj *key, long long when) {
     long long old_when = objectGetExpire(val);
 
     robj *newval = objectSetExpire(val, when);
-    if (objectGetType(newval) == OBJ_HASH && hashTypeHasVolatileFields(newval)) {
-        /* Replace the pointer in the keys_with_volatile_items table without accessing the old pointer. */
-        int dict_index = 0;
-        hashtable *volatile_items_ht = kvstoreGetHashtable(db->keys_with_volatile_items, dict_index);
-        bool replaced = hashtableReplaceReallocatedEntry(volatile_items_ht, val, newval);
-        serverAssert(replaced);
-    }
     if (old_when != -1) {
         /* Val already had an expire field, so it was not reallocated. */
         serverAssert(newval == val);
@@ -1752,89 +1465,6 @@ void propagateDeletion(serverDb *db, robj *key, int lazy) {
     argv[1] = key;
 
     alsoPropagate(db->id, argv, 2);
-}
-
-#define EXPIRE_BULK_LIMIT ((size_t)1024) /* Maximum number of fields to active-expire (per replicated HDEL command */
-
-/* Propagate HDEL commands for deleted hash fields to AOF.
- *
- * This function builds and propagates a single HDEL command with multiple fields
- * for the given hash object `o`. It constructs the command using the field names, and sends it via alsoPropagate().
- * Returns how many fields where propagated */
-int propagateFieldsDeletion(serverDb *db, robj *o, size_t n_fields, robj *fields[]) {
-    robj *argv[EXPIRE_BULK_LIMIT + 2]; /* HDEL + key + fields */
-    if (n_fields > EXPIRE_BULK_LIMIT) n_fields = EXPIRE_BULK_LIMIT;
-
-    int argc = 0;
-    robj *keyobj = createStringObjectFromSds(objectGetKey(o));
-    argv[argc++] = shared.hdel; // HDEL command
-    argv[argc++] = keyobj;      // key name
-    for (size_t i = 0; i < n_fields; i++) {
-        // field to delete
-        argv[argc++] = fields[i];
-    }
-
-    alsoPropagate(db->id, argv, argc);
-    for (int i = 0; i < argc; i++) {
-        decrRefCount(argv[i]);
-    }
-    return n_fields;
-}
-
-/* Process expired fields for a hash delete them and propagate changes to replicas and AOF.
- *
- * This routine:
- *  - iteratively identifies expired hash fields from the volatile set (batching up to 1024 at a time)
- *  - deletes the expired fields
- *  - deletes the entire key if the hash becomes empty
- *  - propagates HDEL commands for deleted fields if the key remains, or DEL if the key is fully deleted
- *
- * Batching avoids large stack allocations while allowing max_entries to be arbitrarily large.
- * Returns the total number of expired fields removed. */
-size_t dbReclaimExpiredFields(robj *o, serverDb *db, mstime_t now, unsigned long max_entries) {
-    size_t total_expired = 0;
-    bool deleteKey = false;
-
-    while (max_entries > 0) {
-        /* Process in batches to avoid large stack allocations. */
-        unsigned long batch_size = max_entries > EXPIRE_BULK_LIMIT ? EXPIRE_BULK_LIMIT : max_entries;
-        robj *entries[EXPIRE_BULK_LIMIT];
-        size_t expired = hashTypeDeleteExpiredFields(o, now, batch_size, entries);
-        if (expired == 0) break;
-
-        /* Clean up volatile set if no more volatile fields remain */
-        if (!hashTypeHasVolatileFields(o)) {
-            dbUntrackKeyWithVolatileItems(db, o);
-        }
-
-        /* Check if key is now empty after removing expired fields */
-        deleteKey = hashTypeLength(o) == 0;
-
-        enterExecutionUnit(1, 0);
-        robj *keyobj = createStringObjectFromSds(objectGetKey(o));
-        /* Note that even though if might have been more efficient to only propagate del in case the key has no more items left,
-         * we must keep consistency in order to allow the replica to report hdel notifications before del. */
-        propagateFieldsDeletion(db, o, expired, entries);
-        notifyKeyspaceEvent(NOTIFY_EXPIRED, "hexpired", keyobj, db->id);
-        if (deleteKey) {
-            dbDelete(db, keyobj);
-            propagateDeletion(db, keyobj, server.lazyfree_lazy_expire);
-            notifyKeyspaceEvent(NOTIFY_GENERIC, "del", keyobj, db->id);
-            server.dirty++;
-        } else {
-            if (!hashTypeHasVolatileFields(o)) dbUntrackKeyWithVolatileItems(db, o);
-            server.dirty += (long long)expired;
-        }
-        signalModifiedKey(NULL, db, keyobj);
-        exitExecutionUnit();
-        postExecutionUnitOperations();
-        decrRefCount(keyobj);
-
-        total_expired += expired;
-        max_entries -= expired;
-        if (deleteKey) break; /* Stop if key was deleted */
-    }
-    return total_expired;
 }
 
 /* Use this instead of keyIsExpired if you already have the value object. */
@@ -2343,25 +1973,17 @@ void getKeysFreeResult(getKeysResult *result) {
 }
 
 /* Helper function to extract keys from following commands:
- * COMMAND [destkey] <num-keys> <key> [...] <key> [...] ... <options>
+ * COMMAND <num-keys> <key> [...] <key> [...] ... <options>
  *
  * eg:
- * ZUNION <num-keys> <key> <key> ... <key> <options>
- * ZUNIONSTORE <destkey> <num-keys> <key> <key> ... <key> <options>
+ * MSETEX <num-keys> <key> <value> ... <key> <value> <options>
  *
- * 'storeKeyOfs': destkey index, 0 means destkey not exists.
  * 'keyCountOfs': num-keys index.
  * 'firstKeyOfs': firstkey index.
- * 'keyStep': the interval of each key, usually this value is 1.
+ * 'keyStep': the interval of each key.
  *
  * The commands using this function have a fully defined keyspec, so returning flags isn't needed. */
-int genericGetKeys(int storeKeyOfs,
-                   int keyCountOfs,
-                   int firstKeyOfs,
-                   int keyStep,
-                   robj **argv,
-                   int argc,
-                   getKeysResult *result) {
+static int genericGetKeys(int keyCountOfs, int firstKeyOfs, int keyStep, robj **argv, int argc, getKeysResult *result) {
     int i, num;
     keyReference *keys;
 
@@ -2373,194 +1995,21 @@ int genericGetKeys(int storeKeyOfs,
         return 0;
     }
 
-    int numkeys = storeKeyOfs ? num + 1 : num;
-    keys = getKeysPrepareResult(result, numkeys);
-    result->numkeys = numkeys;
-
-    int keyIdx = 0;
-    /* If there's a destination key, put this first */
-    if (storeKeyOfs) {
-        keys[keyIdx].pos = storeKeyOfs;
-        keys[keyIdx].flags = 0;
-        keyIdx++;
-    }
+    keys = getKeysPrepareResult(result, num);
+    result->numkeys = num;
 
     /* Add all key positions for argv[firstKeyOfs...n] to keys[] */
     for (i = 0; i < num; i++) {
-        keys[keyIdx].pos = firstKeyOfs + (i * keyStep);
-        keys[keyIdx].flags = 0;
-        keyIdx++;
+        keys[i].pos = firstKeyOfs + (i * keyStep);
+        keys[i].flags = 0;
     }
 
     return result->numkeys;
-}
-
-int sintercardGetKeys(struct serverCommand *cmd, robj **argv, int argc, getKeysResult *result) {
-    UNUSED(cmd);
-    return genericGetKeys(0, 1, 2, 1, argv, argc, result);
 }
 
 int msetexGetKeys(struct serverCommand *cmd, robj **argv, int argc, getKeysResult *result) {
     UNUSED(cmd);
-    return genericGetKeys(0, 1, 2, 2, argv, argc, result);
-}
-
-int zunionInterDiffStoreGetKeys(struct serverCommand *cmd, robj **argv, int argc, getKeysResult *result) {
-    UNUSED(cmd);
-    return genericGetKeys(1, 2, 3, 1, argv, argc, result);
-}
-
-int zunionInterDiffGetKeys(struct serverCommand *cmd, robj **argv, int argc, getKeysResult *result) {
-    UNUSED(cmd);
-    return genericGetKeys(0, 1, 2, 1, argv, argc, result);
-}
-
-int lmpopGetKeys(struct serverCommand *cmd, robj **argv, int argc, getKeysResult *result) {
-    UNUSED(cmd);
-    return genericGetKeys(0, 1, 2, 1, argv, argc, result);
-}
-
-int blmpopGetKeys(struct serverCommand *cmd, robj **argv, int argc, getKeysResult *result) {
-    UNUSED(cmd);
-    return genericGetKeys(0, 2, 3, 1, argv, argc, result);
-}
-
-int zmpopGetKeys(struct serverCommand *cmd, robj **argv, int argc, getKeysResult *result) {
-    UNUSED(cmd);
-    return genericGetKeys(0, 1, 2, 1, argv, argc, result);
-}
-
-int bzmpopGetKeys(struct serverCommand *cmd, robj **argv, int argc, getKeysResult *result) {
-    UNUSED(cmd);
-    return genericGetKeys(0, 2, 3, 1, argv, argc, result);
-}
-
-/* Helper function to extract keys from the SORT RO command.
- *
- * SORT_RO <sort-key>
- *
- * The second argument of SORT_RO is always a key, however an arbitrary number of
- * keys may be accessed while doing the sort (the BY and GET args), so the
- * key-spec declares incomplete keys which is why we have to provide a concrete
- * implementation to fetch the keys.
- *
- * This command declares incomplete keys, so the flags are correctly set for this function */
-int sortROGetKeys(struct serverCommand *cmd, robj **argv, int argc, getKeysResult *result) {
-    keyReference *keys;
-    UNUSED(cmd);
-    UNUSED(argv);
-    UNUSED(argc);
-
-    keys = getKeysPrepareResult(result, 1);
-    keys[0].pos = 1; /* <sort-key> is always present. */
-    keys[0].flags = CMD_KEY_RO | CMD_KEY_ACCESS;
-    result->numkeys = 1;
-    return result->numkeys;
-}
-
-/* Helper function to extract keys from the SORT command.
- *
- * SORT <sort-key> ... STORE <store-key> ...
- *
- * The first argument of SORT is always a key, however a list of options
- * follow in SQL-alike style. Here we parse just the minimum in order to
- * correctly identify keys in the "STORE" option.
- *
- * This command declares incomplete keys, so the flags are correctly set for this function */
-int sortGetKeys(struct serverCommand *cmd, robj **argv, int argc, getKeysResult *result) {
-    int i, j, num, found_store = 0;
-    keyReference *keys;
-    UNUSED(cmd);
-
-    num = 0;
-    keys = getKeysPrepareResult(result, 2); /* Alloc 2 places for the worst case. */
-    keys[num].pos = 1;                      /* <sort-key> is always present. */
-    keys[num++].flags = CMD_KEY_RO | CMD_KEY_ACCESS;
-
-    /* Search for STORE option. By default we consider options to don't
-     * have arguments, so if we find an unknown option name we scan the
-     * next. However there are options with 1 or 2 arguments, so we
-     * provide a list here in order to skip the right number of args. */
-    struct {
-        char *name;
-        int skip;
-    } skiplist[] = {
-        {"limit", 2},
-        {"get", 1},
-        {"by", 1},
-        {NULL, 0} /* End of elements. */
-    };
-
-    for (i = 2; i < argc; i++) {
-        for (j = 0; skiplist[j].name != NULL; j++) {
-            if (!strcasecmp(objectGetVal(argv[i]), skiplist[j].name)) {
-                i += skiplist[j].skip;
-                break;
-            } else if (!strcasecmp(objectGetVal(argv[i]), "store") && i + 1 < argc) {
-                /* Note: we don't increment "num" here and continue the loop
-                 * to be sure to process the *last* "STORE" option if multiple
-                 * ones are provided. This is same behavior as SORT. */
-                found_store = 1;
-                keys[num].pos = i + 1; /* <store-key> */
-                keys[num].flags = CMD_KEY_OW | CMD_KEY_UPDATE;
-                /* Skip the destination. It is a key name, so it must never be
-                 * examined as an option: a key that spells one would hide the
-                 * later STORE clause that SORT actually writes to. */
-                i++;
-                break;
-            }
-        }
-    }
-    result->numkeys = num + found_store;
-    return result->numkeys;
-}
-
-/* Helper function to extract keys from following commands:
- * GEORADIUS key x y radius unit [WITHDIST] [WITHHASH] [WITHCOORD] [ASC|DESC]
- *                             [COUNT count] [STORE key|STOREDIST key]
- * GEORADIUSBYMEMBER key member radius unit ... options ...
- *
- * Because repeated STORE/STOREDIST options are accepted and the last one wins,
- * the static keyword key-specs (which match the first STORE) cannot identify
- * the effective destination. The key-specs are therefore marked VARIABLE_FLAGS
- * so this helper is used by both cluster routing and ACL key extraction. As a
- * result it must report accurate per-key flags matching the key-specs:
- * the source key is read-only access, the (last) store key is overwrite/update. */
-int georadiusGetKeys(struct serverCommand *cmd, robj **argv, int argc, getKeysResult *result) {
-    int i, num;
-    keyReference *keys;
-    UNUSED(cmd);
-
-    /* Check for the presence of the stored key in the command */
-    int stored_key = -1;
-    for (i = 5; i < argc; i++) {
-        char *arg = objectGetVal(argv[i]);
-        /* For the case when user specifies both "store" and "storedist" options, the
-         * second key specified would override the first key. This behavior is kept
-         * the same as in georadiusCommand method.
-         */
-        if ((!strcasecmp(arg, "store") || !strcasecmp(arg, "storedist")) && ((i + 1) < argc)) {
-            stored_key = i + 1;
-            i++;
-        }
-    }
-    num = 1 + (stored_key == -1 ? 0 : 1);
-
-    /* Keys in the command come from two places:
-     * argv[1] = key,
-     * argv[5...n] = stored key if present
-     */
-    keys = getKeysPrepareResult(result, num);
-
-    /* Add all key positions to keys[] */
-    keys[0].pos = 1;
-    keys[0].flags = CMD_KEY_RO | CMD_KEY_ACCESS;
-    if (num > 1) {
-        keys[1].pos = stored_key;
-        keys[1].flags = CMD_KEY_OW | CMD_KEY_UPDATE;
-    }
-    result->numkeys = num;
-    return num;
+    return genericGetKeys(1, 2, 2, argv, argc, result);
 }
 
 /* XREAD [BLOCK <milliseconds>] [COUNT <count>] [GROUP <groupname> <ttl>]
@@ -2633,42 +2082,6 @@ int setGetKeys(struct serverCommand *cmd, robj **argv, int argc, getKeysResult *
     }
 
     keys[0].flags = CMD_KEY_OW | CMD_KEY_UPDATE;
-    return 1;
-}
-
-/* Helper function to extract keys from the BITFIELD command, which may be
- * read-only if the BITFIELD GET subcommand is used. */
-int bitfieldGetKeys(struct serverCommand *cmd, robj **argv, int argc, getKeysResult *result) {
-    keyReference *keys;
-    int readonly = 1;
-    UNUSED(cmd);
-
-    keys = getKeysPrepareResult(result, 1);
-    keys[0].pos = 1; /* We always know the position */
-    result->numkeys = 1;
-
-    for (int i = 2; i < argc; i++) {
-        int remargs = argc - i - 1; /* Remaining args other than current. */
-        char *arg = objectGetVal(argv[i]);
-        if (!strcasecmp(arg, "get") && remargs >= 2) {
-            i += 2;
-        } else if ((!strcasecmp(arg, "set") || !strcasecmp(arg, "incrby")) && remargs >= 3) {
-            readonly = 0;
-            i += 3;
-            break;
-        } else if (!strcasecmp(arg, "overflow") && remargs >= 1) {
-            i += 1;
-        } else {
-            readonly = 0; /* Syntax error. safer to assume non-RO. */
-            break;
-        }
-    }
-
-    if (readonly) {
-        keys[0].flags = CMD_KEY_RO | CMD_KEY_ACCESS;
-    } else {
-        keys[0].flags = CMD_KEY_RW | CMD_KEY_ACCESS | CMD_KEY_UPDATE;
-    }
     return 1;
 }
 

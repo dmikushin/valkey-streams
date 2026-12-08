@@ -80,113 +80,25 @@ start_server {tags {"aofrw external:skip"} overrides {aof-use-rdb-preamble no}} 
     }
 
     foreach d {string int} {
-        foreach e {listpack quicklist} {
-            test "AOF rewrite of list with $e encoding, $d data" {
-                r flushall
-                if {$e eq {listpack}} {
-                    r config set list-max-listpack-size -2
-                    set len 10
+        test "AOF rewrite of stream with $d data" {
+            r flushall
+            for {set j 0} {$j < 1000} {incr j} {
+                if {$d eq {string}} {
+                    set data [randstring 0 16 alpha]
                 } else {
-                    r config set list-max-listpack-size 10
-                    set len 1000
+                    set data [randomInt 4000000000]
                 }
-                for {set j 0} {$j < $len} {incr j} {
-                    if {$d eq {string}} {
-                        set data [randstring 0 16 alpha]
-                    } else {
-                        set data [randomInt 4000000000]
-                    }
-                    r lpush key $data
-                }
-                assert_equal [r object encoding key] $e
-                set d1 [debug_digest]
-                r bgrewriteaof
-                waitForBgrewriteaof r
-                r debug loadaof
-                set d2 [debug_digest]
-                if {$d1 ne $d2} {
-                    error "assertion:$d1 is not equal to $d2"
-                }
+                r xadd key * field $data
             }
-        }
-    }
-
-    foreach d {string int} {
-        foreach e {intset hashtable} {
-            test "AOF rewrite of set with $e encoding, $d data" {
-                r flushall
-                if {$e eq {intset}} {set len 10} else {set len 1000}
-                for {set j 0} {$j < $len} {incr j} {
-                    if {$d eq {string}} {
-                        set data [randstring 0 16 alpha]
-                    } else {
-                        set data [randomInt 4000000000]
-                    }
-                    r sadd key $data
-                }
-                if {$d ne {string}} {
-                    assert_equal [r object encoding key] $e
-                }
-                set d1 [debug_digest]
-                r bgrewriteaof
-                waitForBgrewriteaof r
-                r debug loadaof
-                set d2 [debug_digest]
-                if {$d1 ne $d2} {
-                    error "assertion:$d1 is not equal to $d2"
-                }
-            }
-        }
-    }
-
-    foreach d {string int} {
-        foreach e {listpack hashtable} {
-            test "AOF rewrite of hash with $e encoding, $d data" {
-                r flushall
-                if {$e eq {listpack}} {set len 10} else {set len 1000}
-                for {set j 0} {$j < $len} {incr j} {
-                    if {$d eq {string}} {
-                        set data [randstring 0 16 alpha]
-                    } else {
-                        set data [randomInt 4000000000]
-                    }
-                    r hset key $data $data
-                }
-                assert_equal [r object encoding key] $e
-                set d1 [debug_digest]
-                r bgrewriteaof
-                waitForBgrewriteaof r
-                r debug loadaof
-                set d2 [debug_digest]
-                if {$d1 ne $d2} {
-                    error "assertion:$d1 is not equal to $d2"
-                }
-            }
-        }
-    }
-
-    foreach d {string int} {
-        foreach e {listpack btree} {
-            test "AOF rewrite of zset with $e encoding, $d data" {
-                r flushall
-                if {$e eq {listpack}} {set len 10} else {set len 1000}
-                for {set j 0} {$j < $len} {incr j} {
-                    if {$d eq {string}} {
-                        set data [randstring 0 16 alpha]
-                    } else {
-                        set data [randomInt 4000000000]
-                    }
-                    r zadd key [expr rand()] $data
-                }
-                assert_equal [r object encoding key] $e
-                set d1 [debug_digest]
-                r bgrewriteaof
-                waitForBgrewriteaof r
-                r debug loadaof
-                set d2 [debug_digest]
-                if {$d1 ne $d2} {
-                    error "assertion:$d1 is not equal to $d2"
-                }
+            r xgroup create key group 0
+            r xreadgroup group group consumer count 10 streams key >
+            set d1 [debug_digest]
+            r bgrewriteaof
+            waitForBgrewriteaof r
+            r debug loadaof
+            set d2 [debug_digest]
+            if {$d1 ne $d2} {
+                error "assertion:$d1 is not equal to $d2"
             }
         }
     }

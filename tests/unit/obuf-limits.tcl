@@ -125,14 +125,14 @@ start_server {tags {"obuf-limits external:skip logreqres:skip"}} {
         # Total size of all items must be more than 100k
         set item [string repeat "x" 1000]
         for {set i 0} {$i < 150} {incr i} {
-            r lpush mylist $item
+            r xadd mylist * f $item
         }
         set orig_mem [s used_memory]
         # Set client name and get all items
         set rd [valkey_deferring_client]
         $rd client setname mybiglist
         assert {[$rd read] eq "OK"}
-        $rd lrange mylist 0 -1
+        $rd xrange mylist - +
         $rd flush
         after 100
 
@@ -193,7 +193,7 @@ start_server {tags {"obuf-limits external:skip logreqres:skip"}} {
         # Total size of all items must be more than 100k
         set item [string repeat "x" 1000]
         for {set i 0} {$i < 150} {incr i} {
-            r lpush mylist2 $item
+            r xadd mylist2 * f $item
         }
 
         # Output buffer limit is enforced during executing transaction
@@ -202,7 +202,7 @@ start_server {tags {"obuf-limits external:skip logreqres:skip"}} {
         r multi
         r set k2 v2
         r get k2
-        r lrange mylist2 0 -1
+        r xrange mylist2 - +
         r set k3 v3
         r del k1
         catch {[r exec]} e
@@ -215,14 +215,6 @@ start_server {tags {"obuf-limits external:skip logreqres:skip"}} {
         assert_equal {} [r get k1]
         assert_equal "v2" [r get k2]
         assert_equal "v3" [r get k3]
-    }
-
-    test "Obuf limit, HRANDFIELD with huge count stopped mid-run" {
-        r config set client-output-buffer-limit {normal 1000000 0 0}
-        r hset myhash a b
-        catch {r hrandfield myhash -999999999} e
-        assert_match "*I/O error*" $e
-        reconnect
     }
 
     test "Obuf limit, KEYS stopped mid-run" {

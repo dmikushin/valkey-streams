@@ -34,13 +34,10 @@
 
 #include "hashtable.h"
 #include "server.h"
-#include "ordered_index.h"
 #include "lzf.h" /* LZF compression library */
-#include "zipmap.h"
 #include "endianconv.h"
 #include "fpconv_dtoa.h"
 #include "stream.h"
-#include "intset.h" /* Compact integer set structure */
 #include "bio.h"
 #include "zmalloc.h"
 #include "compression.h"
@@ -667,121 +664,13 @@ robj *rdbLoadEncodedStringObject(rio *rdb) {
     return rdbGenericLoadStringObject(rdb, RDB_LOAD_ENC, NULL);
 }
 
-/* Save a double value. Doubles are saved as strings prefixed by an unsigned
- * 8 bit integer specifying the length of the representation.
- * This 8 bit integer has special values in order to specify the following
- * conditions:
- * 253: not a number
- * 254: + inf
- * 255: - inf
- */
-ssize_t rdbSaveDoubleValue(rio *rdb, double val) {
-    unsigned char buf[128];
-    int len;
-
-    if (isnan(val)) {
-        buf[0] = 253;
-        len = 1;
-    } else if (!isfinite(val)) {
-        len = 1;
-        buf[0] = (val < 0) ? 255 : 254;
-    } else {
-        long long lvalue;
-        /* Integer printing function is much faster, check if we can safely use it. */
-        if (double2ll(val, &lvalue))
-            ll2string((char *)buf + 1, sizeof(buf) - 1, lvalue);
-        else {
-            const int dlen = fpconv_dtoa(val, (char *)buf + 1);
-            buf[dlen + 1] = '\0';
-        }
-        buf[0] = strlen((char *)buf + 1);
-        len = buf[0] + 1;
-    }
-    return rdbWriteRaw(rdb, buf, len);
-}
-
-/* For information about double serialization check rdbSaveDoubleValue() */
-int rdbLoadDoubleValue(rio *rdb, double *val) {
-    char buf[256];
-    unsigned char len;
-
-    if (rioRead(rdb, &len, 1) == 0) return -1;
-    switch (len) {
-    case 255: *val = R_NegInf; return 0;
-    case 254: *val = R_PosInf; return 0;
-    case 253: *val = R_Nan; return 0;
-    default:
-        if (rioRead(rdb, buf, len) == 0) return -1;
-        buf[len] = '\0';
-        if (sscanf(buf, "%lg", val) != 1) return -1;
-        return 0;
-    }
-}
-
-/* Saves a double for RDB 8 or greater, where IE754 binary64 format is assumed.
- * We just make sure the integer is always stored in little endian; otherwise,
- * the value is copied verbatim from memory to disk.
- *
- * Return -1 on error, the size of the serialized value on success. */
-int rdbSaveBinaryDoubleValue(rio *rdb, double val) {
-    memrev64ifbe(&val);
-    return rdbWriteRaw(rdb, &val, sizeof(val));
-}
-
-/* Loads a double from RDB 8 or greater. See rdbSaveBinaryDoubleValue() for
- * more info. On error -1 is returned; otherwise, 0. */
-int rdbLoadBinaryDoubleValue(rio *rdb, double *val) {
-    if (rioRead(rdb, val, sizeof(*val)) == 0) return -1;
-    memrev64ifbe(val);
-    return 0;
-}
-
-/* Return the RDB object type to use for saving object "o", or -1 if the object
- * can't be represented in the given RDB version (only for older RDB). */
-int rdbGetObjectType(robj *o, int rdbver) {
+/* Return the RDB object type to use for saving object "o". */
+int rdbGetObjectType(robj *o) {
     switch (objectGetType(o)) {
     case OBJ_STRING: return RDB_TYPE_STRING;
-    case OBJ_LIST:
-        if (objectGetEncoding(o) == OBJ_ENCODING_QUICKLIST || objectGetEncoding(o) == OBJ_ENCODING_LISTPACK)
-            return RDB_TYPE_LIST_QUICKLIST_2;
-        else
-            serverPanic("Unknown list encoding");
-    case OBJ_SET:
-        if (objectGetEncoding(o) == OBJ_ENCODING_INTSET)
-            return RDB_TYPE_SET_INTSET;
-        else if (objectGetEncoding(o) == OBJ_ENCODING_HASHTABLE)
-            return RDB_TYPE_SET;
-        else if (objectGetEncoding(o) == OBJ_ENCODING_LISTPACK)
-            return RDB_TYPE_SET_LISTPACK;
-        else
-            serverPanic("Unknown set encoding");
-    case OBJ_ZSET:
-        if (objectGetEncoding(o) == OBJ_ENCODING_LISTPACK)
-            return RDB_TYPE_ZSET_LISTPACK;
-        else if (objectGetEncoding(o) == OBJ_ENCODING_BTREE)
-            return RDB_TYPE_ZSET_2;
-        else
-            serverPanic("Unknown sorted set encoding");
-    case OBJ_HASH:
-        if (hashTypeHasVolatileFields(o)) {
-            /* Field TTLs need a TTL-capable RDB type: HASH_2 triplets for
-             * RDB 80 (9.0) and newer targets, regardless of the in-memory
-             * encoding; older targets can't store them. */
-            if (rdbver >= 80) return RDB_TYPE_HASH_2;
-            return -1; /* can't be stored in old RDB */
-        }
-        if (objectGetEncoding(o) == OBJ_ENCODING_LISTPACK) return RDB_TYPE_HASH_LISTPACK;
-        if (objectGetEncoding(o) == OBJ_ENCODING_HASHTABLE) return RDB_TYPE_HASH;
-        serverPanic("Unknown hash encoding");
     case OBJ_STREAM: return RDB_TYPE_STREAM_LISTPACKS_3;
-    case OBJ_PATH_HASH:
-        if (rdbver >= 81)
-            return RDB_TYPE_PATH_HASH;
-        else
-            return -1; /* can't be stored in old RDB */
     default: serverPanic("Unknown object type");
     }
-    return -1; /* avoid warning */
 }
 
 /* Use rdbLoadType() to load a TYPE in RDB format, but returns -1 if the
@@ -895,195 +784,12 @@ ssize_t rdbSaveStreamConsumers(rio *rdb, streamCG *cg) {
 
 /* Save an Object.
  * Returns -1 on error, number of bytes written on success. */
-ssize_t rdbSaveObject(rio *rdb, robj *o, unsigned char rdbtype) {
+ssize_t rdbSaveObject(rio *rdb, robj *o) {
     ssize_t n = 0, nwritten = 0;
     if (objectGetType(o) == OBJ_STRING) {
         /* Save a string value */
         if ((n = rdbSaveStringObject(rdb, o)) == -1) return -1;
         nwritten += n;
-    } else if (objectGetType(o) == OBJ_LIST) {
-        /* Save a list value */
-        if (objectGetEncoding(o) == OBJ_ENCODING_QUICKLIST) {
-            quicklist *ql = objectGetVal(o);
-            quicklistNode *node = ql->head;
-
-            if ((n = rdbSaveLen(rdb, ql->len)) == -1) return -1;
-            nwritten += n;
-
-            while (node) {
-                if ((n = rdbSaveLen(rdb, node->container)) == -1) return -1;
-                nwritten += n;
-
-                if (quicklistNodeIsCompressed(node)) {
-                    void *data;
-                    size_t compress_len = quicklistGetLzf(node, &data);
-                    if ((n = rdbSaveLzfBlob(rdb, data, compress_len, node->sz)) == -1) return -1;
-                    nwritten += n;
-                } else {
-                    if ((n = rdbSaveRawString(rdb, node->entry, node->sz)) == -1) return -1;
-                    nwritten += n;
-                }
-                node = node->next;
-            }
-        } else if (objectGetEncoding(o) == OBJ_ENCODING_LISTPACK) {
-            unsigned char *lp = objectGetVal(o);
-
-            /* Save list listpack as a fake quicklist that only has a single node. */
-            if ((n = rdbSaveLen(rdb, 1)) == -1) return -1;
-            nwritten += n;
-            if ((n = rdbSaveLen(rdb, QUICKLIST_NODE_CONTAINER_PACKED)) == -1) return -1;
-            nwritten += n;
-            if ((n = rdbSaveRawString(rdb, lp, lpBytes(lp))) == -1) return -1;
-            nwritten += n;
-        } else {
-            serverPanic("Unknown list encoding");
-        }
-    } else if (objectGetType(o) == OBJ_SET) {
-        /* Save a set value */
-        if (objectGetEncoding(o) == OBJ_ENCODING_HASHTABLE) {
-            hashtable *set = objectGetVal(o);
-
-            if ((n = rdbSaveLen(rdb, hashtableSize(set))) == -1) {
-                return -1;
-            }
-            nwritten += n;
-
-            hashtableIterator iterator;
-            hashtableInitIterator(&iterator, set, 0);
-            void *next;
-            while (hashtableNext(&iterator, &next)) {
-                sds ele = next;
-                if ((n = rdbSaveRawString(rdb, (unsigned char *)ele, sdslen(ele))) == -1) {
-                    hashtableCleanupIterator(&iterator);
-                    return -1;
-                }
-                nwritten += n;
-            }
-            hashtableCleanupIterator(&iterator);
-        } else if (objectGetEncoding(o) == OBJ_ENCODING_INTSET) {
-            size_t l = intsetBlobLen((intset *)objectGetVal(o));
-
-            if ((n = rdbSaveRawString(rdb, objectGetVal(o), l)) == -1) return -1;
-            nwritten += n;
-        } else if (objectGetEncoding(o) == OBJ_ENCODING_LISTPACK) {
-            size_t l = lpBytes((unsigned char *)objectGetVal(o));
-            if ((n = rdbSaveRawString(rdb, objectGetVal(o), l)) == -1) return -1;
-            nwritten += n;
-        } else {
-            serverPanic("Unknown set encoding");
-        }
-    } else if (objectGetType(o) == OBJ_ZSET) {
-        /* Save a sorted set value */
-        if (objectGetEncoding(o) == OBJ_ENCODING_LISTPACK) {
-            size_t l = lpBytes((unsigned char *)objectGetVal(o));
-
-            if ((n = rdbSaveRawString(rdb, objectGetVal(o), l)) == -1) return -1;
-            nwritten += n;
-        } else if (objectGetEncoding(o) == OBJ_ENCODING_BTREE) {
-            zset *zs = objectGetVal(o);
-
-            if ((n = rdbSaveLen(rdb, orderedIndexLength(zs->oi))) == -1) return -1;
-            nwritten += n;
-
-            /* We save the elements from the greatest to the smallest
-             * (that's trivial since the elements are already ordered in
-             * the ordered index): this improves the load process, since
-             * the next loaded element will always be the smaller, so
-             * adding to the ordered index will always immediately stop
-             * at the head, making the insertion O(1) instead of O(log(N)). */
-            OrderedIndexIterator iter;
-            orderedIndexInitIterator(&iter, zs->oi);
-            OrderedIndexItem *item;
-            while ((item = orderedIndexPrev(&iter)) != NULL) {
-                const char *ele;
-                size_t ele_len;
-                orderedIndexItemGetElement(item, &ele, &ele_len);
-                if ((n = rdbSaveRawString(rdb, (unsigned char *)ele, ele_len)) == -1) {
-                    return -1;
-                }
-                nwritten += n;
-                if ((n = rdbSaveBinaryDoubleValue(rdb, orderedIndexItemGetScore(item))) == -1) return -1;
-                nwritten += n;
-            }
-        } else {
-            serverPanic("Unknown sorted set encoding");
-        }
-    } else if (objectGetType(o) == OBJ_HASH) {
-        /* Save a hash value */
-        if (objectGetEncoding(o) == OBJ_ENCODING_LISTPACK && rdbtype == RDB_TYPE_HASH_2) {
-            /* A listpack hash with field TTLs: write the field/value/expiry
-             * triplet format without converting the in-memory object. */
-            unsigned char *zl = objectGetVal(o);
-            unsigned char field_intbuf[LP_INTBUF_SIZE], value_intbuf[LP_INTBUF_SIZE];
-
-            if ((n = rdbSaveLen(rdb, hashTypeLength(o))) == -1) return -1;
-            nwritten += n;
-
-            unsigned char *p = lpFirst(zl);
-            while (p) {
-                int64_t flen, vlen;
-                unsigned char *field = lpGet(p, &flen, field_intbuf);
-                unsigned char *vptr = lpNext(zl, p);
-                serverAssert(vptr != NULL);
-                unsigned char *value = lpGet(vptr, &vlen, value_intbuf);
-                long long expiry = hashTypeListpackGetExpiry(zl, vptr);
-
-                if ((n = rdbSaveRawString(rdb, field, flen)) == -1) return -1;
-                nwritten += n;
-                if ((n = rdbSaveRawString(rdb, value, vlen)) == -1) return -1;
-                nwritten += n;
-                if ((n = rdbSaveMillisecondTime(rdb, expiry)) == -1) return -1;
-                nwritten += n;
-
-                p = lpNext(zl, vptr);
-            }
-        } else if (objectGetEncoding(o) == OBJ_ENCODING_LISTPACK) {
-            size_t l = lpBytes((unsigned char *)objectGetVal(o));
-
-            if ((n = rdbSaveRawString(rdb, objectGetVal(o), l)) == -1) return -1;
-            nwritten += n;
-        } else if (objectGetEncoding(o) == OBJ_ENCODING_HASHTABLE) {
-            serverAssert(rdbtype == RDB_TYPE_HASH || rdbtype == RDB_TYPE_HASH_2);
-            hashtable *ht = objectGetVal(o);
-
-            if ((n = rdbSaveLen(rdb, hashtableSize(ht))) == -1) {
-                return -1;
-            }
-            nwritten += n;
-            /* check if need to add expired time for the hash fields */
-            bool add_expiry = (rdbtype == RDB_TYPE_HASH_2);
-            hashtableIterator iter;
-            hashtableInitIterator(&iter, ht, HASHTABLE_ITER_SKIP_VALIDATION);
-            void *next;
-            while (hashtableNext(&iter, &next)) {
-                sds field = entryGetField(next);
-                size_t value_len;
-                unsigned char *value = (unsigned char *)entryGetValue(next, &value_len);
-
-                if ((n = rdbSaveRawString(rdb, (unsigned char *)field, sdslen(field))) == -1) {
-                    hashtableCleanupIterator(&iter);
-                    return -1;
-                }
-                nwritten += n;
-                if ((n = rdbSaveRawString(rdb, value, value_len)) == -1) {
-                    hashtableCleanupIterator(&iter);
-                    return -1;
-                }
-                nwritten += n;
-                if (add_expiry) {
-                    long long expiry = entryGetExpiry(next);
-                    if ((n = rdbSaveMillisecondTime(rdb, expiry)) == -1) {
-                        hashtableCleanupIterator(&iter);
-                        return -1;
-                    }
-                    nwritten += n;
-                }
-            }
-            hashtableCleanupIterator(&iter);
-
-        } else {
-            serverPanic("Unknown hash encoding");
-        }
     } else if (objectGetType(o) == OBJ_STREAM) {
         /* Store how many listpacks we have inside the radix tree. */
         stream *s = objectGetVal(o);
@@ -1194,53 +900,6 @@ ssize_t rdbSaveObject(rio *rdb, robj *o, unsigned char rdbtype) {
             }
             raxStop(&ri);
         }
-    } else if (objectGetType(o) == OBJ_PATH_HASH) {
-        pathHashObject *path_hash = objectGetVal(o);
-        if ((n = rdbSaveLen(rdb, raxSize(path_hash->index))) == -1) return -1;
-        nwritten += n;
-
-        raxIterator paths;
-        raxStart(&paths, path_hash->index);
-        raxSeek(&paths, "^", NULL, 0);
-        while (raxNext(&paths)) {
-            robj *payload = paths.data;
-            if ((n = rdbSaveRawString(rdb, paths.key, paths.key_len)) == -1) {
-                raxStop(&paths);
-                return -1;
-            }
-            nwritten += n;
-            if ((n = rdbSaveLen(rdb, hashTypeLength(payload))) == -1) {
-                raxStop(&paths);
-                return -1;
-            }
-            nwritten += n;
-
-            hashTypeIterator fields;
-            hashTypeInitIterator(payload, &fields);
-            while (hashTypeNext(&fields) != C_ERR) {
-                sds field = hashTypeCurrentObjectNewSds(&fields, OBJ_HASH_FIELD);
-                sds value = hashTypeCurrentObjectNewSds(&fields, OBJ_HASH_VALUE);
-                ssize_t field_bytes = rdbSaveRawString(rdb, (unsigned char *)field, sdslen(field));
-                if (field_bytes == -1) {
-                    sdsfree(field);
-                    sdsfree(value);
-                    hashTypeResetIterator(&fields);
-                    raxStop(&paths);
-                    return -1;
-                }
-                ssize_t value_bytes = rdbSaveRawString(rdb, (unsigned char *)value, sdslen(value));
-                sdsfree(field);
-                sdsfree(value);
-                if (value_bytes == -1) {
-                    hashTypeResetIterator(&fields);
-                    raxStop(&paths);
-                    return -1;
-                }
-                nwritten += field_bytes + value_bytes;
-            }
-            hashTypeResetIterator(&fields);
-        }
-        raxStop(&paths);
     } else {
         serverPanic("Unknown object type");
     }
@@ -1252,9 +911,7 @@ ssize_t rdbSaveObject(rio *rdb, robj *o, unsigned char rdbtype) {
  * this length with very little changes to the code. In the future
  * we could switch to a faster solution. */
 size_t rdbSavedObjectLen(robj *o) {
-    int rdbtype = rdbGetObjectType(o, RDB_VERSION);
-    serverAssert(rdbtype != -1);
-    ssize_t len = rdbSaveObject(NULL, o, rdbtype);
+    ssize_t len = rdbSaveObject(NULL, o);
     serverAssertWithInfo(NULL, o, len != -1);
     return len;
 }
@@ -1262,7 +919,7 @@ size_t rdbSavedObjectLen(robj *o) {
 /* Save a key-value pair, with expire time, type, key, value.
  * On error -1 is returned.
  * On success if the key was actually saved 1 is returned. */
-int rdbSaveKeyValuePair(rio *rdb, robj *key, robj *val, long long expiretime, int dbid, int rdbver) {
+int rdbSaveKeyValuePair(rio *rdb, robj *key, robj *val, long long expiretime) {
     int savelru = server.maxmemory_policy & MAXMEMORY_FLAG_LRU;
     int savelfu = server.maxmemory_policy & MAXMEMORY_FLAG_LFU;
 
@@ -1294,19 +951,9 @@ int rdbSaveKeyValuePair(rio *rdb, robj *key, robj *val, long long expiretime, in
     }
 
     /* Save type, key, value */
-    int rdbtype = rdbGetObjectType(val, rdbver);
-    if (rdbtype == -1) {
-        if (server.hide_user_data_from_log) {
-            serverLog(LL_WARNING, "Can't store key (db %d) in RDB version %d", dbid, rdbver);
-        } else {
-            serverLog(LL_WARNING, "Can't store key '%s' (db %d) in RDB version %d",
-                      (char *)objectGetVal(key), dbid, rdbver);
-        }
-        return -1;
-    }
-    if (rdbSaveType(rdb, rdbtype) == -1) return -1;
+    if (rdbSaveType(rdb, rdbGetObjectType(val)) == -1) return -1;
     if (rdbSaveStringObject(rdb, key) == -1) return -1;
-    if (rdbSaveObject(rdb, val, rdbtype) == -1) return -1;
+    if (rdbSaveObject(rdb, val) == -1) return -1;
 
     /* Delay return if required (for testing) */
     if (server.rdb_key_save_delay) debugDelay(server.rdb_key_save_delay);
@@ -1372,7 +1019,7 @@ int rdbSaveInfoAuxFields(rio *rdb, int rdbflags) {
     return 1;
 }
 
-ssize_t rdbSaveDb(rio *rdb, int dbid, int rdbflags, int rdbver, long *key_counter) {
+ssize_t rdbSaveDb(rio *rdb, int dbid, int rdbflags, long *key_counter) {
     ssize_t written = 0;
     ssize_t res;
     kvstoreIterator *kvs_it = NULL;
@@ -1406,7 +1053,7 @@ ssize_t rdbSaveDb(rio *rdb, int dbid, int rdbflags, int rdbver, long *key_counte
 
         initStaticStringObject(key, keystr);
         expire = objectGetExpire(o);
-        if ((res = rdbSaveKeyValuePair(rdb, &key, o, expire, dbid, rdbver)) < 0) goto werr;
+        if ((res = rdbSaveKeyValuePair(rdb, &key, o, expire)) < 0) goto werr;
         written += res;
 
         /* In fork child process, we can try to release memory back to the
@@ -1449,7 +1096,7 @@ static int rdbSaveRioInternal(int rdbver, rio *rdb, int *error, int rdbflags) {
     if (rdbWriteHeader(rdb, rdbver, rdbflags) == C_ERR) goto werr;
 
     for (j = 0; j < server.dbnum; j++) {
-        if (rdbSaveDb(rdb, j, rdbflags, rdbver, &key_counter) == -1) goto werr;
+        if (rdbSaveDb(rdb, j, rdbflags, &key_counter) == -1) goto werr;
     }
 
     if (rdbWriteEofAndChecksum(rdb) == C_ERR) goto werr;
@@ -1707,200 +1354,12 @@ void rdbRemoveTempFile(pid_t childpid, int from_signal) {
     }
 }
 
-/* callback for hashZiplistConvertAndValidateIntegrity.
- * Check that the ziplist doesn't have duplicate hash field names.
- * The ziplist element pointed by 'p' will be converted and stored into listpack. */
-static int _ziplistPairsEntryConvertAndValidate(unsigned char *p, unsigned int head_count, void *userdata) {
-    unsigned char *str;
-    unsigned int slen;
-    long long vll;
-
-    struct {
-        long count;
-        hashtable *fields;
-        unsigned char **lp;
-    } *data = userdata;
-
-    if (data->fields == NULL) {
-        data->fields = hashtableCreate(&setHashtableType);
-        hashtableExpand(data->fields, head_count / 2);
-    }
-
-    if (!ziplistGet(p, &str, &slen, &vll)) return 0;
-
-    /* Even records are field names, add to hashtable and check that's not a dup */
-    if (((data->count) & 1) == 0) {
-        sds field = str ? sdsnewlen(str, slen) : sdsfromlonglong(vll);
-        if (!hashtableAdd(data->fields, field)) {
-            /* Duplicate, return an error */
-            sdsfree(field);
-            return 0;
-        }
-    }
-
-    if (str) {
-        *(data->lp) = lpAppend(*(data->lp), (unsigned char *)str, slen);
-    } else {
-        *(data->lp) = lpAppendInteger(*(data->lp), vll);
-    }
-
-    (data->count)++;
-    return 1;
-}
-
-/* Validate the integrity of the data structure while converting it to
- * listpack and storing it at 'lp'.
- * The function is safe to call on non-validated ziplists, it returns 0
- * when encounter an integrity validation issue. */
-int ziplistPairsConvertAndValidateIntegrity(unsigned char *zl, size_t size, unsigned char **lp) {
-    /* Keep track of the field names to locate duplicate ones */
-    struct {
-        long count;
-        hashtable *fields; /* Initialisation at the first callback. */
-        unsigned char **lp;
-    } data = {0, NULL, lp};
-
-    int ret = ziplistValidateIntegrity(zl, size, 1, _ziplistPairsEntryConvertAndValidate, &data);
-
-    /* make sure we have an even number of records. */
-    if (data.count & 1) ret = 0;
-
-    if (data.fields) hashtableRelease(data.fields);
-    return ret;
-}
-
-/* callback for ziplistValidateIntegrity.
- * The ziplist element pointed by 'p' will be converted and stored into listpack. */
-static int _ziplistEntryConvertAndValidate(unsigned char *p, unsigned int head_count, void *userdata) {
-    UNUSED(head_count);
-    unsigned char *str;
-    unsigned int slen;
-    long long vll;
-    unsigned char **lp = (unsigned char **)userdata;
-
-    if (!ziplistGet(p, &str, &slen, &vll)) return 0;
-
-    if (str)
-        *lp = lpAppend(*lp, (unsigned char *)str, slen);
-    else
-        *lp = lpAppendInteger(*lp, vll);
-
-    return 1;
-}
-
-/* callback for ziplistValidateIntegrity.
- * The ziplist element pointed by 'p' will be converted and stored into quicklist. */
-static int _listZiplistEntryConvertAndValidate(unsigned char *p, unsigned int head_count, void *userdata) {
-    UNUSED(head_count);
-    unsigned char *str;
-    unsigned int slen;
-    long long vll;
-    char longstr[32] = {0};
-    quicklist *ql = (quicklist *)userdata;
-
-    if (!ziplistGet(p, &str, &slen, &vll)) return 0;
-    if (!str) {
-        /* Write the longval as a string so we can re-add it */
-        slen = ll2string(longstr, sizeof(longstr), vll);
-        str = (unsigned char *)longstr;
-    }
-    quicklistPushTail(ql, str, slen);
-    return 1;
-}
-
-/* State shared between lpValidateIntegrityAndDups and its per-entry
- * callback _lpEntryValidation. */
-typedef struct lpValidationData {
-    int pairs;
-    int allow_metadata;
-    long count;
-    long entries_seen;
-    long long expected_volatile; /* -1: no aggregate header present. */
-    long long seen_volatile;
-    hashtable *fields; /* Initialisation at the first callback. */
-} lpValidationData;
-
-/* callback to check the listpack doesn't have duplicate records */
-static int _lpEntryValidation(unsigned char *p, unsigned int head_count, void *userdata) {
-    lpValidationData *data = userdata;
-
-    /* Metadata (tagged) entries are only legal in hash listpacks. When allowed,
-     * skip them (they're not real field/value records); otherwise reject the
-     * listpack, since their presence in a set/zset payload indicates corruption.
-     * A tagged entry in the leading position is the aggregate header carrying
-     * the volatile-field count; every other one is a per-field expiry, tallied
-     * so the caller can cross-check the header. */
-    if (lpIsMetadata(p)) {
-        if (!data->allow_metadata) return 0;
-        if (data->entries_seen == 0)
-            data->expected_volatile = lpGetMetadataValue(p);
-        else
-            data->seen_volatile++;
-        data->entries_seen++;
-        return 1;
-    }
-    data->entries_seen++;
-
-    if (data->fields == NULL) {
-        data->fields = hashtableCreate(&setHashtableType);
-        hashtableExpand(data->fields, data->pairs ? head_count / 2 : head_count);
-    }
-
-    /* If we're checking pairs, then even records are field names. Otherwise
-     * we're checking all elements. Add to hashtable and check that's not a dup */
-    if (!data->pairs || ((data->count) & 1) == 0) {
-        unsigned char *str;
-        int64_t slen;
-        unsigned char buf[LP_INTBUF_SIZE];
-
-        str = lpGet(p, &slen, buf);
-        sds field = sdsnewlen(str, slen);
-        if (!hashtableAdd(data->fields, field)) {
-            /* Duplicate, return an error */
-            sdsfree(field);
-            return 0;
-        }
-    }
-
-    (data->count)++;
-    return 1;
-}
-
-/* Validate the integrity of the listpack structure and check for duplicates.
- * when `pairs` is 0, all elements need to be unique (it's a set)
- * when `pairs` is 1, odd elements need to be unique (it's a key-value map)
- * `allow_metadata` must only be set for hash listpacks, which may carry tagged
- * metadata (field expiration) entries; for sets/zsets it stays 0 so that such
- * entries are treated as corruption. */
-int lpValidateIntegrityAndDups(unsigned char *lp, size_t size, int pairs, int allow_metadata) {
-    /* Keep track of the field names to locate duplicate ones */
-    lpValidationData data = {pairs, allow_metadata, 0, 0, -1, 0, NULL};
-
-    int ret = lpValidateIntegrity(lp, size, _lpEntryValidation, &data, allow_metadata);
-
-    /* make sure we have an even number of records. */
-    if (pairs && data.count & 1) ret = 0;
-
-    /* Cross-check the aggregate volatile-count header against the per-field
-     * expiry entries actually present: a mismatch (or per-field entries with
-     * no header at all) indicates corruption. */
-    if (ret && allow_metadata) {
-        long long expected = (data.expected_volatile == -1) ? 0 : data.expected_volatile;
-        if (expected != data.seen_volatile) ret = 0;
-    }
-
-    if (data.fields) hashtableRelease(data.fields);
-    return ret;
-}
-
 /* Load an Object of the specified type from the specified file.
  * On success a newly allocated object is returned; otherwise, NULL.
  * When the function returns NULL and if 'error' is not NULL, the
  * integer pointed by 'error' is set to the type of error that occurred */
-robj *rdbLoadObject(int rdbtype, rio *rdb, int *error, int rdbflags, mstime_t now) {
-    robj *o = NULL, *ele, *dec;
-    uint64_t len;
-    unsigned int i;
+robj *rdbLoadObject(int rdbtype, rio *rdb, int *error) {
+    robj *o = NULL;
 
     /* Set default error of load object, it will be set to 0 on success. */
     if (error) *error = RDB_LOAD_ERR_OTHER;
@@ -1909,784 +1368,6 @@ robj *rdbLoadObject(int rdbtype, rio *rdb, int *error, int rdbflags, mstime_t no
         /* Read string value */
         if ((o = rdbLoadEncodedStringObject(rdb)) == NULL) return NULL;
         o = tryObjectEncodingEx(o, 0);
-    } else if (rdbtype == RDB_TYPE_LIST) {
-        /* Read list value */
-        if ((len = rdbLoadLen(rdb, NULL)) == RDB_LENERR) return NULL;
-        if (len == 0) goto emptykey;
-
-        o = createQuicklistObject(server.list_max_listpack_size, server.list_compress_depth);
-
-        /* Load every single element of the list */
-        while (len--) {
-            if ((ele = rdbLoadEncodedStringObject(rdb)) == NULL) {
-                decrRefCount(o);
-                return NULL;
-            }
-            dec = getDecodedObject(ele);
-            quicklistPushTail(objectGetVal(o), objectGetVal(dec), sdslen(objectGetVal(dec)));
-            decrRefCount(dec);
-            decrRefCount(ele);
-        }
-
-        listTypeTryConversion(o, LIST_CONV_AUTO, NULL, NULL);
-    } else if (rdbtype == RDB_TYPE_SET) {
-        /* Read Set value */
-        if ((len = rdbLoadLen(rdb, NULL)) == RDB_LENERR) return NULL;
-        if (len == 0) goto emptykey;
-
-        /* Use a regular set when there are too many entries. */
-        size_t max_entries = server.set_max_intset_entries;
-        if (max_entries >= 1 << 30) max_entries = 1 << 30;
-        if (len > max_entries) {
-            o = createSetObject();
-            /* It's faster to expand the dict to the right size asap in order
-             * to avoid rehashing */
-            if (!hashtableTryExpand(objectGetVal(o), len)) {
-                rdbReportCorruptRDB("OOM in hashtableTryExpand %llu", (unsigned long long)len);
-                decrRefCount(o);
-                return NULL;
-            }
-        } else {
-            o = createIntsetObject();
-        }
-
-        /* Load every single element of the set */
-        size_t maxelelen = 0, sumelelen = 0;
-        for (i = 0; i < len; i++) {
-            long long llval;
-            sds sdsele;
-
-            if ((sdsele = rdbGenericLoadStringObject(rdb, RDB_LOAD_SDS, NULL)) == NULL) {
-                decrRefCount(o);
-                return NULL;
-            }
-            size_t elelen = sdslen(sdsele);
-            sumelelen += elelen;
-            if (elelen > maxelelen) maxelelen = elelen;
-
-            if (objectGetEncoding(o) == OBJ_ENCODING_INTSET) {
-                /* Fetch integer value from element. */
-                if (isSdsRepresentableAsLongLong(sdsele, &llval) == C_OK) {
-                    uint8_t success;
-                    objectSetVal(o, intsetAdd(objectGetVal(o), llval, &success));
-                    if (!success) {
-                        rdbReportCorruptRDB("Duplicate set members detected");
-                        decrRefCount(o);
-                        sdsfree(sdsele);
-                        return NULL;
-                    }
-                } else if (setTypeSize(o) < server.set_max_listpack_entries &&
-                           maxelelen <= server.set_max_listpack_value && lpSafeToAdd(NULL, sumelelen)) {
-                    /* We checked if it's safe to add one large element instead
-                     * of many small ones. It's OK since lpSafeToAdd doesn't
-                     * care about individual elements, only the total size. */
-                    setTypeConvert(o, OBJ_ENCODING_LISTPACK);
-                } else if (setTypeConvertAndExpand(o, OBJ_ENCODING_HASHTABLE, len, 0) != C_OK) {
-                    rdbReportCorruptRDB("OOM in hashtableTryExpand %llu", (unsigned long long)len);
-                    sdsfree(sdsele);
-                    decrRefCount(o);
-                    return NULL;
-                }
-            }
-
-            /* This will also be called when the set was just converted
-             * to a listpack encoded set. */
-            if (objectGetEncoding(o) == OBJ_ENCODING_LISTPACK) {
-                if (setTypeSize(o) < server.set_max_listpack_entries && elelen <= server.set_max_listpack_value &&
-                    lpSafeToAdd(objectGetVal(o), elelen)) {
-                    unsigned char *p = lpFirst(objectGetVal(o));
-                    if (p && lpFind(objectGetVal(o), p, (unsigned char *)sdsele, elelen, 0)) {
-                        rdbReportCorruptRDB("Duplicate set members detected");
-                        decrRefCount(o);
-                        sdsfree(sdsele);
-                        return NULL;
-                    }
-                    objectSetVal(o, lpAppend(objectGetVal(o), (unsigned char *)sdsele, elelen));
-                } else if (setTypeConvertAndExpand(o, OBJ_ENCODING_HASHTABLE, len, 0) != C_OK) {
-                    rdbReportCorruptRDB("OOM in hashtableTryExpand %llu", (unsigned long long)len);
-                    sdsfree(sdsele);
-                    decrRefCount(o);
-                    return NULL;
-                }
-            }
-
-            /* This will also be called when the set was just converted
-             * to a regular hash table encoded set. */
-            if (objectGetEncoding(o) == OBJ_ENCODING_HASHTABLE) {
-                if (!hashtableAdd((hashtable *)objectGetVal(o), sdsele)) {
-                    rdbReportCorruptRDB("Duplicate set members detected");
-                    decrRefCount(o);
-                    sdsfree(sdsele);
-                    return NULL;
-                }
-            } else {
-                sdsfree(sdsele);
-            }
-        }
-    } else if (rdbtype == RDB_TYPE_ZSET_2 || rdbtype == RDB_TYPE_ZSET) {
-        /* Read sorted set value. */
-        uint64_t zsetlen;
-        size_t maxelelen = 0, totelelen = 0;
-        zset *zs;
-
-        if ((zsetlen = rdbLoadLen(rdb, NULL)) == RDB_LENERR) return NULL;
-        if (zsetlen == 0) goto emptykey;
-
-        o = createZsetObject();
-        zs = objectGetVal(o);
-
-        if (!hashtableTryExpand(zs->ht, zsetlen)) {
-            rdbReportCorruptRDB("OOM in hashtableTryExpand %llu", (unsigned long long)zsetlen);
-            decrRefCount(o);
-            return NULL;
-        }
-
-        /* Load every single element of the sorted set. */
-        while (zsetlen--) {
-            sds sdsele;
-            double score;
-            OrderedIndexItem *znode;
-
-            if ((sdsele = rdbGenericLoadStringObject(rdb, RDB_LOAD_SDS, NULL)) == NULL) {
-                decrRefCount(o);
-                return NULL;
-            }
-
-            if (rdbtype == RDB_TYPE_ZSET_2) {
-                if (rdbLoadBinaryDoubleValue(rdb, &score) == -1) {
-                    decrRefCount(o);
-                    sdsfree(sdsele);
-                    return NULL;
-                }
-            } else {
-                if (rdbLoadDoubleValue(rdb, &score) == -1) {
-                    decrRefCount(o);
-                    sdsfree(sdsele);
-                    return NULL;
-                }
-            }
-
-            if (isnan(score)) {
-                rdbReportCorruptRDB("Zset with NAN score detected");
-                decrRefCount(o);
-                sdsfree(sdsele);
-                return NULL;
-            }
-
-            /* Don't care about integer-encoded strings. */
-            if (sdslen(sdsele) > maxelelen) maxelelen = sdslen(sdsele);
-            totelelen += sdslen(sdsele);
-
-            znode = orderedIndexInsert(zs->oi, score, sdsele, sdslen(sdsele));
-            sdsfree(sdsele);
-            if (!hashtableAdd(zs->ht, znode)) {
-                rdbReportCorruptRDB("Duplicate zset fields detected");
-                decrRefCount(o);
-                /* no need to free 'sdsele', will be released with 'o' */
-                return NULL;
-            }
-        }
-
-        /* Convert *after* loading, since sorted sets are not stored ordered. */
-        if (zsetLength(o) <= server.zset_max_listpack_entries && maxelelen <= server.zset_max_listpack_value &&
-            lpSafeToAdd(NULL, totelelen)) {
-            zsetConvert(o, OBJ_ENCODING_LISTPACK);
-        }
-    } else if (rdbtype == RDB_TYPE_HASH || rdbtype == RDB_TYPE_HASH_2) {
-        uint64_t len;
-        sds field, value;
-        hashtable *dupSearchHashtable = NULL;
-
-        len = rdbLoadLen(rdb, NULL);
-        if (len == RDB_LENERR) return NULL;
-        if (len == 0) goto emptykey;
-
-        o = createHashObject();
-
-        /* Too many entries? Use a hash table right from the start. A HASH_2
-         * hash (field TTLs) that is small enough is loaded as a listpack with
-         * tagged metadata entries: the triplet format already carries the
-         * expiry, so no dedicated RDB type is needed to preserve the listpack
-         * encoding across a save/load cycle. */
-        if (len > server.hash_max_listpack_entries)
-            hashTypeConvert(o, OBJ_ENCODING_HASHTABLE);
-        else {
-            /* Guarantee that the server won't crash later when the listpack
-             * is converted to a hashtable.
-             * Create a set (hashtable with no values) for a dup search.
-             * We can dismiss it as soon as we convert the listpack to a hash. */
-            dupSearchHashtable = hashtableCreate(&setHashtableType);
-        }
-
-
-        /* Load every field and value into the ziplist */
-        long long volatile_fields = 0; /* fields loaded into the listpack carrying a TTL */
-        while (objectGetEncoding(o) == OBJ_ENCODING_LISTPACK && len > 0) {
-            len--;
-            /* Load raw strings */
-            if ((field = rdbGenericLoadStringObject(rdb, RDB_LOAD_SDS, NULL)) == NULL) {
-                decrRefCount(o);
-                if (dupSearchHashtable) hashtableRelease(dupSearchHashtable);
-                return NULL;
-            }
-            if ((value = rdbGenericLoadStringObject(rdb, RDB_LOAD_SDS, NULL)) == NULL) {
-                sdsfree(field);
-                decrRefCount(o);
-                if (dupSearchHashtable) hashtableRelease(dupSearchHashtable);
-                return NULL;
-            }
-
-            /* Also load the entry expiry */
-            long long itemexpiry = EXPIRY_NONE;
-            if (rdbtype == RDB_TYPE_HASH_2) {
-                itemexpiry = rdbLoadMillisecondTime(rdb, RDB_VERSION);
-                if (itemexpiry < EXPIRY_NONE || rioGetReadError(rdb)) {
-                    sdsfree(field);
-                    sdsfree(value);
-                    decrRefCount(o);
-                    if (dupSearchHashtable) hashtableRelease(dupSearchHashtable);
-                    return NULL;
-                }
-            }
-
-            if (dupSearchHashtable) {
-                sds field_dup = sdsdup(field);
-                if (!hashtableAdd(dupSearchHashtable, field_dup)) {
-                    rdbReportCorruptRDB("Hash with dup elements");
-                    hashtableRelease(dupSearchHashtable);
-                    decrRefCount(o);
-                    sdsfree(field_dup);
-                    sdsfree(field);
-                    sdsfree(value);
-                    return NULL;
-                }
-            }
-
-            /* If this is a non-preamble RDB being loaded, and this
-             * field is already expired relative to 'now', skip it */
-            if (!(rdbflags & RDBFLAGS_AOF_PREAMBLE) && now != 0 &&
-                itemexpiry != EXPIRY_NONE && itemexpiry < now) {
-                sdsfree(field);
-                sdsfree(value);
-                continue;
-            }
-
-            /* Convert to hash table if size threshold is exceeded. A field
-             * carrying a TTL also adds a tagged metadata entry, which
-             * lpSafeToAdd knows nothing about, so account for its worst case
-             * here. */
-            size_t add_bytes = sdslen(field) + sdslen(value);
-            if (itemexpiry != EXPIRY_NONE) add_bytes += LP_METADATA_MAX_ENTRY_BYTES;
-            if (objectGetEncoding(o) != OBJ_ENCODING_HASHTABLE &&
-                (sdslen(field) > server.hash_max_listpack_value || sdslen(value) > server.hash_max_listpack_value ||
-                 !lpSafeToAdd(objectGetVal(o), add_bytes))) {
-                /* hashTypeConvert carries the TTLs of the pairs already in the
-                 * listpack into the volatile set; no header is needed for that. */
-                hashTypeConvert(o, OBJ_ENCODING_HASHTABLE);
-                entry *entry = entryCreate(field, value, itemexpiry);
-                sdsfree(field);
-                if (!hashtableAdd((hashtable *)objectGetVal(o), entry)) {
-                    rdbReportCorruptRDB("Duplicate hash fields detected");
-                    if (dupSearchHashtable) hashtableRelease(dupSearchHashtable);
-                    entryFree(entry);
-                    decrRefCount(o);
-                    return NULL;
-                }
-                if (itemexpiry != EXPIRY_NONE) hashTypeTrackEntry(o, entry);
-                break;
-            }
-
-
-            /* Add pair to listpack, with a trailing tagged metadata entry
-             * when the field carries a TTL. */
-            objectSetVal(o, lpAppend(objectGetVal(o), (unsigned char *)field, sdslen(field)));
-            objectSetVal(o, lpAppend(objectGetVal(o), (unsigned char *)value, sdslen(value)));
-            if (itemexpiry != EXPIRY_NONE) {
-                unsigned char intenc[LP_MAX_INT_ENCODING_LEN];
-                uint64_t enclen;
-                lpEncodeIntegerGetType(itemexpiry, intenc, &enclen);
-                unsigned char *zl = objectGetVal(o);
-                unsigned char *eofptr = zl + lpGetTotalBytes(zl) - 1;
-                objectSetVal(o, lpInsertMetadata(zl, intenc, enclen, eofptr, LP_BEFORE, NULL));
-                volatile_fields++;
-            }
-
-            sdsfree(field);
-            sdsfree(value);
-        }
-
-        if (dupSearchHashtable) {
-            /* We no longer need this, from now on the entries are added
-             * to a dict so the check is performed implicitly. */
-            hashtableRelease(dupSearchHashtable);
-            dupSearchHashtable = NULL;
-        }
-
-        /* Install the aggregate volatile-count header in one pass (per-pair
-         * updates would rewrite it on every insert). This must happen before
-         * any load-time reaping, which gates on the O(1) header peek in
-         * hashTypeHasVolatileFields(). */
-        if (objectGetEncoding(o) == OBJ_ENCODING_LISTPACK) {
-            if (volatile_fields > 0) hashTypeUpdateVolatileCount(o, volatile_fields);
-            /* Normalize the allocation to the exact listpack size, like the
-             * blob-loading path does; the incremental build can leave a
-             * larger-than-needed chunk (visible via MEMORY USAGE with libc
-             * malloc). */
-            objectSetVal(o, lpShrinkToFit(objectGetVal(o)));
-        }
-
-        if (objectGetEncoding(o) == OBJ_ENCODING_HASHTABLE) {
-            if (!hashtableTryExpand(objectGetVal(o), len)) {
-                rdbReportCorruptRDB("OOM in hashtableTryExpand %llu", (unsigned long long)len);
-                decrRefCount(o);
-                return NULL;
-            }
-        }
-
-        /* Load remaining fields and values into the hash table */
-        while (objectGetEncoding(o) == OBJ_ENCODING_HASHTABLE && len > 0) {
-            len--;
-            /* Load encoded strings */
-            if ((field = rdbGenericLoadStringObject(rdb, RDB_LOAD_SDS, NULL)) == NULL) {
-                decrRefCount(o);
-                return NULL;
-            }
-            if ((value = rdbGenericLoadStringObject(rdb, RDB_LOAD_SDS, NULL)) == NULL) {
-                sdsfree(field);
-                decrRefCount(o);
-                return NULL;
-            }
-
-            /* Also load the entry expiry */
-            long long itemexpiry = EXPIRY_NONE;
-            if (rdbtype == RDB_TYPE_HASH_2) {
-                itemexpiry = rdbLoadMillisecondTime(rdb, RDB_VERSION);
-                if (itemexpiry < EXPIRY_NONE || rioGetReadError(rdb)) {
-                    sdsfree(field);
-                    sdsfree(value);
-                    decrRefCount(o);
-                    return NULL;
-                }
-            }
-
-            /* If this is a non-preamble RDB being loaded, and this
-             * field is already expired relative to 'now', skip it. */
-            if (!(rdbflags & RDBFLAGS_AOF_PREAMBLE) && now != 0 &&
-                itemexpiry != EXPIRY_NONE && itemexpiry < now) {
-                sdsfree(field);
-                sdsfree(value);
-                continue;
-            }
-
-            /* Add pair to hash table */
-            entry *entry = entryCreate(field, value, itemexpiry);
-            sdsfree(field);
-            if (!hashtableAdd((hashtable *)objectGetVal(o), entry)) {
-                rdbReportCorruptRDB("Duplicate hash fields detected");
-                entryFree(entry);
-                decrRefCount(o);
-                return NULL;
-            }
-
-            if (rdbtype == RDB_TYPE_HASH_2 && itemexpiry != EXPIRY_NONE) {
-                hashTypeTrackEntry(o, entry);
-            }
-        }
-
-        /* All pairs should be read by now */
-        serverAssert(len == 0);
-
-        /* Check if hash became empty after skipping all expired fields */
-        if (hashTypeLength(o) == 0) {
-            decrRefCount(o);
-            if (error) *error = RDB_LOAD_ERR_ALL_ITEMS_EXPIRED;
-            return NULL;
-        }
-    } else if (rdbtype == RDB_TYPE_PATH_HASH) {
-        uint64_t path_count = rdbLoadLen(rdb, NULL);
-        if (path_count == RDB_LENERR) return NULL;
-        if (path_count == 0) goto emptykey;
-        o = createPathHashObject();
-        pathHashObject *path_hash = objectGetVal(o);
-
-        while (path_count--) {
-            sds path = rdbGenericLoadStringObject(rdb, RDB_LOAD_SDS, NULL);
-            if (path == NULL) {
-                decrRefCount(o);
-                return NULL;
-            }
-            uint64_t field_count = rdbLoadLen(rdb, NULL);
-            if (field_count == RDB_LENERR || field_count == 0) {
-                sdsfree(path);
-                decrRefCount(o);
-                if (field_count == 0) rdbReportCorruptRDB("Path hash path with empty payload");
-                return NULL;
-            }
-            robj *payload = createHashObject();
-            if (!raxTryInsert(path_hash->index, (unsigned char *)path, sdslen(path), payload, NULL)) {
-                rdbReportCorruptRDB("Duplicate pathhash path");
-                sdsfree(path);
-                decrRefCount(payload);
-                decrRefCount(o);
-                return NULL;
-            }
-            sdsfree(path);
-
-            while (field_count--) {
-                sds field = rdbGenericLoadStringObject(rdb, RDB_LOAD_SDS, NULL);
-                if (field == NULL) {
-                    decrRefCount(o);
-                    return NULL;
-                }
-                sds value = rdbGenericLoadStringObject(rdb, RDB_LOAD_SDS, NULL);
-                if (value == NULL) {
-                    sdsfree(field);
-                    decrRefCount(o);
-                    return NULL;
-                }
-                /* hashTypeSet() reports whether it updated an existing field, which
-                 * detects duplicates without a second lookup. It takes ownership of
-                 * both strings, so there is nothing left to free here. */
-                bool expired_overwritten = false;
-                int updated = hashTypeSet(payload,
-                                          field,
-                                          value,
-                                          EXPIRY_NONE,
-                                          HASH_SET_TAKE_FIELD | HASH_SET_TAKE_VALUE,
-                                          &expired_overwritten);
-                serverAssert(!expired_overwritten);
-                if (updated) {
-                    rdbReportCorruptRDB("Duplicate pathhash payload field");
-                    decrRefCount(o);
-                    return NULL;
-                }
-                path_hash->num_fields++;
-            }
-        }
-    } else if (rdbtype == RDB_TYPE_LIST_QUICKLIST || rdbtype == RDB_TYPE_LIST_QUICKLIST_2) {
-        if ((len = rdbLoadLen(rdb, NULL)) == RDB_LENERR) return NULL;
-        if (len == 0) goto emptykey;
-
-        o = createQuicklistObject(server.list_max_listpack_size, server.list_compress_depth);
-        uint64_t container = QUICKLIST_NODE_CONTAINER_PACKED;
-        while (len--) {
-            unsigned char *lp;
-            size_t encoded_len;
-
-            if (rdbtype == RDB_TYPE_LIST_QUICKLIST_2) {
-                if ((container = rdbLoadLen(rdb, NULL)) == RDB_LENERR) {
-                    decrRefCount(o);
-                    return NULL;
-                }
-
-                if (container != QUICKLIST_NODE_CONTAINER_PACKED && container != QUICKLIST_NODE_CONTAINER_PLAIN) {
-                    rdbReportCorruptRDB("Quicklist integrity check failed.");
-                    decrRefCount(o);
-                    return NULL;
-                }
-            }
-
-            unsigned char *data = rdbGenericLoadStringObject(rdb, RDB_LOAD_PLAIN, &encoded_len);
-            if (data == NULL || (encoded_len == 0)) {
-                zfree(data);
-                decrRefCount(o);
-                return NULL;
-            }
-
-            if (container == QUICKLIST_NODE_CONTAINER_PLAIN) {
-                quicklistAppendPlainNode(objectGetVal(o), data, encoded_len);
-                continue;
-            }
-
-            if (rdbtype == RDB_TYPE_LIST_QUICKLIST_2) {
-                lp = data;
-                server.stat_dump_payload_sanitizations++;
-                if (!lpValidateIntegrity(lp, encoded_len, NULL, NULL, 0)) {
-                    rdbReportCorruptRDB("Listpack integrity check failed.");
-                    decrRefCount(o);
-                    zfree(lp);
-                    return NULL;
-                }
-            } else {
-                lp = lpNew(encoded_len);
-                if (!ziplistValidateIntegrity(data, encoded_len, 1, _ziplistEntryConvertAndValidate, &lp)) {
-                    rdbReportCorruptRDB("Ziplist integrity check failed.");
-                    decrRefCount(o);
-                    zfree(data);
-                    zfree(lp);
-                    return NULL;
-                }
-                zfree(data);
-                lp = lpShrinkToFit(lp);
-            }
-
-            /* Silently skip empty ziplists, if we'll end up with empty quicklist we'll fail later. */
-            if (lpLength(lp) == 0) {
-                zfree(lp);
-                continue;
-            } else {
-                quicklistAppendListpack(objectGetVal(o), lp);
-            }
-        }
-
-        if (quicklistCount(objectGetVal(o)) == 0) {
-            decrRefCount(o);
-            goto emptykey;
-        }
-
-        listTypeTryConversion(o, LIST_CONV_AUTO, NULL, NULL);
-    } else if (rdbtype == RDB_TYPE_HASH_ZIPMAP || rdbtype == RDB_TYPE_LIST_ZIPLIST || rdbtype == RDB_TYPE_SET_INTSET ||
-               rdbtype == RDB_TYPE_SET_LISTPACK || rdbtype == RDB_TYPE_ZSET_ZIPLIST ||
-               rdbtype == RDB_TYPE_ZSET_LISTPACK || rdbtype == RDB_TYPE_HASH_ZIPLIST ||
-               rdbtype == RDB_TYPE_HASH_LISTPACK) {
-        size_t encoded_len;
-        unsigned char *encoded = rdbGenericLoadStringObject(rdb, RDB_LOAD_PLAIN, &encoded_len);
-        if (encoded == NULL) return NULL;
-
-        o = createObject(OBJ_STRING, encoded); /* Obj type fixed below. */
-
-        /* Fix the object encoding, and make sure to convert the encoded
-         * data type into the base type if accordingly to the current
-         * configuration there are too many elements in the encoded data
-         * type. Note that we only check the length and not max element
-         * size as this is an O(N) scan. Eventually everything will get
-         * converted. */
-        switch (rdbtype) {
-        case RDB_TYPE_HASH_ZIPMAP:
-            /* Since we don't keep zipmaps anymore, the rdb loading for these
-             * is O(n) anyway, use `deep` validation. */
-            if (!zipmapValidateIntegrity(encoded, encoded_len, 1)) {
-                rdbReportCorruptRDB("Zipmap integrity check failed.");
-                zfree(encoded);
-                objectSetVal(o, NULL);
-                decrRefCount(o);
-                return NULL;
-            }
-            /* Convert to ziplist encoded hash. This must be deprecated
-             * when loading dumps created by Redis OSS 2.4 gets deprecated. */
-            {
-                unsigned char *lp = lpNew(0);
-                unsigned char *zi = zipmapRewind(objectGetVal(o));
-                unsigned char *fstr, *vstr;
-                unsigned int flen, vlen;
-                unsigned int maxlen = 0;
-                hashtable *dupSearchHashtable = hashtableCreate(&setHashtableType);
-
-                while ((zi = zipmapNext(zi, &fstr, &flen, &vstr, &vlen)) != NULL) {
-                    if (flen > maxlen) maxlen = flen;
-                    if (vlen > maxlen) maxlen = vlen;
-
-                    /* search for duplicate records */
-                    sds field = sdstrynewlen(fstr, flen);
-                    int field_added = field && hashtableAdd(dupSearchHashtable, field);
-                    if (!field_added || !lpSafeToAdd(lp, (size_t)flen + vlen)) {
-                        rdbReportCorruptRDB("Hash zipmap with dup elements, or big length (%u)", flen);
-                        hashtableRelease(dupSearchHashtable);
-                        if (!field_added) sdsfree(field);
-                        zfree(encoded);
-                        zfree(lp);
-                        objectSetVal(o, NULL);
-                        decrRefCount(o);
-                        return NULL;
-                    }
-
-                    lp = lpAppend(lp, fstr, flen);
-                    lp = lpAppend(lp, vstr, vlen);
-                }
-
-                hashtableRelease(dupSearchHashtable);
-                zfree(objectGetVal(o));
-                objectSetVal(o, lp);
-                objectSetType(o, OBJ_HASH);
-                objectSetEncoding(o, OBJ_ENCODING_LISTPACK);
-
-                if (hashTypeLength(o) > server.hash_max_listpack_entries || maxlen > server.hash_max_listpack_value) {
-                    hashTypeConvert(o, OBJ_ENCODING_HASHTABLE);
-                }
-            }
-            break;
-        case RDB_TYPE_LIST_ZIPLIST: {
-            quicklist *ql = quicklistNew(server.list_max_listpack_size, server.list_compress_depth);
-
-            if (!ziplistValidateIntegrity(encoded, encoded_len, 1, _listZiplistEntryConvertAndValidate, ql)) {
-                rdbReportCorruptRDB("List ziplist integrity check failed.");
-                zfree(encoded);
-                objectSetVal(o, NULL);
-                decrRefCount(o);
-                quicklistRelease(ql);
-                return NULL;
-            }
-
-            if (ql->len == 0) {
-                zfree(encoded);
-                objectSetVal(o, NULL);
-                decrRefCount(o);
-                quicklistRelease(ql);
-                goto emptykey;
-            }
-
-            zfree(encoded);
-            objectSetType(o, OBJ_LIST);
-            objectSetVal(o, ql);
-            objectSetEncoding(o, OBJ_ENCODING_QUICKLIST);
-            break;
-        }
-        case RDB_TYPE_SET_INTSET:
-            server.stat_dump_payload_sanitizations++;
-            if (!intsetValidateIntegrity(encoded, encoded_len, 1)) {
-                rdbReportCorruptRDB("Intset integrity check failed.");
-                zfree(encoded);
-                objectSetVal(o, NULL);
-                decrRefCount(o);
-                return NULL;
-            }
-            objectSetType(o, OBJ_SET);
-            objectSetEncoding(o, OBJ_ENCODING_INTSET);
-            if (intsetLen(objectGetVal(o)) > server.set_max_intset_entries) setTypeConvert(o, OBJ_ENCODING_HASHTABLE);
-            break;
-        case RDB_TYPE_SET_LISTPACK:
-            server.stat_dump_payload_sanitizations++;
-            if (!lpValidateIntegrityAndDups(encoded, encoded_len, 0, 0)) {
-                rdbReportCorruptRDB("Set listpack integrity check failed.");
-                zfree(encoded);
-                objectSetVal(o, NULL);
-                decrRefCount(o);
-                return NULL;
-            }
-            objectSetType(o, OBJ_SET);
-            objectSetEncoding(o, OBJ_ENCODING_LISTPACK);
-
-            if (setTypeSize(o) == 0) {
-                zfree(encoded);
-                objectSetVal(o, NULL);
-                decrRefCount(o);
-                goto emptykey;
-            }
-            if (setTypeSize(o) > server.set_max_listpack_entries) setTypeConvert(o, OBJ_ENCODING_HASHTABLE);
-            break;
-        case RDB_TYPE_ZSET_ZIPLIST: {
-            unsigned char *lp = lpNew(encoded_len);
-            if (!ziplistPairsConvertAndValidateIntegrity(encoded, encoded_len, &lp)) {
-                rdbReportCorruptRDB("Zset ziplist integrity check failed.");
-                zfree(lp);
-                zfree(encoded);
-                objectSetVal(o, NULL);
-                decrRefCount(o);
-                return NULL;
-            }
-            /* See the RDB_TYPE_ZSET_LISTPACK case: a NAN score would crash
-             * the server when the zset is converted to the ordered index
-             * encoding. The legacy ziplist format is converted to a listpack
-             * above, so apply the same NAN check on the resulting listpack. */
-            if (!zzlValidateScores(lp)) {
-                rdbReportCorruptRDB("Zset ziplist with NAN score detected");
-                zfree(lp);
-                zfree(encoded);
-                objectSetVal(o, NULL);
-                decrRefCount(o);
-                return NULL;
-            }
-
-            zfree(objectGetVal(o));
-            objectSetType(o, OBJ_ZSET);
-            objectSetVal(o, lp);
-            objectSetEncoding(o, OBJ_ENCODING_LISTPACK);
-            if (zsetLength(o) == 0) {
-                decrRefCount(o);
-                goto emptykey;
-            }
-
-            if (zsetLength(o) > server.zset_max_listpack_entries)
-                zsetConvert(o, OBJ_ENCODING_BTREE);
-            else
-                objectSetVal(o, lpShrinkToFit(objectGetVal(o)));
-            break;
-        }
-        case RDB_TYPE_ZSET_LISTPACK:
-            server.stat_dump_payload_sanitizations++;
-            if (!lpValidateIntegrityAndDups(encoded, encoded_len, 1, 0)) {
-                rdbReportCorruptRDB("Zset listpack integrity check failed.");
-                zfree(encoded);
-                objectSetVal(o, NULL);
-                decrRefCount(o);
-                return NULL;
-            }
-            /* A NAN score would crash the server when the zset is converted
-             * to the ordered index encoding: the index packs each score
-             * into a sortable 8-byte key and asserts the score is not NAN.
-             * The ordered index RDB format rejects NAN scores at load time;
-             * do the same for the listpack format. */
-            if (!zzlValidateScores(encoded)) {
-                rdbReportCorruptRDB("Zset listpack with NAN score detected");
-                zfree(encoded);
-                objectSetVal(o, NULL);
-                decrRefCount(o);
-                return NULL;
-            }
-            objectSetType(o, OBJ_ZSET);
-            objectSetEncoding(o, OBJ_ENCODING_LISTPACK);
-            if (zsetLength(o) == 0) {
-                decrRefCount(o);
-                goto emptykey;
-            }
-
-            if (zsetLength(o) > server.zset_max_listpack_entries) zsetConvert(o, OBJ_ENCODING_BTREE);
-            break;
-        case RDB_TYPE_HASH_ZIPLIST: {
-            unsigned char *lp = lpNew(encoded_len);
-            if (!ziplistPairsConvertAndValidateIntegrity(encoded, encoded_len, &lp)) {
-                rdbReportCorruptRDB("Hash ziplist integrity check failed.");
-                zfree(lp);
-                zfree(encoded);
-                objectSetVal(o, NULL);
-                decrRefCount(o);
-                return NULL;
-            }
-
-            zfree(objectGetVal(o));
-            objectSetVal(o, lp);
-            objectSetType(o, OBJ_HASH);
-            objectSetEncoding(o, OBJ_ENCODING_LISTPACK);
-            if (hashTypeLength(o) == 0) {
-                decrRefCount(o);
-                goto emptykey;
-            }
-
-            if (hashTypeLength(o) > server.hash_max_listpack_entries)
-                hashTypeConvert(o, OBJ_ENCODING_HASHTABLE);
-            else
-                objectSetVal(o, lpShrinkToFit(objectGetVal(o)));
-            break;
-        }
-        case RDB_TYPE_HASH_LISTPACK: {
-            /* Tagged metadata (field TTLs) never appears in this type;
-             * it indicates corruption. */
-            server.stat_dump_payload_sanitizations++;
-            if (!lpValidateIntegrityAndDups(encoded, encoded_len, 1, 0)) {
-                rdbReportCorruptRDB("Hash listpack integrity check failed.");
-                zfree(encoded);
-                objectSetVal(o, NULL);
-                decrRefCount(o);
-                return NULL;
-            }
-            objectSetType(o, OBJ_HASH);
-            objectSetEncoding(o, OBJ_ENCODING_LISTPACK);
-
-            /* A hash that is already empty on load (e.g. an empty or corrupt
-             * dump) is skipped as an empty key, preserving historic behavior. */
-            if (hashTypeLength(o) == 0) {
-                decrRefCount(o);
-                goto emptykey;
-            }
-
-            if (hashTypeLength(o) > server.hash_max_listpack_entries) hashTypeConvert(o, OBJ_ENCODING_HASHTABLE);
-            break;
-        }
-        default:
-            /* totally unreachable */
-            rdbReportCorruptRDB("Unknown RDB encoding type %d", rdbtype);
-            break;
-        }
     } else if (rdbtype == RDB_TYPE_STREAM_LISTPACKS || rdbtype == RDB_TYPE_STREAM_LISTPACKS_2 ||
                rdbtype == RDB_TYPE_STREAM_LISTPACKS_3) {
         o = createStreamObject();
@@ -3018,10 +1699,6 @@ robj *rdbLoadObject(int rdbtype, rio *rdb, int *error, int rdbflags, mstime_t no
     }
     if (error) *error = 0;
     return o;
-
-emptykey:
-    if (error) *error = RDB_LOAD_ERR_EMPTY_KEY;
-    return NULL;
 }
 
 /* Mark that we are loading in the global state and set up the fields
@@ -3230,8 +1907,6 @@ static int rdbLoadRioInternal(rio *rdb, int rdbflags) {
     int should_expand_db = 0;
     char buf[1024];
     int error;
-    long long empty_keys_skipped = 0;
-    long long rdb_last_load_all_fields_expired = 0;
     bool is_valkey_magic = false, is_redis_magic = false;
 
     rdb->update_cksum = rdbLoadProgressCallback;
@@ -3403,32 +2078,16 @@ static int rdbLoadRioInternal(rio *rdb, int rdbflags) {
         /* Read key */
         if ((key = rdbGenericLoadStringObject(rdb, RDB_LOAD_SDS, NULL)) == NULL) goto eoferr;
         /* Read value */
-        val = rdbLoadObject(type, rdb, &error, rdbflags, now);
+        val = rdbLoadObject(type, rdb, &error);
 
         /* Check if the key already expired. If the base AOF is RDB format,
          * we want to load all the keys as they are, since the log of operations in the incr AOF
          * is assumed to work in the exact keyspace state. */
         if (val == NULL) {
-            /* Since we used to have bug that could lead to empty keys
-             * (See #8453), we rather not fail when empty key is encountered
-             * in an RDB file, instead we will silently discard it and
-             * continue loading. */
-            if (error == RDB_LOAD_ERR_EMPTY_KEY) {
-                if (empty_keys_skipped++ < 10) {
-                    if (server.hide_user_data_from_log) {
-                        serverLog(LL_NOTICE, "rdbLoadObject skipping empty key");
-                    } else {
-                        serverLog(LL_NOTICE, "rdbLoadObject skipping empty key: %s", key);
-                    }
-                }
-                sdsfree(key);
-            } else if (error == RDB_LOAD_ERR_UNKNOWN_TYPE) {
+            if (error == RDB_LOAD_ERR_UNKNOWN_TYPE) {
                 sdsfree(key);
                 serverLog(LL_WARNING, "Unknown type or opcode when loading DB. Unrecoverable error, aborting now.");
                 goto loaderr;
-            } else if (error == RDB_LOAD_ERR_ALL_ITEMS_EXPIRED) {
-                rdb_last_load_all_fields_expired++;
-                sdsfree(key);
             } else {
                 sdsfree(key);
                 goto eoferr;
@@ -3511,13 +2170,8 @@ static int rdbLoadRioInternal(rio *rdb, int rdbflags) {
         }
     }
 
-    if (empty_keys_skipped) {
-        serverLog(LL_NOTICE, "Done loading RDB, keys loaded: %lld, keys expired: %lld, empty keys skipped: %lld, all fields expired hashes: %lld.",
-                  server.rdb_last_load_keys_loaded, server.rdb_last_load_keys_expired, empty_keys_skipped, rdb_last_load_all_fields_expired);
-    } else {
-        serverLog(LL_NOTICE, "Done loading RDB, keys loaded: %lld, keys expired: %lld, all fields expired hashes: %lld.",
-                  server.rdb_last_load_keys_loaded, server.rdb_last_load_keys_expired, rdb_last_load_all_fields_expired);
-    }
+    serverLog(LL_NOTICE, "Done loading RDB, keys loaded: %lld, keys expired: %lld.",
+              server.rdb_last_load_keys_loaded, server.rdb_last_load_keys_expired);
     return RDB_OK;
 
 loaderr:
@@ -3816,10 +2470,8 @@ void createDumpPayload(rio *payload, robj *o) {
     /* Serialize the object in an RDB-like format. It consist of an object type
      * byte followed by the serialized object. This is understood by RESTORE. */
     rioInitWithBuffer(payload, sdsempty());
-    int rdbtype = rdbGetObjectType(o, RDB_VERSION);
-    serverAssert(rdbtype >= 0);
-    serverAssert(rdbSaveType(payload, rdbtype));
-    serverAssert(rdbSaveObject(payload, o, rdbtype));
+    serverAssert(rdbSaveType(payload, rdbGetObjectType(o)));
+    serverAssert(rdbSaveObject(payload, o));
 
     /* Write the footer, this is how it looks like:
      * ----------------+---------------------+---------------+
@@ -3959,7 +2611,7 @@ void restoreCommand(client *c) {
         return;
     }
 
-    obj = rdbLoadObject(type, &payload, NULL, RDBFLAGS_NONE, 0);
+    obj = rdbLoadObject(type, &payload, NULL);
     if (obj == NULL) {
         addReplyError(c, "Bad data format");
         return;

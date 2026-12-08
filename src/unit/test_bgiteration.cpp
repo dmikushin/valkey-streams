@@ -649,8 +649,24 @@ class BgIterationTest : public ::testing::Test {
 
         client *c = static_cast<client *>(zcalloc(sizeof(client)));
 
-        c->cmd = lookupCommandByCString(cmdName);
-        assert(c->cmd != nullptr);
+        // Fictional commands with the keys at argv[1..]:
+        //  FIRSTKEYWRITE writes the 1st key and reads the others (CMD_WRITE | CMD_WRITE_FIRSTKEY_ONLY)
+        //  ALLKEYSWRITE (potentially) modifies all of its keys (CMD_WRITE)
+        struct serverCommand *cmd = static_cast<struct serverCommand *>(zcalloc(sizeof(struct serverCommand)));
+        cmd->fullname = sdsnew(cmdName);
+        cmd->arity = -3;
+        if (strcmp(cmdName, "FIRSTKEYWRITE") == 0) {
+            cmd->flags = CMD_WRITE | CMD_WRITE_FIRSTKEY_ONLY;
+        } else {
+            assert(strcmp(cmdName, "ALLKEYSWRITE") == 0);
+            cmd->flags = CMD_WRITE;
+        }
+        cmd->legacy_range_key_spec.begin_search_type = KSPEC_BS_INDEX;
+        cmd->legacy_range_key_spec.bs.index.pos = 1; // firstkey
+        cmd->legacy_range_key_spec.fk.range.lastkey = -1;
+        cmd->legacy_range_key_spec.fk.range.keystep = 1;
+
+        c->cmd = cmd;
         c->db = server.db[db];
 
         c->argc = 2 + srcItemsNum.size();
@@ -918,36 +934,6 @@ class BgIterationTest : public ::testing::Test {
         decrRefCount(argv[1]);
 
         EXPECT_EQ(getItem(itemNum), nullptr);
-    }
-
-
-    // Simulate active hash field expiry: an HDEL propagated outside of any client command.  The key
-    //  still exists after the HDEL (unless it was the last field).
-    void simulateFieldExpiry(int itemNum) {
-        int db = getDbFromItemNum(itemNum);
-        robj *argv[3];
-        argv[0] = createStringObjectFromCString("HDEL");
-        argv[1] = createStringObjectFromCString(keyStr(itemNum));
-        argv[2] = createStringObjectFromCString("f1");
-        serverCommand *cmd = lookupCommandByCString("HDEL");
-
-        ASSERT_EQ(server.in_call, 0); // test sanity check
-        bgIteration_handleCommandReplication(db, cmd, 3, argv);
-        for (int i = 0; i < 3; i++) decrRefCount(argv[i]);
-    }
-
-
-    // Expecting that an HDEL command should have been replicated.
-    void expectReadReplicationHdel(bgIterator *iter, int itemNum) {
-        bgIteration_feedIterators();
-        bgIteratorItem *item = bgIteratorRead(iter);
-        bgIteration_feedIterators();
-
-        ASSERT_EQ(item->type, BGITERATOR_ITEM_REPLICATION);
-        EXPECT_EQ(item->dbid, getDbFromItemNum(itemNum));
-        EXPECT_EQ(item->u.repl.cmd, lookupCommandByCString("HDEL"));
-        EXPECT_EQ(item->u.repl.argc, 3);
-        EXPECT_THAT(item->u.repl.argv[1], robjEqualsStr(keyStr(itemNum)));
     }
 
 
@@ -2003,7 +1989,7 @@ TEST_F(BgIterationTest, expireKeys_eventual_ExpeditedKeyExpired) {
     expectReadKey(it, 0); // Also queues 1 & 2
 
     // This will be blocked, and key 7 expedited
-    c = getWrite2KeysClient("sunionstore", 0, 7);
+    c = getWrite2KeysClient("FIRSTKEYWRITE", 0, 7);
     simulateBlockedWrite(c, 2); // blocked on both 0 and 7
 
     expectReadKeyWithUnblock(it, 7, 0); // 7 expedited to front (unblocks 0)
@@ -2013,7 +1999,7 @@ TEST_F(BgIterationTest, expireKeys_eventual_ExpeditedKeyExpired) {
 
     // At this point,
     //  * item 2 is still in the queue
-    //  * replication for the sunionstore is queued
+    //  * replication for the FIRSTKEYWRITE is queued
     //  * item 7 is in an early iterated state
 
     // Now expire key 7.  We expect we will see replication (since 7 has been expedited)
@@ -2028,105 +2014,6 @@ TEST_F(BgIterationTest, expireKeys_eventual_ExpeditedKeyExpired) {
     expectReadKeySequence(it, 3, 6);
     // 7 is missing (expired)
     expectReadKeySequence(it, 8, LAST_ITEM);
-    expectReadComplete(it);
-}
-
-
-// Active hash field expiry sends an HDEL outside of any client command.  The replication decision
-// must be based on the key (not on the stale decision from the last client write).  Here the last
-// client write was to a future key (so it did not replicate), but the HDEL is for a key which the
-// iteration has already passed.  It must be replicated.
-TEST_F(BgIterationTest, fieldExpiry_eventual_PassedKeyReplicated) {
-    bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
-                                                  iteratorCleanupFn, PRIVDATA);
-    expectReadKey(it, 0); // Key 0 is now passed.  Keys 1 & 2 are queued.
-
-    // A write to a future key does not replicate (leaves the replication decision "false")
-    c = getWriteClient(6, "xxx");
-    simulateUnblockedWriteWithModification(c);
-
-    simulateFieldExpiry(0);
-
-    expectReadKeySequence(it, 1, 2);
-    expectReadReplicationHdel(it, 0);
-    expectReadKeySequence(it, 3, 5);
-    expectReadKey(it, 6, "xxx"); // The future write is seen by the scan
-    expectReadKeySequence(it, 7, LAST_ITEM);
-    expectReadComplete(it);
-}
-
-
-// Same as above, but the HDEL is for a key which has not been reached yet.  It must NOT be
-// replicated, even though the last client write did replicate.  The iteration will send the key in
-// its current state.
-TEST_F(BgIterationTest, fieldExpiry_eventual_FutureKeyNotReplicated) {
-    bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
-                                                  iteratorCleanupFn, PRIVDATA);
-    expectReadKey(it, 0);
-    expectReadKey(it, 1); // Key 0 is now a past key which is no longer in use
-
-    // A write to a past key replicates (leaves the replication decision "true")
-    c = getWriteClient(0, "xxx");
-    simulateUnblockedWriteWithModification(c);
-
-    simulateFieldExpiry(8);
-
-    expectReadKey(it, 2);
-    expectReadReplication(it, c); // Only the SET is replicated
-    expectReadKeySequence(it, 3, LAST_ITEM);
-    expectReadComplete(it);
-}
-
-
-// An expedited (early iterated) key counts as passed, even though the scan hasn't reached it.
-TEST_F(BgIterationTest, fieldExpiry_eventual_ExpeditedKeyReplicated) {
-    bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
-                                                  iteratorCleanupFn, PRIVDATA);
-    expectReadKey(it, 0); // Also queues 1 & 2
-
-    c = getWrite2KeysClient("sunionstore", 0, 7);
-    simulateBlockedWrite(c, 2); // blocked on both 0 and 7
-    expectReadKeyWithUnblock(it, 7, 0);
-    expectReadKeyWithUnblock(it, 1, 7);
-    simulateUnblockedWriteWithModification(c);
-
-    // A write to a future key leaves the replication decision "false"
-    client *c2 = getWriteClient(9, "xxx");
-    simulateUnblockedWriteWithModification(c2);
-    freeTestClient(c2);
-
-    simulateFieldExpiry(7);
-
-    expectReadKey(it, 2);
-    expectReadReplication(it, c);
-    expectReadReplicationHdel(it, 7);
-    expectReadKeySequence(it, 3, 6);
-    expectReadKey(it, 8);        // 7 was already sent
-    expectReadKey(it, 9, "xxx"); // The future write is seen by the scan
-    expectReadKeySequence(it, 10, LAST_ITEM);
-    expectReadComplete(it);
-}
-
-
-// The last client write created a new (missing) future key, which was sent early.  Its missing-key
-// list is still set when the field expiry HDEL arrives.  The HDEL is not part of that write, so it
-// must not consume that list again (which would try to expedite the new key a second time).
-TEST_F(BgIterationTest, fieldExpiry_eventual_AfterNewKeyWrite) {
-    simpleDelItem(14); // Delete the item before iterator creation
-    bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
-                                                  iteratorCleanupFn, PRIVDATA);
-    expectReadKey(it, 0); // Items 1 & 2 are in queue (same bucket)
-
-    // A write creating a missing future key replicates (leaves the replication decision "true")
-    c = getWriteClient(14, "xxx");
-    simulateUnblockedWriteWithModification(c);
-
-    simulateFieldExpiry(8); // Not reached yet, so the HDEL is not replicated
-
-    expectReadKeySequence(it, 1, 2);
-    expectReadReplication(it, c); // Only the SET creating item 14 is replicated
-    expectReadKeySequence(it, 3, 13);
-    expectReadKey(it, LAST_ITEM); // 14 was created by the earlier replication
     expectReadComplete(it);
 }
 
@@ -2229,7 +2116,7 @@ TEST_F(BgIterationTest, earlyTerminationFromMainAfterChildClose) {
 }
 
 
-// Edge case.  Executing a command (like SUNIONSTORE) which REPLACES the first key and reads the
+// Edge case.  Executing a command (like FIRSTKEYWRITE) which REPLACES the first key and reads the
 //  second key.  In this case, bgIteration will get notified of the key deletion during execution of
 //  SETUNIONSTORE.  Given that both keys are in the future (not iterated yet), we'll allow the
 //  command to execute, unblocked.  We won't replicate as we'll pick up the key when we get to it.
@@ -2240,7 +2127,7 @@ TEST_F(BgIterationTest, writeWith2Keys_eventual_keyDeletedDuringSetReplace) {
     expectReadKeySequence(it, 0, 8); // 9 is in queue
 
     // Write command that has 2 keys. 1 existing key that we write to and 1 dependant future key.
-    c = getWrite2KeysClient("sunionstore", 12, 13);
+    c = getWrite2KeysClient("FIRSTKEYWRITE", 12, 13);
 
     simulateUnblockedWrite_inCall(c);
 
@@ -2271,7 +2158,7 @@ TEST_F(BgIterationTest, writeWith2Keys_eventual_keyDeletedDuringSetReplace) {
 
 // Edge case.  When we have a new key which is created by a command, AND replication is enabled, we
 //  expect that we will replicate the command rather than serializing the key/value later.  As an
-//  example, consider SUNIONSTORE A B.  We want to create A by replicating the command.  We don't
+//  example, consider FIRSTKEYWRITE A B.  We want to create A by replicating the command.  We don't
 //  want to have to process A as a key later on.  But in this case, we can't run the command until
 //  B has been sent.  We expect the command to be blocked while we send B.
 TEST_F(BgIterationTest, writeWith2Keys_eventual_setNewKey_DependantFuture) {
@@ -2282,7 +2169,7 @@ TEST_F(BgIterationTest, writeWith2Keys_eventual_setNewKey_DependantFuture) {
     expectReadKeySequence(it, 0, 8); // 9 is in queue
 
     // Write command that has 2 keys. 1 new key and 1 dependant future key.
-    c = getWrite2KeysClient("sunionstore", 12, 13);
+    c = getWrite2KeysClient("FIRSTKEYWRITE", 12, 13);
 
     // We are simulating a new key in the dict. This command should block on the dependant key.
     // This adds key 13 in the queue since the command depends on it.
@@ -2327,7 +2214,7 @@ TEST_F(BgIterationTest, writeWith2Keys_eventual_setNewKey_DependantPast) {
     expectReadKeySequence(it, 0, 9); // 10 is in queue, done with 8
 
     // Write command that has 2 keys. 1 new key and 1 dependant past key.
-    c = getWrite2KeysClient("sunionstore", 12, 8);
+    c = getWrite2KeysClient("FIRSTKEYWRITE", 12, 8);
 
     // We are simulating a new key in the dict.
     // This command should not block since the dependant key has already been processed.
@@ -2358,7 +2245,7 @@ TEST_F(BgIterationTest, writeWith3Keys_eventual_setNewKey_1DependantPast1Dependa
     expectReadKeySequence(it, 0, 9); // 8 has been returned, 9 is active, 10 is in queue
 
     // Write command that has 1 new key and 2 dependencies (past/future)
-    c = getWrite3KeysClient("sunionstore", 12, 8, 13);
+    c = getWrite3KeysClient("FIRSTKEYWRITE", 12, 8, 13);
 
     // The write should be blocked, so that item 13 can be processed.
     simulateBlockedWrite(c);
@@ -2380,7 +2267,7 @@ TEST_F(BgIterationTest, writeWith3Keys_eventual_setNewKey_1DependantPast1Dependa
 
 
 // Test an edge case with the same (future) key being repeated in the command, like:
-//  SUNIONSTORE A B B
+//  FIRSTKEYWRITE A B B
 // In this test, A is a previously handled key, and B is a future key.  We expect the future key B to
 //  be expedited (once).
 TEST_F(BgIterationTest, writeWith3Keys_eventual_repeatedKey_1DependantPast1RepeatedFuture) {
@@ -2391,7 +2278,7 @@ TEST_F(BgIterationTest, writeWith3Keys_eventual_repeatedKey_1DependantPast1Repea
     expectReadKeySequence(it, 0, 9); // We're done with 8, and 10 is in queue
 
     // Write command that has 3 keys. 1 past key and 1 repeated key in the future.
-    c = getWrite3KeysClient("sunionstore", 8, 12, 12);
+    c = getWrite3KeysClient("FIRSTKEYWRITE", 8, 12, 12);
 
     // This command should block because 12 needs to be expedited.
     simulateBlockedWrite(c);
@@ -2423,7 +2310,7 @@ TEST_F(BgIterationTest, writeWith3Keys_eventual_repeatedKey_1newKey1RepeatedFutu
     // At this point, keys 1 & 2 are in queue.
 
     // Write command that has 3 keys. 1 new key and 1 repeated key in the future.
-    c = getWrite3KeysClient("sunionstore", 3, 5, 5);
+    c = getWrite3KeysClient("FIRSTKEYWRITE", 3, 5, 5);
 
     // This command should block on key 5.
     // This adds key 5 in the queue because:
@@ -2459,9 +2346,9 @@ TEST_F(BgIterationTest, writeWith3Keys_start_repeatedKey_1DependantPast1Repeated
     // At this point, keys 1 & 2 are in queue.
 
     // Write command that has 3 keys. 0 is in progress.  4 is still future.
-    // How BLPOP works exactly is not relevant to bgIterator, we just chose BLPOP because it's a
-    //  multi-key command that (potentially) modifies all of its keys (ie is not CMD_WRITE_FIRSTKEY_ONLY).
-    c = getWriteMultiKeysClient("blpop", 0, {4, 4, 0});
+    // ALLKEYSWRITE is a multi-key command that (potentially) modifies all of its keys (ie is not
+    //  CMD_WRITE_FIRSTKEY_ONLY).
+    c = getWriteMultiKeysClient("ALLKEYSWRITE", 0, {4, 4, 0});
 
     // This command should block on 2 keys (0 and 4), since:
     //  - key 0 is in use by the iterator (still in the queue since it has not been processed by the consumer yet)
@@ -2501,9 +2388,9 @@ TEST_F(BgIterationTest, writeWith3Keys_repeatedKey_1repeatedNewKey) {
     // Now, 0,1,2 are in the past.  3 is being processed, and 4 is in queue.
 
     // Write command that has 3 keys. 1 new repeated key and 1 key in the past.
-    // How BLPOP works exactly is not relevant to bgIterator, we just chose BLPOP because it's a
-    //  multi-key command that (potentially) modifies all of its keys (ie is not CMD_WRITE_FIRSTKEY_ONLY).
-    c = getWriteMultiKeysClient("blpop", 6, {0, 6, 0});
+    // ALLKEYSWRITE is a multi-key command that (potentially) modifies all of its keys (ie is not
+    //  CMD_WRITE_FIRSTKEY_ONLY).
+    c = getWriteMultiKeysClient("ALLKEYSWRITE", 6, {0, 6, 0});
 
     // The write command is not blocked since key 0 & 6 are not in use, and no consistency requirements
     simulateUnblockedWriteWithModification(c);

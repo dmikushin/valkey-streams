@@ -170,9 +170,8 @@ start_server {tags {"cli logreqres:skip"}} {
     }
 
     test_interactive_cli "Multi-bulk reply" {
-        r rpush list foo
-        r rpush list bar
-        assert_equal "1) \"foo\"\n2) \"bar\"" [run_command $fd "lrange list 0 -1"]
+        r mset list:1 foo list:2 bar
+        assert_equal "1) \"foo\"\n2) \"bar\"" [run_command $fd "mget list:1 list:2"]
     }
 
     test_interactive_cli "Parsing quotes" {
@@ -282,10 +281,8 @@ start_server {tags {"cli logreqres:skip"}} {
     }
 
     test_tty_cli "Multi-bulk reply" {
-        r del list
-        r rpush list foo
-        r rpush list bar
-        assert_equal "1) \"foo\"\n2) \"bar\"" [run_cli lrange list 0 -1]
+        r mset list:1 foo list:2 bar
+        assert_equal "1) \"foo\"\n2) \"bar\"" [run_cli mget list:1 list:2]
     }
 
     test_tty_cli "Read last argument from pipe" {
@@ -310,26 +307,20 @@ start_server {tags {"cli logreqres:skip"}} {
 
     test_tty_cli "Escape character in JSON mode" {
         # reverse solidus
-        r hset solidus \/ \/
-        assert_equal \/ \/ [run_cli hgetall solidus]
-        set escaped_reverse_solidus \"\\"
-        assert_equal $escaped_reverse_solidus $escaped_reverse_solidus [run_cli --json hgetall \/]
+        r set solidus \\
+        assert_equal {"\\"} [run_cli --json get solidus]
         # non printable (0xF0 in ISO-8859-1, not UTF-8(0xC3 0xB0))
         set eth "\u00f0\u0065"
-        r hset eth test $eth
-        assert_equal \"\\xf0e\" [run_cli hget eth test]
-        assert_equal \"\u00f0e\" [run_cli --json hget eth test]
-        assert_equal \"\\\\xf0e\" [run_cli --quoted-json hget eth test]
+        r set eth $eth
+        assert_equal \"\\xf0e\" [run_cli get eth]
+        assert_equal \"\u00f0e\" [run_cli --json get eth]
+        assert_equal \"\\\\xf0e\" [run_cli --quoted-json get eth]
         # control characters
-        r hset control test "Hello\x00\x01\x02\x03World"
-        assert_equal \"Hello\\u0000\\u0001\\u0002\\u0003World" [run_cli --json hget control test]
+        r set control "Hello\x00\x01\x02\x03World"
+        assert_equal \"Hello\\u0000\\u0001\\u0002\\u0003World" [run_cli --json get control]
         # non-string keys
-        r hset numkey 1 One
-        assert_equal \{\"1\":\"One\"\} [run_cli --json hgetall numkey]
-        # non-string, non-printable keys
-        r hset npkey "K\u0000\u0001ey" "V\u0000\u0001alue"
-        assert_equal \{\"K\\u0000\\u0001ey\":\"V\\u0000\\u0001alue\"\} [run_cli --json hgetall npkey]
-        assert_equal \{\"K\\\\x00\\\\x01ey\":\"V\\\\x00\\\\x01alue\"\} [run_cli --quoted-json hgetall npkey]
+        r xadd 1 1-1 1 One
+        assert_equal {{"1":[["1-1",["1","One"]]]}} [run_cli --json xread streams 1 0]
     }
 
     test_nontty_cli "Status reply" {
@@ -348,10 +339,8 @@ start_server {tags {"cli logreqres:skip"}} {
     }
 
     test_nontty_cli "Multi-bulk reply" {
-        r del list
-        r rpush list foo
-        r rpush list bar
-        assert_equal "foo\nbar" [run_cli lrange list 0 -1]
+        r mset list:1 foo list:2 bar
+        assert_equal "foo\nbar" [run_cli mget list:1 list:2]
     }
 
     test "Non-interactive non-TTY CLI: RESP3 attribute is skipped" {
@@ -520,28 +509,33 @@ start_server {tags {"cli logreqres:skip"}} {
         set cmdline [valkeycli [srv host] [srv port]]
 
         exec {*}$cmdline DEL set new_set
-        exec {*}$cmdline SADD set 1 2 3 4 5 6
-        assert_equal 6 [exec {*}$cmdline SCARD set]
+        for {set i 1} {$i <= 6} {incr i} {
+            exec {*}$cmdline XADD set $i-1 f $i
+        }
+        assert_equal 6 [exec {*}$cmdline XLEN set]
 
         assert_equal "OK" [exec {*}$cmdline -D "" --raw DUMP set | \
                                 {*}$cmdline -x RESTORE new_set 0]
 
-        assert_equal 6 [exec {*}$cmdline SCARD new_set]
-        assert_equal "1\n2\n3\n4\n5\n6" [exec {*}$cmdline SMEMBERS new_set]
+        assert_equal 6 [exec {*}$cmdline XLEN new_set]
+        assert_equal "1-1\nf\n1" [exec {*}$cmdline XRANGE new_set - + COUNT 1]
+        assert_equal "6-1\nf\n6" [exec {*}$cmdline XREVRANGE new_set + - COUNT 1]
     }
 
     test "DUMP RESTORE with -X option" {
         set cmdline [valkeycli [srv host] [srv port]]
 
         exec {*}$cmdline DEL zset new_zset
-        exec {*}$cmdline ZADD zset 1 a 2 b 3 c
-        assert_equal 3 [exec {*}$cmdline ZCARD zset]
+        exec {*}$cmdline XADD zset 1-1 a 1
+        exec {*}$cmdline XADD zset 2-1 b 2
+        exec {*}$cmdline XADD zset 3-1 c 3
+        assert_equal 3 [exec {*}$cmdline XLEN zset]
 
         assert_equal "OK" [exec {*}$cmdline -D "" --raw DUMP zset | \
                                 {*}$cmdline -X dump_tag RESTORE new_zset 0 dump_tag REPLACE]
 
-        assert_equal 3 [exec {*}$cmdline ZCARD new_zset]
-        assert_equal "a\n1\nb\n2\nc\n3" [exec {*}$cmdline ZRANGE new_zset 0 -1 WITHSCORES]
+        assert_equal 3 [exec {*}$cmdline XLEN new_zset]
+        assert_equal "1-1\na\n1\n2-1\nb\n2\n3-1\nc\n3" [exec {*}$cmdline XRANGE new_zset - +]
     }
 
     test "valkey-cli pubsub mode with single standard channel subscription" {

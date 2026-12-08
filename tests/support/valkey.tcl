@@ -5,9 +5,9 @@
 # Example usage:
 #
 # set r [valkey 127.0.0.1 6379]
-# $r lpush mylist foo
-# $r lpush mylist bar
-# $r lrange mylist 0 -1
+# $r xadd mystream * field foo
+# $r xadd mystream * field bar
+# $r xrange mystream - +
 # $r close
 #
 # Non blocking usage example:

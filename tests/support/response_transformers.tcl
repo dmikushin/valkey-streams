@@ -8,8 +8,8 @@
 # When writing the reply_schema part in COMMAND DOCS we decided to use
 # the existing tests in order to verify the schemas (see logreqres.c)
 # The problem was that many tests were relying on the RESP2 structure
-# of the response (e.g. HRANDFIELD WITHVALUES in RESP2: {f1 v1 f2 v2}
-# vs. RESP3: {{f1 v1} {f2 v2}}).
+# of the response (e.g. XREAD in RESP2: {{stream entries}} vs.
+# RESP3: {stream entries}).
 # Instead of adjusting the tests to expect RESP3 responses (a lot of
 # changes in many files) we decided to transform the response to RESP2
 # when running with --force-resp3
@@ -29,62 +29,9 @@ proc transform_map_to_tuple_array {argv response} {
     return $tuparray
 }
 
-# Transform an array of tuples to a flat array
-proc transform_tuple_array_to_flat_array {argv response} {
-    set flatarray {}
-    foreach pair $response {
-        lappend flatarray {*}$pair
-    }
-    return $flatarray
-}
-
-# With HRANDFIELD, we only need to transform the response if the request had WITHVALUES
-# (otherwise the returned response is a flat array in both RESPs)
-proc transform_hrandfield_command {argv response} {
-    foreach ele $argv {
-        if {[string compare -nocase $ele "WITHVALUES"] == 0} {
-            return [transform_tuple_array_to_flat_array $argv $response]
-        }
-    }
-    return $response
-}
-
-# With some zset commands, we only need to transform the response if the request had WITHSCORES
-# (otherwise the returned response is a flat array in both RESPs)
-proc transform_zset_withscores_command {argv response} {
-    foreach ele $argv {
-        if {[string compare -nocase $ele "WITHSCORES"] == 0} {
-            return [transform_tuple_array_to_flat_array $argv $response]
-        }
-    }
-    return $response
-}
-
-# With ZPOPMIN/ZPOPMAX, we only need to transform the response if the request had COUNT (3rd arg)
-# (otherwise the returned response is a flat array in both RESPs)
-proc transform_zpopmin_zpopmax {argv response} {
-    if {[llength $argv] == 3} {
-        return [transform_tuple_array_to_flat_array $argv $response]
-    }
-    return $response
-}
-
 set ::transformer_funcs {
     XREAD transform_map_to_tuple_array
     XREADGROUP transform_map_to_tuple_array
-    HRANDFIELD transform_hrandfield_command
-    ZRANDMEMBER transform_zset_withscores_command
-    ZRANGE transform_zset_withscores_command
-    ZRANGEBYSCORE transform_zset_withscores_command
-    ZRANGEBYLEX transform_zset_withscores_command
-    ZREVRANGE transform_zset_withscores_command
-    ZREVRANGEBYSCORE transform_zset_withscores_command
-    ZREVRANGEBYLEX transform_zset_withscores_command
-    ZUNION transform_zset_withscores_command
-    ZDIFF transform_zset_withscores_command
-    ZINTER transform_zset_withscores_command
-    ZPOPMIN transform_zpopmin_zpopmax
-    ZPOPMAX transform_zpopmin_zpopmax
 }
 
 proc ::response_transformers::transform_response_if_needed {id argv response} {

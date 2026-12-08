@@ -11,15 +11,15 @@ proc wait_for_dbsize {size} {
 start_server {tags {"multi"}} {
     test {MULTI / EXEC basics} {
         r del mylist
-        r rpush mylist a
-        r rpush mylist b
-        r rpush mylist c
+        r xadd mylist 1-1 f a
+        r xadd mylist 2-1 f b
+        r xadd mylist 3-1 f c
         r multi
-        set v1 [r lrange mylist 0 -1]
+        set v1 [r xrange mylist - +]
         set v2 [r ping]
         set v3 [r exec]
         list $v1 $v2 $v3
-    } {QUEUED QUEUED {{a b c} PONG}}
+    } {QUEUED QUEUED {{{1-1 {f a}} {2-1 {f b}} {3-1 {f c}}} PONG}}
 
     test {EXEC conditions} {
         r del condition{t} destination{t}
@@ -88,7 +88,7 @@ start_server {tags {"multi"}} {
 
     test {EXEC string comparisons return WRONGTYPE for non-string keys} {
         r del condition{t} destination{t}
-        r lpush condition{t} value
+        r xadd condition{t} * f value
         r multi
         r set destination{t} not-committed
         assert_error {EXECABORT*WRONGTYPE*} {r exec ifeq condition{t} value}
@@ -127,7 +127,7 @@ start_server {tags {"multi"}} {
     test {EXEC skips conditions when WATCH already aborted the transaction} {
         r del watched{t} condition{t} destination{t}
         r set watched{t} value
-        r lpush condition{t} value
+        r xadd condition{t} * f value
         r watch watched{t}
         r set watched{t} changed
         r multi
@@ -137,7 +137,7 @@ start_server {tags {"multi"}} {
 
     test {EXEC skips conditions when queueing already aborted the transaction} {
         r del condition{t} destination{t}
-        r lpush condition{t} value
+        r xadd condition{t} * f value
         r multi
         catch {r non-existing-command}
         r set destination{t} should-not-execute
@@ -147,28 +147,21 @@ start_server {tags {"multi"}} {
 
     test {DISCARD} {
         r del mylist
-        r rpush mylist a
-        r rpush mylist b
-        r rpush mylist c
+        r xadd mylist * f a
+        r xadd mylist * f b
+        r xadd mylist * f c
         r multi
         set v1 [r del mylist]
         set v2 [r discard]
-        set v3 [r lrange mylist 0 -1]
+        set v3 [r xlen mylist]
         list $v1 $v2 $v3
-    } {QUEUED OK {a b c}}
+    } {QUEUED OK 3}
 
     test {Nested MULTI are not allowed} {
         r multi
         assert_error "ERR Command 'multi' not allowed inside a transaction*" {r multi}
         assert_error "EXECABORT*" {r exec}
     }
-
-    test {MULTI where commands alter argc/argv} {
-        r sadd myset a
-        r multi
-        r spop myset
-        list [r exec] [r exists myset]
-    } {a 0}
 
     test {WATCH inside MULTI is not allowed} {
         r multi
@@ -194,7 +187,7 @@ start_server {tags {"multi"}} {
         r set foo1{t} bar1
         $rd config set maxmemory 1
         assert  {[$rd read] eq {OK}}
-        catch {r lpush mylist{t} myvalue}
+        catch {r xadd mylist{t} * f myvalue}
         $rd config set maxmemory 0
         assert  {[$rd read] eq {OK}}
         r set foo2{t} bar2
@@ -240,16 +233,6 @@ start_server {tags {"multi"}} {
         r ping
         r exec
     } {}
-
-    test {EXEC fail on WATCHed key modified by SORT with STORE even if the result is empty} {
-        r flushdb
-        r lpush foo bar
-        r watch foo
-        r sort emptylist store foo
-        r multi
-        r ping
-        r exec
-    } {} {}
 
     test {EXEC fail on lazy expired WATCHed key} {
         r del key
@@ -739,18 +722,12 @@ start_server {tags {"multi"}} {
         r xgroup create s{t} g $ MKSTREAM
 
         set m [r multi]
-        r blpop empty_list{t} 0
-        r brpop empty_list{t} 0
-        r brpoplpush empty_list1{t} empty_list2{t} 0
-        r blmove empty_list1{t} empty_list2{t} LEFT LEFT 0
-        r bzpopmin empty_zset{t} 0
-        r bzpopmax empty_zset{t} 0
         r xread BLOCK 0 STREAMS s{t} $
         r xreadgroup group g c BLOCK 0 STREAMS s{t} >
         set res [r exec]
 
         list $m $res
-    } {OK {{} {} {} {} {} {} {} {}}}
+    } {OK {{} {}}}
 
     tags {"stream"} {
         test {MULTI propagation of XREADGROUP} {

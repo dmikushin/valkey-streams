@@ -58,10 +58,10 @@ start_server {tags {"incr"}} {
         format $err
     } {ERR*}
 
-    test {INCR fails against a key holding a list} {
-        r rpush mylist 1
+    test {INCR fails against a key holding a stream} {
+        r xadd mylist * f 1
         catch {r incr mylist} err
-        r rpop mylist
+        r del mylist
         format $err
     } {WRONGTYPE*}
 
@@ -131,10 +131,10 @@ start_server {tags {"incr"}} {
         format $err
     } {ERR *valid*}
 
-    test {INCRBYFLOAT fails against a key holding a list} {
+    test {INCRBYFLOAT fails against a key holding a stream} {
         r del mylist
         set err {}
-        r rpush mylist 1
+        r xadd mylist * f 1
         catch {r incrbyfloat mylist 1.0} err
         r del mylist
         format $err
@@ -468,9 +468,9 @@ start_server {tags {"incr"}} {
         assert_equal {5 5} [r increx foo byint 5]
     }
 
-    test {INCREX against key holding a list} {
+    test {INCREX against key holding a stream} {
         r del mylist
-        r rpush mylist 1
+        r xadd mylist * f 1
         catch {r increx mylist} err
         r del mylist
         format $err
@@ -487,9 +487,9 @@ start_server {tags {"incr"}} {
         assert_error "*ERR*" {r increx}
     }
 
-    test {INCREX against key holding a list, with already-expired EXAT} {
+    test {INCREX against key holding a stream, with already-expired EXAT} {
         r del list_key
-        r rpush list_key a
+        r xadd list_key * f a
         assert_error {WRONGTYPE*} {r increx list_key exat 1}
         r del list_key
     } 

@@ -46,7 +46,6 @@
 
 
 #include "fmacros.h"
-#include "fpconv_dtoa.h"
 #include <string.h>
 #include <stdio.h>
 #include <unistd.h>
@@ -353,15 +352,6 @@ size_t rioWriteBulkLongLong(rio *r, long long l) {
 
     llen = ll2string(lbuf, sizeof(lbuf), l);
     return rioWriteBulkString(r, lbuf, llen);
-}
-
-/* Write a double value in the format: "$<count>\r\n<payload>\r\n" */
-size_t rioWriteBulkDouble(rio *r, double d) {
-    char dbuf[128];
-    unsigned int dlen;
-    dlen = fpconv_dtoa(d, dbuf);
-    dbuf[dlen] = '\0';
-    return rioWriteBulkString(r, dbuf, dlen);
 }
 
 /* Check the type of rio. */

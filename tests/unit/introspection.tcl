@@ -799,8 +799,8 @@ start_server {tags {"introspection"}} {
         set input3 [get_field_in_client_list $rd_id $info_list "tot-net-in"]
         set output3 [get_field_in_client_list $rd_id $info_list "tot-net-out"]
         set cmd3 [get_field_in_client_list $rd_id $info_list "tot-cmds"]
-        $rd blpop mylist 0
-        set input4 [expr $input3 + 34]
+        $rd xread block 0 streams mylist $
+        set input4 [expr $input3 + 65]
         set output4 $output3
         set cmd4 $cmd3
         wait_for_condition 5 100 {
@@ -809,11 +809,12 @@ start_server {tags {"introspection"}} {
             puts "--------- tot-net-in tot-net-out tot-cmds (4)"
             puts "Expected: [list $input4 $output4 $cmd4]"
             puts "Actual:   [get_client_tot_in_out_cmds $rd_id]"
-            fail "Blocked BLPOP didn't increment expected client fields"
+            fail "Blocked XREAD didn't increment expected client fields"
         }
-        r lpush mylist a
+        r xadd mylist 1-1 f a
         set input5 $input4
-        set output5 [expr $output4 + 23]
+        # The XREAD reply: the stream name and one entry, a map in RESP3.
+        set output5 [expr {$output4 + ($::force_resp3 ? 51 : 55)}]
         set cmd5 [expr $cmd4 + 1]
         wait_for_condition 5 100 {
             [list $input5 $output5 $cmd5] eq [get_client_tot_in_out_cmds $rd_id]
@@ -821,7 +822,7 @@ start_server {tags {"introspection"}} {
             puts "--------- tot-net-in tot-net-out tot-cmds (5)"
             puts "Expected: [list $input5 $output5 $cmd5]"
             puts "Actual:   [get_client_tot_in_out_cmds $rd_id]"
-            fail "Unblocked BLPOP didn't increment expected client fields"
+            fail "Unblocked XREAD didn't increment expected client fields"
         }
         $rd close
     }
@@ -1099,11 +1100,11 @@ start_server {tags {"introspection"}} {
         $rd monitor
         $rd read ; # Discard the OK
 
-        $bc blpop mylist 0
+        $bc xread block 0 streams mylist $
         wait_for_blocked_clients_count 1
-        r lpush mylist 1
+        r xadd mylist 1-1 f 1
         wait_for_blocked_clients_count 0
-        r lpush mylist 2
+        r xadd mylist 2-1 f 2
 
         # we scan out all the info commands
         set monitor_output [$rd read]
@@ -1111,8 +1112,8 @@ start_server {tags {"introspection"}} {
             set monitor_output [$rd read]
         }
 
-        # we expect to see the blpop on the monitor first
-        assert_match {*"blpop"*"mylist"*"0"*} $monitor_output
+        # we expect to see the xread on the monitor first
+        assert_match {*"xread"*"block"*"0"*"streams"*"mylist"*} $monitor_output
 
         # we scan out all the info commands on the monitor
         set monitor_output [$rd read]
@@ -1120,8 +1121,8 @@ start_server {tags {"introspection"}} {
             set monitor_output [$rd read]
         }
 
-        # we expect to locate the lpush right when the client was unblocked
-        assert_match {*"lpush"*"mylist"*"1"*} $monitor_output
+        # we expect to locate the xadd right when the client was unblocked
+        assert_match {*"xadd"*"mylist"*"1-1"*} $monitor_output
 
         # we scan out all the info commands
         set monitor_output [$rd read]
@@ -1129,8 +1130,8 @@ start_server {tags {"introspection"}} {
             set monitor_output [$rd read]
         }
 
-        # we expect to see the next lpush and not duplicate blpop command
-        assert_match {*"lpush"*"mylist"*"2"*} $monitor_output
+        # we expect to see the next xadd and not duplicate xread command
+        assert_match {*"xadd"*"mylist"*"2-1"*} $monitor_output
 
         $rd close
         $bc close
@@ -1892,26 +1893,26 @@ test {CONFIG REWRITE handles rename-command properly} {
 } {} {external:skip}
 
 test {CONFIG REWRITE handles alias config properly} {
-    start_server {tags {"introspection"} overrides {hash-max-listpack-entries 20 hash-max-ziplist-entries 21}} {
-        assert_equal [r config get hash-max-listpack-entries] {hash-max-listpack-entries 21}
-        assert_equal [r config get hash-max-ziplist-entries] {hash-max-ziplist-entries 21}
-        r config set hash-max-listpack-entries 100
+    start_server {tags {"introspection"} overrides {commandlog-slow-execution-max-len 20 slowlog-max-len 21}} {
+        assert_equal [r config get commandlog-slow-execution-max-len] {commandlog-slow-execution-max-len 21}
+        assert_equal [r config get slowlog-max-len] {slowlog-max-len 21}
+        r config set commandlog-slow-execution-max-len 100
 
         r config rewrite
         restart_server 0 true false
 
-        assert_equal [r config get hash-max-listpack-entries] {hash-max-listpack-entries 100}
+        assert_equal [r config get commandlog-slow-execution-max-len] {commandlog-slow-execution-max-len 100}
     }
     # test the order doesn't matter
-    start_server {tags {"introspection"} overrides {hash-max-ziplist-entries 20 hash-max-listpack-entries 21}} {
-        assert_equal [r config get hash-max-listpack-entries] {hash-max-listpack-entries 21}
-        assert_equal [r config get hash-max-ziplist-entries] {hash-max-ziplist-entries 21}
-        r config set hash-max-listpack-entries 100
+    start_server {tags {"introspection"} overrides {slowlog-max-len 20 commandlog-slow-execution-max-len 21}} {
+        assert_equal [r config get commandlog-slow-execution-max-len] {commandlog-slow-execution-max-len 21}
+        assert_equal [r config get slowlog-max-len] {slowlog-max-len 21}
+        r config set commandlog-slow-execution-max-len 100
 
         r config rewrite
         restart_server 0 true false
 
-        assert_equal [r config get hash-max-listpack-entries] {hash-max-listpack-entries 100}
+        assert_equal [r config get commandlog-slow-execution-max-len] {commandlog-slow-execution-max-len 100}
     }
 } {} {external:skip}
 

@@ -4,12 +4,15 @@ start_server {tags {"lazyfree"}} {
         wait_lazyfree_done r
 
         set orig_mem [s used_memory]
-        set args {}
+        set rd [valkey_deferring_client]
         for {set i 0} {$i < 100000} {incr i} {
-            lappend args $i
+            $rd xadd myset * f $i
         }
-        r sadd myset {*}$args
-        assert {[r scard myset] == 100000}
+        for {set i 0} {$i < 100000} {incr i} {
+            $rd read
+        }
+        $rd close
+        assert {[r xlen myset] == 100000}
         set peak_mem [s used_memory]
         assert {[r unlink myset] == 1}
         assert {$peak_mem > $orig_mem+1000000}
@@ -26,12 +29,15 @@ start_server {tags {"lazyfree"}} {
         wait_lazyfree_done r
 
         set orig_mem [s used_memory]
-        set args {}
+        set rd [valkey_deferring_client]
         for {set i 0} {$i < 100000} {incr i} {
-            lappend args $i
+            $rd xadd myset * f $i
         }
-        r sadd myset {*}$args
-        assert {[r scard myset] == 100000}
+        for {set i 0} {$i < 100000} {incr i} {
+            $rd read
+        }
+        $rd close
+        assert {[r xlen myset] == 100000}
         set peak_mem [s used_memory]
         r flushdb async
         assert {$peak_mem > $orig_mem+1000000}

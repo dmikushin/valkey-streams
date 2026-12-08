@@ -1,5 +1,4 @@
 #include "server.h"
-#include "ordered_index.h"
 #include "bio.h"
 
 #include <stdatomic.h>
@@ -22,12 +21,10 @@ void lazyfreeFreeObject(void *args[]) {
 void lazyfreeFreeDatabase(void *args[]) {
     kvstore *da1 = args[0];
     kvstore *da2 = args[1];
-    kvstore *da3 = args[2];
 
     size_t numkeys = kvstoreSize(da1);
     kvstoreRelease(da1);
     kvstoreRelease(da2);
-    kvstoreRelease(da3);
     atomic_fetch_sub_explicit(&lazyfree_objects, numkeys, memory_order_relaxed);
     atomic_fetch_add_explicit(&lazyfreed_objects, numkeys, memory_order_relaxed);
 }
@@ -72,29 +69,10 @@ void lazyfreeResetStats(void) {
  *
  * For strings the function always returns 1.
  *
- * For aggregated objects represented by hash tables or other data structures
- * the function just returns the number of elements the object is composed of.
- *
- * Objects composed of single allocations are always reported as having a
- * single item even if they are actually logical composed of multiple
- * elements.
- *
- * For lists the function returns the number of elements in the quicklist
- * representing the list. */
+ * For streams the function returns an estimate of the number of allocations
+ * (radix tree nodes, consumer groups and their PEL entries). */
 static size_t lazyfreeGetFreeEffort(robj *obj) {
-    if (obj->type == OBJ_LIST && obj->encoding == OBJ_ENCODING_QUICKLIST) {
-        quicklist *ql = objectGetVal(obj);
-        return ql->len;
-    } else if (obj->type == OBJ_SET && obj->encoding == OBJ_ENCODING_HASHTABLE) {
-        hashtable *ht = objectGetVal(obj);
-        return hashtableSize(ht);
-    } else if (obj->type == OBJ_ZSET && obj->encoding == OBJ_ENCODING_BTREE) {
-        zset *zs = objectGetVal(obj);
-        return orderedIndexLength(zs->oi);
-    } else if (obj->type == OBJ_HASH && obj->encoding == OBJ_ENCODING_HASHTABLE) {
-        hashtable *ht = objectGetVal(obj);
-        return hashtableSize(ht);
-    } else if (obj->type == OBJ_STREAM) {
+    if (obj->type == OBJ_STREAM) {
         size_t effort = 0;
         stream *s = objectGetVal(obj);
 
@@ -118,11 +96,8 @@ static size_t lazyfreeGetFreeEffort(robj *obj) {
             raxStop(&ri);
         }
         return effort;
-    } else if (obj->type == OBJ_PATH_HASH) {
-        pathHashObject *path_hash = objectGetVal(obj);
-        return path_hash->index->numnodes + path_hash->num_fields;
     } else {
-        return 1; /* Everything else is a single allocation. */
+        return 1; /* Strings are a single allocation. */
     }
 }
 
@@ -153,12 +128,11 @@ void freeObjAsync(robj *obj) {
  * lazy freeing. */
 void emptyDbAsync(serverDb *db) {
     int flags = KVSTORE_ALLOCATE_HASHTABLES_ON_DEMAND;
-    kvstore *oldkeys = db->keys, *oldexpires = db->expires, *oldkeyswithexpires = db->keys_with_volatile_items;
+    kvstore *oldkeys = db->keys, *oldexpires = db->expires;
     db->keys = kvstoreCreate(&kvstoreKeysHashtableType, 0, flags);
     db->expires = kvstoreCreate(&kvstoreExpiresHashtableType, 0, flags);
-    db->keys_with_volatile_items = kvstoreCreate(&kvstoreExpiresHashtableType, 0, flags);
     atomic_fetch_add_explicit(&lazyfree_objects, kvstoreSize(oldkeys), memory_order_relaxed);
-    bioCreateLazyFreeJob(lazyfreeFreeDatabase, 3, oldkeys, oldexpires, oldkeyswithexpires);
+    bioCreateLazyFreeJob(lazyfreeFreeDatabase, 2, oldkeys, oldexpires);
 }
 
 /* Free the key tracking table.

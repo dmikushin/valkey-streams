@@ -427,13 +427,13 @@ start_server {tags {"tracking network logreqres:skip"}} {
         $rc close
     }
 
-    test {hdel deliver invalidate message after response in the same connection} {
+    test {xdel deliver invalidate message after response in the same connection} {
         r CLIENT TRACKING off
         r HELLO 3
         r CLIENT TRACKING on
-        r HSET myhash f 1
-        r HGET myhash f
-        set res [r HDEL myhash f]
+        r XADD myhash 1-1 f 1
+        r XRANGE myhash - +
+        set res [r XDEL myhash 1-1]
         assert_equal $res 1
         set res [r read]
         assert_equal $res {invalidate myhash}
@@ -495,35 +495,17 @@ start_server {tags {"tracking network logreqres:skip"}} {
         # Add a volatile key and tracking it.
         r setex volatile-key 10000 x
         r get volatile-key
-        # We use SETBIT here, so we can set a big key and get the used_memory
+        # We use SETRANGE here, so we can set a big key and get the used_memory
         # bigger than maxmemory. Next command will evict volatile keys. We
         # can't use SET, as SET uses big input buffer, so it will fail.
-        r setbit big-key 1600000 0 ;# this will consume 200kb
+        r setrange big-key 200000 x ;# this will consume 200kb
         # volatile-key is evicted before response.
-        set res [r getbit big-key 0]
+        set res [r strlen big-key]
         assert_equal $res {invalidate volatile-key}
         set res [r read]
-        assert_equal $res 0
+        assert_equal $res 200001
         r config set maxmemory-policy $old_policy
         r config set maxmemory 0
-    }
-
-    test {Unblocked BLMOVE gets notification after response} {
-        r RPUSH list2{t} a
-        $rd HELLO 3
-        $rd read
-        $rd CLIENT TRACKING on
-        $rd read
-        # Tracking key list2{t}
-        $rd LRANGE list2{t} 0 -1
-        $rd read
-        # We block on list1{t}
-        $rd BLMOVE list1{t} list2{t} left left 0
-        wait_for_blocked_clients_count 1
-        # unblock $rd, list2{t} gets element and generate invalidation message
-        r rpush list1{t} foo
-        assert_equal [$rd read] {foo}
-        assert_equal [$rd read] {invalidate list2{t}}
     }
 
     test {Tracking gets notification on tracking table key eviction} {

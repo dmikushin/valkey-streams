@@ -199,20 +199,12 @@ start_server {tags {"commandlog"} overrides {commandlog-execution-slower-than 10
     test {COMMANDLOG slow - Rewritten commands are logged as their original command} {
         r config set commandlog-execution-slower-than 0
 
-        # Test rewriting client arguments
-        r sadd set a b c d e
+        # Test replacing a client argument
         r commandlog reset slow
 
-        # SPOP is rewritten as DEL when all keys are removed
-        r spop set 10
-        assert_equal {spop set 10} [lindex [lindex [r commandlog get -1 slow] 0] 3]
-
-        # Test replacing client arguments
-        r commandlog reset slow
-
-        # GEOADD is replicated as ZADD
-        r geoadd cool-cities -122.33207 47.60621 Seattle
-        assert_equal {geoadd cool-cities -122.33207 47.60621 Seattle} [lindex [lindex [r commandlog get -1 slow] 0] 3]
+        # XADD with an auto-generated ID is replicated with the actual ID
+        r xadd mystream * f v
+        assert_equal {xadd mystream * f v} [lindex [lindex [r commandlog get -1 slow] 0] 3]
 
         # Test replacing a single command argument
         r set A 5
@@ -230,35 +222,36 @@ start_server {tags {"commandlog"} overrides {commandlog-execution-slower-than 10
         r INCRBYFLOAT A 1.0
         assert_equal {INCRBYFLOAT A 1.0} [lindex [lindex [r commandlog get -1 slow] 0] 3]
 
-        # blocked BLPOP is replicated as LPOP
+        # blocked XREADGROUP is replicated as XCLAIM
+        r xgroup create l g $ MKSTREAM
         set rd [valkey_deferring_client]
-        $rd blpop l 0
+        $rd xreadgroup group g c block 0 streams l >
         wait_for_blocked_clients_count 1 50 100
         r multi
-        r lpush l foo
+        r xadd l * foo bar
         r commandlog reset slow
         r exec
         $rd read
         $rd close
-        assert_equal {blpop l 0} [lindex [lindex [r commandlog get -1 slow] 0] 3]
+        assert_equal {xreadgroup group g c block 0 streams l >} [lindex [lindex [r commandlog get -1 slow] 0] 3]
     }
 
     test {COMMANDLOG slow - commands with too many arguments are trimmed} {
         r config set commandlog-execution-slower-than 0
         r commandlog reset slow
-        r sadd set 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33
+        r xadd set * 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32
         set e [lindex [r commandlog get -1 slow] end-1]
         lindex $e 3
-    } {sadd set 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 {... (2 more arguments)}}
+    } {xadd set * 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 {... (2 more arguments)}}
 
     test {COMMANDLOG slow - too long arguments are trimmed} {
         r config set commandlog-execution-slower-than 0
         r commandlog reset slow
         set arg [string repeat A 129]
-        r sadd set foo $arg
+        r xadd set * foo $arg
         set e [lindex [r commandlog get -1 slow] end-1]
         lindex $e 3
-    } {sadd set foo {AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA... (1 more bytes)}}
+    } {xadd set * foo {AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA... (1 more bytes)}}
 
     test {COMMANDLOG slow - EXEC is logged alongside slow inner commands} {
         r config set commandlog-execution-slower-than 100000
@@ -328,9 +321,9 @@ start_server {tags {"commandlog"} overrides {commandlog-execution-slower-than 10
         r commandlog reset slow
 
         r set key test
-        r sadd set a b c
+        r xadd stream * f a
         r incr num
-        r lpush list a
+        r xadd stream * f b
 
         assert_equal [r commandlog len slow] 3
         assert_equal 0 [llength [r commandlog get 0 slow]]
@@ -350,13 +343,13 @@ start_server {tags {"commandlog"} overrides {commandlog-execution-slower-than 10
         r config set commandlog-slow-execution-max-len 110
         r commandlog reset slow
         
-        $rd BLPOP mylist 0
+        $rd XREAD BLOCK 0 STREAMS mylist $
         wait_for_blocked_clients_count 1 50 20
-        assert_equal 0 [llength [regexp -all -inline (?=BLPOP) [r commandlog get -1 slow]]]
+        assert_equal 0 [llength [regexp -all -inline (?=XREAD) [r commandlog get -1 slow]]]
         
-        r LPUSH mylist 1
+        r XADD mylist * f 1
         wait_for_blocked_clients_count 0 50 20
-        assert_equal 1 [llength [regexp -all -inline (?=BLPOP) [r commandlog get -1 slow]]]
+        assert_equal 1 [llength [regexp -all -inline (?=XREAD) [r commandlog get -1 slow]]]
         
         $rd close
     }

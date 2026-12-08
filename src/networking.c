@@ -1150,16 +1150,6 @@ void setDeferredPushLen(client *c, void *node, long length) {
     setDeferredAggregateLen(c, node, length, '>');
 }
 
-/* Prepare a client for future writes. This is used so that we can
- * skip a large number of calls to prepareClientToWrite when
- * a command produces a lot of discrete elements in its output. */
-writePreparedClient *prepareClientForFutureWrites(client *c) {
-    if (prepareClientToWrite(c) == C_OK) {
-        return (writePreparedClient *)c;
-    }
-    return NULL;
-}
-
 /* Add a double as a bulk reply */
 void addReplyDouble(client *c, double d) {
     if (c->resp == 3) {
@@ -1276,23 +1266,10 @@ void addReplyArrayLen(client *c, long length) {
     addReplyAggregateLen(c, length, '*');
 }
 
-void addWritePreparedReplyArrayLen(writePreparedClient *wpc, long length) {
-    client *c = (client *)wpc;
-    serverAssert(length >= 0);
-    _addReplyLongLongWithPrefix(c, length, '*');
-}
-
 void addReplyMapLen(client *c, long length) {
     int prefix = c->resp == 2 ? '*' : '%';
     if (c->resp == 2) length *= 2;
     addReplyAggregateLen(c, length, prefix);
-}
-
-void addWritePreparedReplyMapLen(writePreparedClient *wpc, long length) {
-    client *c = (client *)wpc;
-    int prefix = c->resp == 2 ? '*' : '%';
-    if (c->resp == 2) length *= 2;
-    _addReplyLongLongWithPrefix(c, length, prefix);
 }
 
 void addReplySetLen(client *c, long length) {
@@ -1390,49 +1367,12 @@ void addReplyBulkCBuffer(client *c, const void *p, size_t len) {
  * bookkeeping. The limit bounds the additional copy and stack usage. */
 #define BULK_REPLY_FUSE_LIMIT 512
 
-void addWritePreparedReplyBulkCBuffer(writePreparedClient *wpc, const void *p, size_t len) {
-    client *c = (client *)wpc;
-    if (len <= BULK_REPLY_FUSE_LIMIT) {
-        /* Keep reply routing and accounting in _addReplyToBufferOrList(). */
-        char buf[LONG_STR_SIZE + 3 + BULK_REPLY_FUSE_LIMIT + 2];
-        char *dst = buf;
-        if (len < OBJ_SHARED_BULKHDR_LEN) {
-            /* Reuse the shared "$<len>\r\n" strings for small lengths. */
-            size_t hdr_len = OBJ_SHARED_HDR_STRLEN(len);
-            memcpy(dst, objectGetVal(shared.bulkhdr[len]), hdr_len);
-            dst += hdr_len;
-        } else {
-            *dst++ = '$';
-            dst += ll2string(dst, LONG_STR_SIZE, (long long)len);
-            *dst++ = '\r';
-            *dst++ = '\n';
-        }
-        memcpy(dst, p, len);
-        dst += len;
-        *dst++ = '\r';
-        *dst++ = '\n';
-        _addReplyToBufferOrList(c, buf, (size_t)(dst - buf));
-        return;
-    }
-    _addReplyLongLongWithPrefix(c, len, '$');
-    _addReplyToBufferOrList(c, p, len);
-    _addReplyToBufferOrList(c, "\r\n", 2);
-}
-
 /* Add sds to reply (takes ownership of sds and frees it) */
 void addReplyBulkSds(client *c, sds s) {
     if (prepareClientToWrite(c) != C_OK) {
         sdsfree(s);
         return;
     }
-    _addReplyLongLongWithPrefix(c, sdslen(s), '$');
-    _addReplyToBufferOrList(c, s, sdslen(s));
-    sdsfree(s);
-    _addReplyToBufferOrList(c, "\r\n", 2);
-}
-
-void addWritePreparedReplyBulkSds(writePreparedClient *wpc, sds s) {
-    client *c = (client *)wpc;
     _addReplyLongLongWithPrefix(c, sdslen(s), '$');
     _addReplyToBufferOrList(c, s, sdslen(s));
     sdsfree(s);
@@ -1463,14 +1403,6 @@ void addReplyBulkLongLong(client *c, long long ll) {
 
     len = ll2string(buf, 64, ll);
     addReplyBulkCBuffer(c, buf, len);
-}
-
-void addWritePreparedReplyBulkLongLong(writePreparedClient *wpc, long long ll) {
-    char buf[64];
-    int len;
-
-    len = ll2string(buf, 64, ll);
-    addWritePreparedReplyBulkCBuffer(wpc, buf, len);
 }
 
 /* Reply with a verbatim type having the specified extension.

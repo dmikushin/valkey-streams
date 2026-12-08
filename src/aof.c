@@ -27,12 +27,10 @@
  * POSSIBILITY OF SUCH DAMAGE.
  */
 
-#include "entry.h"
 #include "expire.h"
 #include "listpack.h"
 #include "sds.h"
 #include "server.h"
-#include "ordered_index.h"
 #include "bio.h"
 #include "rio.h"
 #include "util.h"
@@ -1898,241 +1896,6 @@ int rioWriteBulkObject(rio *r, robj *obj) {
     }
 }
 
-/* Emit the commands needed to rebuild a list object.
- * The function returns 0 on error, 1 on success. */
-int rewriteListObject(rio *r, robj *key, robj *o) {
-    long long count = 0, items = listTypeLength(o);
-
-    listTypeIterator *li = listTypeInitIterator(o, 0, LIST_TAIL);
-    listTypeEntry entry;
-    while (listTypeNext(li, &entry)) {
-        if (count == 0) {
-            int cmd_items = (items > AOF_REWRITE_ITEMS_PER_CMD) ? AOF_REWRITE_ITEMS_PER_CMD : items;
-            if (!rioWriteBulkCount(r, '*', 2 + cmd_items) || !rioWriteBulkString(r, "RPUSH", 5) ||
-                !rioWriteBulkObject(r, key)) {
-                listTypeReleaseIterator(li);
-                return 0;
-            }
-        }
-
-        unsigned char *vstr;
-        size_t vlen;
-        long long lval;
-        vstr = listTypeGetValue(&entry, &vlen, &lval);
-        if (vstr) {
-            if (!rioWriteBulkString(r, (char *)vstr, vlen)) {
-                listTypeReleaseIterator(li);
-                return 0;
-            }
-        } else {
-            if (!rioWriteBulkLongLong(r, lval)) {
-                listTypeReleaseIterator(li);
-                return 0;
-            }
-        }
-        if (++count == AOF_REWRITE_ITEMS_PER_CMD) count = 0;
-        items--;
-    }
-    listTypeReleaseIterator(li);
-    return 1;
-}
-
-/* Emit the commands needed to rebuild a set object.
- * The function returns 0 on error, 1 on success. */
-int rewriteSetObject(rio *r, robj *key, robj *o) {
-    long long count = 0, items = setTypeSize(o);
-    setTypeIterator *si = setTypeInitIterator(o);
-    char *str;
-    size_t len;
-    int64_t llval;
-    while (setTypeNext(si, &str, &len, &llval) != -1) {
-        if (count == 0) {
-            int cmd_items = (items > AOF_REWRITE_ITEMS_PER_CMD) ? AOF_REWRITE_ITEMS_PER_CMD : items;
-            if (!rioWriteBulkCount(r, '*', 2 + cmd_items) || !rioWriteBulkString(r, "SADD", 4) ||
-                !rioWriteBulkObject(r, key)) {
-                setTypeReleaseIterator(si);
-                return 0;
-            }
-        }
-        size_t written = str ? rioWriteBulkString(r, str, len) : rioWriteBulkLongLong(r, llval);
-        if (!written) {
-            setTypeReleaseIterator(si);
-            return 0;
-        }
-        if (++count == AOF_REWRITE_ITEMS_PER_CMD) count = 0;
-        items--;
-    }
-    setTypeReleaseIterator(si);
-    return 1;
-}
-
-/* Emit the commands needed to rebuild a sorted set object.
- * The function returns 0 on error, 1 on success. */
-int rewriteSortedSetObject(rio *r, robj *key, robj *o) {
-    long long count = 0, items = zsetLength(o);
-
-    if (objectGetEncoding(o) == OBJ_ENCODING_LISTPACK) {
-        unsigned char *zl = objectGetVal(o);
-        unsigned char *eptr, *sptr;
-        unsigned char *vstr;
-        unsigned int vlen;
-        long long vll;
-        double score;
-
-        eptr = lpSeek(zl, 0);
-        serverAssert(eptr != NULL);
-        sptr = lpNext(zl, eptr);
-        serverAssert(sptr != NULL);
-
-        while (eptr != NULL) {
-            vstr = lpGetValue(eptr, &vlen, &vll);
-            score = zzlGetScore(sptr);
-
-            if (count == 0) {
-                int cmd_items = (items > AOF_REWRITE_ITEMS_PER_CMD) ? AOF_REWRITE_ITEMS_PER_CMD : items;
-
-                if (!rioWriteBulkCount(r, '*', 2 + cmd_items * 2) || !rioWriteBulkString(r, "ZADD", 4) ||
-                    !rioWriteBulkObject(r, key)) {
-                    return 0;
-                }
-            }
-            if (!rioWriteBulkDouble(r, score)) return 0;
-            if (vstr != NULL) {
-                if (!rioWriteBulkString(r, (char *)vstr, vlen)) return 0;
-            } else {
-                if (!rioWriteBulkLongLong(r, vll)) return 0;
-            }
-            zzlNext(zl, &eptr, &sptr);
-            if (++count == AOF_REWRITE_ITEMS_PER_CMD) count = 0;
-            items--;
-        }
-    } else if (objectGetEncoding(o) == OBJ_ENCODING_BTREE) {
-        zset *zs = objectGetVal(o);
-        hashtableIterator iter;
-        hashtableInitIterator(&iter, zs->ht, 0);
-        void *next;
-        while (hashtableNext(&iter, &next)) {
-            OrderedIndexItem *node = next;
-            if (count == 0) {
-                int cmd_items = (items > AOF_REWRITE_ITEMS_PER_CMD) ? AOF_REWRITE_ITEMS_PER_CMD : items;
-
-                if (!rioWriteBulkCount(r, '*', 2 + cmd_items * 2) || !rioWriteBulkString(r, "ZADD", 4) ||
-                    !rioWriteBulkObject(r, key)) {
-                    hashtableCleanupIterator(&iter);
-                    return 0;
-                }
-            }
-            const char *ele;
-            size_t ele_len;
-            orderedIndexItemGetElement(node, &ele, &ele_len);
-            if (!rioWriteBulkDouble(r, orderedIndexItemGetScore(node)) || !rioWriteBulkString(r, ele, ele_len)) {
-                hashtableCleanupIterator(&iter);
-                return 0;
-            }
-            if (++count == AOF_REWRITE_ITEMS_PER_CMD) count = 0;
-            items--;
-        }
-        hashtableCleanupIterator(&iter);
-    } else {
-        serverPanic("Unknown sorted zset encoding");
-    }
-    return 1;
-}
-
-/* Write either the key or the value of the currently selected item of a hash.
- * The 'hi' argument passes a valid hash iterator.
- * The 'what' filed specifies if to write a key or a value and can be
- * either OBJ_HASH_FIELD or OBJ_HASH_VALUE.
- *
- * The function returns 0 on error, non-zero on success. */
-static int rioWriteHashIteratorCursor(rio *r, hashTypeIterator *hi, int what) {
-    if (hi->encoding == OBJ_ENCODING_LISTPACK) {
-        unsigned char *vstr = NULL;
-        unsigned int vlen = UINT_MAX;
-        long long vll = LLONG_MAX;
-
-        hashTypeCurrentFromListpack(hi, what, &vstr, &vlen, &vll);
-        if (vstr)
-            return rioWriteBulkString(r, (char *)vstr, vlen);
-        else
-            return rioWriteBulkLongLong(r, vll);
-    } else if (hi->encoding == OBJ_ENCODING_HASHTABLE) {
-        size_t len;
-        char *value = hashTypeCurrentFromHashTable(hi, what, &len);
-        return rioWriteBulkString(r, value, len);
-    }
-
-    serverPanic("Unknown hash encoding");
-    return 0;
-}
-
-/* Emit the commands needed to rebuild a hash object.
- * The function returns 0 on error, 1 on success. */
-int rewriteHashObject(rio *r, robj *key, robj *o) {
-    hashTypeIterator hi;
-    long long count = 0, non_volatile_items;
-    sds field, value;
-
-    /* First serialize volatile items if exist */
-    if (hashTypeHasVolatileFields(o)) {
-        hashTypeInitVolatileIterator(o, &hi);
-        while (hashTypeNext(&hi) != C_ERR) {
-            long long expiry = hashTypeCurrentExpiry(o, &hi);
-            field = hashTypeCurrentObjectNewSds(&hi, OBJ_HASH_FIELD);
-            value = hashTypeCurrentObjectNewSds(&hi, OBJ_HASH_VALUE);
-            if (expiry > commandTimeSnapshot()) {
-                if (rioWriteBulkCount(r, '*', 8) == 0) goto werr;
-                if (rioWriteBulkString(r, "HSETEX", 6) == 0) goto werr;
-                if (rioWriteBulkObject(r, key) == 0) goto werr;
-                if (rioWriteBulkString(r, "PXAT", 4) == 0) goto werr;
-                if (rioWriteBulkLongLong(r, expiry) == 0) goto werr;
-                if (rioWriteBulkString(r, "FIELDS", 6) == 0) goto werr;
-                if (rioWriteBulkLongLong(r, 1) == 0) goto werr;
-                if (rioWriteBulkString(r, field, sdslen(field)) == 0) goto werr;
-                if (rioWriteBulkString(r, value, sdslen(value)) == 0) goto werr;
-            }
-            sdsfree(field);
-            sdsfree(value);
-        }
-        hashTypeResetIterator(&hi);
-    }
-
-    /* Write the persistent (no-TTL) fields as HMSET batches. The batch
-     * header needs the count of fields the persistent iterator will emit:
-     * total fields minus ALL volatile ones (expired-unreaped included,
-     * since the iterator skips those too). */
-    non_volatile_items = hashTypeLength(o) - hashTypeVolatileCount(o);
-
-    hashTypeInitPersistentIterator(o, &hi);
-    while (hashTypeNext(&hi) != C_ERR) {
-        /* If new vector write the HMSET command first */
-        if (count == 0) {
-            int cmd_items = (non_volatile_items > AOF_REWRITE_ITEMS_PER_CMD) ? AOF_REWRITE_ITEMS_PER_CMD : non_volatile_items;
-            if (!rioWriteBulkCount(r, '*', 2 + cmd_items * 2) || !rioWriteBulkString(r, "HMSET", 5) ||
-                !rioWriteBulkObject(r, key)) {
-                hashTypeResetIterator(&hi);
-                return 0;
-            }
-        }
-
-        /* Iterate till we reach the batch size */
-        if (!rioWriteHashIteratorCursor(r, &hi, OBJ_HASH_FIELD) || !rioWriteHashIteratorCursor(r, &hi, OBJ_HASH_VALUE)) {
-            hashTypeResetIterator(&hi);
-            return 0;
-        }
-        if (++count == AOF_REWRITE_ITEMS_PER_CMD) count = 0;
-        non_volatile_items--;
-    }
-    hashTypeResetIterator(&hi);
-    return 1;
-
-werr:
-    sdsfree(field);
-    sdsfree(value);
-    hashTypeResetIterator(&hi);
-    return 0;
-}
-
 /* Helper for rewriteStreamObject() that generates a bulk string into the
  * AOF representing the ID 'id'. */
 int rioWriteBulkStreamID(rio *r, streamID *id) {
@@ -2338,18 +2101,8 @@ int rewriteObjectRio(rio *aof, robj *o) {
         /* Key and value */
         if (rioWriteBulkObject(aof, &key) == 0) return C_ERR;
         if (rioWriteBulkObject(aof, o) == 0) return C_ERR;
-    } else if (objectGetType(o) == OBJ_LIST) {
-        if (rewriteListObject(aof, &key, o) == 0) return C_ERR;
-    } else if (objectGetType(o) == OBJ_SET) {
-        if (rewriteSetObject(aof, &key, o) == 0) return C_ERR;
-    } else if (objectGetType(o) == OBJ_ZSET) {
-        if (rewriteSortedSetObject(aof, &key, o) == 0) return C_ERR;
-    } else if (objectGetType(o) == OBJ_HASH) {
-        if (rewriteHashObject(aof, &key, o) == 0) return C_ERR;
     } else if (objectGetType(o) == OBJ_STREAM) {
         if (rewriteStreamObject(aof, &key, o) == 0) return C_ERR;
-    } else if (objectGetType(o) == OBJ_PATH_HASH) {
-        if (rewritePathHashObject(aof, &key, o) == 0) return C_ERR;
     } else {
         serverPanic("Unknown object type");
     }
@@ -2462,12 +2215,7 @@ werr:
 }
 
 /* Write a sequence of commands able to fully rebuild the dataset into
- * "filename". Used both by REWRITEAOF and BGREWRITEAOF.
- *
- * In order to minimize the number of commands needed in the rewritten
- * log, the server uses variadic commands when possible, such as RPUSH, SADD
- * and ZADD. However at max AOF_REWRITE_ITEMS_PER_CMD items per time
- * are inserted using a single command. */
+ * "filename". Used both by REWRITEAOF and BGREWRITEAOF. */
 int rewriteAppendOnlyFile(char *filename) {
     rio aof;
     FILE *fp = NULL;

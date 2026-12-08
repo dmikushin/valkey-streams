@@ -646,10 +646,10 @@ start_server {} {
     }
 }
 
-# Regression: BLPOP reexec → evictClients() freeing a same-key successor
+# Regression: XREAD reexec → evictClients() freeing a same-key successor
 # must not UAF the ready-key waiter list (same class as #4198, no module).
 start_server {} {
-    test {BLPOP + maxmemory-clients: successor eviction during ready-key reexec} {
+    test {XREAD + maxmemory-clients: successor eviction during ready-key reexec} {
         r flushdb
         r client no-evict on
         r config set maxmemory-clients 100mb
@@ -666,40 +666,42 @@ start_server {} {
         $rdA client no-evict on
         $rdA flush
         assert_equal OK [$rdA read]
-        $rdA client setname blpop_a
+        $rdA client setname xread_a
         $rdA flush
         assert_equal OK [$rdA read]
-        $rdA blpop mylist 0
+        $rdA xread block 0 streams mylist $
         $rdA flush
 
         # Second waiter: inflate server-side output buffer, then block as successor.
         set rdB [valkey_deferring_client]
-        $rdB client setname blpop_b
+        $rdB client setname xread_b
         $rdB flush
         assert_equal OK [$rdB read]
-        while {[client_field blpop_b tot-mem] < 2000000} {
+        while {[client_field xread_b tot-mem] < 2000000} {
             $rdB get fat
             $rdB flush
         }
         # Leave GET replies unread so tot-mem stays large while blocked.
-        $rdB blpop mylist 0
+        $rdB xread block 0 streams mylist $
         $rdB flush
 
         wait_for_blocked_clients_count 2
-        assert {[client_field blpop_b tot-mem] >= 2000000}
+        assert {[client_field xread_b tot-mem] >= 2000000}
 
         # 128KiB is the server's minimum client-eviction limit.
         set low_limit [expr {128 * 1024}]
         r multi
         r config set maxmemory-clients $low_limit
-        r lpush mylist v1
-        assert_equal {OK 1} [r exec]
+        r xadd mylist 1-1 f v1
+        assert_equal {OK 1-1} [r exec]
 
         # Surviving here (especially under ASan) means the ready-key iterator
         # did not UAF when the successor was freed mid-iteration.
         assert_equal PONG [r ping]
-        assert_equal {mylist v1} [$rdA read]
-        assert {![client_exists blpop_b]}
+        set reply [$rdA read]
+        set reply [lindex $reply 0]
+        assert_equal {mylist {{1-1 {f v1}}}} $reply
+        assert {![client_exists xread_b]}
 
         catch {$rdA close}
         catch {$rdB close}
@@ -711,7 +713,7 @@ start_server {} {
 # made the key ready is still executing then, and must not be freed: it is not server.current_client,
 # so freeClient() would free it right away and the outer command would go on to use it.
 start_server {} {
-    test {BLMPOP + maxmemory-clients: eviction during ready-key reexec does not free the executing client} {
+    test {XREAD + maxmemory-clients: eviction during ready-key reexec does not free the executing client} {
         r flushdb
         r client no-evict on
         r config set maxmemory-clients 100mb
@@ -722,13 +724,18 @@ start_server {} {
         r config set min-string-size-avoid-copy-reply-threaded 0
 
         r setrange fat 300000 x
-        # Many small elements: a BLMPOP of half of them is a ~2MB reply that is copied into the
+        # Many small entries: an XREAD of half of them is a ~2MB reply that is copied into the
         # output buffer of the client that gets it.
         set count 20000
         # Load from a short-lived client: r is no-evict, so its memory is only refreshed by
-        # clientsCron, and a stale charge for this ~4MB command could drop after the total is sampled.
-        set loader [valkey_client]
-        $loader rpush src {*}[lrepeat [expr {$count * 2}] [string repeat e 100]]
+        # clientsCron, and a stale charge for these ~4MB of commands could drop after the total is sampled.
+        set loader [valkey_deferring_client]
+        for {set i 1} {$i <= $count * 2} {incr i} {
+            $loader xadd src 1-$i f [string repeat e 75]
+        }
+        for {set i 1} {$i <= $count * 2} {incr i} {
+            $loader read
+        }
         $loader close
         wait_for_condition 50 100 {
             [s connected_clients] == 1
@@ -744,7 +751,7 @@ start_server {} {
             $rd client setname $name
             $rd flush
             assert_equal OK [$rd read]
-            $rd blmpop 0 1 mylist left count $count
+            $rd xread count $count block 0 streams mylist $
             $rd flush
         }
         wait_for_blocked_clients_count 2
@@ -788,6 +795,7 @@ start_server {} {
         assert_equal 0 [r exists src]
         foreach rd [list $rdA $rdB] {
             set reply [$rd read]
+            set reply [lindex $reply 0]
             assert_equal mylist [lindex $reply 0]
             assert_equal $count [llength [lindex $reply 1]]
         }

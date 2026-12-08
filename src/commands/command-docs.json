@@ -38,40 +38,16 @@
                             "description": "The functional group to which the command belongs.",
                             "oneOf": [
                                 {
-                                    "const": "bitmap"
-                                },
-                                {
                                     "const": "connection"
                                 },
                                 {
                                     "const": "generic"
                                 },
                                 {
-                                    "const": "geo"
-                                },
-                                {
-                                    "const": "hash"
-                                },
-                                {
-                                    "const": "hyperloglog"
-                                },
-                                {
-                                    "const": "list"
-                                },
-                                {
-                                    "const": "pathhash"
-                                },
-                                {
                                     "const": "pubsub"
                                 },
                                 {
                                     "const": "server"
-                                },
-                                {
-                                    "const": "set"
-                                },
-                                {
-                                    "const": "sorted-set"
                                 },
                                 {
                                     "const": "stream"

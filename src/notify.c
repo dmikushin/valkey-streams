@@ -46,10 +46,6 @@ int keyspaceEventsStringToFlags(char *classes) {
         case 'A': flags |= NOTIFY_ALL; break;
         case 'g': flags |= NOTIFY_GENERIC; break;
         case '$': flags |= NOTIFY_STRING; break;
-        case 'l': flags |= NOTIFY_LIST; break;
-        case 's': flags |= NOTIFY_SET; break;
-        case 'h': flags |= NOTIFY_HASH; break;
-        case 'z': flags |= NOTIFY_ZSET; break;
         case 'x': flags |= NOTIFY_EXPIRED; break;
         case 'e': flags |= NOTIFY_EVICTED; break;
         case 'K': flags |= NOTIFY_KEYSPACE; break;
@@ -57,7 +53,6 @@ int keyspaceEventsStringToFlags(char *classes) {
         case 't': flags |= NOTIFY_STREAM; break;
         case 'm': flags |= NOTIFY_KEY_MISS; break;
         case 'n': flags |= NOTIFY_NEW; break;
-        case 'p': flags |= NOTIFY_PATH_HASH; break;
         default: return -1;
         }
     }
@@ -77,14 +72,9 @@ sds keyspaceEventsFlagsToString(int flags) {
     } else {
         if (flags & NOTIFY_GENERIC) res = sdscatlen(res, "g", 1);
         if (flags & NOTIFY_STRING) res = sdscatlen(res, "$", 1);
-        if (flags & NOTIFY_LIST) res = sdscatlen(res, "l", 1);
-        if (flags & NOTIFY_SET) res = sdscatlen(res, "s", 1);
-        if (flags & NOTIFY_HASH) res = sdscatlen(res, "h", 1);
-        if (flags & NOTIFY_ZSET) res = sdscatlen(res, "z", 1);
         if (flags & NOTIFY_EXPIRED) res = sdscatlen(res, "x", 1);
         if (flags & NOTIFY_EVICTED) res = sdscatlen(res, "e", 1);
         if (flags & NOTIFY_STREAM) res = sdscatlen(res, "t", 1);
-        if (flags & NOTIFY_PATH_HASH) res = sdscatlen(res, "p", 1);
     }
     if (flags & NOTIFY_NEW) res = sdscatlen(res, "n", 1);
     if (flags & NOTIFY_KEYSPACE) res = sdscatlen(res, "K", 1);

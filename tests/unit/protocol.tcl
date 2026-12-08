@@ -229,21 +229,28 @@ start_server {tags {"protocol network"}} {
     }
 
     test "raw protocol response" {
-        r srandmember nonexisting_key
+        r xread streams nonexisting_key 0
     } "$nullres"
 
     r deferred 1
 
     test "raw protocol response - deferred" {
-        r srandmember nonexisting_key
+        r xread streams nonexisting_key 0
         r read
     } "$nullres"
 
     test "raw protocol response - multiline" {
-        r sadd ss a
-        assert_equal [r read] {:1}
-        r srandmember ss 100
+        r xadd ss 1-1 f a
+        assert_equal [r read] {$3}
+        assert_equal [r read] {1-1}
+        r xrange ss - +
         assert_equal [r read] {*1}
+        assert_equal [r read] {*2}
+        assert_equal [r read] {$3}
+        assert_equal [r read] {1-1}
+        assert_equal [r read] {*2}
+        assert_equal [r read] {$1}
+        assert_equal [r read] {f}
         assert_equal [r read] {$1}
         assert_equal [r read] {a}
     }
@@ -348,7 +355,7 @@ start_server {tags {"protocol network"}} {
         set rd [valkey_deferring_client]
         $rd client id
         set cid [$rd read]
-        $rd write "*3\r\n\$5\r\nBLPOP\r\n\$6\r\nmylist\r\n\$1\r\n0\r\n*3\r\n\$3\r\nSET\r\n\$3\r\n"
+        $rd write "*6\r\n\$5\r\nXREAD\r\n\$5\r\nBLOCK\r\n\$1\r\n0\r\n\$7\r\nSTREAMS\r\n\$6\r\nmylist\r\n\$1\r\n\$\r\n*3\r\n\$3\r\nSET\r\n\$3\r\n"
         $rd flush
         wait_for_blocked_client
         $rd write "key\r\n\$5\r\nvalue\r\n"
@@ -358,8 +365,8 @@ start_server {tags {"protocol network"}} {
         } else {
             fail "completion bytes never reached the query buffer"
         }
-        r rpush mylist item
-        assert_equal {mylist item} [$rd read]
+        r xadd mylist 1-1 f item
+        assert_equal {{mylist {{1-1 {f item}}}}} [$rd read]
         assert_equal "OK" [$rd read]
         assert_equal "value" [r get key]
         $rd close
@@ -412,14 +419,14 @@ start_server {tags {"regression"}} {
     test "Regression for a crash with blocking ops and pipelining" {
         set rd [valkey_deferring_client]
         set fd [r channel]
-        set proto "*3\r\n\$5\r\nBLPOP\r\n\$6\r\nnolist\r\n\$1\r\n0\r\n"
+        set proto "*6\r\n\$5\r\nXREAD\r\n\$5\r\nBLOCK\r\n\$1\r\n0\r\n\$7\r\nSTREAMS\r\n\$6\r\nnolist\r\n\$1\r\n\$\r\n"
         puts -nonewline $fd $proto$proto
         flush $fd
         set res {}
 
-        $rd rpush nolist a
+        $rd xadd nolist * f a
         $rd read
-        $rd rpush nolist a
+        $rd xadd nolist * f a
         $rd read
         $rd close
     }

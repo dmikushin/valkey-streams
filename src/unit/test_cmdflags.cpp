@@ -24,14 +24,9 @@ class CmdFlagsTest : public ::testing::Test {
 
 
 TEST_F(CmdFlagsTest, TestWriteFirstkeyOnly) {
-    /* Each command with this flag is explicitly listed here to ensure:
-     *   - new commands are not mistakenly detected as write firstkey only
-     *   - commands which should be write firstkey only are detected. */
-    const char *const writeFirstkeyCommands[] = {
-        "bitop", "geosearchstore", "pfmerge", "sdiffstore", "sinterstore",
-        "sunionstore", "zdiffstore", "zinterstore", "zrangestore", "zunionstore"};
-    int expectedCount = sizeof(writeFirstkeyCommands) / sizeof(char *);
-
+    /* No command of this server writes its first key and only reads the
+     * others (the *STORE commands of the removed data types did), so none
+     * may be detected as write firstkey only. */
     int count = 0;
 
     hashtableIterator iter;
@@ -39,18 +34,11 @@ TEST_F(CmdFlagsTest, TestWriteFirstkeyOnly) {
     struct serverCommand *c;
     while (hashtableNext(&iter, (void **)&c)) {
         if (c->flags & CMD_WRITE_FIRSTKEY_ONLY) {
+            ADD_FAILURE() << "unexpected write firstkey only command: " << c->declared_name;
             count++;
-            bool found = false;
-            for (int i = 0; i < expectedCount; i++) {
-                if (strcmp(c->declared_name, writeFirstkeyCommands[i]) == 0) {
-                    found = true;
-                    break;
-                }
-            }
-            EXPECT_TRUE(found);
         }
     }
     hashtableCleanupIterator(&iter);
 
-    EXPECT_EQ(count, expectedCount);
+    EXPECT_EQ(count, 0);
 }

@@ -76,15 +76,11 @@
 #include "util.h"       /* Misc functions useful in many places */
 #include "latency.h"    /* Latency monitor API */
 #include "sparkline.h"  /* ASCII graphs API */
-#include "quicklist.h"  /* Lists are encoded as linked lists of
-                           N-elements flat arrays */
 #include "expire.h"     /* Expiration public API */
 #include "rax.h"        /* Radix tree */
 #include "connection.h" /* Connection abstraction */
 #include "memory_prefetch.h"
-#include "vset.h"
 #include "trace/trace.h"
-#include "entry.h"
 #include "lrulfu.h"
 
 /*
@@ -116,8 +112,6 @@ typedef struct serverObject robj;    // A keyless string OR a key/value pair
 typedef struct serverObject dbEntry; // Explicitly a key/value pair
 
 /* Following includes allow test functions to be called from main() */
-#include "zipmap.h"
-#include "ziplist.h" /* Compact list data structure */
 #include "sha1.h"
 #include "endianconv.h"
 #include "crc64.h"
@@ -156,7 +150,6 @@ struct hdr_histogram;
 #define OBJ_SHARED_BULKHDR_LEN 32
 #define OBJ_SHARED_HDR_STRLEN(_len_) (((_len_) < 10) ? 4 : 5) /* see shared.mbulkhdr etc. */
 #define LOG_MAX_LEN 1024                                      /* Default maximum length of syslog messages.*/
-#define AOF_REWRITE_ITEMS_PER_CMD 64
 #define AOF_ANNOTATION_LINE_MAX_LEN 1024
 #define CONFIG_RUN_ID_SIZE 40
 #define RDB_EOF_MARK_SIZE 40
@@ -236,14 +229,7 @@ extern int configOOMScoreAdjValuesDefaults[CONFIG_OOM_COUNT];
 #define ACL_CATEGORY_KEYSPACE (1ULL << 0)
 #define ACL_CATEGORY_READ (1ULL << 1)
 #define ACL_CATEGORY_WRITE (1ULL << 2)
-#define ACL_CATEGORY_SET (1ULL << 3)
-#define ACL_CATEGORY_SORTEDSET (1ULL << 4)
-#define ACL_CATEGORY_LIST (1ULL << 5)
-#define ACL_CATEGORY_HASH (1ULL << 6)
 #define ACL_CATEGORY_STRING (1ULL << 7)
-#define ACL_CATEGORY_BITMAP (1ULL << 8)
-#define ACL_CATEGORY_HYPERLOGLOG (1ULL << 9)
-#define ACL_CATEGORY_GEO (1ULL << 10)
 #define ACL_CATEGORY_STREAM (1ULL << 11)
 #define ACL_CATEGORY_PUBSUB (1ULL << 12)
 #define ACL_CATEGORY_ADMIN (1ULL << 13)
@@ -253,7 +239,6 @@ extern int configOOMScoreAdjValuesDefaults[CONFIG_OOM_COUNT];
 #define ACL_CATEGORY_DANGEROUS (1ULL << 17)
 #define ACL_CATEGORY_CONNECTION (1ULL << 18)
 #define ACL_CATEGORY_TRANSACTION (1ULL << 19)
-#define ACL_CATEGORY_PATHHASH (1ULL << 21)
 
 /* Key-spec flags *
  * -------------- */
@@ -334,9 +319,7 @@ extern int configOOMScoreAdjValuesDefaults[CONFIG_OOM_COUNT];
  * if CLIENT_BLOCKED flag is set. */
 typedef enum blocking_type {
     BLOCKED_NONE,     /* Not blocked, no CLIENT_BLOCKED flag set. */
-    BLOCKED_LIST,     /* BLPOP & co. */
     BLOCKED_STREAM,   /* XREAD. */
-    BLOCKED_ZSET,     /* BZPOP et al. */
     BLOCKED_POSTPONE, /* Blocked by processCommand, re-try processing later. */
     BLOCKED_INUSE,    /* Key in use by background thread. */
     BLOCKED_NUM,      /* Number of blocked states. */
@@ -368,15 +351,6 @@ typedef struct commandlog {
     long long threshold;
     unsigned long max_len;
 } commandlog;
-
-/* List related stuff */
-#define LIST_HEAD 0
-#define LIST_TAIL 1
-#define ZSET_MIN 0
-#define ZSET_MAX 1
-
-/* Sort operations */
-#define SORT_OP_GET 0
 
 /* Log levels */
 #define LL_DEBUG 0
@@ -531,19 +505,12 @@ typedef enum {
 #define NOTIFY_KEYEVENT (1 << 1)   /* E */
 #define NOTIFY_GENERIC (1 << 2)    /* g */
 #define NOTIFY_STRING (1 << 3)     /* $ */
-#define NOTIFY_LIST (1 << 4)       /* l */
-#define NOTIFY_SET (1 << 5)        /* s */
-#define NOTIFY_HASH (1 << 6)       /* h */
-#define NOTIFY_ZSET (1 << 7)       /* z */
 #define NOTIFY_EXPIRED (1 << 8)    /* x */
 #define NOTIFY_EVICTED (1 << 9)    /* e */
 #define NOTIFY_STREAM (1 << 10)    /* t */
 #define NOTIFY_KEY_MISS (1 << 11)  /* m (Note: This one is excluded from NOTIFY_ALL on purpose) */
 #define NOTIFY_NEW (1 << 14)       /* n, new key notification */
-#define NOTIFY_PATH_HASH (1 << 15) /* p */
-#define NOTIFY_ALL                                                                                            \
-    (NOTIFY_GENERIC | NOTIFY_STRING | NOTIFY_LIST | NOTIFY_SET | NOTIFY_HASH | NOTIFY_ZSET | NOTIFY_EXPIRED | \
-     NOTIFY_EVICTED | NOTIFY_STREAM | NOTIFY_PATH_HASH) /* A flag */
+#define NOTIFY_ALL (NOTIFY_GENERIC | NOTIFY_STRING | NOTIFY_EXPIRED | NOTIFY_EVICTED | NOTIFY_STREAM) /* A flag */
 
 /* Using the following macro you can run code inside serverCron() with the
  * specified period, specified in milliseconds.
@@ -608,36 +575,20 @@ typedef enum {
 #define ARGS_SET_CONDITIONAL \
     (ARGS_SET_NX | ARGS_SET_XX | ARGS_SET_IFEQ | ARGS_SET_IFNE)
 
-/* An Object, that is a type able to hold a string / list / set */
+/* An Object, that is a type able to hold a string or a stream */
 
 /* The actual Object */
-#define OBJ_STRING 0 /* String object. */
-#define OBJ_LIST 1   /* List object. */
-#define OBJ_SET 2    /* Set object. */
-#define OBJ_ZSET 3   /* Sorted set object. */
-#define OBJ_HASH 4   /* Hash object. */
+#define OBJ_STRING 0   /* String object. */
+#define OBJ_STREAM 1   /* Stream object. */
+#define OBJ_TYPE_MAX 2 /* Maximum number of object types */
 
-#define OBJ_STREAM 6    /* Stream object. */
-#define OBJ_PATH_HASH 7 /* Path hash object. */
-#define OBJ_TYPE_MAX 8  /* Maximum number of object types */
-
-/* Objects encoding. Some kind of objects like Strings and Hashes can be
- * internally represented in multiple ways. The 'encoding' field of the object
- * is set to one of this fields for this object. */
-#define OBJ_ENCODING_RAW 0        /* Raw representation */
-#define OBJ_ENCODING_INT 1        /* Encoded as integer */
-#define OBJ_ENCODING_HASHTABLE 2  /* Encoded as a hashtable */
-#define OBJ_ENCODING_ZIPMAP 3     /* No longer used: old hash encoding. */
-#define OBJ_ENCODING_LINKEDLIST 4 /* No longer used: old list encoding. */
-#define OBJ_ENCODING_ZIPLIST 5    /* No longer used: old list/hash/zset encoding. */
-#define OBJ_ENCODING_INTSET 6     /* Encoded as intset */
-#define OBJ_ENCODING_BTREE 7      /* Encoded as B+tree (fbtree) */
-#define OBJ_ENCODING_EMBSTR 8     /* Embedded sds string encoding */
-#define OBJ_ENCODING_QUICKLIST 9  /* Encoded as linked list of listpacks */
-#define OBJ_ENCODING_STREAM 10    /* Encoded as a radix tree of listpacks */
-#define OBJ_ENCODING_LISTPACK 11  /* Encoded as a listpack */
-#define OBJ_ENCODING_LISTPACK2 12 /* Encoded as a listpack with metadata tag */
-#define OBJ_ENCODING_PATH_HASH 13 /* Path hash backed by a radix tree */
+/* Objects encoding. Strings can be internally represented in multiple ways.
+ * The 'encoding' field of the object is set to one of this fields for this
+ * object. */
+#define OBJ_ENCODING_RAW 0    /* Raw representation */
+#define OBJ_ENCODING_INT 1    /* Encoded as integer */
+#define OBJ_ENCODING_EMBSTR 2 /* Embedded sds string encoding */
+#define OBJ_ENCODING_STREAM 3 /* Encoded as a radix tree of listpacks */
 
 #define OBJ_REFCOUNT_BITS 29
 #define OBJ_SHARED_REFCOUNT ((1 << OBJ_REFCOUNT_BITS) - 1) /* Global object never destroyed. */
@@ -696,8 +647,7 @@ struct serverObject {
 static_assert(sizeof(struct serverObject) <= 8 + sizeof(void *), "unexpected size - verify struct is packed correctly");
 
 /* The string name for an object's type as listed above
- * Native types are checked against the OBJ_STRING, OBJ_LIST, OBJ_* defines,
- * and Module types have their registered name returned. */
+ * (OBJ_STRING, OBJ_STREAM). */
 char *getObjectTypeName(robj *);
 
 /* Macro used to initialize an Object allocated on the stack.
@@ -739,18 +689,15 @@ typedef struct clientReplyBlock {
 typedef struct serverDb {
     kvstore *keys;                        /* The keyspace for this DB */
     kvstore *expires;                     /* Timeout of keys with a timeout set */
-    kvstore *keys_with_volatile_items;    /* Keys with volatile items */
-    dict *blocking_keys;                  /* Keys with clients waiting for data (BLPOP)*/
+    dict *blocking_keys;                  /* Keys with clients waiting for data (XREAD)*/
     dict *blocking_keys_unblock_on_nokey; /* Keys with clients waiting for
                                            * data, and should be unblocked if key is deleted (XREADEDGROUP).
                                            * This is a subset of blocking_keys*/
     dict *ready_keys;                     /* Blocked keys that received a PUSH */
     dict *watched_keys;                   /* WATCHED keys for MULTI/EXEC CAS */
     int id;                               /* Database ID */
-    struct {
-        long long avg_ttl;    /* Average TTL, just for stats */
-        unsigned long cursor; /* Cursor of the active expire cycle. */
-    } expiry[ACTIVE_EXPIRY_TYPE_COUNT];
+    long long avg_ttl;                    /* Average TTL, just for stats */
+    unsigned long expires_cursor;         /* Cursor of the active expire cycle. */
 } serverDb;
 
 /* Holding object that need to be populated during
@@ -805,7 +752,7 @@ typedef struct blockingState {
                                                     a union of these listNode references. */
     };
 
-    /* BLOCKED_LIST, BLOCKED_ZSET and BLOCKED_STREAM or any other Keys related blocking */
+    /* BLOCKED_STREAM or any other Keys related blocking */
     dict *keys; /* The keys we are blocked on */
 } blockingState;
 
@@ -1118,12 +1065,6 @@ static inline int getClientType(client *c) {
     return CLIENT_TYPE_NORMAL;
 }
 
-/* When a command generates a lot of discrete elements to the client output buffer, it is much faster to
- * skip certain types of initialization. This type is used to indicate a client that has been initialized
- * and can be used with addWritePreparedReply* functions. A client can be cast into this type with
- * prepareClientForFutureWrites(client *c). */
-typedef struct writePreparedClient writePreparedClient;
-
 /* ACL information */
 typedef struct aclInfo {
     long long user_auth_failures;         /* Auth failure counts on user level */
@@ -1145,50 +1086,18 @@ struct sharedObjectsStruct {
         *loadingerr, *bgsaveerr,
         *loadingerr_variants[2], *bgsaveerr_variants[2],
         *execaborterr, *noautherr, *busykeyerr, *oomerr, *plus, *messagebulk, *pmessagebulk,
-        *subscribebulk, *unsubscribebulk, *psubscribebulk, *punsubscribebulk, *del, *unlink, *rpop, *lpop, *lpush, *zadd,
-        *rpoplpush, *lmove, *blmove, *zpopmin, *zpopmax, *emptyscan, *multi, *exec, *left, *right, *hset, *hsetex, *hdel, *hpexpireat, *hpersist, *srem,
+        *subscribebulk, *unsubscribebulk, *psubscribebulk, *punsubscribebulk, *del, *unlink,
+        *emptyscan, *multi, *exec,
         *xgroup, *xclaim, *xdel, *xack, *persist, *set, *pexpireat, *pexpire, *time, *pxat, *absttl,
         *retrycount, *force, *justid, *entriesread, *lastid, *ping, *setid, *keepttl, *load, *createconsumer,
-        *special_asterisk, *special_equals, *default_username, *redacted, *ssubscribebulk, *sunsubscribebulk, *fields,
+        *special_asterisk, *special_equals, *default_username, *redacted, *ssubscribebulk, *sunsubscribebulk,
         *finish, *state, *success, *failed, *name, *message,
         *smessagebulk, *select[PROTO_SHARED_SELECT_CMDS], *integers[OBJ_SHARED_INTEGERS],
         *mbulkhdr[OBJ_SHARED_BULKHDR_LEN], /* "*<value>\r\n" */
         *bulkhdr[OBJ_SHARED_BULKHDR_LEN],  /* "$<value>\r\n" */
         *maphdr[OBJ_SHARED_BULKHDR_LEN],   /* "%<value>\r\n" */
         *sethdr[OBJ_SHARED_BULKHDR_LEN];
-    sds minstring, maxstring;
 };
-
-/* OrderedIndex - full definition in ordered_index.h */
-typedef struct OrderedIndex OrderedIndex;
-
-typedef struct zset {
-    hashtable *ht;
-    OrderedIndex *oi;
-} zset;
-
-/* Lookup-key marking for fbtree hashtable disambiguation.
- * Packed fbtree items ([score][ele]) are stored in the hashtable. When doing
- * a lookup with a plain sds key, we mark it so the hash/compare callbacks
- * can distinguish it from a packed stored item. */
-#define ZSET_LOOKUP_TYPE5_MARKER 6
-static inline void zsetMarkLookupKey(sds s) {
-    if (sdsType(s) == SDS_TYPE_5)
-        s[-1] = (s[-1] & ~SDS_TYPE_MASK) | ZSET_LOOKUP_TYPE5_MARKER;
-    else
-        sdsSetAuxBit(s, 0, 1);
-}
-static inline void zsetUnmarkLookupKey(sds s) {
-    unsigned char type = s[-1] & SDS_TYPE_MASK;
-    if (type == ZSET_LOOKUP_TYPE5_MARKER)
-        s[-1] = (s[-1] & ~SDS_TYPE_MASK) | SDS_TYPE_5;
-    else
-        sdsSetAuxBit(s, 0, 0);
-}
-static inline int zsetIsLookupKey(const_sds s) {
-    unsigned char type = s[-1] & SDS_TYPE_MASK;
-    return type == ZSET_LOOKUP_TYPE5_MARKER || sdsGetAuxBit(s, 0);
-}
 
 typedef struct clientBufferLimitsConfig {
     unsigned long long hard_limit_bytes;
@@ -1476,9 +1385,7 @@ struct valkeyServer {
     long long stat_numcommands;                            /* Number of processed commands */
     long long stat_numconnections;                         /* Number of connections received */
     long long stat_expiredkeys;                            /* Number of expired keys */
-    long long stat_expiredfields;                          /* Number of expired hash fields */
     double stat_expired_keys_stale_perc;                   /* Percentage of keys probably expired */
-    double stat_expired_keys_with_vola_stale_perc;         /* Percentage of keys probably expired */
     long long stat_expired_time_cap_reached_count;         /* Early expire cycle stops.*/
     long long stat_expire_cycle_time_used;                 /* Cumulative microseconds used. */
     long long stat_evictedkeys;                            /* Number of evicted keys (maxmemory) */
@@ -1578,7 +1485,7 @@ struct valkeyServer {
     int active_defrag_cpu_min;                   /* minimal effort for defrag in CPU percentage */
     int active_defrag_cpu_max;                   /* maximal effort for defrag in CPU percentage */
     int active_defrag_cycle_us;                  /* standard duration of defrag cycle */
-    unsigned long active_defrag_max_scan_fields; /* maximum number of fields of set/hash/zset/list to process from
+    unsigned long active_defrag_max_scan_fields; /* maximum number of entries of a stream to process from
                                                     within the main dict scan */
     size_t client_max_querybuf_len;              /* Limit for client query buffer length */
     int config_databases;                        /* Total number of configured DBs in standalone */
@@ -1714,32 +1621,15 @@ struct valkeyServer {
     unsigned int blocked_clients; /* # of clients executing a blocking cmd.*/
     unsigned int blocked_clients_by_type[BLOCKED_NUM];
     list *unblocked_clients; /* list of clients to unblock before next loop */
-    list *ready_keys;        /* List of readyList structures for BLPOP & co */
+    list *ready_keys;        /* List of readyList structures for XREAD & co */
     /* Client side caching. */
     unsigned int tracking_clients;  /* # of clients with tracking enabled.*/
     size_t tracking_table_max_keys; /* Max number of keys in tracking table. */
     list *tracking_pending_keys;    /* tracking invalidation keys pending to flush */
     list *pending_push_messages;    /* pending publish or other push messages to flush */
-    /* Sort parameters - qsort_r() is only available under BSD so we
-     * have to take this state global, in order to pass it to sortCompare() */
-    int sort_desc;
-    int sort_alpha;
-    int sort_bypattern;
-    int sort_store;
-    /* Zip structure config, see redis.conf for more information  */
-    size_t hash_max_listpack_entries;
-    size_t hash_max_listpack_value;
-    size_t set_max_intset_entries;
-    size_t set_max_listpack_entries;
-    size_t set_max_listpack_value;
-    size_t zset_max_listpack_entries;
-    size_t zset_max_listpack_value;
-    size_t hll_sparse_max_bytes;
+    /* Stream node config, see valkey.conf for more information */
     size_t stream_node_max_bytes;
     long long stream_node_max_entries;
-    /* List parameters */
-    int list_max_listpack_size;
-    int list_compress_depth;
     /* time cache */
     _Atomic(time_t) unixtime;     /* Unix time sampled every cron cycle. */
     time_t timezone;              /* Cached timezone. As set by tzset(). */
@@ -1959,19 +1849,11 @@ typedef struct {
 typedef enum {
     COMMAND_GROUP_GENERIC,
     COMMAND_GROUP_STRING,
-    COMMAND_GROUP_LIST,
-    COMMAND_GROUP_SET,
-    COMMAND_GROUP_SORTED_SET,
-    COMMAND_GROUP_HASH,
     COMMAND_GROUP_PUBSUB,
     COMMAND_GROUP_TRANSACTIONS,
     COMMAND_GROUP_CONNECTION,
     COMMAND_GROUP_SERVER,
-    COMMAND_GROUP_HYPERLOGLOG,
-    COMMAND_GROUP_GEO,
     COMMAND_GROUP_STREAM,
-    COMMAND_GROUP_BITMAP,
-    COMMAND_GROUP_PATH_HASH,
 } serverCommandGroup;
 
 typedef void serverCommandProc(client *c);
@@ -2050,9 +1932,8 @@ typedef int *commandDbIdArgs(robj **argv, int argc, int *count);
  * in a specific ACL category. Commands can have multiple ACL categories.
  * See valkey.conf for the exact meaning of each.
  *
- * @keyspace, @read, @write, @set, @sortedset, @list, @hash, @string, @bitmap,
- * @hyperloglog, @stream, @pathhash, @admin, @fast, @slow, @pubsub, @blocking, @dangerous,
- * @connection, @transaction, @geo.
+ * @keyspace, @read, @write, @string, @stream, @admin, @fast, @slow, @pubsub,
+ * @blocking, @dangerous, @connection, @transaction.
  *
  * Note that:
  *
@@ -2091,9 +1972,6 @@ struct serverCommand {
     /* Use a function to determine keys arguments in a command line (may be NULL) */
     serverGetKeysProc *getkeys_proc;
     int num_args; /* Length of args array. */
-    /* Nested prefetch: argv index of the field/member used for the inner hashtable
-     * lookup. 0 means disabled. Used by the prefetch system to find the lookup key. */
-    int member_arg_index;
     /* Array of subcommands (may be NULL) */
     struct serverCommand *subcommands;
     /* Array of arguments (may be NULL) */
@@ -2133,81 +2011,7 @@ struct serverFunctionSym {
     unsigned long pointer;
 };
 
-typedef struct _serverSortObject {
-    robj *obj;
-    union {
-        double score;
-        robj *cmpobj;
-    } u;
-} serverSortObject;
-
-typedef struct _serverSortOperation {
-    int type;
-    robj *pattern;
-} serverSortOperation;
-
-/* Structure to hold list iteration abstraction. */
-typedef struct {
-    robj *subject;
-    unsigned char encoding;
-    unsigned char direction; /* Iteration direction */
-
-    unsigned char *lpi;  /* listpack iterator */
-    quicklistIter *iter; /* quicklist iterator */
-} listTypeIterator;
-
-/* Structure for an entry while iterating over a list. */
-typedef struct {
-    listTypeIterator *li;
-    unsigned char *lpe;   /* Entry in listpack */
-    quicklistEntry entry; /* Entry in quicklist */
-} listTypeEntry;
-
-/* Structure to hold set iteration abstraction. */
-typedef struct {
-    robj *subject;
-    int encoding;
-    int ii; /* intset iterator */
-    hashtableIterator *hashtable_iterator;
-    unsigned char *lpi; /* listpack iterator */
-} setTypeIterator;
-
-/* Enum for the available hashTypeIterator's */
-typedef enum {
-    HASH_ITER_ALL = 0,    /* Iterate all fields */
-    HASH_ITER_VOLATILE,   /* Iterate only fields which carry a ttl */
-    HASH_ITER_PERSISTENT, /* Iterate only fields which do not carry a ttl */
-} hashIteratorType;
-
-/* Structure to hold hash iteration abstraction. Note that iteration over
- * hashes involves both fields and values. Because it is possible that
- * not both are required, store pointers in the iterator to avoid
- * unnecessary memory allocation for fields/values. */
-typedef struct {
-    robj *subject;
-    int encoding;
-    hashIteratorType iterator_type;
-    unsigned char *fptr, *vptr;
-
-    hashtableIterator iter;
-    vsetIterator viter;
-    void *next;
-
-} hashTypeIterator;
-
-typedef struct scanOptions {
-    long count;      /* COUNT option. */
-    sds pat;         /* MATCH pattern. */
-    long long type;  /* TYPE filter. */
-    int patlen;      /* MATCH pattern length. */
-    int use_pattern; /* MATCH is active. */
-    int only_keys;   /* NOVALUES/NOSCORES option. */
-} scanOptions;
-
 #include "stream.h" /* Stream data type header file. */
-
-#define OBJ_HASH_FIELD 1
-#define OBJ_HASH_VALUE 2
 
 /*-----------------------------------------------------------------------------
  * Extern declarations
@@ -2223,19 +2027,13 @@ extern struct sharedObjectsStruct shared;
 extern dictType objectKeyPointerValueDictType;
 extern hashtableType objectHashtableType;
 extern dictType objectKeyHeapPointerValueDictType;
-extern hashtableType setHashtableType;
-extern hashtableType zsetHashtableType;
 extern hashtableType kvstoreKeysHashtableType;
 extern hashtableType kvstoreExpiresHashtableType;
-extern double R_Zero, R_PosInf, R_NegInf, R_Nan;
-extern hashtableType hashHashtableType;
-extern hashtableType hashWithVolatileItemsHashtableType;
 extern dictType stringSetDictType;
 extern dictType externalStringType;
 extern dictType sdsHashDictType;
 extern hashtableType clientHashtableType;
 extern hashtableType kvstoreChannelHashtableType;
-extern hashtableType sdsReplyHashtableType;
 extern dictType keylistDictType;
 
 /*-----------------------------------------------------------------------------
@@ -2250,7 +2048,6 @@ void detectWriteFirstkeyOnlyCommand(struct serverCommand *c);
 mstime_t commandTimeSnapshot(void);
 uint64_t crc64(uint64_t crc, const unsigned char *s, uint64_t l);
 void exitFromChild(int retcode);
-long long serverPopcount(void *s, long count);
 int serverSetProcTitle(char *title);
 int validateProcTitleTemplate(const char *templ);
 int serverCommunicateSystemd(const char *sd_notify_msg);
@@ -2318,7 +2115,6 @@ int validatePrioritySubnets(const char *subnets_str, const char **err);
 int updatePrioritySubnets(const char *subnets_str);
 void readQueryFromClient(connection *conn);
 int prepareClientToWrite(client *c);
-writePreparedClient *prepareClientForFutureWrites(client *c);
 void addReplyNull(client *c);
 void addReplyNullArray(client *c);
 void addReplyBool(client *c, int b);
@@ -2327,14 +2123,11 @@ void addReplyProto(client *c, const char *s, size_t len);
 void addReplyBulk(client *c, robj *obj);
 void addReplyBulkCString(client *c, const char *s);
 void addReplyBulkCBuffer(client *c, const void *p, size_t len);
-void addWritePreparedReplyBulkCBuffer(writePreparedClient *c, const void *p, size_t len);
 void addReplyBulkLongLong(client *c, long long ll);
-void addWritePreparedReplyBulkLongLong(writePreparedClient *c, long long ll);
 void addReply(client *c, robj *obj);
 void addReplyStatusLength(client *c, const char *s, size_t len);
 void addReplySds(client *c, sds s);
 void addReplyBulkSds(client *c, sds s);
-void addWritePreparedReplyBulkSds(writePreparedClient *c, sds s);
 void setDeferredReplyBulkSds(client *c, void *node, sds s);
 void addReplyErrorObject(client *c, robj *err);
 void addReplyOrErrorObject(client *c, robj *reply);
@@ -2353,15 +2146,12 @@ void addReplyBigNum(client *c, const char *num, size_t len);
 void addReplyHumanLongDouble(client *c, long double d);
 void addReplyLongLong(client *c, long long ll);
 void addReplyArrayLen(client *c, long length);
-void addWritePreparedReplyArrayLen(writePreparedClient *c, long length);
 void addReplyMapLen(client *c, long length);
-void addWritePreparedReplyMapLen(writePreparedClient *c, long length);
 void addReplySetLen(client *c, long length);
 void addReplyAttributeLen(client *c, long length);
 void addReplyPushLen(client *c, long length);
 void addReplyHelp(client *c, const char **help);
 void addReplySubcommandSyntaxError(client *c);
-void addListRangeReply(client *c, robj *o, long start, long end, int reverse);
 size_t getStringObjectSdsUsedMemory(robj *o);
 size_t getStringObjectMemory(robj *o);
 void freeClientReplyValue(void *o);
@@ -2473,31 +2263,6 @@ uint64_t trackingGetTotalPrefixes(void);
 void trackingBroadcastInvalidationMessages(void);
 int checkPrefixCollisionsOrReply(client *c, robj **prefix, size_t numprefix);
 
-/* List data type */
-void listTypePush(robj *subject, robj *value, int where);
-robj *listTypePop(robj *subject, int where);
-unsigned long listTypeLength(const robj *subject);
-listTypeIterator *listTypeInitIterator(robj *subject, long index, unsigned char direction);
-void listTypeReleaseIterator(listTypeIterator *li);
-int listTypeNext(listTypeIterator *li, listTypeEntry *entry);
-robj *listTypeGet(listTypeEntry *entry);
-unsigned char *listTypeGetValue(listTypeEntry *entry, size_t *vlen, long long *lval);
-void listTypeInsert(listTypeEntry *entry, robj *value, int where);
-int listTypeEqual(listTypeEntry *entry, robj *o);
-void listTypeDelete(listTypeIterator *iter, listTypeEntry *entry);
-robj *listTypeDup(robj *o);
-void listTypeDelRange(robj *o, long start, long stop);
-void popGenericCommand(client *c, int where);
-void listElementsRemoved(client *c, robj *key, int where, robj *o, long count, int *deleted);
-typedef enum {
-    LIST_CONV_AUTO,
-    LIST_CONV_GROWING,
-    LIST_CONV_SHRINKING,
-} list_conv_type;
-typedef void (*beforeConvertCB)(void *data);
-void listTypeTryConversion(robj *o, list_conv_type lct, beforeConvertCB fn, void *data);
-void listTypeTryConversionAppend(robj *o, robj **argv, int start, int end, beforeConvertCB fn, void *data);
-
 /* MULTI/EXEC/WATCH... */
 void unwatchAllKeys(client *c);
 void initClientMultiState(client *c);
@@ -2517,10 +2282,6 @@ void decrRefCount(robj *o);
 void incrRefCount(robj *o);
 robj *makeObjectShared(robj *o);
 void freeStringObject(robj *o);
-void freeListObject(robj *o);
-void freeSetObject(robj *o);
-void freeZsetObject(robj *o);
-void freeHashObject(robj *o);
 void dismissObject(robj *o, size_t dump_size);
 size_t objectComputeSize(robj *o, size_t sample_size);
 robj *createObject(int type, void *ptr);
@@ -2542,30 +2303,18 @@ robj *createStringObjectFromLongLong(long long value);
 robj *createStringObjectFromLongLongForValue(long long value);
 robj *createStringObjectFromLongLongWithSds(long long value);
 robj *createStringObjectFromLongDouble(long double value, int humanfriendly);
-robj *createQuicklistObject(int fill, int compress);
-robj *createListListpackObject(void);
-robj *createSetObject(void);
-robj *createIntsetObject(void);
-robj *createSetListpackObject(void);
-robj *createHashObject(void);
-robj *createPathHashObject(void);
-robj *createZsetObject(void);
-robj *createZsetListpackObject(void);
 robj *createStreamObject(void);
 int getLongFromObjectOrReply(client *c, robj *o, long *target, const char *msg);
 int getPositiveLongFromObjectOrReply(client *c, robj *o, long *target, const char *msg);
 int getRangeLongFromObjectOrReply(client *c, robj *o, long min, long max, long *target, const char *msg);
 int checkType(client *c, robj *o, int type);
 int getLongLongFromObjectOrReply(client *c, robj *o, long long *target, const char *msg);
-int getDoubleFromObjectOrReply(client *c, robj *o, double *target, const char *msg);
-int getDoubleFromObject(const robj *o, double *target);
 int getLongLongFromObject(robj *o, long long *target);
 int getLongDoubleFromObject(robj *o, long double *target);
 int getLongDoubleFromObjectOrReply(client *c, robj *o, long double *target, const char *msg);
 int getIntFromObjectOrReply(client *c, robj *o, int *target, const char *msg);
 char *strEncoding(int encoding);
 int compareStringObjects(const robj *a, const robj *b);
-int collateStringObjects(const robj *a, const robj *b);
 int equalStringObjects(robj *a, robj *b);
 void trimStringObjectIfNeeded(robj *o);
 #define sdsEncodedObject(objptr) (objectGetEncoding(objptr) == OBJ_ENCODING_RAW || objectGetEncoding(objptr) == OBJ_ENCODING_EMBSTR)
@@ -2692,7 +2441,6 @@ void addAuthErrReply(client *c);
 unsigned long ACLGetCommandID(sds cmdname);
 user *ACLGetUserByName(const char *name, size_t namelen);
 int ACLCheckAllUserCommandPerm(user *u, struct serverCommand *cmd, robj **argv, int argc, int dbid, int *idxptr);
-int ACLUserCheckCmdWithUnrestrictedKeyAccess(user *u, struct serverCommand *cmd, robj **argv, int argc, int dbid, int flags);
 int ACLCheckAllPerm(client *c, int *idxptr);
 int ACLSetUser(user *u, const char *op, ssize_t oplen);
 sds ACLStringSetUser(user *u, sds username, sds *argv, int argc);
@@ -2712,73 +2460,9 @@ sds genValkeyInfoStringACLStats(sds info);
 user *ACLGetRoleByName(const char *name, size_t namelen);
 int ACLAppendRoleForLoading(sds *argv, int argc, int *argc_err);
 
-/* Sorted sets data type */
-
-/* Input flags. */
-#define ZADD_IN_NONE 0
-#define ZADD_IN_INCR (1 << 0) /* Increment the score instead of setting it. */
-#define ZADD_IN_NX (1 << 1)   /* Don't touch elements not already existing. */
-#define ZADD_IN_XX (1 << 2)   /* Only touch elements already existing. */
-#define ZADD_IN_GT (1 << 3)   /* Only update existing when new scores are higher. */
-#define ZADD_IN_LT (1 << 4)   /* Only update existing when new scores are lower. */
-
-/* Output flags. */
-#define ZADD_OUT_NOP (1 << 0)     /* Operation not performed because of conditionals.*/
-#define ZADD_OUT_NAN (1 << 1)     /* Only touch elements already existing. */
-#define ZADD_OUT_ADDED (1 << 2)   /* The element was new and was added. */
-#define ZADD_OUT_UPDATED (1 << 3) /* The element already existed, score updated. */
-
-/* Struct to hold an inclusive/exclusive range spec by score comparison. */
-typedef struct {
-    double min, max;
-    int minex, maxex; /* are min or max exclusive? */
-} zrangespec;
-
-/* Struct to hold an inclusive/exclusive range spec by lexicographic comparison. */
-typedef struct {
-    sds min, max;     /* May be set to shared.(minstring|maxstring) */
-    int minex, maxex; /* are min or max exclusive? */
-} zlexrangespec;
-
-/* Zset range comparison utilities (used by both listpack and ordered index encodings) */
-int zsetScoreGteMin(double value, zrangespec *spec);
-int zsetScoreLteMax(double value, zrangespec *spec);
-int zsetLexCompare(const char *a, size_t alen, sds b);
-int zsetLexGteMin(const char *value, size_t len, zlexrangespec *spec);
-int zsetLexLteMax(const char *value, size_t len, zlexrangespec *spec);
-
 /* flags for incrCommandFailedCalls */
 #define ERROR_COMMAND_REJECTED (1 << 0) /* Indicate to update the command rejected stats */
 #define ERROR_COMMAND_FAILED (1 << 1)   /* Indicate to update the command failed stats */
-
-double zzlGetScore(unsigned char *sptr);
-int zzlValidateScores(unsigned char *zl);
-void zzlNext(unsigned char *zl, unsigned char **eptr, unsigned char **sptr);
-void zzlPrev(unsigned char *zl, unsigned char **eptr, unsigned char **sptr);
-unsigned char *zzlFirstInRange(unsigned char *zl, zrangespec *range);
-unsigned char *zzlLastInRange(unsigned char *zl, zrangespec *range);
-unsigned long zsetLength(const robj *zobj);
-void zsetConvert(robj *zobj, int encoding);
-void zsetConvertToListpackIfNeeded(robj *zobj, size_t maxelelen, size_t totelelen);
-int zsetScore(robj *zobj, sds member, double *score);
-int zsetAdd(robj *zobj, double score, sds ele, int in_flags, int *out_flags, double *newscore);
-int zsetDel(robj *zobj, sds ele);
-robj *zsetDup(robj *o);
-void genericZpopCommand(client *c,
-                        robj **keyv,
-                        int keyc,
-                        int where,
-                        int emitkey,
-                        long count,
-                        int use_nested_array,
-                        int reply_nil_when_empty,
-                        int *deleted);
-void zsetFreeLexRange(zlexrangespec *spec);
-int zsetParseLexRange(robj *min, robj *max, zlexrangespec *spec);
-unsigned char *zzlFirstInLexRange(unsigned char *zl, zlexrangespec *range);
-unsigned char *zzlLastInLexRange(unsigned char *zl, zlexrangespec *range);
-int zzlLexValueGteMin(unsigned char *p, zlexrangespec *spec);
-int zzlLexValueLteMax(unsigned char *p, zlexrangespec *spec);
 
 /* Core functions */
 int getMaxmemoryState(size_t *total, size_t *logical, size_t *tofree, float *level);
@@ -2871,91 +2555,6 @@ robj *dbFindExpires(serverDb *db, sds key);
 robj *dbFindExpiresWithDictIndex(serverDb *db, sds key, int dict_index);
 unsigned long long dbSize(serverDb *db);
 
-/* Set data type */
-robj *setTypeCreate(sds value, size_t size_hint);
-int setTypeAdd(robj *subject, sds value);
-int setTypeAddAux(robj *set, char *str, size_t len, int64_t llval, int str_is_sds);
-int setTypeRemove(robj *subject, sds value);
-int setTypeRemoveAux(robj *set, char *str, size_t len, int64_t llval, int str_is_sds);
-int setTypeIsMember(robj *subject, sds value);
-int setTypeIsMemberAux(robj *set, char *str, size_t len, int64_t llval, int str_is_sds);
-setTypeIterator *setTypeInitIterator(robj *subject);
-void setTypeReleaseIterator(setTypeIterator *si);
-int setTypeNext(setTypeIterator *si, char **str, size_t *len, int64_t *llele);
-sds setTypeNextObject(setTypeIterator *si);
-int setTypeRandomElement(robj *setobj, char **str, size_t *len, int64_t *llele);
-unsigned long setTypeSize(const robj *subject);
-void setTypeConvert(robj *subject, int enc);
-int setTypeConvertAndExpand(robj *setobj, int enc, unsigned long cap, int panic);
-robj *setTypeDup(robj *o);
-
-/* Hash data type */
-#define HASH_SET_TAKE_FIELD (1 << 0)
-#define HASH_SET_TAKE_VALUE (1 << 1)
-#define HASH_SET_KEEP_EXPIRY (1 << 2)
-#define HASH_SET_COPY 0
-
-
-long long hashTypeVolatileCount(robj *o);                                    /* total volatile fields, incl. expired-unreaped */
-long long hashTypeListpackGetExpiry(unsigned char *zl, unsigned char *vptr); /* expiry of the pair whose value entry is vptr, or EXPIRY_NONE */
-bool hashTypeListpackFieldIsValid(long long expiry);                         /* listpack mirror of validateEntry: is a field with this expiry visible now */
-void hashTypeFreeVolatileSet(robj *o);                                       /* needed only for freeHashObject */
-void hashTypeTrackEntry(robj *o, entry *entry);                              /* needed only for rdbLoadObject */
-void hashTypeUpdateVolatileCount(robj *o, long delta);                       /* exported only for rdbLoadObject's HASH_2-to-listpack path */
-size_t hashTypeScanDefrag(robj *ob, size_t cursor, void *(*defragAlloc)(void *));
-size_t hashTypeDeleteExpiredFields(robj *o, mstime_t now, unsigned long max_fields, robj **out_fields);
-
-void hashTypeConvert(robj *o, int enc);
-void hashTypeTryConversion(robj *subject, robj **argv, int start, int end);
-int hashTypeExists(robj *o, sds key);
-bool hashTypeDelete(robj *o, sds key);
-unsigned long hashTypeLength(const robj *o);
-void hashTypeInitIterator(robj *subject, hashTypeIterator *hi);
-void hashTypeInitVolatileIterator(robj *subject, hashTypeIterator *hi);
-void hashTypeInitPersistentIterator(robj *subject, hashTypeIterator *hi);
-void hashTypeResetIterator(hashTypeIterator *hi);
-int hashTypeNext(hashTypeIterator *hi);
-void hashTypeCurrentFromListpack(hashTypeIterator *hi,
-                                 int what,
-                                 unsigned char **vstr,
-                                 unsigned int *vlen,
-                                 long long *vll);
-char *hashTypeCurrentFromHashTable(hashTypeIterator *hi, int what, size_t *len);
-sds hashTypeCurrentObjectNewSds(hashTypeIterator *hi, int what);
-long long hashTypeCurrentExpiry(robj *o, hashTypeIterator *hi);
-robj *hashTypeLookupWriteOrCreate(client *c, robj *key);
-robj *hashTypeGetValueObject(robj *o, sds field);
-int hashTypeSet(robj *o, sds field, sds value, mstime_t expiry, int flags, bool *expired_overwritten);
-robj *hashTypeDup(robj *o);
-bool hashTypeHasVolatileFields(robj *o);
-
-/* Path hash data type */
-typedef struct pathHashObject {
-    rax *index;
-    uint64_t num_fields;
-} pathHashObject;
-
-void freePathHashObject(robj *o);
-robj *pathHashTypeDup(robj *o);
-size_t pathHashTypeMemUsage(robj *o, size_t sample_size);
-void pathHashTypeDigest(unsigned char *digest, robj *o);
-void pathHashTypePauseRehashing(pathHashObject *path_hash);
-void pathHashTypeResumeRehashing(pathHashObject *path_hash);
-size_t pathHashTypeCount(robj *o, const unsigned char *prefix, size_t prefix_len);
-int rewritePathHashObject(rio *r, robj *key, robj *o);
-void phsetCommand(client *c);
-void phmsetCommand(client *c);
-void phgetCommand(client *c);
-void phmgetCommand(client *c);
-void phgetallCommand(client *c);
-void phpathexistsCommand(client *c);
-void phdelCommand(client *c);
-void phprefixesCommand(client *c);
-void phpathdelCommand(client *c);
-void phscanCommand(client *c);
-void phpathscanCommand(client *c);
-void phpathcountCommand(client *c);
-
 /* Pub / Sub */
 int pubsubUnsubscribeAllChannels(client *c, int notify);
 int pubsubUnsubscribeShardAllChannels(client *c, int notify);
@@ -3038,8 +2637,6 @@ int removeExpire(serverDb *db, robj *key);
 void deleteExpiredKeyAndPropagateWithDictIndex(serverDb *db, robj *keyobj, int dict_index);
 void deleteExpiredKeyFromOverwriteAndPropagate(client *c, robj *keyobj);
 void propagateDeletion(serverDb *db, robj *key, int lazy);
-int propagateFieldsDeletion(serverDb *db, robj *o, size_t n_fields, robj *fields[]);
-size_t dbReclaimExpiredFields(robj *o, serverDb *db, mstime_t now, unsigned long max_entries);
 int keyIsExpired(serverDb *db, robj *key);
 long long getExpire(serverDb *db, robj *key);
 robj *setExpire(serverDb *db, robj *key, long long when);
@@ -3093,19 +2690,12 @@ serverDb *initTempDb(int id);
 int selectDb(client *c, int id);
 void signalModifiedKey(client *c, serverDb *db, robj *key);
 void signalFlushedDb(int dbid, int async);
-int parseScanOptionsOrReply(client *c, robj *o, int start_idx, scanOptions *opts);
-void scanGenericCommand(client *c, robj *o, unsigned long long cursor);
-void scanGenericCommandWithOptions(client *c, robj *o, unsigned long long cursor, const scanOptions *opts);
-int parseScanCursorOrReply(client *c, sds buf, unsigned long long *cursor);
 int dbAsyncDelete(serverDb *db, robj *key);
 void emptyDbAsync(serverDb *db);
 size_t lazyfreeGetPendingObjectsCount(void);
 size_t lazyfreeGetFreedObjectsCount(void);
 void lazyfreeResetStats(void);
 void freeObjAsync(robj *obj);
-void dbUntrackKeyWithVolatileItems(serverDb *db, robj *o);
-void dbTrackKeyWithVolatileItems(serverDb *db, robj *o);
-void dbUpdateObjectWithVolatileItemsTracking(serverDb *db, robj *o);
 
 /* API to get key arguments from commands */
 #define GET_KEYSPEC_DEFAULT 0
@@ -3123,20 +2713,9 @@ int doesCommandHaveKeys(struct serverCommand *cmd);
 int getChannelsFromCommand(struct serverCommand *cmd, int argc, getKeysResult *result);
 int doesCommandHaveChannelsWithFlags(struct serverCommand *cmd, int flags);
 void getKeysFreeResult(getKeysResult *result);
-int sintercardGetKeys(struct serverCommand *cmd, robj **argv, int argc, getKeysResult *result);
 int msetexGetKeys(struct serverCommand *cmd, robj **argv, int argc, getKeysResult *result);
-int zunionInterDiffGetKeys(struct serverCommand *cmd, robj **argv, int argc, getKeysResult *result);
-int zunionInterDiffStoreGetKeys(struct serverCommand *cmd, robj **argv, int argc, getKeysResult *result);
-int sortGetKeys(struct serverCommand *cmd, robj **argv, int argc, getKeysResult *result);
-int sortROGetKeys(struct serverCommand *cmd, robj **argv, int argc, getKeysResult *result);
-int georadiusGetKeys(struct serverCommand *cmd, robj **argv, int argc, getKeysResult *result);
 int xreadGetKeys(struct serverCommand *cmd, robj **argv, int argc, getKeysResult *result);
-int lmpopGetKeys(struct serverCommand *cmd, robj **argv, int argc, getKeysResult *result);
-int blmpopGetKeys(struct serverCommand *cmd, robj **argv, int argc, getKeysResult *result);
-int zmpopGetKeys(struct serverCommand *cmd, robj **argv, int argc, getKeysResult *result);
-int bzmpopGetKeys(struct serverCommand *cmd, robj **argv, int argc, getKeysResult *result);
 int setGetKeys(struct serverCommand *cmd, robj **argv, int argc, getKeysResult *result);
-int bitfieldGetKeys(struct serverCommand *cmd, robj **argv, int argc, getKeysResult *result);
 
 
 /* valkey-check-rdb & aof */
@@ -3240,10 +2819,6 @@ void getdelCommand(client *c);
 void delCommand(client *c);
 void unlinkCommand(client *c);
 void existsCommand(client *c);
-void setbitCommand(client *c);
-void getbitCommand(client *c);
-void bitfieldCommand(client *c);
-void bitfieldroCommand(client *c);
 void setrangeCommand(client *c);
 void getrangeCommand(client *c);
 void incrCommand(client *c);
@@ -3269,44 +2844,9 @@ void moveCommand(client *c);
 void copyCommand(client *c);
 void renameCommand(client *c);
 void renamenxCommand(client *c);
-void lpushCommand(client *c);
-void rpushCommand(client *c);
-void lpushxCommand(client *c);
-void rpushxCommand(client *c);
-void linsertCommand(client *c);
-void lpopCommand(client *c);
-void rpopCommand(client *c);
-void lmpopCommand(client *c);
-void llenCommand(client *c);
-void lindexCommand(client *c);
-void lrangeCommand(client *c);
-void ltrimCommand(client *c);
 void typeCommand(client *c);
-void lsetCommand(client *c);
-void saddCommand(client *c);
-void sremCommand(client *c);
-void smoveCommand(client *c);
-void sismemberCommand(client *c);
-void smismemberCommand(client *c);
-void scardCommand(client *c);
-void spopCommand(client *c);
-void srandmemberCommand(client *c);
-void sinterCommand(client *c);
-void sinterCardCommand(client *c);
-void sinterstoreCommand(client *c);
-void sunionCommand(client *c);
-void sunionstoreCommand(client *c);
-void sdiffCommand(client *c);
-void sdiffstoreCommand(client *c);
-void sscanCommand(client *c);
 void flushdbCommand(client *c);
 void flushallCommand(client *c);
-void sortCommand(client *c);
-void sortroCommand(client *c);
-void lremCommand(client *c);
-void lposCommand(client *c);
-void rpoplpushCommand(client *c);
-void lmoveCommand(client *c);
 void infoCommand(client *c);
 void mgetCommand(client *c);
 void monitorCommand(client *c);
@@ -3325,84 +2865,17 @@ void debugCommand(client *c);
 void msetCommand(client *c);
 void msetnxCommand(client *c);
 void msetexCommand(client *c);
-void zaddCommand(client *c);
-void zincrbyCommand(client *c);
-void zrangeCommand(client *c);
-void zrangebyscoreCommand(client *c);
-void zrevrangebyscoreCommand(client *c);
-void zrangebylexCommand(client *c);
-void zrevrangebylexCommand(client *c);
-void zcountCommand(client *c);
-void zlexcountCommand(client *c);
-void zrevrangeCommand(client *c);
-void zcardCommand(client *c);
-void zremCommand(client *c);
-void zscoreCommand(client *c);
-void zmscoreCommand(client *c);
-void zremrangebyscoreCommand(client *c);
-void zremrangebylexCommand(client *c);
-void zpopminCommand(client *c);
-void zpopmaxCommand(client *c);
-void zmpopCommand(client *c);
-void bzpopminCommand(client *c);
-void bzpopmaxCommand(client *c);
-void bzmpopCommand(client *c);
-void zrandmemberCommand(client *c);
 void multiCommand(client *c);
 void execCommand(client *c);
 void discardCommand(client *c);
-void blpopCommand(client *c);
-void brpopCommand(client *c);
-void blmpopCommand(client *c);
-void brpoplpushCommand(client *c);
-void blmoveCommand(client *c);
 void appendCommand(client *c);
 void strlenCommand(client *c);
-void zrankCommand(client *c);
-void zrevrankCommand(client *c);
-void hsetCommand(client *c);
-void hsetnxCommand(client *c);
-void hsetexCommand(client *c);
-void hgetexCommand(client *c);
-void hgetCommand(client *c);
-void hgetdelCommand(client *c);
-void hmgetCommand(client *c);
-void hdelCommand(client *c);
-void hlenCommand(client *c);
-void hstrlenCommand(client *c);
-void zremrangebyrankCommand(client *c);
-void zunionstoreCommand(client *c);
-void zinterstoreCommand(client *c);
-void zdiffstoreCommand(client *c);
-void zunionCommand(client *c);
-void zinterCommand(client *c);
-void zinterCardCommand(client *c);
-void zrangestoreCommand(client *c);
-void zdiffCommand(client *c);
-void zscanCommand(client *c);
-void hkeysCommand(client *c);
-void hvalsCommand(client *c);
-void hgetallCommand(client *c);
-void hexistsCommand(client *c);
-void hscanCommand(client *c);
-void hrandfieldCommand(client *c);
-void hexpireCommand(client *c);
-void hexpireatCommand(client *c);
-void hpexpireCommand(client *c);
-void hpexpireatCommand(client *c);
-void httlCommand(client *c);
-void hpttlCommand(client *c);
-void hexpiretimeCommand(client *c);
-void hpexpiretimeCommand(client *c);
-void hpersistCommand(client *c);
 void configSetCommand(client *c);
 void configGetCommand(client *c);
 void configResetStatCommand(client *c);
 void configRewriteCommand(client *c);
 void configHelpCommand(client *c);
 void configInfoCommand(client *c);
-void hincrbyCommand(client *c);
-void hincrbyfloatCommand(client *c);
 void subscribeCommand(client *c);
 void unsubscribeCommand(client *c);
 void psubscribeCommand(client *c);
@@ -3441,24 +2914,6 @@ void clientImportSourceCommand(client *c);
 void helloCommand(client *c);
 void clientSetinfoCommand(client *c);
 void timeCommand(client *c);
-void bitopCommand(client *c);
-void bitcountCommand(client *c);
-void bitposCommand(client *c);
-void georadiusbymemberCommand(client *c);
-void georadiusbymemberroCommand(client *c);
-void georadiusCommand(client *c);
-void georadiusroCommand(client *c);
-void geoaddCommand(client *c);
-void geohashCommand(client *c);
-void geoposCommand(client *c);
-void geodistCommand(client *c);
-void geosearchCommand(client *c);
-void geosearchstoreCommand(client *c);
-void pfselftestCommand(client *c);
-void pfaddCommand(client *c);
-void pfcountCommand(client *c);
-void pfmergeCommand(client *c);
-void pfdebugCommand(client *c);
 void latencyCommand(client *c);
 void securityWarningCommand(client *c);
 void xaddCommand(client *c);

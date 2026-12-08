@@ -356,7 +356,7 @@ start_server {
         wait_for_blocked_clients_count 1
         r MULTI
         r DEL mystream
-        r SADD mystream e1
+        r SET mystream e1
         r EXEC
         assert_error "*WRONGTYPE*" {$rd read}
         $rd close
@@ -394,7 +394,7 @@ start_server {
     test {Blocking XREADGROUP: swapped DB, key is not a stream} {
         r SELECT 4
         r FLUSHDB
-        r LPUSH mystream e1
+        r SET mystream e1
         r SELECT 9
         r DEL mystream
         r XADD mystream 666 f v
@@ -521,15 +521,16 @@ start_server {
         $rd close
     }
 
-     test {Blocking XREADGROUP for stream key that has clients blocked on list} {
+     test {Blocking XREADGROUP for stream key that has clients blocked with XREAD} {
         set rd [valkey_deferring_client]
         set rd2 [valkey_deferring_client]
         
         # First delete the stream
         r DEL mystream
         
-        # now place a client blocked on non-existing key as list
-        $rd2 BLPOP mystream 0
+        # now place a client blocked on non-existing key with XREAD, which is
+        # not unblocked when the key is deleted (an ID no entry below reaches)
+        $rd2 XREAD BLOCK 0 STREAMS mystream 9999999999999-0
         
         # wait until we verify the client is blocked
         wait_for_blocked_clients_count 1
@@ -545,7 +546,7 @@ start_server {
         # block another client on xreadgroup 
         $rd XREADGROUP GROUP mygroup myconsumer BLOCK 0 STREAMS mystream ">"
         
-        # wait until we verify we have 2 blocked clients (one for the list and one for the stream)
+        # wait until we verify we have 2 blocked clients (one for XREAD and one for XREADGROUP)
         wait_for_blocked_clients_count 2
         
         # verify we have 1 blocking key which also have clients blocked on nokey condition

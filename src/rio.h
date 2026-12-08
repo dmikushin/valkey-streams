@@ -227,7 +227,6 @@ void rioDetachStreamReader(rio *r);
 size_t rioWriteBulkCount(rio *r, char prefix, long count);
 size_t rioWriteBulkString(rio *r, const char *buf, size_t len);
 size_t rioWriteBulkLongLong(rio *r, long long l);
-size_t rioWriteBulkDouble(rio *r, double d);
 
 struct serverObject;
 int rioWriteBulkObject(rio *r, struct serverObject *obj);

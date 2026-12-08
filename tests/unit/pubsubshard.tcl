@@ -143,30 +143,3 @@ start_server {tags {"pubsubshard external:skip"}} {
     }
 }
 
-start_server {tags {"pubsubshard external:skip"}} {
-start_server {tags {"pubsubshard external:skip"}} {
-    set node_0 [srv 0 client]
-    set node_0_host [srv 0 host]
-    set node_0_port [srv 0 port]
-
-    set node_1 [srv -1 client]
-    set node_1_host [srv -1 host]
-    set node_1_port [srv -1 port]
-
-    test {setup replication for following tests} {
-        $node_1 replicaof $node_0_host $node_0_port
-        wait_for_sync $node_1
-    }
-
-    test {publish message to master and receive on replica} {
-        set rd0 [valkey_deferring_client node_0_host node_0_port]
-        set rd1 [valkey_deferring_client node_1_host node_1_port]
-
-        assert_equal {1} [ssubscribe $rd1 {chan1}]
-        $rd0 SPUBLISH chan1 hello
-        assert_equal {smessage chan1 hello} [$rd1 read]
-        $rd0 SPUBLISH chan1 world
-        assert_equal {smessage chan1 world} [$rd1 read]
-    }
-}
-}

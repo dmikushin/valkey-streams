@@ -99,10 +99,10 @@ start_server {tags {"acl external:skip"}} {
         $r2 auth key-permission-W password
         assert_equal PONG [$r2 PING]
         # Note, SET is a RW command, so it's not used for testing
-        $r2 LPUSH writelist 10
+        $r2 XADD writelist * f 10
         catch {$r2 GET writestr} err
         assert_match "*NOPERM*key*" $err
-        catch {$r2 LPUSH notwrite 10} err
+        catch {$r2 XADD notwrite * f 10} err
         assert_match "*NOPERM*key*" $err
     }
 
@@ -113,29 +113,29 @@ start_server {tags {"acl external:skip"}} {
         $r2 auth exec-condition-write-only password
 
         $r2 multi
-        $r2 lpush writelist value
+        $r2 xadd writelist * f value
         catch {$r2 exec ifeq writecondition value} err
         assert_match "*NOPERM*key*" $err
 
         $r2 multi
-        $r2 lpush writelist value
+        $r2 xadd writelist * f value
         catch {$r2 exec ifne writecondition other} err
         assert_match "*NOPERM*key*" $err
 
         $r2 multi
-        $r2 lpush writelist value
+        $r2 xadd writelist * f value
         catch {$r2 exec nx writecondition} err
         assert_match "*NOPERM*key*" $err
 
         $r2 multi
-        $r2 lpush writelist value
+        $r2 xadd writelist * f value
         catch {$r2 exec xx writecondition} err
         assert_match "*NOPERM*key*" $err
 
         $r2 multi
-        $r2 lpush writelist value
+        $r2 xadd writelist * f value
         assert_error "EXECABORT*invalid check condition syntax*" {$r2 exec ifeq writecondition other invalid}
-        assert_equal 0 [r llen writelist]
+        assert_equal 0 [r exists writelist]
     }
 
     test {EXEC condition keys check permissions on the active database} {
@@ -188,10 +188,10 @@ start_server {tags {"acl external:skip"}} {
         assert_equal PONG [$r2 PING]
 
         # Verify write selector
-        $r2 LPUSH writelist 10
+        $r2 XADD writelist * f 10
         catch {$r2 GET writestr} err
         assert_match "*NOPERM*key*" $err
-        catch {$r2 LPUSH notwrite 10} err
+        catch {$r2 XADD notwrite * f 10} err
         assert_match "*NOPERM*key*" $err
 
         # Verify read selector
@@ -259,43 +259,6 @@ start_server {tags {"acl external:skip"}} {
         assert_equal {bar2} [$r2 set readwrite_str bar3 get ex 10]
         assert_equal {bar3} [$r2 get readwrite_str]
         assert_range [$r2 ttl readwrite_str] 5 10
-    }
-
-    test {Test BITFIELD with separate read permission} {
-        r del readstr
-        r ACL SETUSER bitfield-key-permission-R on nopass %R~read* +@all
-        $r2 auth bitfield-key-permission-R password
-        assert_equal PONG [$r2 PING]
-        assert_equal {0} [$r2 bitfield readstr get u4 0]
-
-        # We don't have the permission to WRITE key.
-        assert_error {*NOPERM*key*} {$r2 bitfield readstr set u4 0 1}
-        assert_error {*NOPERM*key*} {$r2 bitfield readstr get u4 0 set u4 0 1}
-        assert_error {*NOPERM*key*} {$r2 bitfield readstr incrby u4 0 1}
-    }
-
-    test {Test BITFIELD with separate write permission} {
-        r del writestr
-        r ACL SETUSER bitfield-key-permission-W on nopass %W~write* +@all
-        $r2 auth bitfield-key-permission-W password
-        assert_equal PONG [$r2 PING]
-
-        # We don't have the permission to READ key.
-        assert_error {*NOPERM*key*} {$r2 bitfield writestr get u4 0}
-        assert_error {*NOPERM*key*} {$r2 bitfield writestr set u4 0 1}
-        assert_error {*NOPERM*key*} {$r2 bitfield writestr incrby u4 0 1}
-    }
-
-    test {Test BITFIELD with read and write permissions} {
-        r del readwrite_str
-        r ACL SETUSER bitfield-key-permission-RW-selector on nopass %RW~readwrite* +@all
-        $r2 auth bitfield-key-permission-RW-selector password
-        assert_equal PONG [$r2 PING]
-
-        assert_equal {0} [$r2 bitfield readwrite_str get u4 0]
-        assert_equal {0} [$r2 bitfield readwrite_str set u4 0 1]
-        assert_equal {2} [$r2 bitfield readwrite_str incrby u4 0 1]
-        assert_equal {2} [$r2 bitfield readwrite_str get u4 0]
     }
 
     test {Test ACL log correctly identifies the relevant item when selectors are used} {
@@ -451,126 +414,20 @@ start_server {tags {"acl external:skip"}} {
         r ACL setuser command-test +@all %R~read* %W~write* %RW~rw*
 
 
-        # Test SORT, which is marked with incomplete keys
-        assert_equal "OK" [r ACL DRYRUN command-test SORT read STORE write]
-        assert_match {*has no permissions to access the 'read' key*}  [r ACL DRYRUN command-test SORT read STORE read]
-        assert_match {*has no permissions to access the 'write' key*}  [r ACL DRYRUN command-test SORT write STORE write]
-
-        # Test PFMERGE without source keys, the source key spec starts past the last argument
-        assert_equal "OK" [r ACL DRYRUN command-test PFMERGE rw]
-        assert_match {*has no permissions to access the 'read' key*} [r ACL DRYRUN command-test PFMERGE read]
-        assert_match {*has no permissions to access the 'nothing' key*} [r ACL DRYRUN command-test PFMERGE nothing]
-
-        # Test GEORADIUS which uses the last type of keyspec, keyword
-        assert_equal "OK" [r ACL DRYRUN command-test GEORADIUS read longitude latitude radius M STOREDIST write]
-        assert_equal "OK" [r ACL DRYRUN command-test GEORADIUS read longitude latitude radius M]
-        assert_match {*has no permissions to access the 'read2' key*} [r ACL DRYRUN command-test GEORADIUS read1 longitude latitude radius M STOREDIST read2]
-        assert_match {*has no permissions to access the 'write1' key*} [r ACL DRYRUN command-test GEORADIUS write1 longitude latitude radius M STOREDIST write2]
-        assert_equal "OK" [r ACL DRYRUN command-test GEORADIUS read longitude latitude radius M STORE write]
-        assert_equal "OK" [r ACL DRYRUN command-test GEORADIUS read longitude latitude radius M]
-        assert_match {*has no permissions to access the 'read2' key*} [r ACL DRYRUN command-test GEORADIUS read1 longitude latitude radius M STORE read2]
-        assert_match {*has no permissions to access the 'write1' key*} [r ACL DRYRUN command-test GEORADIUS write1 longitude latitude radius M STORE write2]
-    }
-
-    test {Test GEORADIUS duplicate STORE options check the final destination key} {
-        # Regression test: duplicate STORE/STOREDIST options must not let the
-        # ACL check only the first (decoy) destination. The command uses the
-        # LAST STORE/STOREDIST key, so the ACL must check that key too.
-        # 'protected:*' is not granted to this user, so any access to it denies.
-        r ACL setuser geo-store-dryrun +georadius +georadiusbymember %R~geo:* %W~scratch:*
-
-        # The last STORE/STOREDIST names the unauthorized 'protected:*' key,
-        # so the command must be denied on that key (not on the first decoy).
-        assert_match {*has no permissions to access the 'protected:dst' key*} \
-            [r ACL DRYRUN geo-store-dryrun GEORADIUS geo:src 0 0 1 km STORE scratch:ok STORE protected:dst]
-        assert_match {*has no permissions to access the 'protected:dst' key*} \
-            [r ACL DRYRUN geo-store-dryrun GEORADIUS geo:src 0 0 1 km STOREDIST scratch:ok STOREDIST protected:dst]
-        # Mixed STORE then STOREDIST: the last one (STOREDIST) wins.
-        assert_match {*has no permissions to access the 'protected:dst' key*} \
-            [r ACL DRYRUN geo-store-dryrun GEORADIUS geo:src 0 0 1 km STORE scratch:ok STOREDIST protected:dst]
-        # The final destination wins even when the decoy is the unauthorized one:
-        # last key is allowed, so the command is allowed.
-        assert_equal "OK" [r ACL DRYRUN geo-store-dryrun GEORADIUS geo:src 0 0 1 km STORE protected:dst STORE scratch:ok]
-        # Legitimate single/repeated allowed destination is not over-blocked.
-        assert_equal "OK" [r ACL DRYRUN geo-store-dryrun GEORADIUS geo:src 0 0 1 km STORE scratch:ok]
-        assert_equal "OK" [r ACL DRYRUN geo-store-dryrun GEORADIUS geo:src 0 0 1 km STORE scratch:ok STORE scratch:ok]
-
-        # Same for GEORADIUSBYMEMBER.
-        assert_match {*has no permissions to access the 'protected:dst' key*} \
-            [r ACL DRYRUN geo-store-dryrun GEORADIUSBYMEMBER geo:src member 1 km STORE scratch:ok STORE protected:dst]
-        assert_equal "OK" [r ACL DRYRUN geo-store-dryrun GEORADIUSBYMEMBER geo:src member 1 km STORE scratch:ok]
-
-        r ACL deluser geo-store-dryrun
-    }
-
-    test {GEORADIUS duplicate STORE options cannot bypass key-level write ACL} {
-        # End-to-end regression test for the duplicate-STORE ACL bypass: an
-        # authenticated user with write access only to scratch:* must not be
-        # able to use a second STORE option to write/delete protected:*.
-        r del protected:dst
-        r geoadd geo:src 13.361389 38.115556 "Palermo" 15.087269 37.502669 "Catania"
-        r set protected:dst sentinel
-
-        r ACL SETUSER geo-store-bypass on nopass +georadius +georadiusbymember +acl|whoami %R~geo:* %W~scratch:*
-        $r2 auth geo-store-bypass password
-        assert_equal "geo-store-bypass" [$r2 acl whoami]
-
-        # Legitimate single STORE to an allowed key works (no over-block).
-        assert_equal 2 [$r2 georadius geo:src 13.361389 38.115556 500 km STORE scratch:ok]
-
-        # Duplicate STORE whose final destination is protected must be denied,
-        # and the protected key must be left untouched.
-        assert_error {*NOPERM*key*} {$r2 georadius geo:src 13.361389 38.115556 500 km STORE scratch:ok STORE protected:dst}
-        assert_error {*NOPERM*key*} {$r2 georadiusbymember geo:src Palermo 500 km STORE scratch:ok STORE protected:dst}
-
-        # Missing source would otherwise DELETE the destination key. Ensure the
-        # ACL still blocks it and protected:dst survives intact.
-        assert_error {*NOPERM*key*} {$r2 georadius geo:missing 0 0 1 km STORE scratch:ok STORE protected:dst}
-        assert_equal "sentinel" [r get protected:dst]
-
-        # cleanup (re-auth before deleting the user that $r2 is logged in as)
-        $r2 auth default password
-        r ACL deluser geo-store-bypass
-        r del geo:src scratch:ok protected:dst
+        # Test XREAD, which uses the keyword type of keyspec (keys follow STREAMS)
+        assert_equal "OK" [r ACL DRYRUN command-test XREAD STREAMS read 0]
+        assert_equal "OK" [r ACL DRYRUN command-test XREAD COUNT 1 STREAMS read rw 0 0]
+        assert_match {*has no permissions to access the 'write' key*} [r ACL DRYRUN command-test XREAD STREAMS write 0]
+        assert_match {*has no permissions to access the 'write' key*} [r ACL DRYRUN command-test XREAD STREAMS read write 0 0]
     }
 
     # Existence test commands are not marked as access since they are the result
     # of a lot of write commands. We therefore make the claim they can be executed
     # when either READ or WRITE flags are provided.
-    test {Existence test commands are not marked as access} {
-        assert_equal "OK" [r ACL DRYRUN command-test HEXISTS read foo]
-        assert_equal "OK" [r ACL DRYRUN command-test HEXISTS write foo]
-        assert_match {*has no permissions to access the 'nothing' key*} [r ACL DRYRUN command-test HEXISTS nothing foo]
-
-        assert_equal "OK" [r ACL DRYRUN command-test HSTRLEN read foo]
-        assert_equal "OK" [r ACL DRYRUN command-test HSTRLEN write foo]
-        assert_match {*has no permissions to access the 'nothing' key*} [r ACL DRYRUN command-test HSTRLEN nothing foo]
-
-        assert_equal "OK" [r ACL DRYRUN command-test SISMEMBER read foo]
-        assert_equal "OK" [r ACL DRYRUN command-test SISMEMBER write foo]
-        assert_match {*has no permissions to access the 'nothing' key*} [r ACL DRYRUN command-test SISMEMBER nothing foo]
-    }
 
     # Unlike existence test commands, intersection cardinality commands process the data
     # between keys and return an aggregated cardinality. therefore they have the access
     # requirement.
-    test {Intersection cardinality commands are access commands} {
-        assert_equal "OK" [r ACL DRYRUN command-test SINTERCARD 2 read read]
-        assert_match {*has no permissions to access the 'write' key*} [r ACL DRYRUN command-test SINTERCARD 2 write read]
-        assert_match {*has no permissions to access the 'nothing' key*} [r ACL DRYRUN command-test SINTERCARD 2 nothing read]
-
-        assert_equal "OK" [r ACL DRYRUN command-test ZCOUNT read 0 1]
-        assert_match {*has no permissions to access the 'write' key*} [r ACL DRYRUN command-test ZCOUNT write 0 1]
-        assert_match {*has no permissions to access the 'nothing' key*} [r ACL DRYRUN command-test ZCOUNT nothing 0 1]
-
-        assert_equal "OK" [r ACL DRYRUN command-test PFCOUNT read read]
-        assert_match {*has no permissions to access the 'write' key*} [r ACL DRYRUN command-test PFCOUNT write read]
-        assert_match {*has no permissions to access the 'nothing' key*} [r ACL DRYRUN command-test PFCOUNT nothing read]
-
-        assert_equal "OK" [r ACL DRYRUN command-test ZINTERCARD 2 read read]
-        assert_match {*has no permissions to access the 'write' key*} [r ACL DRYRUN command-test ZINTERCARD 2 write read]
-        assert_match {*has no permissions to access the 'nothing' key*} [r ACL DRYRUN command-test ZINTERCARD 2 nothing read]
-    }
 
     test {Test general keyspace commands require some type of permission to execute} {
         assert_equal "OK" [r ACL DRYRUN command-test touch read]
@@ -595,7 +452,7 @@ start_server {tags {"acl external:skip"}} {
     }
 
     test {Cardinality commands require some type of permission to execute} {
-        set commands {STRLEN HLEN LLEN SCARD ZCARD XLEN}
+        set commands {STRLEN XLEN}
         foreach command $commands {
             assert_equal "OK" [r ACL DRYRUN command-test $command read]
             assert_equal "OK" [r ACL DRYRUN command-test $command write]
@@ -616,68 +473,7 @@ start_server {tags {"acl external:skip"}} {
         assert_match {*has no permissions to access the 'otherchannel' channel*} [r ACL DRYRUN test-channels ssubscribe otherchannel foo]
     }
 
-    test {Test sort with ACL permissions} {
-        r set v1 1
-        r lpush mylist 1
-        
-        r ACL setuser test-sort-acl on nopass (+sort ~mylist)   
-        $r2 auth test-sort-acl nopass
-         
-        catch {$r2 sort mylist by v*} e
-        assert_equal "ERR BY option of SORT denied due to insufficient ACL permissions." $e
-        catch {$r2 sort mylist get v*} e
-        assert_equal "ERR GET option of SORT denied due to insufficient ACL permissions." $e 
-        
-        r ACL setuser test-sort-acl (+sort ~mylist ~v*)     
-        catch {$r2 sort mylist by v*} e
-        assert_equal "ERR BY option of SORT denied due to insufficient ACL permissions." $e  
-        catch {$r2 sort mylist get v*} e
-        assert_equal "ERR GET option of SORT denied due to insufficient ACL permissions." $e 
-        
-        r ACL setuser test-sort-acl (+sort ~mylist %W~*)     
-        catch {$r2 sort mylist by v*} e
-        assert_equal "ERR BY option of SORT denied due to insufficient ACL permissions." $e
-        catch {$r2 sort mylist get v*} e
-        assert_equal "ERR GET option of SORT denied due to insufficient ACL permissions." $e
-       
-        r ACL setuser test-sort-acl (+sort ~mylist %R~*)     
-        assert_equal "1" [$r2 sort mylist by v*]     
-        
-        # cleanup
-        r ACL deluser test-sort-acl
-        r del v1 mylist
-    }
     
-    test {Test SORT STORE destination that is named like an option} {
-        # Every decoy destination below is permitted, so the only reason to
-        # reject a command is the real destination the server writes to.
-        r ACL setuser test-sort-store on nopass ~allowed:* ~by ~get ~limit ~alpha +@all
-        r rpush allowed:src c b a
-
-        # A dedicated client, because deleting the user below kills it.
-        set r3 [valkey_client]
-        $r3 auth test-sort-store nopass
-
-        # A destination spelling an option that takes arguments hides the later
-        # STORE clause that SORT actually uses.
-        foreach keyword {by get limit} {
-            assert_equal "User test-sort-store has no permissions to access the 'forbidden:dst' key" \
-                [r ACL DRYRUN test-sort-store SORT allowed:src ALPHA STORE $keyword STORE forbidden:dst]
-            assert_error "*NOPERM*key*" {$r3 sort allowed:src ALPHA STORE $keyword STORE forbidden:dst}
-            assert_equal 0 [r exists forbidden:dst]
-        }
-
-        # A destination spelling STORE reports whatever follows it instead.
-        assert_equal "User test-sort-store has no permissions to access the 'store' key" \
-            [r ACL DRYRUN test-sort-store SORT allowed:src STORE store alpha]
-        assert_error "*NOPERM*key*" {$r3 sort allowed:src STORE store alpha}
-        assert_equal 0 [r exists store]
-
-        # cleanup
-        $r3 close
-        r ACL deluser test-sort-store
-        r del allowed:src
-    }
 
     test {Test DRYRUN with wrong number of arguments} {
         r ACL setuser test-dry-run +@all ~v*
@@ -1291,28 +1087,6 @@ start_server {tags {"acl external:skip"}} {
         assert_equal "value1" [$r2 get key1]
     }
     
-    test {Test SORT with BY/GET patterns in MULTI after SELECT} {
-        r ACL SETUSER db-sort-multi on nopass +@all ~* db=0,1
-        $r2 auth db-sort-multi password
-        
-        assert_equal "OK" [$r2 select 0]
-        $r2 lpush mylist 1 2 3
-        $r2 set weight_1 10
-        $r2 set weight_2 20
-        $r2 set weight_3 30
-        
-        assert_equal "OK" [$r2 multi]
-        assert_equal "QUEUED" [$r2 select 1]
-        
-        assert_equal "QUEUED" [$r2 sort mylist by weight_*]
-        
-        set result [$r2 exec]
-        assert_equal 2 [llength $result]
-
-        # Cleanup
-        $r2 select 0
-        $r2 del mylist weight_1 weight_2 weight_3
-    }
     
     test {Test DISCARD after SELECT in MULTI} {
         r ACL SETUSER db-discard on nopass +@all ~* db=0,1

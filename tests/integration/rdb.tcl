@@ -19,30 +19,10 @@ exec cp tests/assets/encodings-rdb12.rdb $server_path
 exec cp tests/assets/encodings-rdb75-unknown-types.rdb $server_path
 exec cp tests/assets/encodings-rdb987.rdb $server_path
 exec cp tests/assets/encodings-rdb987-unknown-types.rdb $server_path
-exec cp tests/assets/list-quicklist.rdb $server_path
-
-start_server [list overrides [list "dir" $server_path "dbfilename" "list-quicklist.rdb" save ""]] {
-    test "test old version rdb file" {
-        r select 0
-        assert_equal [r get x] 7
-        assert_encoding listpack list
-        r lpop list
-    } {7}
-}
 
 set csv_dump {"0","compressible","string","aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-"0","hash","hash","a","1","aa","10","aaa","100","b","2","bb","20","bbb","200","c","3","cc","30","ccc","300","ddd","400","eee","5000000000",
-"0","hash_zipped","hash","a","1","b","2","c","3",
-"0","list","list","1","2","3","a","b","c","100000","6000000000","1","2","3","a","b","c","100000","6000000000","1","2","3","a","b","c","100000","6000000000",
-"0","list_zipped","list","1","2","3","a","b","c","100000","6000000000",
 "0","number","string","10"
-"0","set","set","1","100000","2","3","6000000000","a","b","c",
-"0","set_zipped_1","set","1","2","3","4",
-"0","set_zipped_2","set","100000","200000","300000","400000",
-"0","set_zipped_3","set","1000000000","2000000000","3000000000","4000000000","5000000000","6000000000",
 "0","string","string","Hello World"
-"0","zset","zset","a","1","b","2","c","3","aa","10","bb","20","cc","30","aaa","100","bbb","200","ccc","300","aaaa","1000","cccc","123456789","bbbb","5000000000",
-"0","zset_zipped","zset","a","1","b","2","c","3",
 }
 
 start_server [list overrides [list "dir" $server_path "dbfilename" "encodings.rdb"]] {
@@ -455,62 +435,6 @@ start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
         assert_equal [r ping] "PONG"
     } {} {needs:debug}
 
-    test "forkless save survives PEXPIRE after a collection key is emptied" {
-        r flushall
-        r config set forkless-policy prefer-forkless
-        r config set rdb-key-save-delay 0
-        r debug populate 100000
-        # 22-char key: the set's dbEntry is 48 bytes, the same jemalloc bin as a
-        # populate string once an expire is attached to it.
-        r sadd set:000000000000000000 m
-
-        r config set rdb-key-save-delay 10000
-        r bgsave
-        wait_for_condition 50 100 {
-            [s rdb_bgsave_in_progress] == 1
-        } else {
-            fail "forkless bgsave did not start"
-        }
-
-        # Emptying the set deletes it via SREM (not DEL), so its dbEntry pointer
-        # used to stay in early_iterate_entries after the free. Give the iterator
-        # time to hand the entry back so the free actually happens.
-        r srem set:000000000000000000 m
-        after 100
-        # PEXPIRE reallocates key:10's dbEntry; jemalloc returns the freed address.
-        r pexpire key:10 10000000
-        r persist key:11
-        r setex key:12 1000 newval
-        assert_equal [r get key:12] "newval"
-
-        r config set rdb-key-save-delay 0
-        waitForBgsave r
-        assert_equal [r ping] "PONG"
-    } {} {needs:debug}
-
-    test "forkless save survives PHGET on a path hash payload that is rehashing" {
-        r flushall
-        r config set forkless-policy prefer-forkless
-        r config set rdb-key-save-delay 0
-        # Just past a growth threshold (buckets * entries per bucket: 7 * 2^15 on 64-bit,
-        # 12 * 2^14 on 32-bit), the payload hashtable is partway through a resize, and
-        # each PHGET on it does an incremental rehash step unless rehashing is paused.
-        # The small path keeps a listpack payload in the same key.
-        set fields [expr {[s arch_bits] == 64 ? 230000 : 200000}]
-        set rd [valkey_deferring_client]
-        for {set i 1} {$i <= $fields} {incr i} { $rd phset ph p FIELDS 1 f$i v }
-        for {set i 1} {$i <= $fields} {incr i} { $rd read }
-        $rd close
-        r phset ph small FIELDS 1 f v
-
-        r bgsave
-        set deadline [expr {[clock seconds] + 120}]
-        while {[s rdb_bgsave_in_progress]} {
-            r phget ph p f1
-            if {[clock seconds] > $deadline} { fail "forkless bgsave did not finish" }
-        }
-        assert_equal [s rdb_last_bgsave_status] ok
-    }
 }
 
 start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
@@ -600,43 +524,6 @@ start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
     } {} {needs:debug}
 }
 
-start_server {overrides {forkless-infrastructure-enabled yes forkless-policy prefer-forkless save ""}} {
-    test "ZINTERCARD on a set source during forkless bgsave does not corrupt the snapshot" {
-        # A zset lookup marks its key by rewriting the sds header, which makes
-        # an SDS_TYPE_5 (under 32 bytes) member read as empty. Members over 20
-        # bytes are LZF compressed on save, which keeps the saver slower than
-        # ZINTERCARD so the two pass each other on the same member. The extra
-        # zset member makes s the smaller source, which ZINTERCARD iterates.
-        set rd [valkey_deferring_client]
-        for {set i 1} {$i <= 50000} {incr i} {
-            set m [format "member-padding-%010d" $i]
-            $rd sadd s $m
-            $rd zadd z 0 $m
-        }
-        for {set i 1} {$i <= 100000} {incr i} { $rd read }
-        $rd close
-        r zadd z 0 extra
-        assert_encoding hashtable s
-        assert_encoding btree z
-        set digest [r debug digest-value s]
-
-        # The race is timing dependent, so give it several saves to show up.
-        for {set i 0} {$i < 10} {incr i} {
-            r bgsave
-            set rounds 0
-            while {[s rdb_bgsave_in_progress]} {
-                if {[incr rounds] > 1000} { fail "forkless bgsave did not finish" }
-                for {set j 0} {$j < 10} {incr j} { r zintercard 2 s z }
-            }
-            assert_equal ok [s rdb_last_bgsave_status]
-            # Two corrupted members load as duplicates, so the reload fails.
-            catch {r debug reload nosave} err
-            assert_equal OK $err
-            assert_equal $digest [r debug digest-value s]
-        }
-    } {} {needs:debug}
-}
-
 start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
     test "multiple databases modifications during forkless bgsave" {
         
@@ -664,18 +551,8 @@ start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
                 r append db${db}_before_$i "value_after_$i"
                 r incr db${db}_int_$i
                 r set db${db}_after_$i "VALUE_AFTER_$i"
-                r lpush db${db}_lst_$i "LL2" "LL1"
-                r rpush db${db}_lst_$i "RR1" "RR2"
-                r sadd db${db}_set_$i "BB1" "BB2"
-                r zadd db${db}_zset_$i 5 "Z2"
-                r hset db${db}_hash_$i "H1" "c"
-                r pfadd db${db}_hll_$i "PF2"
-                r geoadd db${db}_geo_$i -122.1592 47.5976 "bellevue"
                 r xadd db${db}_stream_$i "*" "D1" "V2"
                 r xreadgroup GROUP db${db}_group_$i consumer_after_$i COUNT 1 STREAMS db${db}_stream_$i >
-                r bitfield db${db}_bits_$i SET u4 0 0 INCRBY u4 0 1
-                r geosearchstore db${db}_geo_set_$i db${db}_geo_$i FROMLONLAT -122.191729 47.685821 BYRADIUS 10 mi
-                r geosearchstore db${db}_geo_set_dist_$i db${db}_geo_$i FROMLONLAT -122.191729 47.685821 BYRADIUS 10 mi ASC COUNT 10 STOREDIST
             }
         }
         r select 0
@@ -709,21 +586,9 @@ start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
                 assert_equal [r get db${db}_int_$i] [expr {42 + $i}]
                 # New keys should not exist
                 assert_equal [r exists db${db}_after_$i] 0
-                # Lists: original 4 elements, not 8
-                assert_equal [r llen db${db}_lst_$i] 4
-                assert_equal [r lrange db${db}_lst_$i 0 -1] [list "L1" "L2" "R1" "R2"]
-                # Sets: original 2 members
-                assert_equal [r scard db${db}_set_$i] 2
-                assert_equal [lsort [r smembers db${db}_set_$i]] [list "B1" "B2"]
-                # Sorted sets: original score
-                assert_equal [r zscore db${db}_zset_$i "Z2"] 2
-                # Hashes: original value
-                assert_equal [r hget db${db}_hash_$i "H1"] "a"
-                # HLL: original count
-                assert_equal [r pfcount db${db}_hll_$i] 1
-                # Geo: original 1 member
-                assert_equal [r zcard db${db}_geo_$i] 1
-                assert_equal [r zcard db${db}_geo_set_$i] 1
+                # Streams: original entry, nothing delivered to the group
+                assert_equal [r xlen db${db}_stream_$i] 1
+                assert_equal [lindex [r xpending db${db}_stream_$i db${db}_group_$i] 0] 0
             }
         }
     } {} {needs:debug}
@@ -750,25 +615,13 @@ start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
         for {set i 0} {$i < 100} {incr i} {
             r set after_$i "value_after_$i"
             r set after_i_$i 42
-            r lpush after_lst_$i "L2" "L1"
-            r rpush after_lst_$i "R1" "R2"
-            r sadd after_set_$i "B1"
-            r sadd after_iset_$i 12 34
-            r zadd after_zset_$i 1 "Z1"
-            r hset after_hash_$i "H1" "a"
-            r pfadd after_hll_$i "PF1"
             r set after_bits_$i "\x0f"
-            r bitfield after_bits_$i SET u4 0 0 INCRBY u4 0 1
-            r geoadd after_geo_$i -122.345 47.775 "costco"
-            r geosearchstore after_geo_set_$i after_geo_$i FROMLONLAT -122.191729 47.685821 BYRADIUS 10 mi
-            r geosearchstore after_geo_set_dist_$i after_geo_$i FROMLONLAT -122.191729 47.685821 BYRADIUS 10 mi ASC COUNT 10 STOREDIST
             r xadd after_stream_$i "*" "D1" "V2"
             r xgroup create after_stream_$i after_group_$i 0
-            r hsetex after_hashttl_$i EX 10000 FIELDS 1 HTTL1 a
         }
         
-        # Verify new keys were created (14 key types per iteration × 100 iterations)
-        set expected_keys [expr {$original_keys + 100 * 14}]
+        # Verify new keys were created (4 keys per iteration × 100 iterations)
+        set expected_keys [expr {$original_keys + 100 * 4}]
         assert_equal [r dbsize] $expected_keys
         assert_equal [s rdb_bgsave_in_progress] 1
         
@@ -787,29 +640,14 @@ start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
         for {set i 0} {$i < 200} {incr i} {
             assert_equal [r get before_$i] "value_before_$i"
             assert_equal [r get int_$i] [expr {42 + $i}]
-            assert_equal [r llen lst_$i] 4
-            assert_equal [r lrange lst_$i 0 -1] [list "L1" "L2" "R1" "R2"]
-            assert_equal [r scard set_$i] 2
-            assert_equal [r zscore zset_$i "Z1"] 1
-            assert_equal [r hget hash_$i "H1"] "a"
-            assert_equal [r pfcount hll_$i] 1
-            assert_equal [r zcard geo_$i] 1
-            assert_equal [r zcard geo_set_$i] 1
         }
         
         # Verify new keys do NOT exist in snapshot
         for {set i 0} {$i < 100} {incr i} {
             assert_equal [r exists after_$i] 0
-            assert_equal [r exists after_lst_$i] 0
-            assert_equal [r exists after_set_$i] 0
-            assert_equal [r exists after_zset_$i] 0
-            assert_equal [r exists after_hash_$i] 0
-            assert_equal [r exists after_hll_$i] 0
-            assert_equal [r exists after_geo_$i] 0
-            assert_equal [r exists after_geo_set_$i] 0
-            assert_equal [r exists after_geo_set_dist_$i] 0
+            assert_equal [r exists after_i_$i] 0
+            assert_equal [r exists after_bits_$i] 0
             assert_equal [r exists after_stream_$i] 0
-            assert_equal [r exists after_hashttl_$i] 0
         }
     } {} {needs:debug}
 }
@@ -869,13 +707,6 @@ start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
             for {set i 0} {$i < 20} {incr i} {
                 assert_equal [r get db${db}_before_$i] "value_before_$i"
                 assert_equal [r get db${db}_int_$i] [expr {42 + $i}]
-                assert_equal [r lrange db${db}_lst_$i 0 -1] [list "L1" "L2" "R1" "R2"]
-                assert_equal [lsort [r smembers db${db}_set_$i]] [list "B1" "B2"]
-                assert_equal [r zscore db${db}_zset_$i "Z1"] 1
-                assert_equal [r hget db${db}_hash_$i "H1"] "a"
-                assert_equal [r pfcount db${db}_hll_$i] 1
-                assert_equal [r zcard db${db}_geo_$i] 1
-                assert_equal [r zcard db${db}_geo_set_$i] 1
             }
         }
     } {} {needs:debug}
@@ -930,13 +761,6 @@ start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
             for {set i 0} {$i < 20} {incr i} {
                 assert_equal [r get db${db}_before_$i] "value_before_$i"
                 assert_equal [r get db${db}_int_$i] [expr {42 + $i}]
-                assert_equal [r lrange db${db}_lst_$i 0 -1] [list "L1" "L2" "R1" "R2"]
-                assert_equal [lsort [r smembers db${db}_set_$i]] [list "B1" "B2"]
-                assert_equal [r zscore db${db}_zset_$i "Z1"] 1
-                assert_equal [r hget db${db}_hash_$i "H1"] "a"
-                assert_equal [r pfcount db${db}_hll_$i] 1
-                assert_equal [r zcard db${db}_geo_$i] 1
-                assert_equal [r zcard db${db}_geo_set_$i] 1
             }
         }
     } {} {needs:debug}
@@ -992,13 +816,6 @@ start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
             for {set i 0} {$i < $count} {incr i} {
                 assert_equal [r get ${prefix}before_$i] "value_before_$i"
                 assert_equal [r get ${prefix}int_$i] [expr {42 + $i}]
-                assert_equal [r lrange ${prefix}lst_$i 0 -1] [list "L1" "L2" "R1" "R2"]
-                assert_equal [lsort [r smembers ${prefix}set_$i]] [list "B1" "B2"]
-                assert_equal [r zscore ${prefix}zset_$i "Z1"] 1
-                assert_equal [r hget ${prefix}hash_$i "H1"] "a"
-                assert_equal [r pfcount ${prefix}hll_$i] 1
-                assert_equal [r zcard ${prefix}geo_$i] 1
-                assert_equal [r zcard ${prefix}geo_set_$i] 1
             }
         }
     } {} {needs:debug}
@@ -1009,33 +826,23 @@ start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
         
         # Create initial dataset with 100 keys
         createComplexDatasetForVerification r 100
+        # Make the groups of the streams used below have no undelivered entries
+        r xgroup setid stream_2 group_2 $
+        r xgroup setid stream_33 group_33 $
 
-        # Start blocking commands on nonexistent keys BEFORE save starts
+        # Start blocking commands BEFORE save starts: XREAD on nonexistent
+        # keys and XREADGROUP on existing streams with no new entries.
         set rd1 [valkey_deferring_client]
         set rd2 [valkey_deferring_client]
         set rd3 [valkey_deferring_client]
         set rd4 [valkey_deferring_client]
-        set rd5 [valkey_deferring_client]
-        set rd6 [valkey_deferring_client]
-        set rd7 [valkey_deferring_client]
-        
-        # Consume an item from a nonexistent key
-        $rd1 blpop new1 0
-        
-        # Set up a cascade of brpoplpush's on nonexistent keys
-        $rd2 brpoplpush new2 new3 0
-        $rd3 brpoplpush new3 new4 0
-        
-        # Nonexistent keys
-        $rd4 brpoplpush new5 new6 0
-        
-        # Cascade of brpoplpush's onto an existing key
-        $rd5 brpoplpush new88 new7 0
-        $rd6 brpoplpush new7 lst_2 0
-        
-        # Destination exists
-        $rd7 brpoplpush new8 lst_70 0
-        
+        $rd1 xread block 0 streams new1 $
+        $rd2 xread block 0 streams new2 new3 $ $
+        $rd3 xreadgroup group group_2 c1 block 0 streams stream_2 >
+        # Never set off: stays blocked until closed
+        $rd4 xread block 0 streams new4 $
+        wait_for_blocked_clients_count 4
+
         # Start save with slow speed
         r config set rdb-key-save-delay 100000
         r config set forkless-policy prefer-forkless
@@ -1048,76 +855,35 @@ start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
         }
         
         # Start more blocking commands during save
-        set rd8 [valkey_deferring_client]
-        set rd9 [valkey_deferring_client]
-        set rd10 [valkey_deferring_client]
-        set rd11 [valkey_deferring_client]
-        set rd12 [valkey_deferring_client]
-        
-        # Existing keys with new destinations, setting off some of the waiters
-        $rd8 brpoplpush lst_33 new1 0
-        $rd9 brpoplpush lst_27 new2 0
-        
-        # Duplicate another brpoplpush above
-        $rd10 brpoplpush new5 new6 0
-        
-        # New key but existing destination
-        $rd11 brpoplpush new9 lst_3 0
-        
-        # Consume an item from a nonexistent key
-        $rd12 brpop new100 0
-        
-        # Set off more waiters
-        r rpush new5 foobar
-        r rpush new88 foobar
-        
+        set rd5 [valkey_deferring_client]
+        set rd6 [valkey_deferring_client]
+        $rd5 xreadgroup group group_33 c1 block 0 streams stream_33 >
+        # Never set off: stays blocked until closed
+        $rd6 xread block 0 streams new5 $
+        wait_for_blocked_clients_count 6
+
+        # Set off the waiters on new and existing keys
+        r xadd new1 * f v1
+        r xadd new3 * f v3
+        r xadd stream_2 * D2 V2
+        r xadd stream_33 * D33 V33
+
         assert_equal [s rdb_bgsave_in_progress] 1
         
         # Resume save at normal speed
         r config set rdb-key-save-delay 0
         waitForBgsave r
         
-        # Wait for blocking commands to complete and read responses
-        after 1000
-        $rd8 read
-        $rd9 read
-        $rd1 read
-        $rd2 read
-        $rd3 read
-        $rd5 read
-        $rd6 read
-        
-        # Don't read from rd4, rd7, rd10, rd11, rd12 - they remain blocked or timeout
-        
-        # Verify the blocking commands executed correctly
-        assert_equal [r llen new1] 0
-        assert_equal [r llen new2] 0
-        assert_equal [r llen new3] 0
-        assert_equal [lindex [r lrange new4 -1 -1] 0] "R2"
-        assert_equal [r llen new5] 0
-        assert_equal [lindex [r lrange new6 -1 -1] 0] "foobar"
-        assert_equal [r llen new88] 0
-        assert_equal [r llen new7] 0
-        assert_equal [lindex [r lrange lst_2 0 0] 0] "foobar"
-        assert_equal [r llen new8] 0
-        assert_equal [r llen lst_70] 4
-        assert_equal [r llen lst_33] 3
-        assert_equal [r llen lst_27] 3
-        assert_equal [r llen lst_3] 4
-        
+        # Read responses of the clients that were set off
+        assert_equal new1 [lindex [$rd1 read] 0 0]
+        assert_equal new3 [lindex [$rd2 read] 0 0]
+        assert_equal {D2 V2} [lindex [$rd3 read] 0 1 0 1]
+        assert_equal {D33 V33} [lindex [$rd5 read] 0 1 0 1]
+
         # Close deferred clients (those that didn't complete will be force-closed)
-        $rd1 close
-        $rd2 close
-        $rd3 close
-        $rd4 close
-        $rd5 close
-        $rd6 close
-        $rd7 close
-        $rd8 close
-        $rd9 close
-        $rd10 close
-        $rd11 close
-        $rd12 close
+        foreach rd [list $rd1 $rd2 $rd3 $rd4 $rd5 $rd6] {
+            $rd close
+        }
 
         # Verify snapshot contains original keys (blocking commands should not affect snapshot)
         catch {r debug reload nosave}
@@ -1126,27 +892,15 @@ start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
         for {set i 0} {$i < 100} {incr i} {
             assert_equal [r get before_$i] "value_before_$i"
             assert_equal [r get int_$i] [expr {42 + $i}]
-            assert_equal [r lrange lst_$i 0 -1] [list "L1" "L2" "R1" "R2"]
-            assert_equal [lsort [r smembers set_$i]] [list "B1" "B2"]
-            assert_equal [r zscore zset_$i "Z1"] 1
-            assert_equal [r hget hash_$i "H1"] "a"
-            assert_equal [r pfcount hll_$i] 1
-            assert_equal [r zcard geo_$i] 1
-            assert_equal [r zcard geo_set_$i] 1
+            assert_equal [r xlen stream_$i] 1
         }
+        assert_equal [r xpending stream_2 group_2] {0 {} {} {}}
+        assert_equal [r xpending stream_33 group_33] {0 {} {} {}}
         
         # New keys created during save should NOT be in snapshot
-        assert_equal [r exists new1] 0
-        assert_equal [r exists new2] 0
-        assert_equal [r exists new3] 0
-        assert_equal [r exists new4] 0
-        assert_equal [r exists new5] 0
-        assert_equal [r exists new6] 0
-        assert_equal [r exists new7] 0
-        assert_equal [r exists new8] 0
-        assert_equal [r exists new88] 0
-        assert_equal [r exists new9] 0
-        assert_equal [r exists new100] 0
+        foreach k {new1 new2 new3 new4 new5} {
+            assert_equal [r exists $k] 0
+        }
     } {} {needs:debug}
 }
 
@@ -1162,14 +916,14 @@ start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
         # Spread the deadlines 100 ms apart, starting a second after
         # deadline_base, so that expirations keep landing throughout the save
         # below and go on past its end. The deadlines are absolute so that the
-        # length of the loop, which issues num_keys * 12 round trips, cannot
+        # length of the loop, which issues num_keys * 4 round trips, cannot
         # shift them. The budget for that loop is measured from the dataset
         # creation above, which issues a comparable number of round trips, so
         # that a slow runner gets a proportionally longer one instead of a
         # figure that only holds on a fast one.
         set deadline_base [expr {[clock milliseconds] + ($create_ms > 1500 ? $create_ms * 2 : 3000)}]
         for {set i 0} {$i < $num_keys} {incr i} {
-            foreach prefix {before int lst set zset hash hll bits geo geo_set stream iset} {
+            foreach prefix {before int bits stream} {
                 r pexpireat ${prefix}_${i} [expr {$deadline_base + 1000 + $i * 100}]
             }
         }
@@ -1190,9 +944,9 @@ start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
 
         # Hold the save open across the first part of the deadline spread, so
         # that the iterator is walking the keyspace while keys expire under it.
-        # num_keys * 12 keys at 10 ms each would take about 12 seconds, well
+        # num_keys * 4 keys at 30 ms each would take about 12 seconds, well
         # over that stretch; the delay is cleared once the window is covered.
-        r config set rdb-key-save-delay 10000
+        r config set rdb-key-save-delay 30000
         r config set forkless-policy prefer-forkless
         set expired_before [s expired_keys]
 
@@ -1200,7 +954,7 @@ start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
         # is the positive-side check for the early key groups, whose deadlines
         # fall inside the save window and which are therefore already gone by
         # the time the post-reload verification below runs.
-        assert_equal [expr {$num_keys * 12}] [r dbsize]
+        assert_equal [expr {$num_keys * 4}] [r dbsize]
         r bgsave
         wait_for_condition 50 100 {
             [s rdb_bgsave_in_progress] == 1
@@ -1235,7 +989,7 @@ start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
         
         # Check keycount is reasonable
         set keycount [r dbsize]
-        assert {$keycount <= $num_keys * 12}
+        assert {$keycount <= $num_keys * 4}
         
         # Verify keys based on elapsed time
         set verified [list]
@@ -1245,7 +999,7 @@ start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
         
         while {[llength $verified] > 0} {
             foreach i $verified {
-                # Re-read the clock per key: one pass issues up to num_keys * 12 round
+                # Re-read the clock per key: one pass issues up to num_keys * 4 round
                 # trips, so a single reading taken before the pass goes stale.
                 set now [clock milliseconds]
                 set deadline [expr {$deadline_base + 1000 + $i * 100}]
@@ -1254,32 +1008,16 @@ start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
                 if {$now < $deadline - 1000} {
                     assert_equal [r exists before_${i}] 1
                     assert_equal [r exists int_${i}] 1
-                    assert_equal [r exists lst_${i}] 1
-                    assert_equal [r exists set_${i}] 1
-                    assert_equal [r exists zset_${i}] 1
-                    assert_equal [r exists hash_${i}] 1
-                    assert_equal [r exists hll_${i}] 1
                     assert_equal [r exists bits_${i}] 1
-                    assert_equal [r exists geo_${i}] 1
-                    assert_equal [r exists geo_set_${i}] 1
                     assert_equal [r exists stream_${i}] 1
-                    assert_equal [r exists iset_${i}] 1
                 }
                 
                 # If expired for more than a second, verify all data types are gone
                 if {$now > $deadline + 1000} {
                     assert_equal [r exists before_${i}] 0
                     assert_equal [r exists int_${i}] 0
-                    assert_equal [r exists lst_${i}] 0
-                    assert_equal [r exists set_${i}] 0
-                    assert_equal [r exists zset_${i}] 0
-                    assert_equal [r exists hash_${i}] 0
-                    assert_equal [r exists hll_${i}] 0
                     assert_equal [r exists bits_${i}] 0
-                    assert_equal [r exists geo_${i}] 0
-                    assert_equal [r exists geo_set_${i}] 0
                     assert_equal [r exists stream_${i}] 0
-                    assert_equal [r exists iset_${i}] 0
                     set verified [lsearch -all -inline -not -exact $verified $i]
                 }
             }
@@ -1335,13 +1073,6 @@ start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
         for {set i 0} {$i < 1000} {incr i} {
             assert_equal [r get before_$i] "value_before_$i"
             assert_equal [r get int_$i] [expr {42 + $i}]
-            assert_equal [r lrange lst_$i 0 -1] [list "L1" "L2" "R1" "R2"]
-            assert_equal [lsort [r smembers set_$i]] [list "B1" "B2"]
-            assert_equal [r zscore zset_$i "Z1"] 1
-            assert_equal [r hget hash_$i "H1"] "a"
-            assert_equal [r pfcount hll_$i] 1
-            assert_equal [r zcard geo_$i] 1
-            assert_equal [r zcard geo_set_$i] 1
         }
     } {} {needs:debug}
 }
@@ -1370,25 +1101,14 @@ start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
             $rd append before_$i "value_after_$i"
             $rd incr int_$i
             $rd set after_$i "VALUE_AFTER_$i"
-            $rd lpush lst_$i LL2 LL1
-            $rd rpush lst_$i RR1 RR2
-            $rd sadd set_$i BB1 BB2
-            $rd zadd zset_$i 5 Z2
-            $rd hset hash_$i H1 c
-            $rd pfadd hll_$i PF2
-            $rd bitfield bits_$i SET u4 0 0 INCRBY u4 0 1
-            $rd geoadd geo_$i -122.1592 47.5976 bellevue
-            $rd geosearchstore geo_set_$i geo_$i FROMLONLAT -122.191729 47.685821 BYRADIUS 10 mi
-            $rd geosearchstore geo_set_dist_$i geo_$i FROMLONLAT -122.191729 47.685821 BYRADIUS 10 mi ASC COUNT 10 STOREDIST
             $rd xadd stream_$i "*" D1 V2
             $rd xreadgroup GROUP group_$i consumer_after_$i COUNT 1 STREAMS stream_$i >
-            $rd hsetex hashttl_$i EX 10000 FIELDS 1 HTTL1 a
             # There is a chance that our client is blocked but we don't know it, because
             # as a deferring client we never read replies.  If we are blocked we would
             # keep sending commands forever, which accumulate on the server side and can
             # overflow the buffers.  So stop periodically and consume replies - that is
             # the mechanism that waits until we are unblocked.
-            incr outstanding 16
+            incr outstanding 5
             if {$outstanding >= 320} {
                 for {set j 0} {$j < $outstanding} {incr j} { $rd read }
                 set outstanding 0
@@ -1410,61 +1130,9 @@ start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
         for {set i 0} {$i < 1000} {incr i} {
             assert_equal [r get before_$i] "value_before_$i"
             assert_equal [r get int_$i] [expr {42 + $i}]
-            assert_equal [r lrange lst_$i 0 -1] [list "L1" "L2" "R1" "R2"]
-            assert_equal [lsort [r smembers set_$i]] [list "B1" "B2"]
-            assert_equal [r zscore zset_$i "Z1"] 1
-            assert_equal [r hget hash_$i "H1"] "a"
-            assert_equal [r pfcount hll_$i] 1
-            assert_equal [r zcard geo_$i] 1
-            assert_equal [r zcard geo_set_$i] 1
+            assert_equal [r xlen stream_$i] 1
+            assert_equal [lindex [r xpending stream_$i group_$i] 0] 0
         }
-    } {} {needs:debug}
-}
-
-start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
-    test "store key deletion by georadius during forkless bgsave" {
-        
-        # Create initial dataset with geo data
-        createComplexDatasetForVerification r 1000
-        
-        # Create additional zsets for georadius STORE operations
-        r zadd georad_zset_delete_test 1 Z1 2 Z2
-        r zadd georadmem_zset_test 1 Z1 2 Z2 3 Z3
-        
-        # Start save with stopped speed
-        r config set rdb-key-save-delay 10000
-        r config set forkless-policy prefer-forkless
-        r bgsave
-        
-        wait_for_condition 50 100 {
-            [s rdb_bgsave_in_progress] == 1
-        } else {
-            fail "bgsave didn't start"
-        }
-        
-        # Use GEORADIUS with STORE - deletes georad_zset_delete_test key
-        r georadius geo_1 -122.191729 47.685821 5 mi STORE georad_zset_delete_test
-        
-        # Use GEORADIUSBYMEMBER with STORE - does not delete georadmem_zset_test as it returns 1 member
-        r georadiusbymember geo_1 seattle 5 mi STORE georadmem_zset_test
-        
-        # Verify changes were made
-        assert {[s rdb_changes_since_last_save] > 0}
-        assert_equal [s rdb_bgsave_in_progress] 1
-        
-        # Resume save at normal speed
-        r config set rdb-key-save-delay 0
-        waitForBgsave r
-        
-        # Verify snapshot contains original keys
-        catch {r debug reload nosave}
-        
-        # Original geo_1 key should be preserved
-        assert_equal [r zcard geo_1] 1
-        
-        # Original zsets should be preserved (not deleted by STORE operations)
-        assert_equal [r zcard georad_zset_delete_test] 2
-        assert_equal [r zcard georadmem_zset_test] 3
     } {} {needs:debug}
 }
 
@@ -1491,8 +1159,7 @@ start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
         $rd1 multi
         $rd1 set int_1 bad
         $rd1 set int_2 bad1
-        $rd1 lpush lst_3 bad1
-        $rd1 sadd set_3 bad1
+        $rd1 xadd stream_3 * bad1 bad1
         $rd1 set newkey bad1
         
         # Start save with slow speed
@@ -1512,9 +1179,6 @@ start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
         
         $rd4 select 4
         $rd4 multi
-        $rd4 hset hash_49 bad1 a
-        $rd4 hset hash_10 H1 b
-        $rd4 zadd zset_3 2 bad1
         $rd4 set newkey bad1
         $rd4 set another_newkey bad55
         $rd4 xadd newstream * D1 V2
@@ -1534,16 +1198,17 @@ start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
         # Read all responses: select, multi, queued commands, exec
         # rd0: select(OK) multi(OK) set(QUEUED) incrby(QUEUED) exec(result)
         for {set i 0} {$i < 5} {incr i} { $rd0 read }
-        # rd1: select(OK) multi(OK) set(QUEUED) set(QUEUED) lpush(QUEUED) sadd(QUEUED) set(QUEUED) exec(result)
-        for {set i 0} {$i < 8} {incr i} { $rd1 read }
-        # rd4: select(OK) multi(OK) hset(QUEUED) hset(QUEUED) zadd(QUEUED) set(QUEUED) set(QUEUED) xadd(QUEUED) exec(result)
-        for {set i 0} {$i < 9} {incr i} { $rd4 read }
+        # rd1: select(OK) multi(OK) set(QUEUED) set(QUEUED) xadd(QUEUED) set(QUEUED) exec(result)
+        for {set i 0} {$i < 7} {incr i} { $rd1 read }
+        # rd4: select(OK) multi(OK) set(QUEUED) set(QUEUED) xadd(QUEUED) exec(result)
+        for {set i 0} {$i < 6} {incr i} { $rd4 read }
         
         # Verify transactions executed
         r select 0
         assert_equal [r get int_1] "bad"
         r select 1
         assert_equal [r get int_2] "bad1"
+        assert_equal [r xlen stream_3] 2
         r select 4
         assert_equal [r get newkey] "bad1"
         r select 3
@@ -1583,7 +1248,7 @@ start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
         assert_equal [r get int_1] "43"
         r select 1
         assert_equal [r get int_2] "44"
-        assert_equal [r llen lst_3] 4
+        assert_equal [r xlen stream_3] 1
         r select 4
         assert_equal [r exists newkey] 0
         assert_equal [r exists another_newkey] 0

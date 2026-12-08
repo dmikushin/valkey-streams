@@ -77,22 +77,6 @@ start_server {tags {"introspection"}} {
         r touch key0{t} key1{t} key2{t} key3{t}
     } 2
 
-    test {command stats for GEOADD} {
-        r config resetstat
-        r GEOADD foo 0 0 bar
-        assert_match {*calls=1,*} [cmdstat geoadd]
-        assert_match {} [cmdstat zadd]
-    } {} {needs:config-resetstat}
-
-    test {errors stats for GEOADD} {
-        r config resetstat
-        # make sure geo command will failed
-        r set foo 1
-        assert_error {WRONGTYPE Operation against a key holding the wrong kind of value*} {r GEOADD foo 0 0 bar}
-        assert_match {*calls=1*,rejected_calls=0,failed_calls=1*} [cmdstat geoadd]
-        assert_match {} [cmdstat zadd]
-    } {} {needs:config-resetstat}
-
     test {command stats for EXPIRE} {
         r config resetstat
         r SET foo bar
@@ -101,50 +85,34 @@ start_server {tags {"introspection"}} {
         assert_match {} [cmdstat del]
     } {} {needs:config-resetstat}
 
-    test {command stats for BRPOP} {
+    test {command stats for XREAD BLOCK} {
         r config resetstat
-        r LPUSH list foo
-        r BRPOP list 0
-        assert_match {*calls=1,*} [cmdstat brpop]
-        assert_match {} [cmdstat rpop]
+        r XADD list * f foo
+        r XREAD BLOCK 0 STREAMS list 0
+        assert_match {*calls=1,*} [cmdstat xread]
     } {} {needs:config-resetstat}
 
     test {command stats for MULTI} {
         r config resetstat
         r MULTI
         r set foo{t} bar
-        r GEOADD foo2{t} 0 0 bar
+        r XADD foo2{t} * f bar
         r EXPIRE foo2{t} 0
         r EXEC
         assert_match {*calls=1,*} [cmdstat multi]
         assert_match {*calls=1,*} [cmdstat exec]
         assert_match {*calls=1,*} [cmdstat set]
         assert_match {*calls=1,*} [cmdstat expire]
-        assert_match {*calls=1,*} [cmdstat geoadd]
+        assert_match {*calls=1,*} [cmdstat xadd]
     } {} {needs:config-resetstat}
 
     test {COMMAND COUNT get total number of commands} {
         assert_morethan [r command count] 0
     }
 
-    test {COMMAND DOCS marks sorted-set numeric arguments as doubles} {
-        foreach {command argument_index} {
-            zincrby 1
-            zinter 2
-            zinterstore 3
-            zunion 2
-            zunionstore 3
-        } {
-            set docs [dict get [r command docs $command] $command]
-            set argument [lindex [dict get $docs arguments] $argument_index]
-            assert_equal double [dict get $argument type]
-        }
-    }
-
     test {COMMAND DOCS allows XX with GT or LT for expiry commands} {
         foreach command {
             expire expireat pexpire pexpireat
-            hexpire hexpireat hpexpire hpexpireat
         } {
             set docs [dict get [r command docs $command] $command]
             set condition [lindex [dict get $docs arguments] 2]
@@ -166,7 +134,7 @@ start_server {tags {"introspection"}} {
     }
 
     test {COMMAND DOCS marks absolute expiry timestamps as unix-time} {
-        foreach command {expireat pexpireat hexpireat hpexpireat} {
+        foreach command {expireat pexpireat} {
             set docs [dict get [r command docs $command] $command]
             set timestamp [lindex [dict get $docs arguments] 1]
             assert_match {unix-time-*} [dict get $timestamp name]
@@ -195,31 +163,6 @@ start_server {tags {"introspection"}} {
         }
     }
 
-    test {COMMAND DOCS allows XX with GT or LT for ZADD} {
-        set docs [dict get [r command docs zadd] zadd]
-        set condition [lindex [dict get $docs arguments] 1]
-        assert_equal oneof [dict get $condition type]
-        assert_equal {optional} [dict get $condition flags]
-        set alternatives [dict get $condition arguments]
-        assert_equal NX [dict get [lindex $alternatives 0] token]
-
-        set xx_comparison [lindex $alternatives 1]
-        assert_equal block [dict get $xx_comparison type]
-        set options [dict get $xx_comparison arguments]
-        assert_equal XX [dict get [lindex $options 0] token]
-        assert_equal {optional} [dict get [lindex $options 0] flags]
-
-        set comparison [lindex $options 1]
-        assert_equal oneof [dict get $comparison type]
-        assert_equal {optional} [dict get $comparison flags]
-        set comparisons [dict get $comparison arguments]
-        assert_equal GT [dict get [lindex $comparisons 0] token]
-        assert_equal LT [dict get [lindex $comparisons 1] token]
-
-        # CH follows the condition directly.
-        assert_equal CH [dict get [lindex [dict get $docs arguments] 2] token]
-    }
-
     test {COMMAND DOCS marks LCS LEN and IDX as mutually exclusive} {
         set docs [dict get [r command docs lcs] lcs]
         set output [lindex [dict get $docs arguments] 2]
@@ -246,8 +189,8 @@ start_server {tags {"introspection"}} {
     test {COMMAND GETKEYSANDFLAGS} {
         assert_equal {{k1 {OW update}}} [r command getkeysandflags set k1 v1]
         assert_equal {{k1 {OW update}} {k2 {OW update}}} [r command getkeysandflags mset k1 v1 k2 v2]
-        assert_equal {{k1 {RW access delete}} {k2 {RW insert}}} [r command getkeysandflags LMOVE k1 k2 left right]
-        assert_equal {{k1 {RO access}} {k2 {OW update}}} [r command getkeysandflags sort k1 store k2]
+        assert_equal {{k1 {RW update}}} [r command getkeysandflags xadd k1 * f v]
+        assert_equal {{k1 {RO access}} {k2 {RO access}}} [r command getkeysandflags xread streams k1 k2 0 0]
     }
 
     test {COMMAND GETKEYSANDFLAGS EXEC} {
@@ -267,25 +210,14 @@ start_server {tags {"introspection"}} {
         assert_equal {key1 key2} [r command getkeys lcs key1 key2]
     }
 
-    test {COMMAND GETKEYS PFMERGE without source keys} {
-        assert_equal {k1} [r command getkeys pfmerge k1]
-        assert_equal {{k1 {RW access insert}}} [r command getkeysandflags pfmerge k1]
-        assert_equal {k1 k2} [r command getkeys pfmerge k1 k2]
-    }
-
     test {COMMAND GETKEYS MORE THAN 256 KEYS} {
         set all_keys [list]
         set numkeys 260
         for {set i 1} {$i <= $numkeys} {incr i} {
             lappend all_keys "key$i"
         }
-        set all_keys_with_target [linsert $all_keys 0 target]
-        # we are using ZUNIONSTORE command since in order to reproduce allocation of a new buffer in getKeysPrepareResult
-        # when numkeys in result > 0
-        # we need a command that the final number of keys is not known in the first call to getKeysPrepareResult
-        # before the fix in that case data of old buffer was not copied to the new result buffer
-        # causing all previous keys (numkeys) data to be uninitialize
-        assert_equal $all_keys_with_target [r command getkeys ZUNIONSTORE target $numkeys {*}$all_keys]
+        # More keys than the static key buffer of getKeysResult holds.
+        assert_equal $all_keys [r command getkeys XREAD STREAMS {*}$all_keys {*}[lrepeat $numkeys 0]]
     }
 
     test {COMMAND GETKEYS MSETEX} {
@@ -306,19 +238,6 @@ start_server {tags {"introspection"}} {
         assert_equal {{key1{t} {OW update}} {key2{t} {OW update}}} [r command getkeysandflags msetex 2 key1{t} val1 key2{t} val2 ex 10]
         assert_equal {{key1{t} {OW update}} {key2{t} {OW update}}} [r command getkeysandflags msetex 2 key1{t} val1 key2{t} val2 keepttl]
         assert_equal {{key1{t} {OW update}} {key2{t} {OW update}}} [r command getkeysandflags msetex 2 key1{t} val1 key2{t} val2 nx]
-    }
-
-    test {COMMAND DOCS does not mark hash field counts as keys} {
-        foreach command {
-            hexpire hexpireat hexpiretime hgetdel hgetex hpersist hpexpire
-            hpexpireat hpexpiretime hpttl hsetex httl
-        } {
-            set docs [dict get [r command docs $command] $command]
-            set fields [lindex [dict get $docs arguments] end]
-            set numfields [lindex [dict get $fields arguments] 0]
-            assert_equal numfields [dict get $numfields name]
-            assert_equal 0 [dict exists $numfields key_spec_index]
-        }
     }
 
     test {COMMAND GETKEYS* NOT_KEY commands should report no key arguments} {
@@ -414,14 +333,14 @@ start_server {tags {"introspection"}} {
         assert_equal {*0} $subcommands_hdr
     } {} {resp3}
 
-    foreach cmd {SET GET MSET BITFIELD LMOVE LPOP BLPOP PING MEMORY MEMORY|USAGE RENAME GEORADIUS_RO} {
+    foreach cmd {SET GET MSET XADD XLEN PING MEMORY MEMORY|USAGE RENAME} {
         test "$cmd command will not be marked with movablekeys" {
             set info [lindex [r command info $cmd] 0]
             assert_no_match {*movablekeys*} [lindex $info 2]
         }
     }
 
-    foreach cmd {ZUNIONSTORE XREAD EXEC SORT SORT_RO GEORADIUS} {
+    foreach cmd {XREAD XREADGROUP EXEC MSETEX} {
         test "$cmd command is marked with movablekeys" {
             set info [lindex [r command info $cmd] 0]
             assert_match {*movablekeys*} [lindex $info 2]
@@ -436,11 +355,10 @@ start_server {tags {"introspection"}} {
         # Catch it here instead, where it fails on the very first CI run.
 
         # COMMAND DOCS group -> type name reported by TYPE.
-        set type_groups [dict create string string list list set set sorted-set zset \
-                                     hash hash stream stream pathhash pathhash]
+        set type_groups [dict create string string stream stream]
         # Groups whose commands operate on the types above rather than adding one
         # of their own, plus the groups that are not about keys at all.
-        set typeless_groups {bitmap connection generic geo hyperloglog pubsub server transactions}
+        set typeless_groups {connection generic pubsub server transactions}
 
         set supported [fuzzy_traffic_commands_by_type]
         set uncovered {}

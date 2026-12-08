@@ -17,34 +17,14 @@ start_server {tags {"dismiss external:skip"}} {
         # string
         populate 100 bigstring 8192
 
-        # list
-        r lpush biglist1 $bigstr            ; # uncompressed ziplist node
-        r config set list-compress-depth 1  ; # compressed ziplist nodes
-        for {set i 0} {$i < 16} {incr i} {
-            r lpush biglist2 $bigstr
-        }
-
-        # set
-        r sadd bigset1 $bigstr              ; # hash encoding
-        set biginteger [string repeat 1 19]
-        for {set i 0} {$i < 512} {incr i} {
-            r sadd bigset2 $biginteger      ; # intset encoding
-        }
-
-        # zset
-        r zadd bigzset1 1.0 $bigstr         ; # btree encoding
-        for {set i 0} {$i < 128} {incr i} {
-            r zadd bigzset2 1.0 $64bytes    ; # ziplist encoding
-        }
-
-        # hash
-        r hset bighash1 field1 $bigstr      ; # hash encoding
-        for {set i 0} {$i < 128} {incr i} {
-            r hset bighash2 $i $64bytes     ; # ziplist encoding
-        }
-
         # stream
         r xadd bigstream * entry1 $bigstr entry2 $bigstr
+        r config set stream-node-max-entries 1 ; # many small listpack nodes
+        for {set i 0} {$i < 128} {incr i} {
+            r xadd bigstream2 * entry $64bytes
+        }
+        r xgroup create bigstream2 group 0
+        r xreadgroup group group consumer count 64 streams bigstream2 >
 
         set digest [debug_digest]
         r config set aof-use-rdb-preamble no
@@ -59,16 +39,16 @@ start_server {tags {"dismiss external:skip"}} {
         # Big output buffer
         set item [string repeat "x" 100000]
         for {set i 0} {$i < 100} {incr i} {
-            r lpush mylist $item
+            r xadd mylist * f $item
         }
         set rd [valkey_deferring_client]
-        $rd lrange mylist 0 -1
+        $rd xrange mylist - +
         $rd flush
         after 100
 
         r bgsave
         waitForBgsave r
-        assert_equal $item [r lpop mylist]
+        assert_equal $item [lindex [r xrange mylist - + count 1] 0 1 1]
     }
 
     test {dismiss client query buffer} {

@@ -526,7 +526,7 @@ start_server {
         $rd close
     }
 
-    test "XREAD: XADD + DEL + LPUSH should not awake client" {
+    test "XREAD: XADD + DEL + SET should not awake client" {
         set rd [valkey_deferring_client]
         r del s1
         $rd XREAD BLOCK 20000 STREAMS s1 $
@@ -534,7 +534,7 @@ start_server {
         r multi
         r XADD s1 * old abcd1234
         r DEL s1
-        r LPUSH s1 foo bar
+        r SET s1 foo
         r exec
         r DEL s1
         r XADD s1 * new abcd1234
@@ -1235,7 +1235,7 @@ start_server {
 
     test {XDELEX on wrong key type returns error} {
         r DEL testset
-        r SADD testset a b c
+        r SET testset abc
         assert_error "*WRONGTYPE*" {r XDELEX testset IDS 1 1}
     }
 

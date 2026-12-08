@@ -461,7 +461,6 @@ ENGINE_SERVER_OBJ = \
     aof.o \
 	bgiteration.o \
     bio.o \
-    bitops.o \
     blocked.o \
     childinfo.o \
     commandlog.o \
@@ -478,20 +477,14 @@ ENGINE_SERVER_OBJ = \
     db.o \
     debug.o \
     defrag.o \
-    entry.o \
     evict.o \
     expire.o \
-    fbtree.o \
     fifo.o \
 	forkless.o \
-    geo.o \
-    geohash.o \
-    geohash_helper.o \
     hashtable.o \
     hotkeys.o \
-    space_saving.o \
-    hyperloglog.o \
     intset.o \
+    space_saving.o \
     io_threads.o \
     kvstore.o \
     latency.o \
@@ -515,10 +508,7 @@ ENGINE_SERVER_OBJ = \
     networking.o \
     notify.o \
     object.o \
-    ordered_index.o \
-    pqsort.o \
     pubsub.o \
-    quicklist.o \
     rax.o \
     rdb.o \
     rdma.o \
@@ -532,17 +522,11 @@ ENGINE_SERVER_OBJ = \
     sha256.o \
     siphash.o \
     socket.o \
-    sort.o \
     sparkline.o \
     strl.o \
     syscheck.o \
-    t_hash.o \
-    t_list.o \
-    t_path_hash.o \
-    t_set.o \
     t_stream.o \
     t_string.o \
-    t_zset.o \
     threads_mngr.o \
     timeout.o \
     tls.o \
@@ -553,9 +537,6 @@ ENGINE_SERVER_OBJ = \
     valkey-check-rdb.o \
     valkey_strtod.o \
     vector.o \
-    vset.o \
-    ziplist.o \
-    zipmap.o \
     zmalloc.o \
     queues.o
 ENGINE_SERVER_OBJ+=$(ENGINE_TRACE_OBJ)

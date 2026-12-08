@@ -109,7 +109,7 @@ static void *forklessSaveProcessor(void *arg) {
             robj *o = item->u.dbe.de;
 
             long long expire = objectGetExpire(item->u.dbe.de);
-            if (rdbSaveKeyValuePair(&saveInfo->save_rio, &key, o, expire, item->dbid, RDB_VERSION) == -1) {
+            if (rdbSaveKeyValuePair(&saveInfo->save_rio, &key, o, expire) == -1) {
                 serverLog(LL_WARNING, "forkless-save: error writing KV pair");
                 err = C_ERR;
             }

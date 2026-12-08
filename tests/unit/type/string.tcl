@@ -234,8 +234,8 @@ start_server {tags {"string"}} {
     } {BAR {} FOO}
 
     test {MGET against non-string key} {
-        r sadd myset{t} ciao
-        r sadd myset{t} bau
+        r xadd myset{t} * f ciao
+        r xadd myset{t} * f bau
         r mget foo{t} baazz{t} bar{t} myset{t}
     } {BAR {} FOO {}}
 
@@ -628,108 +628,6 @@ start_server {tags {"string"}} {
         assert_equal 20 [r strlen mystring]
     }
 
-    test "SETBIT against non-existing key" {
-        r del mykey
-        assert_equal 0 [r setbit mykey 1 1]
-        assert_equal [binary format B* 01000000] [r get mykey]
-    }
-
-    test "SETBIT against string-encoded key" {
-        # Ascii "@" is integer 64 = 01 00 00 00
-        r set mykey "@"
-
-        assert_equal 0 [r setbit mykey 2 1]
-        assert_equal [binary format B* 01100000] [r get mykey]
-        assert_equal 1 [r setbit mykey 1 0]
-        assert_equal [binary format B* 00100000] [r get mykey]
-    }
-
-    test "SETBIT against integer-encoded key" {
-        # Ascii "1" is integer 49 = 00 11 00 01
-        r set mykey 1
-        assert_encoding int mykey
-
-        assert_equal 0 [r setbit mykey 6 1]
-        assert_equal [binary format B* 00110011] [r get mykey]
-        assert_equal 1 [r setbit mykey 2 0]
-        assert_equal [binary format B* 00010011] [r get mykey]
-    }
-
-    test "SETBIT against key with wrong type" {
-        r del mykey
-        r lpush mykey "foo"
-        assert_error "WRONGTYPE*" {r setbit mykey 0 1}
-    }
-
-    test "SETBIT with out of range bit offset" {
-        r del mykey
-        assert_error "*out of range*" {r setbit mykey [expr 4*1024*1024*1024] 1}
-        assert_error "*out of range*" {r setbit mykey -1 1}
-    }
-
-    test "SETBIT with non-bit argument" {
-        r del mykey
-        assert_error "*out of range*" {r setbit mykey 0 -1}
-        assert_error "*out of range*" {r setbit mykey 0  2}
-        assert_error "*out of range*" {r setbit mykey 0 10}
-        assert_error "*out of range*" {r setbit mykey 0 20}
-    }
-
-    test "SETBIT fuzzing" {
-        set str ""
-        set len [expr 256*8]
-        r del mykey
-
-        for {set i 0} {$i < 2000} {incr i} {
-            set bitnum [randomInt $len]
-            set bitval [randomInt 2]
-            set fmt [format "%%-%ds%%d%%-s" $bitnum]
-            set head [string range $str 0 $bitnum-1]
-            set tail [string range $str $bitnum+1 end]
-            set str [string map {" " 0} [format $fmt $head $bitval $tail]]
-
-            r setbit mykey $bitnum $bitval
-            assert_equal [binary format B* $str] [r get mykey]
-        }
-    }
-
-    test "GETBIT against non-existing key" {
-        r del mykey
-        assert_equal 0 [r getbit mykey 0]
-    }
-
-    test "GETBIT against string-encoded key" {
-        # Single byte with 2nd and 3rd bit set
-        r set mykey "`"
-
-        # In-range
-        assert_equal 0 [r getbit mykey 0]
-        assert_equal 1 [r getbit mykey 1]
-        assert_equal 1 [r getbit mykey 2]
-        assert_equal 0 [r getbit mykey 3]
-
-        # Out-range
-        assert_equal 0 [r getbit mykey 8]
-        assert_equal 0 [r getbit mykey 100]
-        assert_equal 0 [r getbit mykey 10000]
-    }
-
-    test "GETBIT against integer-encoded key" {
-        r set mykey 1
-        assert_encoding int mykey
-
-        # Ascii "1" is integer 49 = 00 11 00 01
-        assert_equal 0 [r getbit mykey 0]
-        assert_equal 0 [r getbit mykey 1]
-        assert_equal 1 [r getbit mykey 2]
-        assert_equal 1 [r getbit mykey 3]
-
-        # Out-range
-        assert_equal 0 [r getbit mykey 8]
-        assert_equal 0 [r getbit mykey 100]
-        assert_equal 0 [r getbit mykey 10000]
-    }
-
     test "SETRANGE against non-existing key" {
         r del mykey
         assert_equal 3 [r setrange mykey 0 foo]
@@ -791,7 +689,7 @@ start_server {tags {"string"}} {
 
     test "SETRANGE against key with wrong type" {
         r del mykey
-        r lpush mykey "foo"
+        r xadd mykey * f "foo"
         assert_error "WRONGTYPE*" {r setrange mykey 0 bar}
     }
 
@@ -810,7 +708,7 @@ start_server {tags {"string"}} {
     }
 
     test "GETRANGE against wrong key type" {
-        r lpush lkey1 "list"
+        r xadd lkey1 * f "list"
         assert_error {WRONGTYPE Operation against a key holding the wrong kind of value*} {r getrange lkey1 0 -1}
     }
 
@@ -934,9 +832,9 @@ if {[string match {*jemalloc*} [s mem_allocator]]} {
 
     test {Extended SET GET with incorrect type should result in wrong type error} {
       r del foo
-      r rpush foo waffle
+      r xadd foo * f waffle
       catch {r set foo bar GET} err1
-      assert_equal "waffle" [r rpop foo]
+      assert_equal 1 [r xlen foo]
       set err1
     } {*WRONGTYPE*}
 
@@ -955,7 +853,7 @@ if {[string match {*jemalloc*} [s mem_allocator]]} {
     test "SET with IFEQ conditional - non-string current value" {
         r del foo
 
-        r sadd foo "some_set_value"
+        r xadd foo * f "some_set_value"
         assert_error {WRONGTYPE Operation against a key holding the wrong kind of value} {r set foo "new_value" ifeq "some_set_value"}
     }
 
@@ -975,7 +873,7 @@ if {[string match {*jemalloc*} [s mem_allocator]]} {
     test "SET with IFEQ conditional - non string current value with get" {
         r del foo
 
-        r sadd foo "some_set_value"
+        r xadd foo * f "some_set_value"
 
         assert_error {WRONGTYPE Operation against a key holding the wrong kind of value} {r set foo "new_value" ifeq "initial_value" get}
     }
@@ -1011,7 +909,7 @@ if {[string match {*jemalloc*} [s mem_allocator]]} {
 
     test "SET with IFNE conditional - non string current value with get" {
         r del foo
-        r sadd foo "some_set_value"
+        r xadd foo * f "some_set_value"
         assert_error {WRONGTYPE Operation against a key holding the wrong kind of value} \
             {r set foo "new_value" ifne "initial_value" get}
     }
@@ -1157,7 +1055,7 @@ if {[string match {*jemalloc*} [s mem_allocator]]} {
 
     test {DELIFEQ existing key, non-string value} {
         r del foo
-        r sadd foo "test"
+        r xadd foo * f "test"
         assert_error "WRONGTYPE*" {r delifeq foo "test"}
     }
 
@@ -1205,7 +1103,7 @@ if {[string match {*jemalloc*} [s mem_allocator]]} {
 
     test {DELEX existing key, non-string key} {
         r del foo
-        r sadd foo "test"
+        r xadd foo * f "test"
         assert_error "WRONGTYPE*" {r delex foo ifeq "test"}
     }
 
