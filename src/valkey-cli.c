@@ -3283,9 +3283,7 @@ void cliLoadPreferences(void) {
  * - ACL DELUSER, ACL SETUSER, ACL GETUSER
  * - CONFIG SET primaryauth/primaryuser/tls-key-file-pass/tls-client-key-file-pass/requirepass
  * - HELLO with [AUTH username password]
- * - MIGRATE with [AUTH password] or [AUTH2 username password]
- * - SENTINEL CONFIG SET sentinel-pass password, SENTINEL CONFIG SET sentinel-user username
- * - SENTINEL SET <primaryname> auth-pass password, SENTINEL SET <primaryname> auth-user username */
+ * - MIGRATE with [AUTH password] or [AUTH2 username password] */
 static int isSensitiveCommand(int argc, char **argv) {
     if (!strcasecmp(argv[0], "auth")) {
         return 1;
@@ -3327,18 +3325,6 @@ static int isSensitiveCommand(int argc, char **argv) {
             } else if (!strcasecmp(argv[j], "keys") && moreargs) {
                 return 0;
             }
-        }
-    } else if (argc > 4 && !strcasecmp(argv[0], "sentinel")) {
-        /* SENTINEL CONFIG SET sentinel-pass password
-         * SENTINEL CONFIG SET sentinel-user username */
-        if (!strcasecmp(argv[1], "config") && !strcasecmp(argv[2], "set") &&
-            (!strcasecmp(argv[3], "sentinel-pass") || !strcasecmp(argv[3], "sentinel-user"))) {
-            return 1;
-        }
-        /* SENTINEL SET <primaryname> auth-pass password
-         * SENTINEL SET <primaryname> auth-user username */
-        if (!strcasecmp(argv[1], "set") && (!strcasecmp(argv[3], "auth-pass") || !strcasecmp(argv[3], "auth-user"))) {
-            return 1;
         }
     }
     return 0;

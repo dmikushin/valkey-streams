@@ -190,8 +190,8 @@ void serverLogRaw(int level, const char *msg) {
     const int syslogLevelMap[] = {LOG_DEBUG, LOG_INFO, LOG_NOTICE, LOG_WARNING};
     const char *c = ".-*#";
     const char *verbose_level[] = {"debug", "info", "notice", "warning"};
-    const char *roles[] = {"sentinel", "RDB/AOF", "replica", "primary"};
-    const char *role_chars = "XCSM";
+    const char *roles[] = {"RDB/AOF", "replica", "primary"};
+    const char *role_chars = "CSM";
     const char *logfmt_format = "pid=%d role=%s timestamp=\"%s\" level=%s message=\"%s\"\n";
     FILE *fp;
     char buf[64];
@@ -236,12 +236,10 @@ void serverLogRaw(int level, const char *msg) {
             break;
         }
         int role_index;
-        if (server.sentinel_mode) {
-            role_index = 0; /* Sentinel. */
-        } else if (pid != server.pid) {
-            role_index = 1; /* RDB / AOF writing child. */
+        if (pid != server.pid) {
+            role_index = 0; /* RDB / AOF writing child. */
         } else {
-            role_index = (server.primary_host ? 2 : 3); /* Replica or Primary. */
+            role_index = (server.primary_host ? 1 : 2); /* Replica or Primary. */
         }
         switch (server.log_format) {
         case LOG_FORMAT_LOGFMT:
@@ -1678,16 +1676,14 @@ long long serverCron(struct aeEventLoop *eventLoop, long long id, void *clientDa
     }
 
     /* Show information about connected clients */
-    if (!server.sentinel_mode) {
-        run_with_period(5000) {
-            char hmem[64];
-            size_t zmalloc_used = zmalloc_used_memory();
-            bytesToHuman(hmem, sizeof(hmem), zmalloc_used);
+    run_with_period(5000) {
+        char hmem[64];
+        size_t zmalloc_used = zmalloc_used_memory();
+        bytesToHuman(hmem, sizeof(hmem), zmalloc_used);
 
-            serverLog(LL_DEBUG, "Total: %lu clients connected (%lu replicas), %zu (%s) bytes in use",
-                      listLength(server.clients) - listLength(server.replicas), listLength(server.replicas),
-                      zmalloc_used, hmem);
-        }
+        serverLog(LL_DEBUG, "Total: %lu clients connected (%lu replicas), %zu (%s) bytes in use",
+                  listLength(server.clients) - listLength(server.replicas), listLength(server.replicas),
+                  zmalloc_used, hmem);
     }
 
     /* Handle background operations on databases. */
@@ -1783,9 +1779,6 @@ long long serverCron(struct aeEventLoop *eventLoop, long long id, void *clientDa
     if (server.cluster_enabled) {
         run_with_period(CLUSTER_CRON_PERIOD_MS) clusterCron();
     }
-
-    /* Run the Sentinel timer if we are in sentinel mode. */
-    if (server.sentinel_mode) sentinelTimer();
 
     /* Cleanup expired MIGRATE cached sockets. */
     run_with_period(1000) {
@@ -3562,12 +3555,6 @@ void detectWriteFirstkeyOnlyCommand(struct serverCommand *c) {
  * On success, the function return C_OK. Otherwise, C_ERR is returned and we won't
  * add this command in the commands dict. */
 int populateCommandStructure(struct serverCommand *c) {
-    /* If the command marks with CMD_SENTINEL, it exists in sentinel. */
-    if (!(c->flags & CMD_SENTINEL) && server.sentinel_mode) return C_ERR;
-
-    /* If the command marks with CMD_ONLY_SENTINEL, it only exists in sentinel. */
-    if (c->flags & CMD_ONLY_SENTINEL && !server.sentinel_mode) return C_ERR;
-
     /* We start with an unallocated histogram and only allocate memory when a command
      * has been issued for the first time */
     c->latency_histogram = NULL;
@@ -5136,10 +5123,8 @@ int prepareForShutdown(client *c, int flags) {
     /* When SHUTDOWN is called while the server is loading a dataset in
      * memory we need to make sure no attempt is performed to save
      * the dataset on shutdown (otherwise it could overwrite the current DB
-     * with half-read data).
-     *
-     * Also when in Sentinel mode clear the SAVE flag and force NOSAVE. */
-    if (server.loading || server.sentinel_mode) flags = (flags & ~SHUTDOWN_SAVE) | SHUTDOWN_NOSAVE;
+     * with half-read data). */
+    if (server.loading) flags = (flags & ~SHUTDOWN_SAVE) | SHUTDOWN_NOSAVE;
 
     server.shutdown_flags = flags;
 
@@ -5365,7 +5350,7 @@ int finishShutdown(void) {
     /* Module unloading may drain IO queues, so stop workers afterward. */
     killIOThreads();
 
-    serverLog(LL_WARNING, "%s is now ready to exit, bye bye...", server.sentinel_mode ? "Sentinel" : "Valkey");
+    serverLog(LL_WARNING, "Valkey is now ready to exit, bye bye...");
     return C_OK;
 
 error:
@@ -5489,8 +5474,6 @@ void addReplyFlagsForCommand(client *c, struct serverCommand *cmd) {
                                   {CMD_FAST, "fast"},
                                   {CMD_NO_AUTH, "no_auth"},
                                   /* {CMD_MAY_REPLICATE,     "may_replicate"},, Hidden on purpose */
-                                  /* {CMD_SENTINEL,          "sentinel"}, Hidden on purpose */
-                                  /* {CMD_ONLY_SENTINEL,     "only_sentinel"}, Hidden on purpose */
                                   {CMD_NO_MANDATORY_KEYS, "no_mandatory_keys"},
                                   /* {CMD_PROTECTED,         "protected"}, Hidden on purpose */
                                   {CMD_NO_ASYNC_LOADING, "no_async_loading"},
@@ -6508,8 +6491,6 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
 
         if (server.cluster_enabled)
             mode = "cluster";
-        else if (server.sentinel_mode)
-            mode = "sentinel";
         else
             mode = "standalone";
 
@@ -7263,10 +7244,6 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
 
 /* INFO [<section> [<section> ...]] */
 void infoCommand(client *c) {
-    if (server.sentinel_mode) {
-        sentinelInfoCommand(c);
-        return;
-    }
     int all_sections = 0;
     int everything = 0;
     dict *sections_dict = genInfoSectionDict(c->argv + 1, c->argc - 1, NULL, &all_sections, &everything);
@@ -7400,9 +7377,7 @@ void usage(void) {
     fprintf(stdout, "       ./valkey-server --port 7777\n");
     fprintf(stdout, "       ./valkey-server --port 7777 --replicaof 127.0.0.1 8888\n");
     fprintf(stdout, "       ./valkey-server /etc/myvalkey.conf --loglevel verbose -\n");
-    fprintf(stdout, "       ./valkey-server /etc/myvalkey.conf --loglevel verbose\n\n");
-    fprintf(stdout, "Sentinel mode:\n");
-    fprintf(stdout, "       ./valkey-server /etc/sentinel.conf --sentinel\n");
+    fprintf(stdout, "       ./valkey-server /etc/myvalkey.conf --loglevel verbose\n");
     exit(0);
 }
 
@@ -7413,8 +7388,6 @@ void serverAsciiArt(void) {
 
     if (server.cluster_enabled)
         mode = "cluster";
-    else if (server.sentinel_mode)
-        mode = "sentinel";
     else
         mode = "standalone";
 
@@ -7701,19 +7674,6 @@ void dismissMemoryInChild(void) {
 
 void memtest(size_t megabytes, int passes);
 
-/* Returns 1 if there is --sentinel among the arguments or if
- * executable name contains "valkey-sentinel". */
-int checkForSentinelMode(int argc, char **argv, char *exec_name) {
-    if (strstr(exec_name, "valkey-sentinel") != NULL) return 1;
-
-    /* valkey may install symlinks like redis-sentinel -> valkey-sentinel. */
-    if (strstr(exec_name, "redis-sentinel") != NULL) return 1;
-
-    for (int j = 1; j < argc; j++)
-        if (!strcmp(argv[j], "--sentinel")) return 1;
-    return 0;
-}
-
 /* Function called at startup to load RDB or AOF file in memory. */
 void loadDataFromDisk(void) {
     ustime_t start = ustime();
@@ -7800,8 +7760,6 @@ static sds serverProcTitleGetVariable(const_sds varname, void *arg) {
     } else if (!strcmp(varname, "server-mode")) {
         if (server.cluster_enabled)
             return sdsnew("[cluster]");
-        else if (server.sentinel_mode)
-            return sdsnew("[sentinel]");
         else
             return sdsempty();
     } else if (!strcmp(varname, "config-file")) {
@@ -7978,7 +7936,6 @@ __attribute__((weak)) int main(int argc, char **argv) {
 
     char *exec_name = strrchr(argv[0], '/');
     if (exec_name == NULL) exec_name = argv[0];
-    server.sentinel_mode = checkForSentinelMode(argc, argv, exec_name);
     initServerConfig();
     server.pid = getpid();
     ACLInit(); /* The ACL subsystem must be initialized ASAP because the
@@ -7992,14 +7949,6 @@ __attribute__((weak)) int main(int argc, char **argv) {
     server.exec_argv = zmalloc(sizeof(char *) * (argc + 1));
     server.exec_argv[argc] = NULL;
     for (j = 0; j < argc; j++) server.exec_argv[j] = zstrdup(argv[j]);
-
-    /* We need to init sentinel right now as parsing the configuration file
-     * in sentinel mode will have the effect of populating the sentinel
-     * data structures with primary nodes to monitor. */
-    if (server.sentinel_mode) {
-        initSentinelConfig();
-        initSentinel();
-    }
 
     /* Check if we need to start in valkey-check-rdb/aof mode. We just execute
      * the program main. However the program is part of the server executable
@@ -8094,21 +8043,6 @@ __attribute__((weak)) int main(int argc, char **argv) {
                          * In this case, we append an empty "" config value to the options,
                          * so it will become `--save ""` and will follow the same reset thing. */
                         options = sdscat(options, "\"\"");
-                    } else if ((j != argc - 1) && argv[j + 1][0] == '-' && argv[j + 1][1] == '-' &&
-                               !strcasecmp(argv[j], "--sentinel")) {
-                        /* Special case: handle some things like `--sentinel --config value`.
-                         * It is a pseudo config option with no value. In this case, if next
-                         * argument starts with `--`, we will reset handled_last_config_arg flag.
-                         * We are doing it to be compatible with pre 7.0 behavior (which we
-                         * break it in #10660, 7.0.1). */
-                        options = sdscat(options, "");
-                        handled_last_config_arg = 1;
-                    } else if ((j == argc - 1) && !strcasecmp(argv[j], "--sentinel")) {
-                        /* Special case: when --sentinel is the last argument.
-                         * It is a pseudo config option with no value. In this case, do nothing.
-                         * We are doing it to be compatible with pre 7.0 behavior (which we
-                         * break it in #10660, 7.0.1). */
-                        options = sdscat(options, "");
                     }
                 } else {
                     /* Means that we are passing both config name and it's value in the same arg,
@@ -8126,10 +8060,8 @@ __attribute__((weak)) int main(int argc, char **argv) {
         }
 
         loadServerConfig(server.configfile, config_from_stdin, options);
-        if (server.sentinel_mode) loadSentinelConfigFromQueue();
         sdsfree(options);
     }
-    if (server.sentinel_mode) sentinelCheckConfigFile();
 
     /* Set the configured hash seed used by data hashtables (keys, sets, zsets,
      * hashes) or use the random seed if not configured. */
@@ -8200,10 +8132,8 @@ __attribute__((weak)) int main(int argc, char **argv) {
     if (server.cluster_enabled) {
         clusterInit();
     }
-    if (!server.sentinel_mode) {
-        moduleInitModulesSystemLast();
-        moduleLoadFromQueue();
-    }
+    moduleInitModulesSystemLast();
+    moduleLoadFromQueue();
     ACLLoadUsersAtStartup();
     initListeners();
     if (server.cluster_enabled) {
@@ -8211,10 +8141,8 @@ __attribute__((weak)) int main(int argc, char **argv) {
     }
 
 #if defined(LUA_ENABLED) && STATIC_LUA
-    /* Initialize the LUA scripting engine on-startup only when LUA is built statically.
-     * Sentinel does not support SCRIPTING commands nor the MODULE commands, so the Lua
-     * engine is not needed here. */
-    if (!server.sentinel_mode && scriptingEngineManagerFind("lua") == NULL) {
+    /* Initialize the LUA scripting engine on-startup only when LUA is built statically. */
+    if (scriptingEngineManagerFind("lua") == NULL) {
         if (moduleLoadStatic("lua", NULL, 0, 0) != C_OK) {
             serverPanic("Lua engine initialization failed, check the server logs.");
         }
@@ -8229,39 +8157,30 @@ __attribute__((weak)) int main(int argc, char **argv) {
 
     InitServerLast();
 
-    if (!server.sentinel_mode) {
-        /* Things not needed when running in Sentinel mode. */
-        serverLog(LL_NOTICE, "Server initialized");
-        aofLoadManifestFromDisk();
-        loadDataFromDisk();
-        aofOpenIfNeededOnServerStart();
-        aofDelHistoryFiles();
-        if (server.cluster_enabled) {
-            serverAssert(verifyClusterConfigWithData() == C_OK);
-        }
+    serverLog(LL_NOTICE, "Server initialized");
+    aofLoadManifestFromDisk();
+    loadDataFromDisk();
+    aofOpenIfNeededOnServerStart();
+    aofDelHistoryFiles();
+    if (server.cluster_enabled) {
+        serverAssert(verifyClusterConfigWithData() == C_OK);
+    }
 
-        for (j = 0; j < CONN_TYPE_MAX; j++) {
-            connListener *listener = &server.listeners[j];
-            if (listener->ct == NULL) continue;
+    for (j = 0; j < CONN_TYPE_MAX; j++) {
+        connListener *listener = &server.listeners[j];
+        if (listener->ct == NULL) continue;
 
-            serverLog(LL_NOTICE, "Ready to accept connections %s", getConnectionTypeName(listener->ct->get_type()));
-        }
+        serverLog(LL_NOTICE, "Ready to accept connections %s", getConnectionTypeName(listener->ct->get_type()));
+    }
 
-        if (server.supervised_mode == SUPERVISED_SYSTEMD) {
-            if (!server.primary_host) {
-                serverCommunicateSystemd("STATUS=Ready to accept connections\n");
-            } else {
-                serverCommunicateSystemd(
-                    "STATUS=Ready to accept connections in read-only mode. Waiting for MASTER <-> REPLICA sync\n");
-            }
-            serverCommunicateSystemd("READY=1\n");
-        }
-    } else {
-        sentinelIsRunning();
-        if (server.supervised_mode == SUPERVISED_SYSTEMD) {
+    if (server.supervised_mode == SUPERVISED_SYSTEMD) {
+        if (!server.primary_host) {
             serverCommunicateSystemd("STATUS=Ready to accept connections\n");
-            serverCommunicateSystemd("READY=1\n");
+        } else {
+            serverCommunicateSystemd(
+                "STATUS=Ready to accept connections in read-only mode. Waiting for MASTER <-> REPLICA sync\n");
         }
+        serverCommunicateSystemd("READY=1\n");
     }
 
     /* Warning the user about suspicious maxmemory setting. */

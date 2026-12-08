@@ -29,8 +29,7 @@
             "ADMIN",
             "NOSCRIPT",
             "LOADING",
-            "STALE",
-            "SENTINEL"
+            "STALE"
         ],
         "arguments": [
             {

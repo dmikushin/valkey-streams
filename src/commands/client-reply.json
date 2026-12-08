@@ -12,8 +12,7 @@
             "NOSCRIPT",
             "NO_MULTI",
             "LOADING",
-            "STALE",
-            "SENTINEL"
+            "STALE"
         ],
         "acl_categories": [
             "CONNECTION",

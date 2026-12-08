@@ -11,8 +11,7 @@
             "LOADING",
             "STALE",
             "FAST",
-            "MAY_REPLICATE",
-            "SENTINEL"
+            "MAY_REPLICATE"
         ],
         "arguments": [
             {

@@ -45,8 +45,6 @@ typedef enum {
 #define CMD_FAST (1ULL << 14)
 #define CMD_NO_AUTH (1ULL << 15)
 #define CMD_MAY_REPLICATE (1ULL << 16)
-#define CMD_SENTINEL (1ULL << 17)
-#define CMD_ONLY_SENTINEL (1ULL << 18)
 #define CMD_NO_MANDATORY_KEYS (1ULL << 19)
 #define CMD_PROTECTED (1ULL << 20)
 #define CMD_MODULE_GETKEYS (1ULL << 21)    /* Use the modules getkeys interface. */

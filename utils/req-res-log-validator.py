@@ -299,17 +299,6 @@ if __name__ == '__main__':
 
     fetch_schemas(args.cli, args.port, redis_args, docs)
 
-    # Fetch schemas from a sentinel
-    print('Starting Valkey sentinel')
-
-    # Sentinel needs a config file to start
-    config_file = "tmpsentinel.conf"
-    open(config_file, 'a').close()
-
-    sentinel_args = [args.server, config_file, '--port', str(args.port), "--sentinel"]
-    fetch_schemas(args.cli, args.port, sentinel_args, docs)
-    os.unlink(config_file)
-
     missing_schema = [k for k, v in docs.items()
                       if "reply_schema" not in v and k not in IGNORED_COMMANDS]
     if missing_schema:
@@ -328,9 +317,6 @@ if __name__ == '__main__':
         paths.append(path)
 
     for path in glob.glob('%s/cluster/tmp/*/*.reqres' % testdir):
-        paths.append(path)
-
-    for path in glob.glob('%s/sentinel/tmp/*/*.reqres' % testdir):
         paths.append(path)
 
     counter = collections.Counter()

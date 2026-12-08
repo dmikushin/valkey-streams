@@ -6461,7 +6461,7 @@ void helloCommand(client *c) {
 
     /* Let's switch to the specified RESP mode. */
     if (ver) c->resp = ver;
-    addReplyMapLen(c, 6 + !server.sentinel_mode + (sdslen(server.availability_zone) != 0));
+    addReplyMapLen(c, 7 + (sdslen(server.availability_zone) != 0));
 
     addReplyBulkCString(c, "server");
     addReplyBulkCString(c, server.extended_redis_compat ? "redis" : SERVER_NAME);
@@ -6476,17 +6476,13 @@ void helloCommand(client *c) {
     addReplyLongLong(c, c->id);
 
     addReplyBulkCString(c, "mode");
-    if (server.sentinel_mode)
-        addReplyBulkCString(c, "sentinel");
-    else if (server.cluster_enabled)
+    if (server.cluster_enabled)
         addReplyBulkCString(c, "cluster");
     else
         addReplyBulkCString(c, "standalone");
 
-    if (!server.sentinel_mode) {
-        addReplyBulkCString(c, "role");
-        addReplyBulkCString(c, server.primary_host ? "replica" : "master");
-    }
+    addReplyBulkCString(c, "role");
+    addReplyBulkCString(c, server.primary_host ? "replica" : "master");
 
     addReplyBulkCString(c, "modules");
     addReplyLoadedModules(c);

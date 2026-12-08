@@ -13,7 +13,6 @@ dump*.rdb
 *-check-rdb
 *-check-dump
 *-cli
-*-sentinel
 *-server
 *-unit-gtests
 doc-tools

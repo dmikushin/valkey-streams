@@ -1589,19 +1589,6 @@ struct saveparam {
     int changes;
 };
 
-struct sentinelLoadQueueEntry {
-    int argc;
-    sds *argv;
-    int linenum;
-    sds line;
-};
-
-struct sentinelConfig {
-    list *pre_monitor_cfg;
-    list *monitor_cfg;
-    list *post_monitor_cfg;
-};
-
 struct sharedObjectsStruct {
     robj *ok, *err, *emptybulk, *czero, *cone, *pong, *space, *queued, *null[4], *nullarray[4], *emptymap[4],
         *emptyset[4], *emptyarray, *wrongtypeerr, *nokeyerr, *syntaxerr, *sameobjecterr, *outofrangeerr, *noscripterr,
@@ -1907,7 +1894,6 @@ struct valkeyServer {
     int arch_bits;                                    /* 32 or 64 depending on sizeof(long) */
     int cronloops;                                    /* Number of times the cron function run */
     char runid[CONFIG_RUN_ID_SIZE + 1];               /* ID always different at every exec. */
-    int sentinel_mode;                                /* True if this instance is a Sentinel. */
     size_t initial_memory_usage;                      /* Bytes used after initialization. */
     int always_show_logo;                             /* Show logo even for non-stdout logging. */
     int in_exec;                                      /* Are we inside EXEC? */
@@ -2549,8 +2535,6 @@ struct valkeyServer {
     char *aof_rewrite_cpulist;    /* cpu affinity list of aof rewrite process. */
     char *bgsave_cpulist;         /* cpu affinity list of bgsave process. */
     char *slot_migration_cpulist; /* cpu affinity list of slot migration process. */
-    /* Sentinel config */
-    struct sentinelConfig *sentinel_config; /* sentinel config to load at startup time. */
     /* Coordinate failover info */
     mstime_t failover_end_time;              /* Deadline for failover command. */
     int force_failover;                      /* If true then failover will be forced at the
@@ -2736,7 +2720,6 @@ typedef enum {
     COMMAND_GROUP_SCRIPTING,
     COMMAND_GROUP_HYPERLOGLOG,
     COMMAND_GROUP_CLUSTER,
-    COMMAND_GROUP_SENTINEL,
     COMMAND_GROUP_GEO,
     COMMAND_GROUP_STREAM,
     COMMAND_GROUP_BITMAP,
@@ -2827,11 +2810,6 @@ typedef int *commandDbIdArgs(robj **argv, int argc, int *count);
  *                      on load through a fake client with ACL checks bypassed. Only
  *                      mark a command with it if it is safe to run unconditionally
  *                      on load.
- *
- * CMD_SENTINEL:    This command is present in sentinel mode.
- *
- * CMD_ONLY_SENTINEL: This command is present only when in sentinel mode.
- *                    And should be removed from redis.
  *
  * CMD_NO_MANDATORY_KEYS: This key arguments for this command are optional.
  *
@@ -4135,20 +4113,6 @@ int setGetKeys(struct serverCommand *cmd, robj **argv, int argc, getKeysResult *
 int bitfieldGetKeys(struct serverCommand *cmd, robj **argv, int argc, getKeysResult *result);
 
 unsigned short crc16(const char *buf, int len);
-
-/* Sentinel */
-void initSentinelConfig(void);
-void initSentinel(void);
-void sentinelTimer(void);
-const char *sentinelHandleConfiguration(char **argv, int argc);
-void queueSentinelConfig(sds *argv, int argc, int linenum, sds line);
-void loadSentinelConfigFromQueue(void);
-void sentinelIsRunning(void);
-void sentinelCheckConfigFile(void);
-void sentinelCommand(client *c);
-void sentinelInfoCommand(client *c);
-void sentinelPublishCommand(client *c);
-void sentinelRoleCommand(client *c);
 
 /* valkey-check-rdb & aof */
 int redis_check_rdb(char *rdbfilename, FILE *fp);

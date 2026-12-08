@@ -35,8 +35,6 @@ To build TLS as Valkey module:
 
     % make BUILD_TLS=module
 
-Note that sentinel mode does not support TLS module.
-
 To build with experimental RDMA support you'll need RDMA development libraries
 (e.g. librdmacm-dev and libibverbs-dev on Debian/Ubuntu).
 
@@ -84,7 +82,6 @@ The above runs the main integration tests. Additional tests are started using:
 
     % make test-unit     # Unit tests
     % make test-modules  # Tests of the module API
-    % make test-sentinel # Valkey Sentinel integration tests
     % make test-cluster  # Valkey Cluster integration tests
 
 More about running the integration tests can be found in

@@ -11,8 +11,7 @@
             "ALLOW_BUSY",
             "NOSCRIPT",
             "LOADING",
-            "STALE",
-            "SENTINEL"
+            "STALE"
         ],
         "acl_categories": [
             "CONNECTION",

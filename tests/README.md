@@ -49,7 +49,6 @@ Not all tests are included in the `./runtest` scripts. Some additional entry poi
 
 * `./runtest-cluster` runs more extensive tests for Valkey Cluster.
   Some cluster tests are included in `./runtest`, but not all.
-* `./runtest-sentinel` runs tests of Valkey Sentinel.
 * `./runtests-module` runs tests of the module API.
 
 Debugging

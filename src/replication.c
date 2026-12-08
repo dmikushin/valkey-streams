@@ -5342,11 +5342,6 @@ void replicaofCommand(client *c) {
  * (primary or replica) and additional information related to replication
  * in an easy to process format. */
 void roleCommand(client *c) {
-    if (server.sentinel_mode) {
-        sentinelRoleCommand(c);
-        return;
-    }
-
     if (server.primary_host == NULL) {
         listIter li;
         listNode *ln;

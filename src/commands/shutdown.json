@@ -22,7 +22,6 @@
             "LOADING",
             "STALE",
             "NO_MULTI",
-            "SENTINEL",
             "ALLOW_BUSY"
         ],
         "arguments": [

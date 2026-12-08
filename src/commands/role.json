@@ -10,8 +10,7 @@
             "NOSCRIPT",
             "LOADING",
             "STALE",
-            "FAST",
-            "SENTINEL"
+            "FAST"
         ],
         "acl_categories": [
             "ADMIN",

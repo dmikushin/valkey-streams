@@ -146,8 +146,6 @@ static int mapFlagType(const sds flagStr) {
         {CMD_FAST, "fast"},
         {CMD_NO_AUTH, "no_auth"},
         {CMD_MAY_REPLICATE, "may_replicate"},
-        {CMD_SENTINEL, "sentinel"},
-        {CMD_ONLY_SENTINEL, "only_sentinel"},
         {CMD_NO_MANDATORY_KEYS, "no_mandatory_keys"},
         {CMD_PROTECTED, "protected"},
         {CMD_MODULE_GETKEYS, "module_getkeys"},
@@ -160,9 +158,10 @@ static int mapFlagType(const sds flagStr) {
         {CMD_TOUCHES_ARBITRARY_KEYS, "touches_arbitrary_keys"},
         {0, NULL}};
 
-    /* Compile-time check: Ensure we have entries for all flags up to bit 28.
-     * If this fails, new CMD_* flags were added to server.h - update flagNames array above. */
-    _Static_assert(sizeof(flagNames) / sizeof(flagNames[0]) > 28,
+    /* Compile-time check: Ensure we have entries for all flags up to bit 28
+     * (bits 7, 17 and 18 are unused). If this fails, new CMD_* flags were added
+     * to server.h - update flagNames array above. */
+    _Static_assert(sizeof(flagNames) / sizeof(flagNames[0]) > 26,
                    "flagNames array missing entries - update mapFlagType when CMD_* flags are added to server.h");
 
     if (!flagStr) return 0;
