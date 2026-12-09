@@ -41,7 +41,7 @@ function (valkey_generate_headers prefix generated_dir)
     # release.h carries the git sha and build id; it is rewritten only when they change
     add_custom_target(
         ${prefix}_release_header
-        COMMAND sh "${common_dir}/src/mkreleasehdr.sh" "${generated_dir}/release.h"
+        COMMAND ${CMAKE_COMMAND} "-DOUT=${generated_dir}/release.h" -P "${common_dir}/cmake/MakeReleaseHeader.cmake"
         BYPRODUCTS "${generated_dir}/release.h")
 
     file(GLOB command_files_json "${common_dir}/commands/*.json")
