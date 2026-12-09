@@ -8,7 +8,7 @@
 - The main implementation lives under `src/`.
 - Unit tests live under `src/unit`
 - Integration tests live under `tests/`.
-- Top-level `Makefile` forwards most targets into `src/Makefile`.
+- The build system is CMake; the top-level `CMakeLists.txt`, `cmake/Modules/` and the `CMakeLists.txt` files under `src/` and `deps/` define it.
 
 ## Working guidelines
 - Keep changes minimal and easy to backport.
@@ -16,22 +16,20 @@
 - Avoid unrelated refactors in the same change.
 
 ## Build
-- Default build: `make`
-- Clean rebuild when build settings or bundled deps change: `make distclean && make`
+- Default build: `cmake -B build && cmake --build build -j` (binaries in `build/bin`)
+- Clean rebuild when build settings or bundled deps change: `rm -rf build && cmake -B build && cmake --build build -j`
 
 ## Unit tests
 - Unit tests live under `src/unit/` and use GoogleTest (gtest/gmock).
-- Build and run all unit tests: `make -C src test-unit`
+- Build and run all unit tests: `cmake -B build -DBUILD_UNIT_GTESTS=yes && cmake --build build -j --target test-unit`
 - Unit tests cover data-structure and low-level logic changes.
-- A single test filter can be run with: `make -C src test-unit && ./src/unit/valkey-unit-gtests --gtest_filter='<TestSuite>.<TestName>'`
+- A single test filter can be run with: `cmake --build build -j --target valkey-unit-gtests && ./build/bin/valkey-unit-gtests --gtest_filter='<TestSuite>.<TestName>'`
 - **Write tests in minimal C++.** GTest provides the test runner, but test code should look like C. No STL containers (`std::vector`, `std::string`, `std::set`), no STL algorithms, no `auto`, no lambdas, no templates, no RAII. Use fixed-size C arrays, `sds`, `qsort`, and explicit types. See `src/unit/README.md` for full guidelines and examples.
 
 ## Integration tests
 - Integration tests live under `tests/` and are written in Tcl.
-- Run the full integration suite: `make test` (from the repo root).
+- Run the full integration suite: `./runtest` (from the repo root; it tests the binaries in `build/bin`, or in `$VALKEY_BIN_DIR` if set).
 - Run a single test file: `./runtest --single <path/to/test.tcl>`
-- Additional specialized suites:
-  - Module API tests: `./runtest-moduleapi`
 - For targeted validation, run the smallest relevant test scope first before broader suites.
 
 ## Code style

@@ -13,6 +13,14 @@ For example, to run a single test;
 # For additional arguments, you may refer to the `runtest` script itself.
 ```
 
+`runtest` is run from the repository root and tests the binaries in `build/bin`,
+the output directory of `cmake -B build && cmake --build build`. To test the
+binaries of another build directory, set `VALKEY_BIN_DIR`:
+
+```shell
+VALKEY_BIN_DIR=build-tls/bin ./runtest --tls
+```
+
 The normal execution mode of the test suite involves starting and manipulating
 local `valkey-server` instances, inspecting process state, log files, etc.
 
@@ -35,7 +43,7 @@ match different external server configurations. All options are listed by
 
 Running with TLS requires the following preparations:
 
-* Build Valkey is TLS support, e.g. using `make BUILD_TLS=yes`.
+* Build Valkey with TLS support, e.g. using `cmake -B build -DBUILD_TLS=yes && cmake --build build -j`.
 * Run `./utils/gen-test-certs.sh` to generate a root CA and a server certificate.
 * Install TLS support for TCL, e.g. the `tcl-tls` package on Debian/Ubuntu.
 

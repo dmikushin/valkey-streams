@@ -135,7 +135,7 @@ if [ ! -x "$SERVER_EXECUTABLE" ] ; then
 		SERVER_EXECUTABLE=$_SERVER_EXECUTABLE
 
 		if [ ! -x "$SERVER_EXECUTABLE" ] ; then
-			echo "Mmmmm...  it seems like you don't have a valkey executable. Did you run make install yet?"
+			echo "Mmmmm...  it seems like you don't have a valkey executable. Did you run cmake --install yet?"
 			exit 1
 		fi
 	fi

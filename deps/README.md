@@ -36,8 +36,8 @@ rm deps/jemalloc/VERSION deps/jemalloc/configure
 cd deps/jemalloc
 ./autogen.sh --with-version=<version-tag>-0-g0
 ```
-4. Update jemalloc's version in `deps/Makefile`: search for "`--with-version=<old-version-tag>-0-g0`" and update it accordingly.
-5. Commit the changes (VERSION,configure,Makefile).
+4. Update jemalloc's version in `deps/jemalloc/CMakeLists.txt`: search for "`--with-version=<old-version-tag>-0-g0`" and update it accordingly.
+5. Commit the changes (VERSION,configure,CMakeLists.txt).
 
 Libvalkey
 ---

@@ -24,7 +24,7 @@ every __wrap_foo() command that delegates to the last MockValkey instance
 initialized.
 
 To extend the Valkey classes for mocking further methods, simply add your method
-to 'wrappers.h' and re-run 'make test-unit' to regenerate the Valkey glue code
+to 'wrappers.h' and re-run the `test-unit` target to regenerate the Valkey glue code
 and run the tests.
 
 Important: All mocking should occur at software boundaries where interfaces are
@@ -51,6 +51,13 @@ sudo make install
 
 ## Tricks in running unit tests
 
+The unit tests are built in a build directory configured with
+`-DBUILD_UNIT_GTESTS=yes`:
+
+```bash
+cmake -B build -DBUILD_UNIT_GTESTS=yes
+```
+
 Sometimes the developer might want to run only one gtest unit test, or only a
 subset of all unit tests for debugging. We have a few different flavors of
 gtest unit tests that you can filter/play with:
@@ -58,41 +65,33 @@ gtest unit tests that you can filter/play with:
 1. Running all unit tests
 
    ```bash
-   make test-unit
+   cmake --build build -j --target test-unit
    ```
 
-3. Running all unit tests in the test class, replace TEST_CLASS_NAME with
+2. Running all unit tests in the test class, replace TEST_CLASS_NAME with
    expected test class name
 
    ```bash
-   make test-unit UNIT_TEST_PATTERN='TEST_CLASS_NAME.*'
+   UNIT_TEST_PATTERN='TEST_CLASS_NAME.*' cmake --build build -j --target test-unit
    ```
 
-4. Running a subset of gtest unit tests in the test class, replace
+3. Running a subset of gtest unit tests in the test class, replace
    TEST_CLASS_NAME with expected test class name, and replace TEST_NAME_PREFIX
    with test name
 
    ```bash
-   make test-unit UNIT_TEST_PATTERN='TEST_CLASS_NAME.TEST_NAME_PREFIX*'
+   UNIT_TEST_PATTERN='TEST_CLASS_NAME.TEST_NAME_PREFIX*' cmake --build build -j --target test-unit
    ```
 
-5. Building and running with CMake
-
-   ```bash
-   mkdir build-release && cd $_
-   cmake .. -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/opt/valkey -DBUILD_UNIT_GTESTS=yes
-   make test-unit
-   ```
-
-6. Running disabled tests
+4. Running disabled tests
 
    GoogleTest allows tests to be disabled by prefixing the test name with `DISABLED_`. These tests are skipped during normal test runs.
    Some tests are disabled by default because they take a long time to run (e.g., 1M iterations for performance benchmarks).
    To run a specific disabled test explicitly:
 
    ```bash
-   make valkey-unit-gtests
-   ./src/unit/valkey-unit-gtests --gtest_filter=TEST_CLASS_NAME.DISABLED_TEST_NAME --gtest_also_run_disabled_tests
+   cmake --build build -j --target valkey-unit-gtests
+   ./build/bin/valkey-unit-gtests --gtest_filter=TEST_CLASS_NAME.DISABLED_TEST_NAME --gtest_also_run_disabled_tests
    ```
 
 ## Test flags
@@ -107,7 +106,7 @@ The gtest framework supports several command-line flags to control test behavior
 Example usage:
 
 ```bash
-make test-unit accurate=1 large_memory=1 seed=12345
+accurate=1 large_memory=1 seed=12345 cmake --build build -j --target test-unit
 ```
 
 ## Writing C-readable tests

@@ -6,8 +6,7 @@ Extracts return types, parameters, and function pointers, producing Method and A
 This structured data is used by generate-wrappers.py to create MockValkey and RealValkey classes
 for gtest-based tests.
 
-It also holds the symbol renaming logic used on macOS, shared by generate-redefine-syms.py
-(Makefile build) and wrap-objects.py (CMake build).
+It also holds the symbol renaming logic used on macOS by wrap-objects.py.
 """
 import re
 import subprocess

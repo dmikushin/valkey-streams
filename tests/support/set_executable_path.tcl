@@ -1,29 +1,16 @@
-# Set the directory to find Valkey binaries for tests. Historically we've been
-# using make to build binaries under the src/ directory. Since we start supporting
-# CMake as well, we allow changing base dir by passing ENV variable `VALKEY_BIN_DIR`,
-# which could be either absolute or relative path (e.g. cmake-build-debug/bin).
+# Directory holding the binaries under test. By default it is build/bin, where
+# `cmake -B build && cmake --build build` puts them; set VALKEY_BIN_DIR to use
+# another CMake build directory (absolute, or relative to the repository root).
 if {[info exists ::env(VALKEY_BIN_DIR)]} {
     set ::VALKEY_BIN_DIR [file normalize $::env(VALKEY_BIN_DIR)]
 } else {
-    set ::VALKEY_BIN_DIR "[pwd]/src"
+    set ::VALKEY_BIN_DIR "[pwd]/build/bin"
 }
 
-# Optional program suffix (e.g. `make PROG_SUFFIX=-alt` will create binary valkey-server-alt).
-# Passed from `make test` as environment variable VALKEY_PROG_SUFFIX.
-set ::VALKEY_PROG_SUFFIX [expr {
-    [info exists ::env(VALKEY_PROG_SUFFIX)] ? $::env(VALKEY_PROG_SUFFIX) : ""
-}]
-
-# Helper to build absolute paths
-proc valkey_bin_absolute_path {name} {
-    set full_name "${name}${::VALKEY_PROG_SUFFIX}"
-    return [file join $::VALKEY_BIN_DIR $full_name]
-}
-
-set ::VALKEY_SERVER_BIN    [valkey_bin_absolute_path "valkey-server"]
-set ::VALKEY_CLI_BIN       [valkey_bin_absolute_path "valkey-cli"]
-set ::VALKEY_CHECK_AOF_BIN [valkey_bin_absolute_path "valkey-check-aof"]
-set ::VALKEY_CHECK_RDB_BIN [valkey_bin_absolute_path "valkey-check-rdb"]
+set ::VALKEY_SERVER_BIN    [file join $::VALKEY_BIN_DIR valkey-server]
+set ::VALKEY_CLI_BIN       [file join $::VALKEY_BIN_DIR valkey-cli]
+set ::VALKEY_CHECK_AOF_BIN [file join $::VALKEY_BIN_DIR valkey-check-aof]
+set ::VALKEY_CHECK_RDB_BIN [file join $::VALKEY_BIN_DIR valkey-check-rdb]
 
 if {![file executable $::VALKEY_SERVER_BIN]} {
     error "Binary not found or not executable: $::VALKEY_SERVER_BIN"

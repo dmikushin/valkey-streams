@@ -15,8 +15,6 @@ the mock or to '__real_<name>'.
 
 The wrapped object files are written to '--output-dir' and collected into
 the static library given by '--archive'.
-
-This is the CMake counterpart of the 'wrap-object' rule in Makefile.
 """
 
 import argparse
