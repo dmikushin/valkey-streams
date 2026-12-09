@@ -169,7 +169,7 @@ start_server {
     }
 }
 
-start_server {tags {"stream"} overrides {appendonly yes appendfsync always auto-aof-rewrite-percentage 0}} {
+start_server {tags {"stream external:skip"} overrides {appendonly yes appendfsync always auto-aof-rewrite-percentage 0}} {
     test {Mailbox durability: stream, group PEL and lease TTL survive a restart and an AOF rewrite} {
         r DEL mbox lease
         r XGROUP CREATE mbox g $ MKSTREAM

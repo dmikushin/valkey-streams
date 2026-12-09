@@ -423,7 +423,7 @@ start_server {tags {"expire"}} {
             {unlink foo3}
         }
         close_propagation_stream $repl
-    } {} {needs:repl}
+    } {} {external:skip}
 
     test {SET command will remove expire} {
         r set foo bar EX 100
@@ -590,7 +590,7 @@ start_server {tags {"expire"}} {
         }
         close_propagation_stream $repl
         assert_equal [r debug set-active-expire 1] {OK}
-    } {} {needs:debug}
+    } {} {needs:debug external:skip}
 
     test {SCAN: Lazy-expire should not be wrapped in MULTI/EXEC} {
         r debug set-active-expire 0
@@ -611,7 +611,7 @@ start_server {tags {"expire"}} {
         }
         close_propagation_stream $repl
         assert_equal [r debug set-active-expire 1] {OK}
-    } {} {needs:debug}
+    } {} {needs:debug external:skip}
 
 }
 

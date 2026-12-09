@@ -89,12 +89,11 @@ The following compatibility and capability tags are currently used:
 
 | Tag                       | Indicates |
 | ------------------------- | --------- |
-| `external:skip`           | Not compatible with external servers. |
+| `external:skip`           | Not compatible with external servers, e.g. needs to start the server with its own configuration or to read its AOF files from the test host. |
 | `large-memory`            | Test that requires more than 100MB |
 | `tls`                     | Uses TLS. |
 | `tls:skip`                | Not compatible with `--tls`. |
 | `ipv6`                    | Uses IPv6. |
-| `needs:repl`, `repl`      | Uses replication and needs to be able to `SYNC` from server. |
 | `needs:debug`             | Uses the `DEBUG` command or other debugging focused commands (like `OBJECT REFCOUNT`). |
 | `needs:pfdebug`           | Uses the `PFDEBUG` command. |
 | `needs:config-maxmemory`  | Uses `CONFIG SET` to manipulate memory limit, eviction policies, etc. |
@@ -117,7 +116,7 @@ When not using `--large-memory`, filtering using the `largemem:skip` tag is done
 automatically.
 
 In addition, it is possible to specify additional configuration. For example, to
-run tests on a server that does not permit `SYNC` use:
+run tests on a server that does not permit `SAVE` or `BGSAVE` use:
 
-    ./runtest --host <host> --port <port> --tags -needs:repl
+    ./runtest --host <host> --port <port> --tags -needs:save
 

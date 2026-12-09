@@ -484,7 +484,7 @@ start_server {tags {"multi"}} {
             {set foo2 bar}
         }
         close_propagation_stream $repl
-    } {} {needs:repl}
+    } {} {external:skip}
 
     test {MULTI / EXEC is propagated correctly (multiple commands)} {
         set repl [attach_to_propagation_stream]
@@ -506,7 +506,7 @@ start_server {tags {"multi"}} {
             {exec}
         }
         close_propagation_stream $repl
-    } {} {needs:repl}
+    } {} {external:skip}
 
     test {MULTI / EXEC is propagated correctly (multiple commands with SELECT)} {
         set repl [attach_to_propagation_stream]
@@ -533,7 +533,7 @@ start_server {tags {"multi"}} {
             {exec}
         }
         close_propagation_stream $repl
-    } {} {needs:repl singledb:skip}
+    } {} {external:skip singledb:skip}
 
     test {MULTI / EXEC is propagated correctly (empty transaction)} {
         set repl [attach_to_propagation_stream]
@@ -545,7 +545,7 @@ start_server {tags {"multi"}} {
             {set foo bar}
         }
         close_propagation_stream $repl
-    } {} {needs:repl}
+    } {} {external:skip}
 
     test {MULTI / EXEC is propagated correctly (read-only commands)} {
         r set foo value1
@@ -559,7 +559,7 @@ start_server {tags {"multi"}} {
             {set foo value2}
         }
         close_propagation_stream $repl
-    } {} {needs:repl}
+    } {} {external:skip}
 
     test {MULTI / EXEC is propagated correctly (write command, no effect)} {
         r del bar
@@ -578,7 +578,7 @@ start_server {tags {"multi"}} {
             {set foo 1}
         }
         close_propagation_stream $repl
-    } {} {needs:repl}
+    } {} {external:skip}
 
     test {DISCARD should not fail during OOM} {
         set rd [valkey_deferring_client]
@@ -673,7 +673,7 @@ start_server {tags {"multi"}} {
                 {exec}
             }
             close_propagation_stream $repl
-        } {} {needs:repl}
+        } {} {external:skip}
     }
 
     foreach {cmd} {SAVE SHUTDOWN} {

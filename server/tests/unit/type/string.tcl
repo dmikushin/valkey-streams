@@ -266,7 +266,7 @@ start_server {tags {"string"}} {
 
         r debug set-active-expire 1
         close_propagation_stream $repl
-    } {} {needs:debug needs:repl}
+    } {} {needs:debug external:skip}
 
     test {Extended SET using multiple options at once} {
         r set foo val
@@ -306,5 +306,5 @@ start_server {tags {"string"}} {
             {del foo}
         }
         close_propagation_stream $repl
-    } {} {needs:repl}
+    } {} {external:skip}
 }

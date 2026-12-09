@@ -954,7 +954,7 @@ start_server {tags {"stream needs:debug"} overrides {appendonly yes stream-node-
         r debug loadaof
         assert_equal [expr {$len_before_trim - $trimmed}] [r xlen mystream]
         r flushall
-    }
+    } {OK} {external:skip}
 
     test {XADD/XTRIM strip every repeated LIMIT when rewriting for propagation} {
         set aof [get_last_incr_aof_path r]
@@ -982,7 +982,7 @@ start_server {tags {"stream needs:debug"} overrides {appendonly yes stream-node-
 
         r debug loadaof
         assert_equal 52 [r xlen mystream]
-    }
+    } {} {external:skip}
 }
 
 start_server {tags {"stream"}} {

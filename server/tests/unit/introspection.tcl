@@ -253,7 +253,7 @@ start_server {tags {"introspection"}} {
         assert_match *client-ip* $filtered
     } {}
 
-    start_server {tags {"ipv6"} overrides {bind {127.0.0.1 ::1}}} {
+    start_server {tags {"ipv6 external:skip"} overrides {bind {127.0.0.1 ::1}}} {
         test {CLIENT LIST with IPv6 filter} {
             set c [valkey ::1 [srv 0 port] 0 $::tls]
             $c client setname "client-ipv6"
@@ -282,7 +282,7 @@ start_server {tags {"introspection"}} {
         assert_error "*I/O error*" {$c1 ping}
     } {}
 
-    start_server {tags {"ipv6"} overrides {bind {127.0.0.1 ::1}}} {
+    start_server {tags {"ipv6 external:skip"} overrides {bind {127.0.0.1 ::1}}} {
         test {CLIENT KILL with IPv6 filter} {
             set c [valkey ::1 [srv 0 port] 0 $::tls]
             $c client setname "client-ipv6"
@@ -492,7 +492,7 @@ start_server {tags {"introspection"}} {
         r client list not-ip $not_ip not-ip $not_ip
     } {}
 
-    start_server {tags {"ipv6"} overrides {bind {127.0.0.1 ::1}}} {
+    start_server {tags {"ipv6 external:skip"} overrides {bind {127.0.0.1 ::1}}} {
         test {CLIENT LIST with IPv6 negative filter} {
             set c [valkey ::1 [srv 0 port] 0 $::tls]
             $c client setname "client-ipv6"
