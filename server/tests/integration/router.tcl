@@ -514,3 +514,87 @@ start_server [list overrides $aof_overrides] {
 }
 }
 
+# Three levels: r <- r/a <- r/a/b, and r <- r/c. Subscribers r/bob, r/a/z,
+# r/a/b/x, r/c/y. The routing rules are the same at every level; these tests
+# check that messages climb exactly to the lowest common ancestor and descend.
+start_server [list tags {"router external:skip"} overrides $aof_overrides] {
+start_server [list overrides $aof_overrides] {
+start_server [list overrides $aof_overrides] {
+start_server [list overrides $aof_overrides] {
+    set ::router_ids {-3 r -2 r/a -1 r/a/b 0 r/c}
+    foreach level {0 -1 -2 -3} { r $level select 0 }
+    r -3 set child:r/a 1
+    r -3 set child:r/c 1
+    r -3 set sub:r/bob 1
+    r -2 set child:r/a/b 1
+    r -2 set sub:r/a/z 1
+    r -1 set sub:r/a/b/x 1
+    r set sub:r/c/y 1
+    set routers [list [router_start -3] [router_start -2 -3] [router_start -1 -2] [router_start 0 -3]]
+
+    test {Deep tree: two levels up and one down, to another branch} {
+        mailbox_send -1 x1 r/c/y r/a/b/x x
+        wait_delivered 0 mbox:r/c/y x1 "x1"
+        assert_equal {r/a/b,r/a,r} [field_of 0 mbox:r/c/y x1 path]
+        assert_equal 3 [field_of 0 mbox:r/c/y x1 hops]
+    }
+
+    test {Deep tree: one level up and two down} {
+        mailbox_send 0 y1 r/a/b/x r/c/y x
+        wait_delivered -1 mbox:r/a/b/x y1 "y1"
+        assert_equal {r/c,r,r/a} [field_of -1 mbox:r/a/b/x y1 path]
+    }
+
+    test {Deep tree: two levels down from the root, two up to the root} {
+        mailbox_send -3 z1 r/a/b/x r/bob x
+        mailbox_send -1 z2 r/bob r/a/b/x x
+        wait_delivered -1 mbox:r/a/b/x z1 "z1"
+        wait_delivered -3 mbox:r/bob z2 "z2"
+        assert_equal {r,r/a} [field_of -1 mbox:r/a/b/x z1 path]
+        assert_equal {r/a/b,r/a} [field_of -3 mbox:r/bob z2 path]
+    }
+
+    test {Deep tree: a message stops at the middle server it is addressed to} {
+        mailbox_send -1 m1 r/a/z r/a/b/x x
+        wait_delivered -2 mbox:r/a/z m1 "m1"
+        assert_equal r/a/b [field_of -2 mbox:r/a/z m1 path]
+        after 300
+        assert_equal 0 [r -3 xlen inbox]
+    }
+
+    test {Deep tree: an unknown child of a middle server is refused there and bounced two levels} {
+        mailbox_send 0 q1 r/a/q/w r/c/y x
+        wait_for_condition 50 100 {
+            [count_mids -2 dead q1] == 1 && [count_field 0 mbox:r/c/y q1 orig_mid] == 1
+        } else {
+            fail "q1 not refused at r/a and bounced"
+        }
+        assert_equal noroute [field_of -2 dead q1 reason]
+        assert_equal r/a [field_of -2 dead q1 at]
+    }
+
+    test {Deep tree: the middle server goes down; both of its links hold their backlog} {
+        catch {r -2 shutdown}
+        set ups {}
+        set downs {}
+        for {set i 0} {$i < 20} {incr i} {
+            lappend ups du$i
+            lappend downs dd$i
+            mailbox_send -1 du$i r/c/y r/a/b/x x
+            mailbox_send 0 dd$i r/a/b/x r/c/y x
+        }
+        after 2500
+        restart_server -2 true false
+        r -2 select 0
+        wait_delivered 0 mbox:r/c/y $ups "backlog up through r/a"
+        wait_delivered -1 mbox:r/a/b/x $downs "backlog down through r/a"
+        after 300
+        foreach mid $ups { assert_equal 1 [count_mids 0 mbox:r/c/y $mid] }
+        foreach mid $downs { assert_equal 1 [count_mids -1 mbox:r/a/b/x $mid] }
+    }
+
+    foreach rt $routers { router_stop $rt }
+}
+}
+}
+}
