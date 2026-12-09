@@ -100,36 +100,6 @@ proc assert_error {pattern code {detail ""}} {
     }
 }
 
-proc assert_encoding {enc key} {
-    if {$::ignoreencoding} {
-        return
-    }
-    set val [r object encoding $key]
-    assert_match $enc $val
-}
-
-proc assert_type {type key} {
-    assert_equal $type [r type $key]
-}
-
-proc assert_refcount {ref key} {
-    if {[lsearch $::denytags "needs:debug"] >= 0} {
-        return
-    }
-
-    set val [r object refcount $key]
-    assert_equal $ref $val
-}
-
-proc assert_refcount_morethan {key ref} {
-    if {[lsearch $::denytags "needs:debug"] >= 0} {
-        return
-    }
-
-    set val [r object refcount $key]
-    assert_morethan $val $ref
-}
-
 # Wait for the specified condition to be true, with the specified number of
 # max retries and delay between retries. Otherwise, the 'elsescript' is
 # executed. If 'debugscript' is provided, it is executed after failure of
@@ -153,25 +123,6 @@ proc wait_for_condition {maxtries delay e _else_ elsescript {_debug_ ""} {debugs
     }
 }
 
-proc verify_replica_online {master replica_idx max_retry} {
-    set pause 100
-    set count_down $max_retry
-    while {$count_down} {
-        set info [$master info]
-        set pattern *slave$replica_idx:*state=online*
-        if {[string match $pattern $info]} {
-            break
-        } else {
-            incr count_down -1
-            after $pause
-        }
-    }
-    if {$count_down == 0} {
-        set threshold [expr {$max_retry*$pause/1000}]
-        error "assertion:Replica is not in sync after $threshold seconds"
-    } 
-}
-
 proc replica_value_matches_or_is_loading {replica key expected} {
     if {[catch {$replica get $key} replica_val]} {
         if {[string match {LOADING *} $replica_val]} {
@@ -180,16 +131,6 @@ proc replica_value_matches_or_is_loading {replica key expected} {
         return -code error $replica_val
     }
     return [expr {$replica_val eq $expected}]
-}
-
-proc wait_for_value_to_propagate_to_replica {master replica key} {
-    set val [$master get $key]
-    wait_for_condition 50 500 {
-        [replica_value_matches_or_is_loading $replica $key $val]
-    } else {
-        catch {$replica get $key} replica_val
-        error "Key $key did not propagate. Expected $val but got $replica_val"
-    }
 }
 
 # try to match a value to a list of patterns that are either regex (starts with "/") or plain string.
@@ -228,28 +169,6 @@ proc test_defer_fail {script} {
         error "test_defer_fail called outside a test"
     }
     lappend ::test_deferred [list fail $script]
-}
-
-# Set a config for the duration of the current test only. The previous value
-# is restored when the test ends. 'client' is a command prefix such as r,
-# {r -1}, {R 2} or a client handle. The server is identified by its run_id, so
-# the restore is skipped if the client no longer reaches that same server, e.g.
-# the test shut it down, or 'r' now points to an outer server.
-#
-# Don't use it on a server that the test restarts: a restart changes the
-# run_id, so the restore is skipped.
-proc test_config_set {client param value} {
-    set old [lindex [uplevel 1 [list {*}$client config get $param]] 1]
-    set run_id [uplevel 1 [list status $client run_id]]
-    uplevel 1 [list {*}$client config set $param $value]
-    test_defer [list _test_config_restore $client $param $old $run_id]
-}
-
-proc _test_config_restore {client param value run_id} {
-    if {[catch {uplevel 1 [list status $client run_id]} id] || $id ne $run_id} {
-        return
-    }
-    uplevel 1 [list {*}$client config set $param $value]
 }
 
 # Undo state left behind by the current test: resume paused processes first
@@ -426,51 +345,4 @@ proc test {name code {okpattern undefined} {tags {}}} {
     }
     set ::singledb $old_singledb
     set ::cur_test $prev_test
-}
-
-# Similar to 'test', but used for running setup and teardown blocks in fixtures.
-# Returns 1 on success and 0 if an assertion was caught within the code.
-proc test_block {name code} {
-    if {$::verbose > 1} {
-        puts "starting $name"
-    }
-    incr ::num_tests
-    set details {}
-    lappend details "$name in $::curfile"
-    send_data_packet $::test_server_fd testing $name
-    set test_start_time [clock milliseconds]
-    if {[catch {set retval [uplevel 1 $code]} error]} {
-        # Catch asserts and wait_for_condition.
-        if {[string match "assertion:*" $error]} {
-            set msg [string range $error 10 end]
-            lappend details $msg
-            lappend ::tests_failed $details
-            incr ::num_failed
-            send_data_packet $::test_server_fd err [join $details "\n"]
-            return 0
-        } else {
-            # Re-raise, let handler up the stack take care of this.
-            error $error $::errorInfo
-        }
-    } else {
-        # Succeeded
-        incr ::num_passed
-        set elapsed [expr {[clock milliseconds] - $test_start_time}]
-        send_data_packet $::test_server_fd ok $name $elapsed
-        return 1
-    }
-}
-
-proc test_fixture {name setup teardown code} {
-    if {$setup ne {}} {
-        set setup_ok [test_block "Setup $name" $setup]
-    } else {
-        set setup_ok 1
-    }
-    if {$setup_ok} {
-        uplevel 1 $code
-    }
-    if {$teardown ne {}} {
-        test_block "Teardown $name" $teardown
-    }
 }

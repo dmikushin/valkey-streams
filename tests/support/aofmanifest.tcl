@@ -8,10 +8,6 @@ proc get_full_path {dir filename} {
     set _ [format "%s/%s" $dir $filename]
 }
 
-proc join_path {dir1 dir2} {
-    return [format "%s/%s" $dir1 $dir2]
-}
-
 proc get_valkey_dir {} {
     set config [srv config]
     set _ [dict get $config "dir"]
@@ -20,11 +16,6 @@ proc get_valkey_dir {} {
 proc check_file_exist {dir filename} {
     set file_path [get_full_path $dir $filename]
     return [file exists $file_path]
-}
-
-proc del_file {dir filename} {
-    set file_path [get_full_path $dir $filename]
-    catch {exec rm -rf $file_path}
 }
 
 proc get_cur_base_aof_name {manifest_filepath} {

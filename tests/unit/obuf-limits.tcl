@@ -45,8 +45,9 @@ start_server {tags {"obuf-limits external:skip"}} {
 
         set omem 0
         while 1 {
-            $rd1 get obuf-val
-            $rd1 flush
+            # Once the server kills the client, writing to its socket can fail
+            # (with TLS the peer's close is seen by the write itself).
+            if {[catch {$rd1 get obuf-val; $rd1 flush}]} break
             set clients [split [r client list] "\r\n"]
             set c [lsearch -inline $clients *name=test_client*]
             if {![regexp {omem=([0-9]+)} $c - omem]} break

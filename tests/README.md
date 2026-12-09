@@ -27,7 +27,6 @@ match different external server configurations. All options are listed by
 | Option                     | Impact                                                   |
 | -------------------------- | -------------------------------------------------------- |
 | `--singledb`               | Only use database 0, don't assume others are supported. |
-| `--ignore-encoding`        | Skip all checks for specific encoding.  |
 | `--ignore-digest`          | Skip key value digest validations. |
 | `--large-memory`           | Enables tests that consume more than 100MB |
 | `--tls`                    | Run tests with TLS. See below. |

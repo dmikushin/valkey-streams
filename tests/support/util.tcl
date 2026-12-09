@@ -40,31 +40,6 @@ proc read_binary_file {path} {
     return $data
 }
 
-# Compare two files without reading them entirely into memory, and without relying
-# on an external tool like cmp, which isn't available in every test environment.
-proc files_are_identical {path1 path2} {
-    if {[file size $path1] != [file size $path2]} {
-        return 0
-    }
-    set fd1 [open $path1 r]
-    set fd2 [open $path2 r]
-    fconfigure $fd1 -translation binary
-    fconfigure $fd2 -translation binary
-    set identical 1
-    while {1} {
-        set chunk1 [read $fd1 65536]
-        set chunk2 [read $fd2 65536]
-        if {$chunk1 ne $chunk2} {
-            set identical 0
-            break
-        }
-        if {$chunk1 eq ""} break
-    }
-    close $fd1
-    close $fd2
-    return $identical
-}
-
 proc write_binary_file {path data} {
     set fd [open $path w]
     fconfigure $fd -translation binary
@@ -84,11 +59,6 @@ proc createComplexDatasetForVerification {r count {prefix ""}} {
         {*}$r xadd ${prefix}stream_$i "*" "D1" "V1"
         {*}$r xgroup create ${prefix}stream_$i ${prefix}group_$i 0 MKSTREAM
     }
-}
-
-# Path of the RDB file a server saves to (dir + dbfilename).
-proc server_rdb_path {client} {
-    return [file join [lindex [$client config get dir] 1] [lindex [$client config get dbfilename] 1]]
 }
 
 # Useful for some test
@@ -259,22 +229,9 @@ proc wait_for_log_messages {srv_idx patterns from_line maxtries delay} {
     }
 }
 
-# write line to server log file
-proc write_log_line {srv_idx msg} {
-    set logfile [srv $srv_idx stdout]
-    set fd [open $logfile "a+"]
-    puts $fd "### $msg"
-    close $fd
-}
-
 # Random integer between 0 and max (excluded).
 proc randomInt {max} {
     expr {int(rand()*$max)}
-}
-
-# Random integer between min and max (excluded).
-proc randomRange {min max} {
-    expr {int(rand()*[expr $max - $min]) + $min}
 }
 
 # Random signed integer between -max and max (both extremes excluded).
@@ -422,10 +379,6 @@ proc csvstring s {
     return "\"$s\""
 }
 
-proc roundFloat f {
-    format "%.10g" $f
-}
-
 set ::last_port_attempted 0
 proc find_available_port {start count} {
     set port [expr $::last_port_attempted + 1]
@@ -532,8 +485,6 @@ proc wait_load_handlers_disconnected {{level 0}} {
     }
 }
 
-proc K { x y } { set x } 
-
 # Shuffle a list with Fisher-Yates algorithm.
 proc lshuffle {list} {
     set n [llength $list]
@@ -546,18 +497,6 @@ proc lshuffle {list} {
         lset list $n $v
     }
     return $list
-}
-
-# Execute a background process writing complex data for the specified number
-# of ops to the specified server instance.
-proc start_bg_complex_data {host port db ops} {
-    set tclsh [info nameofexecutable]
-    exec $tclsh tests/helpers/bg_complex_data.tcl $host $port $db $ops $::tls &
-}
-
-# Stop a process generating write load executed with start_bg_complex_data.
-proc stop_bg_complex_data {handle} {
-    catch {exec /bin/kill -9 $handle}
 }
 
 # Write num keys with the given key prefix and value size (in bytes). If idx is
@@ -689,26 +628,6 @@ proc errorrstat {cmd r} {
     }
 }
 
-proc string2printable s {
-    set res {}
-    set has_special_chars false
-    foreach i [split $s {}] {
-        scan $i %c int
-        # non printable characters, including space and excluding: " \ $ { }
-        if {$int < 32 || $int > 122 || $int == 34 || $int == 36 || $int == 92} {
-            set has_special_chars true
-        }
-        # TCL8.5 has issues mixing \x notation and normal chars in the same
-        # source code string, so we'll convert the entire string.
-        append res \\x[format %02X $int]
-    }
-    if {!$has_special_chars} {
-        return $s
-    }
-    set res "\"$res\""
-    return $res
-}
-
 # Calculation value of Chi-Square Distribution. By this value
 # we can verify the random distribution sample confidence.
 # Based on the following wiki:
@@ -739,13 +658,6 @@ proc chi_square_value {res} {
     }
 
     return $x2_value
-}
-
-proc debug_digest_value {key} {
-    if {[lsearch $::denytags "needs:debug"] >= 0 || $::ignoredigest} {
-        return "dummy-digest-value"
-    }
-    r debug digest-value $key
 }
 
 proc debug_digest {{level 0}} {
@@ -870,19 +782,6 @@ proc config_value_supported {client param value} {
     return $supported
 }
 
-proc delete_lines_with_pattern {filename tmpfilename pattern} {
-    set fh_in [open $filename r]
-    set fh_out [open $tmpfilename w]
-    while {[gets $fh_in line] != -1} {
-        if {![regexp $pattern $line]} {
-            puts $fh_out $line
-        }
-    }
-    close $fh_in
-    close $fh_out
-    file rename -force $tmpfilename $filename
-}
-
 proc get_nonloopback_addr {} {
     set addrlist [list {}]
     catch { set addrlist [exec hostname -I] }
@@ -923,45 +822,6 @@ proc write_big_bulk {size {prefix ""} {skip_read no}} {
         r flush
         r read
     }
-}
-
-# Utility to read big bulk response (work around Tcl limitations)
-proc read_big_bulk {code {compare no} {prefix ""}} {
-    init_large_mem_vars
-
-    r readraw 1
-    set resp_len [uplevel 1 $code] ;# get the first line of the RESP response
-    assert_equal [string range $resp_len 0 0] "$"
-    set resp_len [string range $resp_len 1 end]
-    set prefix_len [string length $prefix]
-    if {$compare} {
-        assert {$prefix_len <= $resp_len}
-        assert {$prefix_len <= $::str500_len}
-    }
-
-    set remaining $resp_len
-    while {$remaining > 0} {
-        set l $remaining
-        if {$l > $::str500_len} {set l $::str500_len} ; # can't read more than 2gb at a time, so read 500mb so we can easily verify read data
-        set read_data [r rawread $l]
-        set nbytes [string length $read_data]
-        if {$compare} {
-            set comp_len $nbytes
-            # Compare prefix part
-            if {$remaining == $resp_len} {
-                assert_equal $prefix [string range $read_data 0 [expr $prefix_len - 1]]
-                set read_data [string range $read_data $prefix_len $nbytes]
-                incr comp_len -$prefix_len
-            }
-            # Compare rest of data, evaluate and then assert to avoid huge print in case of failure
-            set data_equal [expr {$read_data == [string range $::str500 0 [expr $comp_len - 1]]}]
-            assert $data_equal
-        }
-        incr remaining -$nbytes
-    }
-    assert_equal [r rawread 2] "\r\n"
-    r readraw 0
-    return $resp_len
 }
 
 # forward compatibility, lmap missing in TCL 8.5
@@ -1020,24 +880,6 @@ proc system_backtrace_supported {} {
     return 0
 }
 
-proc get_client_id_by_last_cmd {r cmd} {
-    set client_list [$r client list]
-    set client_id ""
-    set lines [split $client_list "\n"]
-    foreach line $lines {
-        if {[string match *cmd=$cmd* $line]} {
-            set parts [split $line " "]
-            foreach part $parts {
-                if {[string match id=* $part]} {
-                    set client_id [lindex [split $part "="] 1]
-                    return $client_id
-                }
-            }
-        }
-    }
-    return $client_id
-}
-
 # Breakpoint function, which invokes a minimal debugger.
 # This function can be placed within the desired Tcl tests for debugging purposes.
 # 
@@ -1058,51 +900,6 @@ proc bp {{s {}}} {
         catch {uplevel 1 $line} res
         puts $res
     }
-}
-
-# Compares two version strings. Returns 1 if a >= b, 0 otherwise.
-proc version_greater_or_equal {a b} {
-    regexp {^([0-9]+)\.([0-9]+)\.([0-9]+)$} $a -> a_major a_minor a_patch
-    regexp {^([0-9]+)\.([0-9]+)\.([0-9]+)$} $b -> b_major b_minor b_patch
-    if {$a_major < $b_major} {
-        return 0
-    } elseif {$a_major > $b_major} {
-        return 1
-    } elseif {$a_minor < $b_minor} {
-        return 0
-    } elseif {$a_minor > $b_minor} {
-        return 1
-    } elseif {$a_patch < $b_patch} {
-        return 0
-    } else {
-        return 1
-    }
-}
-
-proc memcmp {string1 string2} {
-    set len1 [string length $string1]
-    set len2 [string length $string2]
-    set minLen [expr min($len1, $len2)]
-
-    for {set i 0} {$i < $minLen} {incr i} {
-        set char1 [scan [string index $string1 $i] %c]
-        set char2 [scan [string index $string2 $i] %c]
-        if {$char1 != $char2} {
-            return [expr {$char1 - $char2}]
-        }
-    }
-    return [expr {$len1 - $len2}]
-}
-
-# Execute body with a temporary config override, restoring the original
-# value even if the body fails.
-proc with_config {config value body} {
-    set old [lindex [r config get $config] 1]
-    r config set $config $value
-    catch {uplevel 1 $body} result opts
-    r config set $config $old
-    dict incr opts -level
-    return -options $opts $result
 }
 
 # Execute body and always run cleanup, preserving the body's completion status.
@@ -1144,19 +941,6 @@ proc read_file {path} {
     return $data
 }
 
-proc write_file {path content} {
-    set fd [open $path w]
-    puts $fd $content
-    close $fd
-}
-
-proc file_has_pattern {path pattern} {
-    if {![file exists $path]} {
-        return 0
-    }
-    return [regexp $pattern [read_file $path]]
-}
-
 # Return a field of the DEBUG OBJECT output of a key, e.g. lru_seconds_idle or lfu_freq.
 proc debug_object_field {key field} {
     foreach info [r debug object $key] {
@@ -1166,4 +950,11 @@ proc debug_object_field {key field} {
         }
     }
     fail "Can't get $field with DEBUG OBJECT"
+}
+
+# Read and discard the replies of the commands sent so far on a deferring
+# client, by sending a PING and reading until its PONG.
+proc drain_replies {rd} {
+    $rd ping
+    while {[$rd read] ne "PONG"} {}
 }

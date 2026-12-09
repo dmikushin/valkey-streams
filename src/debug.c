@@ -143,7 +143,7 @@ void mixStringObjectDigest(unsigned char *digest, robj *o) {
  * Note that this function does not reset the initial 'digest' passed, it
  * will continue mixing this object digest to anything that was already
  * present. */
-void xorObjectDigest(unsigned char *digest, robj *o) {
+static void xorObjectDigest(unsigned char *digest, robj *o) {
     uint32_t aux = htonl(objectGetType(o));
     mixDigest(digest, &aux, sizeof(aux));
     long long expiretime = objectGetExpire(o);
@@ -275,8 +275,6 @@ void debugCommand(client *c) {
             "    keywords not listed in original configuration file or default values.",
             "DIGEST",
             "    Output a hex signature representing the current DB content.",
-            "DIGEST-VALUE <key> [<key> ...]",
-            "    Output a hex signature of the values of all the specified keys.",
             "LOG <message>",
             "    Write <message> to the server log.",
             "HTSTATS <dbid> [full]",
@@ -337,8 +335,6 @@ void debugCommand(client *c) {
             "    Protect a client from being freed, forcing deferred close.",
             "FORCE-TLS-WRITE-ERROR <0|1>",
             "    Force TLS write error for testing.",
-            "SET-CLOSE-AFTER-REPLY <id>",
-            "    Mark a client to be closed after its pending replies are written.",
             NULL};
         addReplyHelp(c, help);
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "segfault")) {
@@ -495,23 +491,6 @@ void debugCommand(client *c) {
         for (int i = 0; i < 20; i++) d = sdscatprintf(d, "%02x", digest[i]);
         addReplyStatus(c, d);
         sdsfree(d);
-    } else if (!strcasecmp(objectGetVal(c->argv[1]), "digest-value") && c->argc >= 2) {
-        /* DEBUG DIGEST-VALUE key key ... key. */
-        addReplyArrayLen(c, c->argc - 2);
-        for (int j = 2; j < c->argc; j++) {
-            unsigned char digest[20];
-            memset(digest, 0, 20); /* Start with a clean result */
-
-            /* We don't use lookupKey because a debug command should
-             * work on logically expired keys */
-            robj *o = dbFind(c->db, objectGetVal(c->argv[j]));
-            if (o) xorObjectDigest(digest, o);
-
-            sds d = sdsempty();
-            for (int i = 0; i < 20; i++) d = sdscatprintf(d, "%02x", digest[i]);
-            addReplyStatus(c, d);
-            sdsfree(d);
-        }
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "protocol") && c->argc == 3) {
         /* DEBUG PROTOCOL [string|integer|double|bignum|null|array|set|map|
          *                 attrib|verbatim|true|false] */
@@ -670,17 +649,6 @@ void debugCommand(client *c) {
 #else
         addReplyError(c, "TLS is not enabled");
 #endif
-    } else if (!strcasecmp(objectGetVal(c->argv[1]), "set-close-after-reply") && c->argc == 3) {
-        long long target_id;
-        if (getLongLongFromObjectOrReply(c, c->argv[2], &target_id, NULL) != C_OK) return;
-        client *target = lookupClientByID(target_id);
-        if (!target) {
-            addReplyError(c, "No such client");
-            return;
-        }
-        /* Queue the reply first, so it is not dropped when targeting ourselves. */
-        addReply(c, shared.ok);
-        target->flag.close_after_reply = 1;
     } else {
         addReplySubcommandSyntaxError(c);
         return;

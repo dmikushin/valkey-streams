@@ -1,10 +1,3 @@
-# Read and discard the replies of the commands sent so far on a deferring
-# client, by sending a PING and reading until its PONG.
-proc drain_replies {rd} {
-    $rd ping
-    while {[$rd read] ne "PONG"} {}
-}
-
 proc test_memory_efficiency {range} {
     r flushall
     set rd [valkey_deferring_client]
