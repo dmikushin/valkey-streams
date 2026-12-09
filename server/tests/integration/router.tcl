@@ -345,7 +345,7 @@ start_server [list overrides $aof_overrides] {
         wait_for_condition 100 100 {
             [count_mids -2 mbox:r/bob $mids] == 3 && [r xlen outbox] == 0
         } else {
-            fail "the 3 queued messages were not delivered"
+            fail "the 3 queued messages were not delivered: [count_mids -2 mbox:r/bob $mids] [router_state]"
         }
         router_stop $rd
         set rd [router_start 0 -2]
@@ -462,6 +462,48 @@ start_server [list overrides $aof_overrides] {
         } else {
             fail "no memory alert"
         }
+    }
+
+    router_stop $rd
+    router_stop $ru
+}
+}
+
+# The child authenticates to its parent as a restricted ACL user (design:
+# "Security and operations").
+start_server [list tags {"router external:skip"} overrides $aof_overrides] {
+start_server [list overrides $aof_overrides] {
+    set ::router_ids {0 r/d -1 r}
+    foreach level {0 -1} { r $level select 0 }
+    r -1 set child:r/d 1
+    r -1 set sub:r/bob 1
+    r set sub:r/d/alice 1
+    r -1 acl setuser link-r/d on >link-secret resetkeys ~inbox ~fwd:* ~down:r/d -@all \
+        +xadd +set +get +del +type +xlen +watch +unwatch +multi +exec \
+        +xreadgroup +xack +xdel +xgroup|create +ping +hello +auth
+    set passfile [tmpfile link-pass]
+    set fd [open $passfile w]
+    puts $fd link-secret
+    close $fd
+    set ru [router_start -1]
+    set rd [router_start 0 -1 [list --upstream-user link-r/d --upstream-pass-file $passfile]]
+
+    test {ACL link user: both directions work with the restricted user} {
+        mailbox_send 0 acl-up r/bob r/d/alice x
+        mailbox_send -1 acl-down r/d/alice r/bob x
+        wait_delivered -1 mbox:r/bob acl-up "acl-up"
+        wait_delivered 0 mbox:r/d/alice acl-down "acl-down"
+        assert_no_match "*NOPERM*" [exec cat [lindex $rd 1]]
+    }
+
+    test {ACL link user: it cannot read mailboxes or another child's link} {
+        set c [valkey [srv -1 host] [srv -1 port] 0 $::tls]
+        $c auth link-r/d link-secret
+        assert_error "*NOPERM*" {$c xrange mbox:r/bob - +}
+        assert_error "*NOPERM*" {$c xreadgroup group router router streams down:r/e >}
+        assert_error "*NOPERM*" {$c get sub:r/bob}
+        assert_error "*NOPERM*" {$c flushall}
+        $c close
     }
 
     router_stop $rd

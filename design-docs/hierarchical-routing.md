@@ -196,6 +196,11 @@ its links do:
         -@all +xadd +set +get +del +type +xlen +watch +unwatch +multi +exec \
         +xreadgroup +xack +xdel +xgroup|create +ping +hello +auth
 
+This exact rule set is exercised by `router.tcl` ("ACL link user"): both link
+directions work with it, and the user gets NOPERM for mailboxes, `sub:`
+keys, another child's `down:` stream and FLUSHALL. A `/` in the user name is
+fine.
+
 The router reads passwords from files (`--pass-file`, `--upstream-pass-file`),
 never from the command line. Links run over WireGuard (decision A5): the
 static build has no TLS.
@@ -223,7 +228,7 @@ static build has no TLS.
   `sub:` tied to lease and wake state (done: registration TTL renewed with
   the lease, orphaned mailboxes removed), per-recipient keys for fan-out
   (done), a per-link cap (done), a memory budget check (done, does not fit:
-  see below), the restricted link user and WireGuard links tested,
+  see below), the restricted link user (done) and WireGuard links tested,
   ASan/valgrind, a run on oracle, hop latency. Open unless marked done.
 
 ## Open questions

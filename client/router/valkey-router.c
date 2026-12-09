@@ -827,14 +827,28 @@ static void *lock_main(void *arg) {
             r = valkeyCommand(c, "SET %s %s PX %lld IFEQ %s", lock, lock_token, opt_lock_ttl, lock_token);
             if (!r) continue;
         }
+        /* An error reply (e.g. LOADING while the server replays its AOF after
+         * a restart) says nothing about the lock: try again later. Only a nil
+         * reply - the condition did not hold - means the lock is not ours. */
+        if (r->type == VALKEY_REPLY_ERROR) {
+            logmsg("renewing router-lock: %s", r->str);
+            freeReplyObject(r);
+            continue;
+        }
         int lost = r->type != VALKEY_REPLY_STATUS;
         freeReplyObject(r);
         if (lost) {
             /* Expired while the server was unreachable (e.g. restarted): take it
              * back unless another router got it in the meantime. */
             r = valkeyCommand(c, "SET %s %s NX PX %lld", lock, lock_token, opt_lock_ttl);
-            lost = !r || r->type != VALKEY_REPLY_STATUS;
-            if (r) freeReplyObject(r);
+            if (!r) continue; /* connection lost: reconnect on the next round */
+            if (r->type == VALKEY_REPLY_ERROR) {
+                logmsg("re-taking router-lock: %s", r->str);
+                freeReplyObject(r);
+                continue;
+            }
+            lost = r->type != VALKEY_REPLY_STATUS;
+            freeReplyObject(r);
         }
         if (lost) {
             logmsg("lost router-lock; exiting so that only one router runs");
