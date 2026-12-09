@@ -7,6 +7,8 @@
  *   uplink:   outbox (here) -> inbox (upstream), then XACK+XDEL here
  *   downlink: down:<id> (upstream) -> inbox (here), then XACK+XDEL upstream
  *   lock:     router-lock lease, one router per server
+ *   sweep:    expiry of old link entries, age and memory alerts, wake sweep of
+ *             unleased mailboxes, retention and removal of orphaned mailboxes
  */
 #include <errno.h>
 #include <pthread.h>
@@ -37,6 +39,11 @@ static int opt_max_hops = 16;
 static int opt_block_ms = 1000;
 static long long opt_lock_ttl = 10000;
 static long long opt_link_max = 20000; /* entries in a link stream (outbox, down:<child>, inbox) */
+static long long opt_sweep_ms = 60000;               /* period of the sweep */
+static long long opt_retention = 7LL * 24 * 3600 * 1000; /* history kept in mbox:, dead, wake */
+static long long opt_expire_margin = 3600 * 1000;    /* link entries expire at dedup horizon minus this */
+static long long opt_alert_age = 3600 * 1000;        /* alert when the oldest link entry is older */
+static int opt_mem_alert_pct = 80;                   /* alert when used_memory reaches this % of maxmemory */
 static char lock_token[128];
 static volatile sig_atomic_t stopping = 0;
 
@@ -289,14 +296,34 @@ static int has_upstream(void) {
     return up_ep.host || up_ep.sock;
 }
 
+/* SipHash-2-4, from common/src/siphash.c (compiled into this program). */
+uint64_t siphash(const uint8_t *in, const size_t inlen, const uint8_t *k);
+
 /* Per-recipient idempotency key of a forwarded copy: a message fanned out to
- * several recipients shares its mid, so the key must name the recipient. */
+ * several recipients shares its mid, so the key covers (to, mid). It is
+ * P "fwd:" + a 16-byte digest of to NUL mid rather than the readable names:
+ * measured 74.7 instead of 122.7 bytes of used_memory per key (with PX),
+ * which is what a 7-day horizon costs (design: "Memory budget"). */
 static char *fwd_key(const entry_t *e) {
+    static const uint8_t k1[16] = {'v', 'a', 'l', 'k', 'e', 'y', '-', 's', 't', 'r', 'e', 'a', 'm', 's', '-', '1'};
+    static const uint8_t k2[16] = {'v', 'a', 'l', 'k', 'e', 'y', '-', 's', 't', 'r', 'e', 'a', 'm', 's', '-', '2'};
     const char *to = entry_get(e, "to"), *mid = entry_get(e, "mid");
-    size_t n = strlen(P) + strlen(to) + strlen(mid) + 6;
-    char *k = xcheck(malloc(n));
-    snprintf(k, n, "%sfwd:%s:%s", P, to, mid);
-    return k;
+    size_t tl = strlen(to), ml = strlen(mid), pl = strlen(P);
+    uint8_t *in = xcheck(malloc(tl + 1 + ml));
+    memcpy(in, to, tl);
+    in[tl] = 0;
+    memcpy(in + tl + 1, mid, ml);
+    uint64_t h[2] = {siphash(in, tl + 1 + ml, k1), siphash(in, tl + 1 + ml, k2)};
+    free(in);
+    char *k = xcheck(malloc(pl + 4 + 16));
+    memcpy(k, P, pl);
+    memcpy(k + pl, "fwd:", 4);
+    memcpy(k + pl + 4, h, 16);
+    return k; /* binary: used with %b and fwd_key_len() */
+}
+
+static size_t fwd_key_len(void) {
+    return strlen(P) + 4 + 16;
 }
 
 static int is_bounce(const entry_t *e) {
@@ -395,8 +422,8 @@ static int forward(valkeyContext *dst, const char *what, const entry_t *e) {
     snprintf(ttl, sizeof(ttl), "%lld", opt_dedup_ttl);
     int rc = -1;
     for (;;) {
-        valkeyAppendCommand(dst, "WATCH %s", fwd);
-        valkeyAppendCommand(dst, "GET %s", fwd);
+        valkeyAppendCommand(dst, "WATCH %b", fwd, fwd_key_len());
+        valkeyAppendCommand(dst, "GET %b", fwd, fwd_key_len());
         valkeyAppendCommand(dst, "TYPE %s", inbox);
         valkeyAppendCommand(dst, "XLEN %s", inbox);
         valkeyReply *q[4] = {0};
@@ -434,7 +461,7 @@ static int forward(valkeyContext *dst, const char *what, const entry_t *e) {
         argv_t xa = {0};
         build_xadd(&xa, inbox, e, NULL, 0);
         valkeyAppendCommand(dst, "MULTI");
-        valkeyAppendCommand(dst, "SET %s 1 NX PX %s", fwd, ttl);
+        valkeyAppendCommand(dst, "SET %b 1 NX PX %s", fwd, fwd_key_len(), ttl);
         valkeyAppendCommandArgv(dst, xa.argc, xa.argv, xa.len);
         valkeyAppendCommand(dst, "EXEC");
         av_free(&xa);
@@ -460,7 +487,7 @@ static int forward(valkeyContext *dst, const char *what, const entry_t *e) {
         for (int i = 0; i < 4; i++) freeReplyObject(r[i]);
         if (aborted) continue; /* someone touched the fwd key: re-check */
         if (set_done) {
-            valkeyReply *d = valkeyCommand(dst, "DEL %s", fwd);
+            valkeyReply *d = valkeyCommand(dst, "DEL %b", fwd, fwd_key_len());
             if (!d) break;
             freeReplyObject(d);
         }
@@ -818,6 +845,221 @@ static void *lock_main(void *arg) {
     return NULL;
 }
 
+/* ---- sweep: expiry, alerts, wake sweep, retention, garbage collection ---- */
+
+static long long now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+/* Milliseconds part of a stream entry id. */
+static long long id_ms(const char *id) {
+    return atoll(id);
+}
+
+/* Calls fn(c, key, arg) for every key matching pattern (SCAN). 0 on I/O error. */
+static int scan_keys(valkeyContext *c, const char *pattern, void (*fn)(valkeyContext *, const char *, void *), void *arg) {
+    char cursor[32] = "0";
+    do {
+        valkeyReply *r = valkeyCommand(c, "SCAN %s MATCH %s COUNT 1000", cursor, pattern);
+        if (!r) return 0;
+        if (r->type != VALKEY_REPLY_ARRAY || r->elements != 2) {
+            freeReplyObject(r);
+            return 1;
+        }
+        snprintf(cursor, sizeof(cursor), "%s", r->element[0]->str);
+        valkeyReply *keys = r->element[1];
+        for (size_t i = 0; i < keys->elements; i++) fn(c, keys->element[i]->str, arg);
+        freeReplyObject(r);
+    } while (strcmp(cursor, "0") && !stopping);
+    return 1;
+}
+
+/* An alert is a log line; the same condition is repeated at most every
+ * 10 minutes per call site (each passes its own timestamp). */
+static void alert(long long *last, const char *fmt, ...) {
+    long long t = now_ms();
+    if (t - *last < 600000) return;
+    *last = t;
+    char msg[512];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(msg, sizeof(msg), fmt, ap);
+    va_end(ap);
+    logmsg("ALERT %s", msg);
+}
+
+/* A2: entries of a link stream older than the dedup horizon minus a margin
+ * are no longer safe to resend (their fwd: key on the far side may be gone):
+ * dead-letter them with reason expired and bounce them. Also raise an alert
+ * when the oldest entry is older than --alert-age. */
+static void sweep_link(valkeyContext *c, const char *stream, void *arg) {
+    (void)arg;
+    long long cutoff = now_ms() - (opt_dedup_ttl - opt_expire_margin);
+    for (;;) {
+        valkeyReply *r = valkeyCommand(c, "XRANGE %s - (%lld-0 COUNT 100", stream, cutoff);
+        if (!r) return;
+        int n = 0;
+        if (r->type == VALKEY_REPLY_ARRAY) {
+            for (size_t i = 0; i < r->elements; i++) {
+                valkeyReply *en = r->element[i];
+                entry_t e = {0};
+                e.id = memdup0(en->element[0]->str, en->element[0]->len);
+                valkeyReply *kv = en->element[1];
+                e.nf = (int)kv->elements;
+                e.f = xcheck(calloc(e.nf ? e.nf : 1, sizeof(char *)));
+                e.l = xcheck(calloc(e.nf ? e.nf : 1, sizeof(size_t)));
+                for (int j = 0; j < e.nf; j++) {
+                    e.f[j] = memdup0(kv->element[j]->str, kv->element[j]->len);
+                    e.l[j] = kv->element[j]->len;
+                }
+                dead_letter(c, stream, &e, "expired");
+                entry_free(&e);
+                n++;
+            }
+        }
+        freeReplyObject(r);
+        if (n < 100) break;
+    }
+    valkeyReply *r = valkeyCommand(c, "XRANGE %s - + COUNT 1", stream);
+    if (r && r->type == VALKEY_REPLY_ARRAY && r->elements == 1) {
+        long long age = now_ms() - id_ms(r->element[0]->element[0]->str);
+        static long long last_link_alert = 0;
+        if (age > opt_alert_age) alert(&last_link_alert, "%s: oldest entry is %lld s old", stream, age / 1000);
+    }
+    if (r) freeReplyObject(r);
+}
+
+/* A6: an unleased mailbox with entries nobody has read or acknowledged gets
+ * a wake entry on every sweep, not only when a message arrives. */
+static int mailbox_needs_reader(valkeyContext *c, const char *mbox) {
+    valkeyReply *len = valkeyCommand(c, "XLEN %s", mbox);
+    long long xlen = len && len->type == VALKEY_REPLY_INTEGER ? len->integer : 0;
+    if (len) freeReplyObject(len);
+    if (xlen == 0) return 0;
+    valkeyReply *g = valkeyCommand(c, "XINFO GROUPS %s", mbox);
+    int need = 0;
+    if (!g || g->type != VALKEY_REPLY_ARRAY) {
+        need = 0;
+    } else if (g->elements == 0) {
+        need = 1; /* entries and no reader at all */
+    } else {
+        for (size_t i = 0; i < g->elements && !need; i++) {
+            valkeyReply *grp = g->element[i]; /* flat field/value array */
+            for (size_t j = 0; j + 1 < grp->elements; j += 2) {
+                const char *f = grp->element[j]->str;
+                valkeyReply *v = grp->element[j + 1];
+                if (!strcmp(f, "pending") && v->type == VALKEY_REPLY_INTEGER && v->integer > 0) need = 1;
+                if (!strcmp(f, "lag") && (v->type == VALKEY_REPLY_NIL || (v->type == VALKEY_REPLY_INTEGER && v->integer > 0))) need = 1;
+            }
+        }
+    }
+    if (g) freeReplyObject(g);
+    return need;
+}
+
+static void sweep_sub(valkeyContext *c, const char *subkey, void *arg) {
+    int *woken = arg;
+    const char *addr = subkey + strlen(P) + 4;
+    char *lease = key("lease:", addr), *mbox = key("mbox:", addr), *wake = key("wake", NULL);
+    valkeyReply *l = valkeyCommand(c, "EXISTS %s", lease);
+    int leased = l && l->type == VALKEY_REPLY_INTEGER && l->integer == 1;
+    if (l) freeReplyObject(l);
+    if (!leased && mailbox_needs_reader(c, mbox)) {
+        valkeyReply *x = valkeyCommand(c, "XADD %s * addr %s reason sweep", wake, addr);
+        if (x) freeReplyObject(x);
+        (*woken)++;
+    }
+    free(lease);
+    free(mbox);
+    free(wake);
+}
+
+/* Retention: mailboxes keep --retention of history (MINID trim); a mailbox
+ * whose address is no longer registered (sub: expired, see the design) is
+ * deleted once retention has emptied it. */
+static void sweep_mbox(valkeyContext *c, const char *mbox, void *arg) {
+    long long cutoff = *(long long *)arg;
+    const char *addr = mbox + strlen(P) + 5;
+    char *sub = key("sub:", addr);
+    valkeyReply *t = valkeyCommand(c, "XTRIM %s MINID %lld-0", mbox, cutoff);
+    if (t) freeReplyObject(t);
+    valkeyReply *s = valkeyCommand(c, "EXISTS %s", sub);
+    valkeyReply *n = valkeyCommand(c, "XLEN %s", mbox);
+    if (s && n && s->type == VALKEY_REPLY_INTEGER && s->integer == 0 && n->type == VALKEY_REPLY_INTEGER && n->integer == 0) {
+        valkeyReply *d = valkeyCommand(c, "DEL %s", mbox);
+        if (d) freeReplyObject(d);
+        logmsg("removed the empty mailbox of unregistered %s", addr);
+    }
+    if (s) freeReplyObject(s);
+    if (n) freeReplyObject(n);
+    free(sub);
+}
+
+static void sweep_memory(valkeyContext *c) {
+    valkeyReply *r = valkeyCommand(c, "INFO memory");
+    if (!r || r->type != VALKEY_REPLY_STRING) {
+        if (r) freeReplyObject(r);
+        return;
+    }
+    const char *u = strstr(r->str, "used_memory:"), *m = strstr(r->str, "maxmemory:");
+    long long used = u ? atoll(u + 12) : 0, max = m ? atoll(m + 10) : 0;
+    if (max > 0 && used * 100 >= max * opt_mem_alert_pct)
+    {
+        static long long last_mem_alert = 0;
+        alert(&last_mem_alert, "used_memory %lld is %lld%% of maxmemory %lld", used, used * 100 / max, max);
+    }
+    freeReplyObject(r);
+}
+
+static void *sweep_main(void *arg) {
+    (void)arg;
+    valkeyContext *c = NULL;
+    char *lock = key("router-lock", NULL), *outbox = key("outbox", NULL), *dead = key("dead", NULL), *wake = key("wake", NULL);
+    char *down_pat = key("down:*", NULL), *sub_pat = key("sub:*", NULL), *mbox_pat = key("mbox:*", NULL);
+    while (!stopping) {
+        for (long waited = 0; waited < opt_sweep_ms && !stopping; waited += 100) sleep_ms(100);
+        if (stopping) break;
+        if (!c && !(c = connect_retry(&local_ep, "local (sweep)"))) break;
+        /* Only the router that holds the lock sweeps. */
+        valkeyReply *g = valkeyCommand(c, "GET %s", lock);
+        if (!g) {
+            valkeyFree(c);
+            c = NULL;
+            continue;
+        }
+        int mine = g->type == VALKEY_REPLY_STRING && !strcmp(g->str, lock_token);
+        freeReplyObject(g);
+        if (!mine) continue;
+        int ok = 1, woken = 0;
+        sweep_link(c, outbox, NULL);
+        ok &= scan_keys(c, down_pat, sweep_link, NULL);
+        ok &= scan_keys(c, sub_pat, sweep_sub, &woken);
+        long long cutoff = now_ms() - opt_retention;
+        ok &= scan_keys(c, mbox_pat, sweep_mbox, &cutoff);
+        valkeyReply *t1 = valkeyCommand(c, "XTRIM %s MINID %lld-0", dead, cutoff);
+        valkeyReply *t2 = valkeyCommand(c, "XTRIM %s MINID %lld-0", wake, cutoff);
+        if (t1) freeReplyObject(t1);
+        if (t2) freeReplyObject(t2);
+        sweep_memory(c);
+        if (woken) logmsg("sweep woke %d unleased mailbox(es)", woken);
+        if (!ok || c->err) {
+            valkeyFree(c);
+            c = NULL;
+        }
+    }
+    if (c) valkeyFree(c);
+    free(lock);
+    free(outbox);
+    free(dead);
+    free(wake);
+    free(down_pat);
+    free(sub_pat);
+    free(mbox_pat);
+    return NULL;
+}
+
 static void on_signal(int sig) {
     (void)sig;
     stopping = 1;
@@ -828,7 +1070,8 @@ static void usage(void) {
             "         [--upstream-host H --upstream-port P | --upstream-socket PATH]\n"
             "         [--upstream-user U] [--upstream-pass-file F]\n"
             "         [--prefix P] [--max-hops N] [--dedup-ttl MS] [--block MS] [--lock-ttl MS]\n"
-            "         [--link-max-len N]\n"
+            "         [--link-max-len N] [--sweep-interval MS] [--retention MS] [--expire-margin MS]\n"
+            "         [--alert-age MS] [--mem-alert-pct N]\n"
             "NAME is the server's locator (root, root/site, ...). Without an upstream the server is a\n"
             "root: messages for addresses outside its subtree are dead-lettered and bounced.\n");
     exit(2);
@@ -856,6 +1099,11 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--block")) opt_block_ms = atoi(v);
         else if (!strcmp(a, "--lock-ttl")) opt_lock_ttl = atoll(v);
         else if (!strcmp(a, "--link-max-len")) opt_link_max = atoll(v);
+        else if (!strcmp(a, "--sweep-interval")) opt_sweep_ms = atoll(v);
+        else if (!strcmp(a, "--retention")) opt_retention = atoll(v);
+        else if (!strcmp(a, "--expire-margin")) opt_expire_margin = atoll(v);
+        else if (!strcmp(a, "--alert-age")) opt_alert_age = atoll(v);
+        else if (!strcmp(a, "--mem-alert-pct")) opt_mem_alert_pct = atoi(v);
         else usage();
     }
     if (!opt_id || !*opt_id || strchr(opt_id, ',') || opt_id[0] == '/' || opt_id[strlen(opt_id) - 1] == '/') usage();
@@ -885,8 +1133,9 @@ int main(int argc, char **argv) {
     free(lock);
     logmsg("started (%s)", up_ep.host || up_ep.sock ? "with upstream" : "root");
 
-    pthread_t tl, ti, tu, td;
+    pthread_t tl, ti, tu, td, ts;
     pthread_create(&tl, NULL, lock_main, lc);
+    pthread_create(&ts, NULL, sweep_main, NULL);
     pthread_create(&ti, NULL, inbox_main, NULL);
     link_t up = {"uplink", &local_ep, &up_ep, key("outbox", NULL)};
     link_t down = {"downlink", &up_ep, &local_ep, key("down:", opt_id)};

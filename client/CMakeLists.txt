@@ -89,7 +89,8 @@ set_target_properties(mailbox-probe PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE
 
 # valkey-router: the routing process of a mailbox server (design-docs/hierarchical-routing.md),
 # a client of its own server and of its upstream, linked against the installable libvalkey.
-add_executable(valkey-router "${CMAKE_CURRENT_SOURCE_DIR}/router/valkey-router.c")
+add_executable(valkey-router "${CMAKE_CURRENT_SOURCE_DIR}/router/valkey-router.c"
+                             "${CMAKE_CURRENT_SOURCE_DIR}/../common/src/siphash.c")
 add_dependencies(valkey-router libvalkey_embedded)
 target_include_directories(valkey-router PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/deps/libvalkey/include")
 target_link_libraries(valkey-router PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/libvalkey/libvalkey.a" Threads::Threads

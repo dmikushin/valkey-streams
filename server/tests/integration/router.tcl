@@ -381,3 +381,90 @@ start_server [list overrides $aof_overrides] {
 }
 }
 }
+
+# The sweep, with every period shortened: dedup horizon 3 s, link entries
+# expire at 3 s - 1 s, history kept 2 s, alerts after 0.5 s.
+set ::sweep_args {--sweep-interval 200 --dedup-ttl 3000 --expire-margin 1000 --retention 2000 --alert-age 500 --mem-alert-pct 1}
+
+start_server [list tags {"router external:skip"} overrides $aof_overrides] {
+start_server [list overrides $aof_overrides] {
+    set ::router_ids {0 r/d -1 r}
+    foreach level {0 -1} { r $level select 0 }
+    r -1 set child:r/d 1
+    r -1 set sub:r/bob 1
+    r set sub:r/d/alice 1
+    r config set maxmemory 100mb
+    set ru [router_start -1 {} $::sweep_args]
+    set rd [router_start 0 -1 $::sweep_args]
+
+    test {Sweep: a link entry older than the dedup horizon minus the margin expires and is bounced} {
+        catch {r -1 shutdown}
+        mailbox_send 0 e1 r/bob r/d/alice x
+        wait_for_condition 50 100 {[r xlen outbox] == 1} else { fail "e1 not queued" }
+        wait_for_condition 60 100 {
+            [count_mids 0 dead e1] == 1 && [count_field 0 mbox:r/d/alice e1 orig_mid] == 1
+        } else {
+            fail "e1 not expired and bounced"
+        }
+        assert_equal expired [field_of 0 dead e1 reason]
+        assert_equal 0 [r xlen outbox]
+        assert_match "*ALERT *outbox: oldest entry is*" [exec cat [lindex $rd 1]]
+        restart_server -1 true false
+        r -1 select 0
+    }
+
+    test {Sweep: an unleased mailbox with unread entries is woken again on every sweep} {
+        r del wake
+        r xadd mbox:r/d/alice * mid w1 to r/d/alice from r/bob body x
+        wait_for_condition 50 100 {
+            [count_field 0 wake sweep reason] >= 2
+        } else {
+            fail "no repeated sweep wake"
+        }
+        r set lease:r/d/alice agent px 60000
+        after 500
+        set last [lindex [lindex [r xrevrange wake + - count 1] 0] 0]
+        after 1000
+        assert_equal {} [r xrange wake ($last +]
+        r del lease:r/d/alice
+    }
+
+    test {Sweep: history older than the retention is trimmed, orphaned mailboxes are removed} {
+        r xadd mbox:r/d/alice * mid old1 to r/d/alice from r/bob body x
+        r xadd mbox:r/d/gone * mid old2 to r/d/gone from r/bob body x
+        r xadd dead * mid old3 reason test
+        wait_for_condition 60 100 {
+            [count_mids 0 mbox:r/d/alice old1] == 0 && [r exists mbox:r/d/gone] == 0 && [count_mids 0 dead old3] == 0
+        } else {
+            fail "retention not applied"
+        }
+        # A registered address keeps its (now empty) mailbox and its groups.
+        assert_equal 1 [r exists sub:r/d/alice]
+    }
+
+    test {Sweep: a registration expires with its lease, then mail for it bounces} {
+        # The client protocol registers with PX = retention and refreshes it
+        # with every lease renewal; nothing renews this one.
+        r set sub:r/d/tmp agent-tmp px 300
+        after 500
+        mailbox_send 0 t1 r/d/tmp r/d/alice x
+        wait_for_condition 50 100 {
+            [count_mids 0 dead t1] == 1
+        } else {
+            fail "t1 not dead-lettered"
+        }
+        assert_equal unknown [field_of 0 dead t1 reason]
+    }
+
+    test {Sweep: memory above the alert threshold is reported} {
+        wait_for_condition 50 100 {
+            [string match "*ALERT used_memory*of maxmemory*" [exec cat [lindex $rd 1]]]
+        } else {
+            fail "no memory alert"
+        }
+    }
+
+    router_stop $rd
+    router_stop $ru
+}
+}
