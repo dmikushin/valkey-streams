@@ -224,13 +224,35 @@ keys, another child's `down:` stream and FLUSHALL. A `/` in the user name is
 fine.
 
 The router reads passwords from files (`--pass-file`, `--upstream-pass-file`),
-never from the command line. Links run over WireGuard (decision A5): the
-static build has no TLS.
+never from the command line.
 
+Transport (decision A5): a link is a plain TCP connection through an SSH
+local forward from the site to the root host, supervised by systemd like the
+operator's other forwards (an OpenSSH `-N -L` unit, or autossh). The link's
+confidentiality and the protection of the ACL password, which RESP sends in
+cleartext, are SSH's; the per-link ACL user is the authentication on top of
+it. There is no TLS in valkey (the static build has none) and no other
+network configuration. Topology for now is flat: the root runs on the host
+that is reachable (oracle), every other machine is a direct site under it;
+a deeper level needs an intermediate server that its children can reach.
+
+    # on the site, e.g. a unit running:
+    ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:16390:127.0.0.1:6390 oracle
     valkey-router --id r/site --socket /run/valkey-streams/valkey.sock \
         --pass-file /etc/valkey-streams/router.pass \
-        --upstream-host <parent wg address> --upstream-port 6390 \
+        --upstream-host 127.0.0.1 --upstream-port 16390 \
         --upstream-user link-r/site --upstream-pass-file <f>
+
+Tested over such a forward from this workstation to a throwaway root on
+oracle (port 26811, not the deployed instance) with the restricted user
+`link-r/laptop`: 200 messages up and 200 down, 0 lost, 0 duplicated;
+p50 / p95 / p99 70 / 96 / 189 ms up and 77 / 89 / 130 ms down at a PING
+round trip of 7.6 ms through the forward (a message costs a few round trips
+on the link plus the fsyncs on both sides); NOPERM for XRANGE on a mailbox,
+GET of `sub:`, another child's `down:` stream, FLUSHALL and ACL WHOAMI over
+the forward; with the forward killed, 50 messages were accepted locally,
+waited in `outbox`, and all 50 arrived once within seconds after the forward
+was restarted.
 
 ## Decisions (review panel)
 
@@ -242,18 +264,19 @@ static build has no TLS.
   sweep).
 - A3: bounces into the sender's mailbox, built with down-routing, never
   bounced. Implemented.
-- A4: the router stays a separate process. A5: links over WireGuard (not yet
-  set up between hosts).
+- A4: the router stays a separate process. A5: links over an SSH local
+  forward supervised by systemd; no WireGuard, no multiplexing on another
+  port, no TLS in valkey. Tested (section 9).
 - A6: no end-to-end receipt, given bounces and a periodic wake sweep of
   unleased mailboxes with pending entries. Implemented (the sweep).
 - Required before more is deployed: retention (done), garbage collection of
   `sub:` tied to lease and wake state (done: registration TTL renewed with
   the lease, orphaned mailboxes removed), per-recipient keys for fan-out
   (done), a per-link cap (done), a memory budget check (done, does not fit:
-  see below), the restricted link user (done) and WireGuard links tested,
+  see below), the restricted link user over an SSH forward (done),
   ASan/valgrind (ASan and UBSan done; valgrind does not run on the build
   host), a run on oracle (done: three servers on separate ports, not the
-  deployed instance), hop latency (done, section 8). WireGuard is open.
+  deployed instance), hop latency (done, section 8).
 
 ## Open questions
 
