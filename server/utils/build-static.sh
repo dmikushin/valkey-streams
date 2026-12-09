@@ -34,7 +34,7 @@ git -C "$src_dir" archive --format=tar HEAD | docker run --rm -i \
     -e "BUILD_UID=$uid" \
     -e "BUILD_GID=$gid" \
     alpine:3.21 sh -ec '
-        apk add --no-cache build-base cmake linux-headers perl su-exec >/dev/null
+        apk add --no-cache build-base cmake linux-headers perl python3 su-exec >/dev/null
         mkdir /tmp/src
         tar -x -C /tmp/src
         chown -R "$BUILD_UID:$BUILD_GID" /tmp/src /build
