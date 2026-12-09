@@ -34,14 +34,16 @@ static const char *opt_id = NULL;
 static const char *P = "";
 static endpoint_t local_ep = {"127.0.0.1", 6379, NULL, NULL, NULL};
 static endpoint_t up_ep = {NULL, 6379, NULL, NULL, NULL};
-static long long opt_dedup_ttl = 7LL * 24 * 3600 * 1000;
+/* Transport dedup window (fwd: keys): it only has to cover link retries,
+ * flaps and restarts; recipients deduplicate by mid beyond it (A2). */
+static long long opt_dedup_ttl = 3600 * 1000;
 static int opt_max_hops = 16;
 static int opt_block_ms = 1000;
 static long long opt_lock_ttl = 10000;
 static long long opt_link_max = 20000; /* entries in a link stream (outbox, down:<child>, inbox) */
 static long long opt_sweep_ms = 60000;               /* period of the sweep */
 static long long opt_retention = 7LL * 24 * 3600 * 1000; /* history kept in mbox:, dead, wake */
-static long long opt_expire_margin = 3600 * 1000;    /* link entries expire at dedup horizon minus this */
+static long long opt_expire_margin = 3600 * 1000;    /* link entries expire at retention minus this */
 static long long opt_alert_age = 3600 * 1000;        /* alert when the oldest link entry is older */
 static int opt_mem_alert_pct = 80;                   /* alert when used_memory reaches this % of maxmemory */
 static char lock_token[128];
@@ -906,13 +908,14 @@ static void alert(long long *last, const char *fmt, ...) {
     logmsg("ALERT %s", msg);
 }
 
-/* A2: entries of a link stream older than the dedup horizon minus a margin
- * are no longer safe to resend (their fwd: key on the far side may be gone):
- * dead-letter them with reason expired and bounce them. Also raise an alert
- * when the oldest entry is older than --alert-age. */
+/* A2: an entry that has waited in a link stream for the retention minus a
+ * margin is not going to be delivered within the time its mailbox would
+ * keep it: dead-letter it with reason expired and bounce it. (A copy resent
+ * after the 1-hour fwd: window may arrive twice; recipients drop it by mid.)
+ * Also raise an alert when the oldest entry is older than --alert-age. */
 static void sweep_link(valkeyContext *c, const char *stream, void *arg) {
     (void)arg;
-    long long cutoff = now_ms() - (opt_dedup_ttl - opt_expire_margin);
+    long long cutoff = now_ms() - (opt_retention - opt_expire_margin);
     for (;;) {
         valkeyReply *r = valkeyCommand(c, "XRANGE %s - (%lld-0 COUNT 100", stream, cutoff);
         if (!r) return;

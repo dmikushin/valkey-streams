@@ -11,9 +11,11 @@
  *
  * Data model (prefix P, default "probe:"):
  *   P mbox:<addr>   stream, one per address; fields mid, from, body, sent_us
- *   P dedup:<to>:<mid>  idempotency key per recipient, SET NX PX
+ *   P dedup:<digest> idempotency key per recipient, SET NX PX 1 hour; the
+ *                   digest is 16 bytes of SipHash-2-4 over to NUL mid
  *                   (design-docs/hierarchical-routing.md: a mid fanned out to
- *                   several recipients must reach each of them)
+ *                   several recipients must reach each of them; 74.8 instead
+ *                   of 122.8 bytes of memory per key)
  *   P lease:<addr>  owner token, SET NX PX / renew SET PX IFEQ / DELIFEQ
  *   P wake          stream of addresses that got mail while unleased
  *
@@ -144,7 +146,8 @@ static void cleanup(valkeyContext *c) {
         valkeyReply *r = cmd(c, "SCAN %s MATCH %s COUNT 1000", cursor, pattern);
         snprintf(cursor, sizeof(cursor), "%s", r->element[0]->str);
         valkeyReply *keys = r->element[1];
-        for (size_t i = 0; i < keys->elements; i++) freeReplyObject(cmd(c, "UNLINK %s", keys->element[i]->str));
+        for (size_t i = 0; i < keys->elements; i++) /* binary-safe: dedup keys hold a digest */
+            freeReplyObject(cmd(c, "UNLINK %b", keys->element[i]->str, keys->element[i]->len));
         freeReplyObject(r);
     } while (strcmp(cursor, "0"));
 }
@@ -157,15 +160,35 @@ static void group_create(valkeyContext *c, const char *key, const char *group, c
 enum { SENT, DUPLICATE };
 static long send_retries = 0;
 
+/* SipHash-2-4, from common/src/siphash.c (compiled into this program). */
+uint64_t siphash(const uint8_t *in, const size_t inlen, const uint8_t *k);
+
+/* P "dedup:" + 16-byte digest of addr NUL mid; returns the key length. */
+static size_t dedup_key(char *out, size_t cap, const char *addr, const char *mid) {
+    static const uint8_t k1[16] = {'v', 'a', 'l', 'k', 'e', 'y', '-', 's', 't', 'r', 'e', 'a', 'm', 's', '-', '1'};
+    static const uint8_t k2[16] = {'v', 'a', 'l', 'k', 'e', 'y', '-', 's', 't', 'r', 'e', 'a', 'm', 's', '-', '2'};
+    uint8_t in[512];
+    size_t al = strlen(addr), ml = strlen(mid), pl = strlen(P);
+    if (al + 1 + ml > sizeof(in) || pl + 6 + 16 > cap) die("address or mid too long");
+    memcpy(in, addr, al);
+    in[al] = 0;
+    memcpy(in + al + 1, mid, ml);
+    uint64_t h[2] = {siphash(in, al + 1 + ml, k1), siphash(in, al + 1 + ml, k2)};
+    memcpy(out, P, pl);
+    memcpy(out + pl, "dedup:", 6);
+    memcpy(out + pl + 6, h, 16);
+    return pl + 6 + 16;
+}
+
 static int mail_send(valkeyContext *c, const char *addr, const char *mid, int64_t *sent_at, int *woke) {
     char mbox[256], dedup[256], lease[256], wake[256];
     snprintf(mbox, sizeof(mbox), "%smbox:%s", P, addr);
-    snprintf(dedup, sizeof(dedup), "%sdedup:%s:%s", P, addr, mid);
+    size_t dlen = dedup_key(dedup, sizeof(dedup), addr, mid);
     snprintf(lease, sizeof(lease), "%slease:%s", P, addr);
     snprintf(wake, sizeof(wake), "%swake", P);
     for (;;) {
-        append(c, "WATCH %s %s", dedup, lease);
-        append(c, "GET %s", dedup);
+        append(c, "WATCH %b %s", dedup, dlen, lease);
+        append(c, "GET %b", dedup, dlen);
         append(c, "EXISTS %s", lease);
         expect_ok(getreply(c), "WATCH");
         valkeyReply *g = getreply(c);
@@ -182,7 +205,7 @@ static int mail_send(valkeyContext *c, const char *addr, const char *mid, int64_
         int64_t t = now_us();
         snprintf(ts, sizeof(ts), "%" PRId64, t);
         append(c, "MULTI");
-        append(c, "SET %s 1 NX PX 600000", dedup);
+        append(c, "SET %b 1 NX PX 3600000", dedup, dlen);
         append(c, "XADD %s * mid %s from probe body hello-%s sent_us %s", mbox, mid, mid, ts);
         if (!leased) append(c, "XADD %s * addr %s", wake, addr);
         append(c, "EXEC");

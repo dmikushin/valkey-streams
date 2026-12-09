@@ -83,7 +83,8 @@ install(CODE "execute_process(COMMAND \"${CMAKE_COMMAND}\" --install \"${CMAKE_C
 # redelivery, leases, wake queue, long-poll latency), linked like an embedder
 # against the installable libvalkey built above.
 find_package(Threads REQUIRED)
-add_executable(mailbox-probe "${CMAKE_CURRENT_SOURCE_DIR}/examples/mailbox-probe.c")
+add_executable(mailbox-probe "${CMAKE_CURRENT_SOURCE_DIR}/examples/mailbox-probe.c"
+                             "${CMAKE_CURRENT_SOURCE_DIR}/../common/src/siphash.c")
 add_dependencies(mailbox-probe libvalkey_embedded)
 target_include_directories(mailbox-probe PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/deps/libvalkey/include")
 target_link_libraries(mailbox-probe PRIVATE "${LIBVALKEY_EMBEDDED_LIB}" Threads::Threads

@@ -32,7 +32,9 @@ proc router_stop {router {sig TERM}} {
 # The client send protocol of the design, on the server at `level`: a local
 # leaf with a registration goes straight into its mailbox (plus a wake entry
 # when unleased), anything else into the router's inbox; the idempotency key
-# is per recipient.
+# is per recipient and lives one hour. (The client library keys it by a
+# 16-byte digest of to and mid, see mailbox-probe.c; the server does not care
+# which form a client uses, so the test keeps the readable one.)
 proc mailbox_send {level mid to from body} {
     set id [dict get $::router_ids $level]
     set leaf [expr {[string match "$id/*" $to] && [string first / [string range $to [string length $id/] end]] < 0}]
@@ -45,7 +47,7 @@ proc mailbox_send {level mid to from body} {
         set local [expr {$leaf && [r $level exists sub:$to]}]
         set leased [r $level exists lease:$to]
         r $level multi
-        r $level set dedup:$to:$mid 1 nx px 600000
+        r $level set dedup:$to:$mid 1 nx px 3600000
         if {$local} {
             r $level xadd mbox:$to * mid $mid to $to from $from body $body
             if {!$leased} { r $level xadd wake * addr $to }
@@ -382,9 +384,9 @@ start_server [list overrides $aof_overrides] {
 }
 }
 
-# The sweep, with every period shortened: dedup horizon 3 s, link entries
-# expire at 3 s - 1 s, history kept 2 s, alerts after 0.5 s.
-set ::sweep_args {--sweep-interval 200 --dedup-ttl 3000 --expire-margin 1000 --retention 2000 --alert-age 500 --mem-alert-pct 1}
+# The sweep, with every period shortened: history kept 2 s, link entries
+# expire at 2 s - 1 s, alerts after 0.5 s.
+set ::sweep_args {--sweep-interval 200 --expire-margin 1000 --retention 2000 --alert-age 500 --mem-alert-pct 1}
 
 start_server [list tags {"router external:skip"} overrides $aof_overrides] {
 start_server [list overrides $aof_overrides] {
@@ -398,7 +400,7 @@ start_server [list overrides $aof_overrides] {
     set ru [router_start -1 {} $::sweep_args]
     set rd [router_start 0 -1 $::sweep_args]
 
-    test {Sweep: a link entry older than the dedup horizon minus the margin expires and is bounced} {
+    test {Sweep: a link entry older than the retention minus the margin expires and is bounced} {
         catch {r -1 shutdown}
         mailbox_send 0 e1 r/bob r/d/alice x
         wait_for_condition 50 100 {[r xlen outbox] == 1} else { fail "e1 not queued" }
@@ -511,3 +513,4 @@ start_server [list overrides $aof_overrides] {
     router_stop $ru
 }
 }
+

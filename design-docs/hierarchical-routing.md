@@ -34,8 +34,8 @@ acknowledged.
 | `down:<child>` | stream | the link down: messages for the child server `<child>`, consumed by the child's router |
 | `child:<child>` | string | `<child>` is a registered child server of this server |
 | `dead` | stream | messages this server refused, with `reason` and `at` |
-| `dedup:<to>:<mid>` | string | idempotency key of a send by a client of this server, PX = the dedup horizon |
-| `fwd:<digest>` | string | idempotency key of a forwarded copy accepted into this server's `inbox`, PX = the dedup horizon; the digest is 16 bytes of SipHash-2-4 over `<to>` NUL `<mid>` (see "Memory budget") |
+| `dedup:<digest>` | string | idempotency key of a send by a client of this server, PX 1 hour |
+| `fwd:<digest>` | string | idempotency key of a forwarded copy accepted into this server's `inbox`, PX 1 hour (`--dedup-ttl`) |
 | `router-lock` | string | lease held by the single router of this server |
 
 All names take an optional common prefix. A message is a stream entry with the
@@ -43,8 +43,11 @@ fields `mid` (message id, unique per sender), `to` and `from` (locators),
 `body`, optionally `to_id` / `from_id` (the stable opaque agent ids, carried
 unchanged: the identity in transcripts and files), and, once it has passed a
 link, `path` (the ids of the routers that put it on a link, in order) and
-`hops`. Idempotency keys name the recipient because a message fanned out to
-several recipients shares its `mid`.
+`hops`. Idempotency keys cover the recipient because a message fanned out to
+several recipients shares its `mid`: `<digest>` is 16 bytes of SipHash-2-4
+over `<to>` NUL `<mid>` (keys `valkey-streams-1` and `-2`, see
+`client/examples/mailbox-probe.c` and the router), which costs 74.8 instead
+of 122.8 bytes per key ("Memory budget").
 
 ## 1. Addressing
 
@@ -66,12 +69,14 @@ its link user).
 
 Custody is transferred hop by hop; every link is at-least-once, and the
 idempotency keys suppress the copies a retry produces as long as the retry
-falls within the dedup horizon. Recipients deduplicate by `mid` as well: the
-system as a whole is at-least-once (decision A2).
+falls within their one-hour window, which covers the router's retries (backoff
+up to 5 s), link flaps and restarts. Beyond that a resend can arrive twice;
+recipients deduplicate by `mid`: the system as a whole is at-least-once
+(decision A2).
 
-- Send (client to its server): `WATCH dedup:<to>:<mid> sub:<to> lease:<to>`;
-  `GET dedup:<to>:<mid>` (present: duplicate, done); `EXISTS sub:<to>`,
-  `EXISTS lease:<to>`; `MULTI`; `SET dedup:<to>:<mid> 1 NX PX <ttl>`; for a
+- Send (client to its server): `WATCH dedup:<digest> sub:<to> lease:<to>`;
+  `GET dedup:<digest>` (present: duplicate, done); `EXISTS sub:<to>`,
+  `EXISTS lease:<to>`; `MULTI`; `SET dedup:<digest> 1 NX PX 3600000`; for a
   registered local leaf `XADD mbox:<to>` (plus `XADD wake` if unleased), else
   `XADD inbox`; `EXEC` (nil: retry). The `EXEC` reply is the client's
   acknowledgement: the message is fsynced on its first server. There is no
@@ -148,12 +153,12 @@ pending at the sending side.
 ## 6. The sweep
 
 Every `--sweep-interval` (default 60 s) the router that holds `router-lock`:
-- expires link entries (`outbox`, every `down:<child>`) older than the dedup
-  horizon minus `--expire-margin` (default 1 h): they go to `dead` with
-  reason `expired` and are bounced, because a resend after the far side's
-  `fwd:` key has expired could no longer be recognised as a duplicate. A
+- expires link entries (`outbox`, every `down:<child>`) older than the
+  retention minus `--expire-margin` (default 1 h): a message that has waited
+  that long on an unreachable link would not be kept by the mailbox it is
+  going to anyway; it goes to `dead` with reason `expired` and is bounced. A
   sweep can expire an entry that the link is copying at that same moment;
-  the message is then delivered and bounced (at the horizon boundary only);
+  the message is then delivered and bounced (at that boundary only);
 - logs `ALERT <stream>: oldest entry is N s old` when the oldest link entry
   is older than `--alert-age` (default 1 h), and `ALERT used_memory ...`
   when `used_memory` reaches `--mem-alert-pct` (default 80) % of
@@ -176,16 +181,27 @@ its mailbox is removed once retention has emptied it.
 ## 7. Memory budget
 
 Measured with `valkey-server` (static musl build, jemalloc), bytes of
-`used_memory` per idempotency key with `PX`, value `1`:
-- readable `dedup:r/site-01/agent-0001234:<36-char uuid>`: 122.7 B;
-- `fwd:` + 32 hex characters: 106.8 B;
-- `fwd:` + 16 binary bytes (what the router uses): 74.7 B (53.4 B without
-  `PX`).
+`used_memory` (`server/utils/measure-key-memory.py`,
+`server/utils/measure-message-memory.py`):
 
-At 300 messages per minute over a 7-day horizon one kind of key reaches
-3.02 million keys: 354 MiB readable, 216 MiB compact. A server that both
-accepts client sends and receives link copies holds both kinds. That does
-not fit `maxmemory 256mb`; see "Open questions".
+| what | bytes |
+|---|---|
+| idempotency key, readable `dedup:r/site-01/agent-0001234:<uuid>`, PX | 122.8 |
+| idempotency key, `fwd:` + 32 hex characters, PX | 106.7 |
+| idempotency key, prefix + 16 binary bytes, PX (used) | 74.8 |
+| routed message (mid, to, from, path, hops), 100-byte body | 251 |
+| routed message, 1000-byte body | 1243 |
+
+Decision: the idempotency keys live one hour (they only cover transport
+retries; recipients deduplicate by `mid`), so at 300 messages per minute a
+kind of key holds 18 000 keys, about 1.3 MiB. The messages themselves are the
+budget: 7 days of retention at 300 messages per minute is 3.02 million
+messages, 723 MiB with 100-byte bodies, 3.5 GiB with 1000-byte bodies, far
+above `maxmemory 256mb` (and the unit's `MemoryMax=640M`). Both limits stay
+as they are for now and have to be revisited against the volume actually
+measured on the root, not against the key sizes; the `used_memory` alert at
+80 % is the signal, and a full server refuses writes (`noeviction`) rather
+than lose messages.
 
 ## 8. Measured latency
 
@@ -258,10 +274,11 @@ was restarted.
 
 - A1: hierarchical locators route; the opaque agent id travels in `to_id` /
   `from_id`. Implemented.
-- A2: dedup horizon 7 days; at-least-once with recipient-side dedup by `mid`;
-  outbox entries older than the horizon minus a margin go to `dead` with
-  reason `expired`; alert on outbox age (about an hour). Implemented (the
-  sweep).
+- A2: at-least-once with recipient-side dedup by `mid`; transport
+  idempotency keys live one hour (revised with the memory budget, section
+  7); link entries older than the 7-day retention minus a margin go to
+  `dead` with reason `expired`; alert on link age (about an hour).
+  Implemented (the sweep).
 - A3: bounces into the sender's mailbox, built with down-routing, never
   bounced. Implemented.
 - A4: the router stays a separate process. A5: links over an SSH local
@@ -272,19 +289,13 @@ was restarted.
 - Required before more is deployed: retention (done), garbage collection of
   `sub:` tied to lease and wake state (done: registration TTL renewed with
   the lease, orphaned mailboxes removed), per-recipient keys for fan-out
-  (done), a per-link cap (done), a memory budget check (done, does not fit:
-  see below), the restricted link user over an SSH forward (done),
+  (done), a per-link cap (done), a memory budget check (done: keys live one
+  hour; message retention is the budget, section 7), the restricted link user over an SSH forward (done),
   ASan/valgrind (ASan and UBSan done; valgrind does not run on the build
   host), a run on oracle (done: three servers on separate ports, not the
   deployed instance), hop latency (done, section 8).
 
 ## Open questions
 
-1. Memory budget. 3 million keys per kind at 300 messages/min over 7 days is
-   216 MiB with compact keys, twice that on a server holding both kinds,
-   against `maxmemory 256mb`. Options: (a) give client `dedup:` keys a short
-   TTL (they only have to cover a client's own retry window, e.g. 1 hour)
-   and keep 7 days for `fwd:`; (b) raise `maxmemory` (oracle has 952 MB of
-   RAM and already swaps); (c) a shorter horizon for `fwd:` with link expiry
-   following it. Recommendation: (a), plus compact client keys by the same
-   digest in the client library.
+1. `maxmemory` / `MemoryMax` against the message volume and body sizes
+   measured on the root (section 7).
