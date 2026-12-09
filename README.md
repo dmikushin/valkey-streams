@@ -226,12 +226,14 @@ the server lives next to anything else on a host), use:
 Use `cmake --install build --prefix /some/other/directory` if you wish to use a
 different destination.
 
-Besides the binaries, `cmake --install` installs libvalkey for C and C++
-programs: its headers under `include/valkey`, the static `libvalkey.a` (and
-`libvalkey_tls.a` with `BUILD_TLS=yes`), its CMake package (`find_package(valkey)`)
-and its pkg-config file (`pkg-config valkey`). This is a complete build of
-libvalkey with its own sds, separate from the copy linked into `valkey-cli`,
-which shares the sds of `common/`.
+libvalkey is added to the build once, with `add_subdirectory`, and linked into
+the client programs together with the code of `common/`, whose sds it shares
+(as upstream Valkey builds it); it is not installed. A C or C++ program that
+embeds libvalkey builds the submodule on its own, which gives the complete
+library with its own sds, its CMake package and pkg-config file:
+
+    % cmake -S third_party/libvalkey -B build-libvalkey -DDISABLE_TESTS=ON [-DBUILD_SHARED_LIBS=OFF]
+    % cmake --build build-libvalkey && cmake --install build-libvalkey --prefix <dir>
 
 `cmake --install` also installs the service's configuration into
 `/etc/valkey-streams` and its systemd units into `/lib/systemd/system`

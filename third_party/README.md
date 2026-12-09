@@ -15,10 +15,10 @@ Third-party code shared by the server and the client builds.
   defrag tests (`unit/memefficiency`), commit the submodule pointer.
 * **libvalkey** - the C client library, a git submodule of
   https://github.com/dmikushin/libvalkey (branch `main` = upstream
-  valkey-io/libvalkey release 0.5.0). valkey-cli links a copy built with
-  Valkey's sds (`libvalkey-for-cli.cmake`); the libvalkey installed for C and
-  C++ programs is a complete build of the same sources with its own sds
-  (`client/CMakeLists.txt`). Update: `git -C third_party/libvalkey fetch` and
+  valkey-io/libvalkey release 0.5.0). Added once with add_subdirectory
+  (`libvalkey.cmake`) and built against Valkey's sds from `common/`, as
+  upstream Valkey does, for valkey-cli, valkey-router and mailbox-probe; not
+  installed. Embedders build the submodule on its own (README.md). Update: `git -C third_party/libvalkey fetch` and
   check out the new release, then commit the submodule pointer.
 * **linenoise** - the readline replacement of valkey-cli, unmodified upstream
   sources plus a `CMakeLists.txt`. Update by replacing `linenoise.[ch]`.

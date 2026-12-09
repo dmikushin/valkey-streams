@@ -1,9 +1,10 @@
 /* mailbox-probe: exercise the agent-mailbox usage of a valkey-streams server
  * through libvalkey and print measured numbers.
  *
- * Built by the client CMake project as bin/mailbox-probe, against the
- * installable libvalkey (the one an embedder links). By hand:
- *   cc -O2 -Wall -Wextra -std=c11 -D_GNU_SOURCE mailbox-probe.c \
+ * Built by the client CMake project as bin/mailbox-probe. By hand, against a
+ * standalone build of third_party/libvalkey installed into <prefix>, plus
+ * common/src/siphash.c:
+ *   cc -O2 -Wall -Wextra -std=c11 -D_GNU_SOURCE mailbox-probe.c siphash.c \
  *      -I<prefix>/include <prefix>/lib/libvalkey.a -lpthread -o mailbox-probe
  *
  * Usage: mailbox-probe [-h host -p port | -s socket] [-a password] ...

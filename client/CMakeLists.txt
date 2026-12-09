@@ -14,7 +14,7 @@ endif ()
 # third_party/ is shared by the server and the client. libvalkey and linenoise
 # keep their own compiler flags.
 set(VALKEY_THIRD_PARTY_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../third_party")
-include("${VALKEY_THIRD_PARTY_DIR}/libvalkey-for-cli.cmake")
+include("${VALKEY_THIRD_PARTY_DIR}/libvalkey.cmake")
 
 set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} ${VALKEY_CFLAGS}")
 message(STATUS "Client CFLAGS: ${CMAKE_C_FLAGS}")
@@ -54,53 +54,25 @@ if (BUILD_SANITIZER)
     target_link_options(valkey-cli PRIVATE ${VALKEY_SANITIZER_LDFLAGS})
 endif ()
 
-# libvalkey for C and C++ programs. The copy linked into valkey-cli shares
-# Valkey's sds and is incomplete on its own, so the installed library is a
-# separate build of the same sources with libvalkey's own CMake project and
-# defaults (its own sds), installed by libvalkey's install rules: headers,
-# static libraries, the CMake package and the pkg-config files.
-include(ExternalProject)
-# libvalkey names its debug library libvalkeyd.a (CMAKE_DEBUG_POSTFIX "d")
-set(LIBVALKEY_EMBEDDED_LIB "${CMAKE_CURRENT_BINARY_DIR}/libvalkey/libvalkey$<$<CONFIG:Debug>:d>.a")
-ExternalProject_Add(
-    libvalkey_embedded
-    SOURCE_DIR "${VALKEY_THIRD_PARTY_DIR}/libvalkey"
-    BINARY_DIR "${CMAKE_CURRENT_BINARY_DIR}/libvalkey"
-    # libvalkey asks for an old CMake policy version, which CMake reports as deprecated
-    CMAKE_ARGS -Wno-deprecated
-               -DCMAKE_C_COMPILER=${CMAKE_C_COMPILER}
-               -DCMAKE_BUILD_TYPE=${CMAKE_BUILD_TYPE}
-               -DCMAKE_INSTALL_PREFIX=${CMAKE_INSTALL_PREFIX}
-               -DCMAKE_INSTALL_LIBDIR=${CMAKE_INSTALL_LIBDIR}
-               -DBUILD_SHARED_LIBS=OFF
-               -DDISABLE_TESTS=ON
-               -DENABLE_TLS=$<IF:$<BOOL:${USE_TLS}>,ON,OFF>
-    BUILD_BYPRODUCTS "${LIBVALKEY_EMBEDDED_LIB}"
-    INSTALL_COMMAND "")
-install(CODE "execute_process(COMMAND \"${CMAKE_COMMAND}\" --install \"${CMAKE_CURRENT_BINARY_DIR}/libvalkey\"
-                                      --prefix \"\${CMAKE_INSTALL_PREFIX}\" COMMAND_ERROR_IS_FATAL ANY)"
-        COMPONENT "libvalkey")
+# Client programs on libvalkey (linked like valkey-cli: libvalkey with
+# Valkey's common code and its sds).
+find_package(Threads REQUIRED)
+set(VALKEY_CLIENT_PROGRAM_LIBS valkey::valkey valkey_common_client Threads::Threads)
 
 # mailbox-probe: end-to-end check of the mailbox usage (idempotent send, groups,
-# redelivery, leases, wake queue, long-poll latency), linked like an embedder
-# against the installable libvalkey built above.
-find_package(Threads REQUIRED)
+# redelivery, leases, wake queue, long-poll latency).
 add_executable(mailbox-probe "${CMAKE_CURRENT_SOURCE_DIR}/examples/mailbox-probe.c"
-                             "${CMAKE_CURRENT_SOURCE_DIR}/../common/src/siphash.c")
-add_dependencies(mailbox-probe libvalkey_embedded)
+                             "${CMAKE_CURRENT_SOURCE_DIR}/src/serverassert.c")
 target_include_directories(mailbox-probe PRIVATE "${VALKEY_THIRD_PARTY_DIR}/libvalkey/include")
-target_link_libraries(mailbox-probe PRIVATE "${LIBVALKEY_EMBEDDED_LIB}" Threads::Threads
-                                            ${VALKEY_CLIENT_LDFLAGS})
+target_link_libraries(mailbox-probe PRIVATE ${VALKEY_CLIENT_PROGRAM_LIBS} ${VALKEY_CLIENT_LDFLAGS})
 set_target_properties(mailbox-probe PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 
 # valkey-router: the routing process of a mailbox server (design-docs/hierarchical-routing.md),
-# a client of its own server and of its upstream, linked against the installable libvalkey.
+# a client of its own server and of its upstream.
 add_executable(valkey-router "${CMAKE_CURRENT_SOURCE_DIR}/router/valkey-router.c"
-                             "${CMAKE_CURRENT_SOURCE_DIR}/../common/src/siphash.c")
-add_dependencies(valkey-router libvalkey_embedded)
+                             "${CMAKE_CURRENT_SOURCE_DIR}/src/serverassert.c")
 target_include_directories(valkey-router PRIVATE "${VALKEY_THIRD_PARTY_DIR}/libvalkey/include")
-target_link_libraries(valkey-router PRIVATE "${LIBVALKEY_EMBEDDED_LIB}" Threads::Threads
-                                            ${VALKEY_CLIENT_LDFLAGS})
+target_link_libraries(valkey-router PRIVATE ${VALKEY_CLIENT_PROGRAM_LIBS} ${VALKEY_CLIENT_LDFLAGS})
 set_target_properties(valkey-router PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 if (BUILD_SANITIZER)
     foreach (t valkey-router mailbox-probe)
