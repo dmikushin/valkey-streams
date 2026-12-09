@@ -1,3 +1,7 @@
 [submodule "third_party/libvalkey"]
 	path = third_party/libvalkey
 	url = https://github.com/dmikushin/libvalkey.git
+[submodule "third_party/jemalloc"]
+	path = third_party/jemalloc
+	url = https://github.com/dmikushin/jemalloc.git
+	branch = dev

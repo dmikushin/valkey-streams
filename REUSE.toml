@@ -73,7 +73,7 @@ SPDX-FileCopyrightText = ["2024-present, libvalkey contributors", "2009-2022, Sa
 SPDX-License-Identifier = "BSD-3-Clause"
 
 [[annotations]]
-path = "server/deps/jemalloc/**"
+path = "third_party/jemalloc/**"
 precedence = "aggregate"
 SPDX-FileCopyrightText = ["2002-present, Jason Evans <jasone@canonware.com>", "2007-2012, Mozilla Foundation", "2009-present, Facebook, Inc.", "2024-present, Valkey contributors"]
 SPDX-License-Identifier = "BSD-2-Clause"

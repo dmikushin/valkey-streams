@@ -18,8 +18,8 @@ The repository holds two programs that share one piece of code:
   and its `valkey-check-aof` / `valkey-check-rdb` modes), `server/src/unit`
   (GoogleTest unit tests), `server/tests` (the Tcl integration suite, including
   the mailbox acceptance test `unit/type/stream-mailbox.tcl`), `server/runtest`,
-  `server/valkey.conf`, `server/utils` (install and service scripts, test
-  certificates, footprint measurement) and `server/deps` (jemalloc, its allocator).
+  `server/valkey.conf`, `server/deploy` (systemd units and Debian maintainer scripts packaged by CPack), `server/utils` (test
+  certificates, measurement and routing test-bed scripts).
 - `client/` is what talks to the server: `client/src` (`valkey-cli`),
   `client/router` (`valkey-router`) and `client/examples` (`mailbox-probe`).
 - `third_party/` is shared by both: libvalkey (git submodule; the C client
