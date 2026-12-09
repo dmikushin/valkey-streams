@@ -83,5 +83,6 @@ find_package(Threads REQUIRED)
 add_executable(mailbox-probe "${CMAKE_CURRENT_SOURCE_DIR}/examples/mailbox-probe.c")
 add_dependencies(mailbox-probe libvalkey_embedded)
 target_include_directories(mailbox-probe PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/deps/libvalkey/include")
-target_link_libraries(mailbox-probe PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/libvalkey/libvalkey.a" Threads::Threads)
+target_link_libraries(mailbox-probe PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/libvalkey/libvalkey.a" Threads::Threads
+                                            ${VALKEY_CLIENT_LDFLAGS})
 set_target_properties(mailbox-probe PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")

@@ -13,6 +13,7 @@ set(BUILD_TLS
 set(BUILD_SANITIZER
     ""
     CACHE STRING "Build with a sanitizer: address, thread, undefined")
+option(BUILD_STATIC "Link the programs with no dynamic loader and no shared libraries" OFF)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -175,6 +176,19 @@ elseif (UNIX)
     add_valkey_linker_option("-pthread")
     add_valkey_linker_option("-ldl")
     add_valkey_linker_option("-lm")
+endif ()
+
+# Fully static programs: no dynamic loader, so they run on any Linux whose
+# kernel has the syscalls used, whatever its libc. Meant for musl (musl-gcc or
+# Alpine): with glibc, ld warns that a static program still needs the shared
+# libraries of its glibc at runtime for getaddrinfo() and getgrnam(). TLS is
+# excluded because OpenSSL is linked as shared libraries; the server also drops
+# libsystemd (server/CMakeLists.txt).
+if (BUILD_STATIC)
+    if (USE_TLS)
+        message(FATAL_ERROR "BUILD_STATIC and BUILD_TLS are mutually exclusive")
+    endif ()
+    add_valkey_linker_option("-static")
 endif ()
 
 # Frame pointers and debug info are kept in release builds too, so that crash

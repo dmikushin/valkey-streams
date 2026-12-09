@@ -71,6 +71,12 @@ Build options, passed as `-D<option>=<value>` when configuring:
 - `BUILD_SANITIZER=address|thread|undefined` build with a sanitizer
 - `BUILD_SERVER=ON|OFF`, `BUILD_CLIENT=ON|OFF` build the server, the client.
   Default: both
+- `BUILD_STATIC=ON|OFF` link every program with no dynamic loader and no
+  shared libraries, so it runs on any Linux, including ones with an old glibc.
+  Meant for musl: `CC=musl-gcc cmake -B build-static -DBUILD_STATIC=ON`, or
+  without musl on the host, `server/utils/build-static.sh` builds the
+  committed tree in an Alpine container. Turns off libsystemd; cannot be
+  combined with `BUILD_TLS`. Default: `OFF`
 - `BUILD_UNIT_GTESTS=yes|no` also build the `valkey-unit-gtests` executable;
   needs GoogleTest and GoogleMock installed. Default: `no`
 - `USE_SYSTEMD=yes|no` systemd supervision support. Default: used when
