@@ -192,14 +192,6 @@ dictType rdbAuxFieldDictType = {
 
 dict *rdbAuxFields = NULL;
 
-int rdbRegisterAuxField(char *auxfield, rdbAuxFieldEncoder encoder, rdbAuxFieldDecoder decoder) {
-    if (rdbAuxFields == NULL) rdbAuxFields = dictCreate(&rdbAuxFieldDictType);
-    rdbAuxFieldCodec *codec = zmalloc(sizeof(rdbAuxFieldCodec));
-    codec->encoder = encoder;
-    codec->decoder = decoder;
-    return dictAdd(rdbAuxFields, sdsnew(auxfield), (void *)codec) == DICT_OK ? C_OK : C_ERR;
-}
-
 ssize_t rdbWriteRaw(rio *rdb, void *p, size_t len) {
     if (rdb && rioWrite(rdb, p, len) == 0) return -1;
     return len;
@@ -671,15 +663,6 @@ int rdbGetObjectType(robj *o) {
     case OBJ_STREAM: return RDB_TYPE_STREAM_LISTPACKS_3;
     default: serverPanic("Unknown object type");
     }
-}
-
-/* Use rdbLoadType() to load a TYPE in RDB format, but returns -1 if the
- * type is not specifically a valid Object Type. */
-int rdbLoadObjectType(rio *rdb) {
-    int type;
-    if ((type = rdbLoadType(rdb)) == -1) return -1;
-    if (!rdbIsObjectType(type)) return -1;
-    return type;
 }
 
 /* This helper function serializes a consumer group Pending Entries List (PEL)

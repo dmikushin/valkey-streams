@@ -17,7 +17,6 @@ extern hashtableType commandSetType;
 extern dictType keylistDictType;
 void bgIteration_feedIterators(void);
 void createSharedObjects(void);
-void hashtableDump(hashtable *ht);
 void bgIteration_unitTestDisableCloning(void);
 void bgIteration_unitTestEnableCloning(int item_bytes, int pool_bytes);
 static size_t mockHashtableScan(hashtable *ht, size_t cursor, hashtableScanFunction fn, void *privdata);

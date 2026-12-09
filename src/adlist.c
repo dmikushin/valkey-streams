@@ -79,12 +79,6 @@ void listRelease(list *list) {
     zfree(list);
 }
 
-/* Just like listRelease, but takes the list as a (void *).
- * Useful as generic free callback. */
-void listReleaseVoid(void *l) {
-    listRelease((list *)l);
-}
-
 /* Add a new node to the list, to head, containing the specified 'value'
  * pointer as value.
  *
@@ -147,34 +141,6 @@ void listLinkNodeTail(list *list, listNode *node) {
     list->len++;
 }
 
-list *listInsertNode(list *list, listNode *old_node, void *value, int after) {
-    listNode *node;
-
-    if ((node = zmalloc(sizeof(*node))) == NULL) return NULL;
-    node->value = value;
-    if (after) {
-        node->prev = old_node;
-        node->next = old_node->next;
-        if (list->tail == old_node) {
-            list->tail = node;
-        }
-    } else {
-        node->next = old_node;
-        node->prev = old_node->prev;
-        if (list->head == old_node) {
-            list->head = node;
-        }
-    }
-    if (node->prev != NULL) {
-        node->prev->next = node;
-    }
-    if (node->next != NULL) {
-        node->next->prev = node;
-    }
-    list->len++;
-    return list;
-}
-
 /* Remove the specified node from the specified list.
  * The node is freed. If free callback is provided the value is freed as well.
  *
@@ -211,27 +177,6 @@ void listUnlinkNode(list *list, listNode *node) {
     node->prev = NULL;
 
     list->len--;
-}
-
-/* Returns a list iterator 'iter'. After the initialization every
- * call to listNext() will return the next element of the list.
- *
- * This function can't fail. */
-listIter *listGetIterator(list *list, int direction) {
-    listIter *iter;
-
-    if ((iter = zmalloc(sizeof(*iter))) == NULL) return NULL;
-    if (direction == AL_START_HEAD)
-        iter->next = list->head;
-    else
-        iter->next = list->tail;
-    iter->direction = direction;
-    return iter;
-}
-
-/* Release the iterator memory */
-void listReleaseIterator(listIter *iter) {
-    zfree(iter);
 }
 
 /* Create an iterator in the list private iterator structure */
@@ -341,40 +286,6 @@ listNode *listSearchKey(list *list, void *key) {
     return NULL;
 }
 
-/* Return the element at the specified zero-based index
- * where 0 is the head, 1 is the element next to head
- * and so on. Negative integers are used in order to count
- * from the tail, -1 is the last element, -2 the penultimate
- * and so on. If the index is out of range NULL is returned. */
-listNode *listIndex(list *list, long index) {
-    listNode *n;
-
-    if (index < 0) {
-        index = (-index) - 1;
-        n = list->tail;
-        while (index-- && n) n = n->prev;
-    } else {
-        n = list->head;
-        while (index-- && n) n = n->next;
-    }
-    return n;
-}
-
-/* Rotate the list removing the tail node and inserting it to the head. */
-void listRotateTailToHead(list *list) {
-    if (listLength(list) <= 1) return;
-
-    /* Detach current tail */
-    listNode *tail = list->tail;
-    list->tail = tail->prev;
-    list->tail->next = NULL;
-    /* Move it as head */
-    list->head->prev = tail;
-    tail->prev = NULL;
-    tail->next = list->head;
-    list->head = tail;
-}
-
 /* Rotate the list removing the head node and inserting it to the tail. */
 void listRotateHeadToTail(list *list) {
     if (listLength(list) <= 1) return;
@@ -388,26 +299,6 @@ void listRotateHeadToTail(list *list) {
     head->next = NULL;
     head->prev = list->tail;
     list->tail = head;
-}
-
-/* Add all the elements of the list 'o' at the end of the
- * list 'l'. The list 'other' remains empty but otherwise valid. */
-void listJoin(list *l, list *o) {
-    if (o->len == 0) return;
-
-    o->head->prev = l->tail;
-
-    if (l->tail)
-        l->tail->next = o->head;
-    else
-        l->head = o->head;
-
-    l->tail = o->tail;
-    l->len += o->len;
-
-    /* Setup other as an empty list. */
-    o->head = o->tail = NULL;
-    o->len = 0;
 }
 
 /* Initializes the node's value and sets its pointers

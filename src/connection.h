@@ -363,8 +363,6 @@ static inline const char *connGetInfo(connection *conn, char *buf, size_t buf_le
 }
 
 /* anet-style wrappers to conns */
-int connNonBlock(connection *conn);
-int connKeepAlive(connection *conn, int interval);
 
 /* Get cert for the secure connection */
 static inline sds connGetPeerCert(connection *conn) {
@@ -400,7 +398,6 @@ ConnectionType *connectionTypeTcp(void);
 ConnectionType *connectionTypeTls(void);
 
 /* Fast path to get Unix connection type */
-ConnectionType *connectionTypeUnix(void);
 
 /* Create an accepted connection of specified type.
  * priv is connection type specified argument */
@@ -416,7 +413,6 @@ static inline int connTypeConfigure(ConnectionType *ct, void *priv, int reconfig
 }
 
 /* Walk all the connection types and cleanup them all if possible */
-void connTypeCleanupAll(void);
 
 /* Test all the connection type has pending data or not. */
 int connTypeHasPendingData(void);

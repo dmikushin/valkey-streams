@@ -58,7 +58,7 @@ TEST_F(ValkeyStrtodTest, TestValkeyStrtodN) {
     ASSERT_EQ(errno, 0);
 }
 
-/* True if [s, s+slen) is a complete number (same consume rule as string2d / zslParseRange). */
+/* True if [s, s+slen) is a complete number. */
 static int parse_consumed(const char *s, size_t slen, char *end, int err) {
     return err == 0 && end != NULL && end == s + slen;
 }
@@ -71,8 +71,7 @@ static void expect_same_double(double a, double b) {
     EXPECT_DOUBLE_EQ(a, b);
 }
 
-/* Compare valkey_strtod / valkey_strtod_n against libc strtod.
- * string2d is the ZADD path: 9.0 also rejected leading space and NaN. */
+/* Compare valkey_strtod / valkey_strtod_n against libc strtod. */
 static void expect_matches_libc(const char *s, size_t slen) {
     char libc_buf[64];
     char *libc_end = NULL;
@@ -81,12 +80,9 @@ static void expect_matches_libc(const char *s, size_t slen) {
     double libc_val;
     double vk_val;
     double vkn_val;
-    double string2d_val = 0.0;
     int libc_ok;
     int vk_ok;
     int vkn_ok;
-    int string2d_ok;
-    int string2d_expect;
 
     ASSERT_LT(slen, sizeof(libc_buf));
     memcpy(libc_buf, s, slen);
@@ -104,9 +100,6 @@ static void expect_matches_libc(const char *s, size_t slen) {
     vkn_val = valkey_strtod_n(s, slen, &vkn_end);
     vkn_ok = parse_consumed(s, slen, vkn_end, errno);
 
-    string2d_ok = string2d(s, slen, &string2d_val);
-    string2d_expect = libc_ok && slen > 0 && !isspace((unsigned char)s[0]) && !isnan(libc_val);
-
     if (vk_ok != libc_ok || vkn_ok != libc_ok) {
         fprintf(stderr, "strtod oracle mismatch input='%.*s' libc=%d vk=%d vkn=%d\n",
                 (int)slen, s, libc_ok, vk_ok, vkn_ok);
@@ -114,20 +107,16 @@ static void expect_matches_libc(const char *s, size_t slen) {
 
     EXPECT_EQ(vk_ok, libc_ok);
     EXPECT_EQ(vkn_ok, libc_ok);
-    EXPECT_EQ(string2d_ok, string2d_expect);
     if (libc_ok && vk_ok) {
         expect_same_double(vk_val, libc_val);
     }
     if (libc_ok && vkn_ok) {
         expect_same_double(vkn_val, libc_val);
     }
-    if (string2d_expect && string2d_ok) {
-        expect_same_double(string2d_val, libc_val);
-    }
 }
 
 /* Hex / whitespace / inf / nan / leading-dot vs libc strtod.
- * ZADD/ZINCRBY -> string2d; closed ranges -> valkey_strtod_n. */
+ */
 TEST_F(ValkeyStrtodTest, TestHexFloat) {
     const char *inputs[] = {
         "0x10",

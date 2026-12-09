@@ -48,14 +48,6 @@ TEST_F(SdsTest, TestSds) {
     /* Strings concatenation */
     ASSERT_TRUE(sdslen(x) == 5 && memcmp(x, "fobar\0", 6) == 0);
 
-    x = sdscpy(x, "a");
-    /* sdscpy() against an originally longer string */
-    ASSERT_TRUE(sdslen(x) == 1 && memcmp(x, "a\0", 2) == 0);
-
-    x = sdscpy(x, "xyzxxxxxxxxxxyyyyyyyyyykkkkkkkkkk");
-    /* sdscpy() against an originally shorter string */
-    ASSERT_TRUE(sdslen(x) == 33 && memcmp(x, "xyzxxxxxxxxxxyyyyyyyyyykkkkkkkkkk\0", 33) == 0);
-
     sdsfree(x);
     x = sdscatprintf(sdsempty(), "%d", 123);
     /* sdscatprintf() seems working in the base case */

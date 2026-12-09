@@ -200,10 +200,6 @@ void aeDeleteEventLoop(aeEventLoop *eventLoop) {
     zfree(eventLoop);
 }
 
-void aeStop(aeEventLoop *eventLoop) {
-    eventLoop->stop = 1;
-}
-
 int aeCreateFileEvent(aeEventLoop *eventLoop, int fd, int mask, aeFileProc *proc, void *clientData) {
     AE_LOCK(eventLoop);
     int ret = AE_ERR;
@@ -457,17 +453,6 @@ static int processTimeEvents(aeEventLoop *eventLoop) {
     return processed;
 }
 
-/* This function provides direct access to the aeApiPoll call.
- * It is intended to be called from a custom poll function.*/
-int aePoll(aeEventLoop *eventLoop, struct timeval *tvp) {
-    AE_LOCK(eventLoop);
-
-    int ret = aeApiPoll(eventLoop->apidata, eventLoop->fired, eventLoop->events, eventLoop->setsize, eventLoop->maxfd, tvp);
-
-    AE_UNLOCK(eventLoop);
-    return ret;
-}
-
 /* Fire the readable and/or writable event handlers for a given file descriptor,
  * respecting the AE_BARRIER flag and protecting against re-entrancy issues
  * (e.g. event loop resize or event deletion within callbacks). */
@@ -695,20 +680,6 @@ void aeSetBeforeSleepProc(aeEventLoop *eventLoop, aeBeforeSleepProc *beforesleep
 
 void aeSetAfterSleepProc(aeEventLoop *eventLoop, aeAfterSleepProc *aftersleep) {
     eventLoop->aftersleep = aftersleep;
-}
-
-/* This function allows setting a custom poll procedure to be used by the event loop.
- * The custom poll procedure, if set, will be called instead of the default aeApiPoll */
-void aeSetCustomPollProc(aeEventLoop *eventLoop, aeCustomPollProc *custompoll) {
-    eventLoop->custompoll = custompoll;
-}
-
-void aeSetPollProtect(aeEventLoop *eventLoop, int protect) {
-    if (protect) {
-        eventLoop->flags |= AE_PROTECT_POLL;
-    } else {
-        eventLoop->flags &= ~AE_PROTECT_POLL;
-    }
 }
 
 /* Actuate QoS event loop if supported: creates a secondary multiplexer state for internal

@@ -75,7 +75,7 @@ TEST_F(KvstoreTest, kvstoreAdd16Keys) {
     int didx = 0;
     kvstore *kvs0 = kvstoreCreate(&KvstoreHashtableTestType, 0, 0);
     kvstore *kvs1 = kvstoreCreate(&KvstoreHashtableTestType, 0, KVSTORE_ALLOCATE_HASHTABLES_ON_DEMAND);
-    kvstore *kvs2 = kvstoreCreate(&KvstoreHashtableTestType, 0, KVSTORE_ALLOCATE_HASHTABLES_ON_DEMAND | KVSTORE_FREE_EMPTY_HASHTABLES);
+    kvstore *kvs2 = kvstoreCreate(&KvstoreHashtableTestType, 0, KVSTORE_ALLOCATE_HASHTABLES_ON_DEMAND);
 
     for (i = 0; i < 16; i++) {
         ASSERT_TRUE(kvstoreHashtableAdd(kvs0, didx, stringFromInt(i)));
@@ -133,92 +133,8 @@ TEST_F(KvstoreTest, kvstoreIteratorRemoveAllKeysNoDeleteEmptyHashtable) {
     }
 }
 
-TEST_F(KvstoreTest, kvstoreIteratorRemoveAllKeysDeleteEmptyHashtable) {
-    int i;
-    void *key;
-    kvstoreIterator *kvs_it;
-
-    int didx = 0;
-    int curr_slot = 0;
-    kvstore *kvs2 = kvstoreCreate(&KvstoreHashtableTestType, 0, KVSTORE_ALLOCATE_HASHTABLES_ON_DEMAND | KVSTORE_FREE_EMPTY_HASHTABLES);
-
-    for (i = 0; i < 16; i++) {
-        ASSERT_TRUE(kvstoreHashtableAdd(kvs2, didx, stringFromInt(i)));
-    }
-
-    kvs_it = kvstoreIteratorInit(kvs2, HASHTABLE_ITER_SAFE);
-    while (kvstoreIteratorNext(kvs_it, &key)) {
-        curr_slot = kvstoreIteratorGetCurrentHashtableIndex(kvs_it);
-        ASSERT_TRUE(kvstoreHashtableDelete(kvs2, curr_slot, key));
-    }
-    kvstoreIteratorRelease(kvs_it);
-
-    /* Make sure the hashtable was removed from the rehashing list. */
-    while (kvstoreIncrementallyRehash(kvs2, 1000)) {
-    }
-
-    hashtable *ht = kvstoreGetHashtable(kvs2, didx);
-    ASSERT_EQ(ht, nullptr);
-    ASSERT_EQ(kvstoreHashtableSize(kvs2, didx), 0u);
-    ASSERT_EQ(kvstoreSize(kvs2), 0u);
-
-    kvstoreRelease(kvs2);
-}
-
-TEST_F(KvstoreTest, kvstoreHashtableIteratorRemoveAllKeysNoDeleteEmptyHashtable) {
-    int i;
-    void *key;
-    kvstoreHashtableIterator *kvs_di;
-
-    int didx = 0;
-    kvstore *kvs1 = kvstoreCreate(&KvstoreHashtableTestType, 0, KVSTORE_ALLOCATE_HASHTABLES_ON_DEMAND);
-
-    for (i = 0; i < 16; i++) {
-        ASSERT_TRUE(kvstoreHashtableAdd(kvs1, didx, stringFromInt(i)));
-    }
-
-    kvs_di = kvstoreGetHashtableIterator(kvs1, didx, HASHTABLE_ITER_SAFE);
-    while (kvstoreHashtableIteratorNext(kvs_di, &key)) {
-        ASSERT_TRUE(kvstoreHashtableDelete(kvs1, didx, key));
-    }
-    kvstoreReleaseHashtableIterator(kvs_di);
-
-    hashtable *ht = kvstoreGetHashtable(kvs1, didx);
-    ASSERT_NE(ht, nullptr);
-    ASSERT_EQ(kvstoreHashtableSize(kvs1, didx), 0u);
-    ASSERT_EQ(kvstoreSize(kvs1), 0u);
-
-    kvstoreRelease(kvs1);
-}
-
-TEST_F(KvstoreTest, kvstoreHashtableIteratorRemoveAllKeysDeleteEmptyHashtable) {
-    int i;
-    void *key;
-    kvstoreHashtableIterator *kvs_di;
-
-    int didx = 0;
-    kvstore *kvs2 = kvstoreCreate(&KvstoreHashtableTestType, 0, KVSTORE_ALLOCATE_HASHTABLES_ON_DEMAND | KVSTORE_FREE_EMPTY_HASHTABLES);
-
-    for (i = 0; i < 16; i++) {
-        ASSERT_TRUE(kvstoreHashtableAdd(kvs2, didx, stringFromInt(i)));
-    }
-
-    kvs_di = kvstoreGetHashtableIterator(kvs2, didx, HASHTABLE_ITER_SAFE);
-    while (kvstoreHashtableIteratorNext(kvs_di, &key)) {
-        ASSERT_TRUE(kvstoreHashtableDelete(kvs2, didx, key));
-    }
-    kvstoreReleaseHashtableIterator(kvs_di);
-
-    hashtable *ht = kvstoreGetHashtable(kvs2, didx);
-    ASSERT_EQ(ht, nullptr);
-    ASSERT_EQ(kvstoreHashtableSize(kvs2, didx), 0u);
-    ASSERT_EQ(kvstoreSize(kvs2), 0u);
-
-    kvstoreRelease(kvs2);
-}
-
 TEST_F(KvstoreTest, kvstoreHashtableExpand) {
-    kvstore *kvs = kvstoreCreate(&KvstoreHashtableTestType, 0, KVSTORE_ALLOCATE_HASHTABLES_ON_DEMAND | KVSTORE_FREE_EMPTY_HASHTABLES);
+    kvstore *kvs = kvstoreCreate(&KvstoreHashtableTestType, 0, KVSTORE_ALLOCATE_HASHTABLES_ON_DEMAND);
 
     ASSERT_EQ(kvstoreGetHashtable(kvs, 0), nullptr);
     ASSERT_TRUE(kvstoreHashtableExpand(kvs, 0, 10000));

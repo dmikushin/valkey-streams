@@ -86,19 +86,15 @@ int string2ull(const char *s, size_t slen, unsigned long long *value);
 int string2l(const char *s, size_t slen, long *value);
 int string2ull_base16_async_signal_safe(const char *src, size_t slen, unsigned long long *result_output);
 int string2ld(const char *s, size_t slen, long double *dp);
-int string2d(const char *s, size_t slen, double *dp);
 int d2string(char *buf, size_t len, double value);
-int ld2string(char *buf, size_t len, long double value, ld2string_mode mode);
 void getHashSeedFromString(unsigned char *seed_array, size_t len, const char *value, size_t value_len);
 int double2ll(double d, long long *out);
-int version2num(const char *version);
 int yesnotoi(char *s);
 sds getAbsolutePath(char *filename);
 long getTimeZone(void);
 int pathIsBaseName(char *path);
 int dirCreateIfMissing(char *dname);
 int dirExists(char *dname);
-int dirRemove(char *dname);
 int fileExist(char *filename);
 sds makePath(char *path, char *filename);
 int fsyncFileDir(const char *filename);
@@ -112,7 +108,6 @@ int snprintf_async_signal_safe(char *to, size_t n, const char *fmt, ...);
 #endif
 size_t valkey_strlcpy(char *dst, const char *src, size_t dsize);
 size_t valkey_strlcat(char *dst, const char *src, size_t dsize);
-void getRandomSeedCString(char *buff, size_t len);
 void setRandomSeedCString(char *seed_str, size_t len);
 void getRandomHexChars(char *p, size_t len);
 void getRandomBytes(unsigned char *p, size_t len);
@@ -123,6 +118,5 @@ mstime_t mstime(void);
 void writePointerWithPadding(unsigned char *buf, const void *ptr);
 sds escapeJsonString(sds s, const char *p, size_t len);
 uint64_t wangHash64(uint64_t hash);
-int bernoulliSampleHit(int percentage);
 
 #endif

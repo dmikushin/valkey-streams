@@ -190,28 +190,6 @@ TEST_F(UtilTest, TestLl2string) {
     ASSERT_TRUE(!strcmp(buf, "9223372036854775807"));
 }
 
-TEST_F(UtilTest, TestLd2string) {
-    char buf[32];
-    long double v;
-    int sz;
-
-    v = 0.0L / 0.0L;
-    sz = ld2string(buf, sizeof(buf), v, LD_STR_AUTO);
-    ASSERT_EQ(sz, 3);
-    ASSERT_TRUE(!strcmp(buf, "nan"));
-}
-
-TEST_F(UtilTest, TestVersion2num) {
-    ASSERT_EQ(version2num("7.2.5"), 0x070205);
-    ASSERT_EQ(version2num("255.255.255"), 0xffffff);
-    ASSERT_EQ(version2num("7.2.256"), -1);
-    ASSERT_EQ(version2num("7.2"), -1);
-    ASSERT_EQ(version2num("7.2.1.0"), -1);
-    ASSERT_EQ(version2num("1.-2.-3"), -1);
-    ASSERT_EQ(version2num("1.2.3-rc4"), -1);
-    ASSERT_EQ(version2num(""), -1);
-}
-
 #if defined(__linux__)
 /* Since fadvise and mincore is only supported in specific platforms like
  * Linux, we only verify the fadvise mechanism works in Linux */

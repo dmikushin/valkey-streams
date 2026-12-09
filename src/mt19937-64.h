@@ -70,16 +70,13 @@ unsigned long long genrand64_int64(void);
 
 
 /* generates a random number on [0, 2^63-1]-interval */
-long long genrand64_int63(void);
 
 /* generates a random number on [0,1]-real-interval */
-double genrand64_real1(void);
 
 /* generates a random number on [0,1)-real-interval */
 double genrand64_real2(void);
 
 /* generates a random number on (0,1)-real-interval */
-double genrand64_real3(void);
 
 /* generates a random number on (0,1]-real-interval */
 double genrand64_real4(void);

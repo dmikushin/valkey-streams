@@ -289,12 +289,6 @@ static void dbSetValue(serverDb *db, robj *key, robj **valref, int overwrite, vo
     *valref = new;
 }
 
-/* Replace an existing key with a new value, we just replace value and don't
- * emit any events */
-void dbReplaceValue(serverDb *db, robj *key, robj **valref) {
-    dbSetValue(db, key, valref, 0, NULL);
-}
-
 /* High level Set operation. This function can be used in order to set
  * a key, whatever it was existing or not, to a new object.
  *
@@ -377,50 +371,6 @@ int dbSyncDelete(serverDb *db, robj *key) {
  * the value consists of many allocations, it may be freed asynchronously. */
 int dbAsyncDelete(serverDb *db, robj *key) {
     return dbGenericDelete(db, key, 1);
-}
-
-/* This is a wrapper whose behavior depends on the server lazy free
- * configuration. Deletes the key synchronously or asynchronously. */
-int dbDelete(serverDb *db, robj *key) {
-    return dbGenericDelete(db, key, server.lazyfree_lazy_server_del);
-}
-
-/* Prepare the string object stored at 'key' to be modified destructively
- * to implement commands like SETBIT or APPEND.
- *
- * An object is usually ready to be modified unless one of the two conditions
- * are true:
- *
- * 1) The object 'o' is shared (refcount > 1), we don't want to affect
- *    other users.
- * 2) The object encoding is not "RAW".
- *
- * If the object is found in one of the above conditions (or both) by the
- * function, an unshared / not-encoded copy of the string object is stored
- * at 'key' in the specified 'db'. Otherwise, the object 'o' itself is
- * returned.
- *
- * USAGE:
- *
- * The object 'o' is what the caller already obtained by looking up 'key'
- * in 'db', the usage pattern looks like this:
- *
- * o = lookupKeyWrite(db,key);
- * if (checkType(c,o,OBJ_STRING)) return;
- * o = dbUnshareStringValue(db,key,o);
- *
- * At this point the caller is ready to modify the object, for example
- * using an sdscat() call to append some data, or anything else.
- */
-robj *dbUnshareStringValue(serverDb *db, robj *key, robj *o) {
-    serverAssert(objectGetType(o) == OBJ_STRING);
-    if (o->refcount != 1 || o->encoding != OBJ_ENCODING_RAW) {
-        robj *decoded = getDecodedObject(o);
-        o = createRawStringObject(objectGetVal(decoded), sdslen(objectGetVal(decoded)));
-        decrRefCount(decoded);
-        dbReplaceValue(db, key, &o);
-    }
-    return o;
 }
 
 /* Reset the expiry tracking state of a database.
@@ -1195,11 +1145,6 @@ robj *dbFindExpiresWithDictIndex(serverDb *db, sds key, int dict_index) {
     return existing;
 }
 
-robj *dbFindExpires(serverDb *db, sds key) {
-    int dict_index = 0;
-    return dbFindExpiresWithDictIndex(db, key, dict_index);
-}
-
 unsigned long long dbSize(serverDb *db) {
     return (db->keys) ? kvstoreSize(db->keys) : 0;
 }
@@ -1238,13 +1183,12 @@ keyReference *getKeysPrepareResult(getKeysResult *result, int numkeys) {
     return result->keys;
 }
 
-/* Returns a bitmask with all the flags found in any of the key specs of the command.
- * The 'inv' argument means we'll return a mask with all flags that are missing in at least one spec. */
-int64_t getAllKeySpecsFlags(struct serverCommand *cmd, int inv) {
+/* Returns a bitmask with all the flags found in any of the key specs of the command. */
+int64_t getAllKeySpecsFlags(struct serverCommand *cmd) {
     int64_t flags = 0;
     for (int j = 0; j < cmd->key_specs_num; j++) {
         keySpec *spec = cmd->key_specs + j;
-        flags |= inv ? ~spec->flags : spec->flags;
+        flags |= spec->flags;
     }
     return flags;
 }
@@ -1252,7 +1196,6 @@ int64_t getAllKeySpecsFlags(struct serverCommand *cmd, int inv) {
 /* Fetch the keys based of the provided key specs. Returns the number of keys found, or -1 on error.
  * There are several flags that can be used to modify how this function finds keys in a command.
  *
- * GET_KEYSPEC_INCLUDE_NOT_KEYS: Return 'fake' keys as if they were keys.
  * GET_KEYSPEC_RETURN_PARTIAL:   Skips invalid and incomplete keyspecs but returns the keys
  *                               found in other valid keyspecs.
  */
@@ -1264,10 +1207,6 @@ int getKeysUsingKeySpecs(struct serverCommand *cmd, robj **argv, int argc, int s
     for (j = 0; j < cmd->key_specs_num; j++) {
         keySpec *spec = cmd->key_specs + j;
         serverAssert(spec->begin_search_type != KSPEC_BS_INVALID);
-        /* Skip specs that represent 'fake' keys */
-        if ((spec->flags & CMD_KEY_NOT_KEY) && !(search_flags & GET_KEYSPEC_INCLUDE_NOT_KEYS)) {
-            continue;
-        }
 
         first = 0;
         if (spec->begin_search_type == KSPEC_BS_INDEX) {
@@ -1399,10 +1338,9 @@ int getKeysFromCommandWithSpecs(struct serverCommand *cmd,
                                 int argc,
                                 int search_flags,
                                 getKeysResult *result) {
-    /* The command has at least one key-spec not marked as NOT_KEY */
-    int has_keyspec = (getAllKeySpecsFlags(cmd, 1) & CMD_KEY_NOT_KEY);
+    int has_keyspec = cmd->key_specs_num > 0;
     /* The command has at least one key-spec marked as VARIABLE_FLAGS */
-    int has_varflags = (getAllKeySpecsFlags(cmd, 0) & CMD_KEY_VARIABLE_FLAGS);
+    int has_varflags = (getAllKeySpecsFlags(cmd) & CMD_KEY_VARIABLE_FLAGS);
 
     /* We prefer key-specs if there are any, and their flags are reliable. */
     if (has_keyspec && !has_varflags) {
@@ -1420,12 +1358,7 @@ int getKeysFromCommandWithSpecs(struct serverCommand *cmd,
 
 /* This function returns a sanity check if the command may have keys. */
 int doesCommandHaveKeys(struct serverCommand *cmd) {
-    /* At least one key-spec not marked as NOT_KEY means the command has real keys. */
-    if (getAllKeySpecsFlags(cmd, 1) & CMD_KEY_NOT_KEY) return 1;
-    /* If the command has getkeys_proc but all its key-specs are NOT_KEY,
-     * the proc is only used for slot routing, not for real key arguments. */
-    if (cmd->getkeys_proc && cmd->key_specs_num > 0) return 0;
-    return cmd->getkeys_proc != NULL;
+    return cmd->key_specs_num > 0 || cmd->getkeys_proc != NULL;
 }
 
 /* The base case is to use the keys position as given in the command table
@@ -1504,46 +1437,6 @@ int getKeysFromCommand(struct serverCommand *cmd, robj **argv, int argc, getKeys
 /* Free the result of getKeysFromCommand. */
 void getKeysFreeResult(getKeysResult *result) {
     if (result && result->keys != result->keysbuf) zfree(result->keys);
-}
-
-/* Helper function to extract keys from following commands:
- * COMMAND <num-keys> <key> [...] <key> [...] ... <options>
- *
- * eg:
- * MSETEX <num-keys> <key> <value> ... <key> <value> <options>
- *
- * 'keyCountOfs': num-keys index.
- * 'firstKeyOfs': firstkey index.
- * 'keyStep': the interval of each key.
- *
- * The commands using this function have a fully defined keyspec, so returning flags isn't needed. */
-static int genericGetKeys(int keyCountOfs, int firstKeyOfs, int keyStep, robj **argv, int argc, getKeysResult *result) {
-    int i, num;
-    keyReference *keys;
-
-    num = atoi(objectGetVal(argv[keyCountOfs]));
-    /* Sanity check. Don't return any key if the command is going to
-     * reply with syntax error. (no input keys). */
-    if (num < 1 || num > (argc - firstKeyOfs) / keyStep) {
-        result->numkeys = 0;
-        return 0;
-    }
-
-    keys = getKeysPrepareResult(result, num);
-    result->numkeys = num;
-
-    /* Add all key positions for argv[firstKeyOfs...n] to keys[] */
-    for (i = 0; i < num; i++) {
-        keys[i].pos = firstKeyOfs + (i * keyStep);
-        keys[i].flags = 0;
-    }
-
-    return result->numkeys;
-}
-
-int msetexGetKeys(struct serverCommand *cmd, robj **argv, int argc, getKeysResult *result) {
-    UNUSED(cmd);
-    return genericGetKeys(1, 2, 2, argv, argc, result);
 }
 
 /* XREAD [BLOCK <milliseconds>] [COUNT <count>] [GROUP <groupname> <ttl>]

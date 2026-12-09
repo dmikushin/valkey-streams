@@ -69,6 +69,5 @@ void fifoJoin(fifo *q, fifo *other);
  * Example: fifo *batch = fifoPopAll(source_q);
  *          // batch contains all items, source_q is now empty
  *          // Process batch, then fifoRelease(batch) when done */
-fifo *fifoPopAll(fifo *q);
 
 #endif

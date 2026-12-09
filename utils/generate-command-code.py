@@ -65,10 +65,6 @@ def check_command_key_specs(command):
             print("command: %s key_specs missing flags" % command.fullname())
             return False
 
-        if "NOT_KEY" in cmd_key_spec["flags"]:
-            # Like SUNSUBSCRIBE / SPUBLISH / SSUBSCRIBE
-            return True
-
     command_key_specs_index_set = set(range(len(command.key_specs)))
     command_arg_key_specs_index_set = set()
 

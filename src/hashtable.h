@@ -122,8 +122,6 @@ void hashtableSetResizePolicy(hashtableResizePolicy policy);
 hashtable *hashtableCreate(hashtableType *type);
 void hashtableRelease(hashtable *ht);
 void hashtableEmpty(hashtable *ht, void(callback)(hashtable *));
-hashtableType *hashtableGetType(hashtable *ht);
-hashtableType *hashtableSetType(hashtable *ht, hashtableType *type);
 void *hashtableMetadata(hashtable *ht);
 size_t hashtableSize(const hashtable *ht);
 size_t hashtableBuckets(hashtable *ht);
@@ -145,12 +143,10 @@ bool hashtableExpandIfNeeded(hashtable *ht);
 bool hashtableShrinkIfNeeded(hashtable *ht);
 bool hashtableRightsizeIfNeeded(hashtable *ht);
 hashtable *hashtableDefragTables(hashtable *ht, void *(*defragfn)(void *));
-void dismissHashtable(hashtable *ht);
 void hashtableSetCanAbortShrink(bool can_abort);
 
 /* Entries */
 bool hashtableFind(hashtable *ht, const void *key, void **found);
-uint32_t hashtableFindBatch(hashtable *ht, int numkeys, const void **keys, void **found_entries);
 void **hashtableFindRef(hashtable *ht, const void *key);
 bool hashtableAdd(hashtable *ht, void *entry);
 bool hashtableAddOrFind(hashtable *ht, void *entry, void **existing);
@@ -178,7 +174,6 @@ bool hashtableNext(hashtableIterator *iter, void **elemptr);
 
 /* Random entries */
 bool hashtableRandomEntry(hashtable *ht, void **found);
-bool hashtableFairRandomEntry(hashtable *ht, void **found);
 unsigned hashtableSampleEntries(hashtable *ht, void **dst, unsigned count);
 
 /* Debug & stats */
@@ -187,6 +182,5 @@ void hashtableFreeStats(hashtableStats *stats);
 void hashtableCombineStats(hashtableStats *from, hashtableStats *into);
 hashtableStats *hashtableGetStatsHt(hashtable *ht, int htidx, int full);
 size_t hashtableGetStatsMsg(char *buf, size_t bufsize, hashtableStats *stats, int full);
-void hashtableGetStats(char *buf, size_t bufsize, hashtable *ht, int full);
 
 #endif /* HASHTABLE_H */

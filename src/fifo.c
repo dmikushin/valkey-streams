@@ -346,8 +346,3 @@ void fifoJoin(fifo *q, fifo *other) {
 }
 
 
-fifo *fifoPopAll(fifo *q) {
-    fifo *newQ = zmalloc(sizeof(fifo));
-    overwriteFifoContents(newQ, q);
-    return newQ;
-}

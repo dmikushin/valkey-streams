@@ -65,7 +65,6 @@ typedef struct anetSubnet {
 
 int anetParseSubnet(char *err, const char *token, anetSubnet *subnet);
 int anetMatchIpSubnet(const char *ip, const anetSubnet *subnets, int count);
-int anetResolve(char *err, char *host, char *ipbuf, size_t ipbuf_len, int flags);
 int anetTcpServer(char *err, int port, char *bindaddr, int backlog, int mptcp);
 int anetTcp6Server(char *err, int port, char *bindaddr, int backlog, int mptcp);
 int anetUnixServer(char *err, char *path, mode_t perm, int backlog, char *group);
@@ -79,7 +78,6 @@ int anetKeepAlive(char *err, int fd, int interval);
 int anetFormatAddr(char *fmt, size_t fmt_len, char *ip, int port);
 int anetPipe(int fds[2], int read_flags, int write_flags);
 int anetSetSockMarkId(char *err, int fd, uint32_t id);
-int anetGetError(int fd);
 int anetIsFifo(char *filepath);
 int anetRetryAcceptOnError(int err);
 

@@ -15,7 +15,6 @@ typedef int(kvstoreExpandShouldSkipHashtableIndex)(int didx);
 typedef void (*kvstoreScanFunction)(void *privdata, void *entry, int didx);
 
 #define KVSTORE_ALLOCATE_HASHTABLES_ON_DEMAND (1 << 0)
-#define KVSTORE_FREE_EMPTY_HASHTABLES (1 << 1)
 
 #define KVSTORE_INDEX_NOT_FOUND (-1)
 
@@ -41,9 +40,7 @@ int kvstoreFindHashtableIndexByKeyIndex(kvstore *kvs, unsigned long target);
 int kvstoreGetFirstNonEmptyHashtableIndex(kvstore *kvs);
 int kvstoreGetNextNonEmptyHashtableIndex(kvstore *kvs, int didx);
 int kvstoreNumNonEmptyHashtables(kvstore *kvs);
-int kvstoreNumAllocatedHashtables(kvstore *kvs);
 int kvstoreNumHashtables(kvstore *kvs);
-uint64_t kvstoreGetHash(kvstore *kvs, const void *key);
 
 void kvstoreHashtableRehashingStarted(hashtable *d);
 void kvstoreHashtableRehashingCompleted(hashtable *d);
@@ -66,15 +63,10 @@ unsigned long kvstoreHashtableRehashingCount(kvstore *kvs);
 /* Specific hashtable access by hashtable-index */
 unsigned long kvstoreHashtableSize(kvstore *kvs, int didx);
 unsigned long kvstoreHashtableBuckets(kvstore *kvs, int didx);
-kvstoreHashtableIterator *kvstoreGetHashtableIterator(kvstore *kvs, int didx, uint8_t flags);
-void kvstoreReleaseHashtableIterator(kvstoreHashtableIterator *kvs_id);
-bool kvstoreHashtableIteratorNext(kvstoreHashtableIterator *kvs_di, void **next);
 bool kvstoreHashtableRandomEntry(kvstore *kvs, int didx, void **found);
-bool kvstoreHashtableFairRandomEntry(kvstore *kvs, int didx, void **found);
 unsigned int kvstoreHashtableSampleEntries(kvstore *kvs, int didx, void **dst, unsigned int count);
 bool kvstoreHashtableExpand(kvstore *kvs, int didx, unsigned long size);
 bool kvstoreHashtableTryExpand(kvstore *kvs, int didx, unsigned long size);
-void kvstoreSetIsImporting(kvstore *kvs, int didx, int is_importing);
 unsigned long kvstoreHashtableScanDefrag(kvstore *kvs,
                                          int didx,
                                          unsigned long v,

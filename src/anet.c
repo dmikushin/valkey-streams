@@ -62,14 +62,6 @@ static void anetSetError(char *err, const char *fmt, ...) {
     va_end(ap);
 }
 
-int anetGetError(int fd) {
-    int sockerr = 0;
-    socklen_t errlen = sizeof(sockerr);
-
-    if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &sockerr, &errlen) == -1) sockerr = errno;
-    return sockerr;
-}
-
 static int anetGetSocketFlags(char *err, int fd) {
     int flags;
 
@@ -282,52 +274,6 @@ static int anetSetTcpNoDelay(char *err, int fd, int val) {
 
 int anetEnableTcpNoDelay(char *err, int fd) {
     return anetSetTcpNoDelay(err, fd, 1);
-}
-
-/* Resolve the hostname "host" and set the string representation of the
- * IP address into the buffer pointed by "ipbuf".
- *
- * If flags is set to ANET_IP_ONLY the function only resolves hostnames
- * that are actually already IPv4 or IPv6 addresses. This turns the function
- * into a validating / normalizing function.
- *
- * If the flag ANET_PREFER_IPV4 is set, IPv4 is preferred over IPv6.
- * If the flag ANET_PREFER_IPV6 is set, IPv6 is preferred over IPv4.
- * */
-int anetResolve(char *err, char *host, char *ipbuf, size_t ipbuf_len, int flags) {
-    struct addrinfo hints, *info;
-    int rv;
-
-    memset(&hints, 0, sizeof(hints));
-    if (flags & ANET_IP_ONLY) hints.ai_flags = AI_NUMERICHOST;
-    hints.ai_family = AF_UNSPEC;
-    if (flags & ANET_PREFER_IPV4 && !(flags & ANET_PREFER_IPV6)) {
-        hints.ai_family = AF_INET;
-    } else if (flags & ANET_PREFER_IPV6 && !(flags & ANET_PREFER_IPV4)) {
-        hints.ai_family = AF_INET6;
-    }
-    hints.ai_socktype = SOCK_STREAM; /* specify socktype to avoid dups */
-
-    rv = getaddrinfo(host, NULL, &hints, &info);
-    if (rv != 0 && hints.ai_family != AF_UNSPEC) {
-        /* Try the other IP version. */
-        hints.ai_family = (hints.ai_family == AF_INET) ? AF_INET6 : AF_INET;
-        rv = getaddrinfo(host, NULL, &hints, &info);
-    }
-    if (rv != 0) {
-        anetSetError(err, "%s", gai_strerror(rv));
-        return ANET_ERR;
-    }
-    if (info->ai_family == AF_INET) {
-        struct sockaddr_in *sa = (struct sockaddr_in *)info->ai_addr;
-        inet_ntop(AF_INET, &(sa->sin_addr), ipbuf, ipbuf_len);
-    } else {
-        struct sockaddr_in6 *sa = (struct sockaddr_in6 *)info->ai_addr;
-        inet_ntop(AF_INET6, &(sa->sin6_addr), ipbuf, ipbuf_len);
-    }
-
-    freeaddrinfo(info);
-    return ANET_OK;
 }
 
 static int anetSetReuseAddr(char *err, int fd) {

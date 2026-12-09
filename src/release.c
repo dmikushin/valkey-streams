@@ -45,10 +45,6 @@ char *serverGitDirty(void) {
     return REDIS_GIT_DIRTY;
 }
 
-const char *serverBuildIdRaw(void) {
-    return REDIS_BUILD_ID_RAW;
-}
-
 uint64_t serverBuildId(void) {
     char *buildid = REDIS_BUILD_ID_RAW;
 

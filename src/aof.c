@@ -2103,42 +2103,6 @@ int rewriteObjectRio(rio *aof, robj *o) {
     return C_OK;
 }
 
-/* This function is currently used in slot migration to rewrite the corresponding
- * slot hashtable to rio. */
-int rewriteSlotToAppendOnlyFileRio(rio *aof, int db_num, int hashslot, size_t *key_count) {
-    long long updated_time = 0;
-
-    if (dbHasNoKeys(db_num)) return C_OK;
-
-    serverDb *db = server.db[db_num];
-    if (kvstoreHashtableSize(db->keys, hashslot) == 0) return C_OK;
-
-    /* SELECT the DB */
-    if (rewriteSelectDbRio(aof, db_num) == C_ERR) return C_ERR;
-
-    kvstoreHashtableIterator *iter = kvstoreGetHashtableIterator(db->keys, hashslot, HASHTABLE_ITER_SAFE | HASHTABLE_ITER_PREFETCH_VALUES);
-    void *next;
-    while (kvstoreHashtableIteratorNext(iter, &next)) {
-        robj *o = next;
-
-        /* Update info every 1 second (approximately).
-         * in order to avoid calling mstime() on each iteration, we will
-         * check the diff every 1024 keys */
-        if (key_count && ((*key_count)++ & 1023) == 0) {
-            long long now = mstime();
-            if (now - updated_time >= 1000) {
-                sendChildInfo(CHILD_INFO_TYPE_CURRENT_INFO, *key_count, "Slot migration");
-                updated_time = now;
-            }
-        }
-
-        if (rewriteObjectRio(aof, o) == C_ERR) return C_ERR;
-    }
-
-    kvstoreReleaseHashtableIterator(iter);
-    return C_OK;
-}
-
 int rewriteAppendOnlyFileRio(rio *aof) {
     int j;
     long key_count = 0;

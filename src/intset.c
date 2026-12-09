@@ -231,48 +231,10 @@ intset *intsetAdd(intset *is, int64_t value, uint8_t *success) {
     return is;
 }
 
-/* Delete integer from intset */
-intset *intsetRemove(intset *is, int64_t value, int *success) {
-    uint8_t valenc = _intsetValueEncoding(value);
-    uint32_t pos;
-    if (success) *success = 0;
-
-    if (valenc <= intrev32ifbe(is->encoding) && intsetSearch(is, value, &pos)) {
-        uint32_t len = intrev32ifbe(is->length);
-
-        /* We know we can delete */
-        if (success) *success = 1;
-
-        /* Overwrite value with tail and update length */
-        if (pos < (len - 1)) intsetMoveTail(is, pos + 1, pos);
-        is = intsetResize(is, len - 1);
-        is->length = intrev32ifbe(len - 1);
-    }
-    return is;
-}
-
 /* Determine whether a value belongs to this set */
 uint8_t intsetFind(intset *is, int64_t value) {
     uint8_t valenc = _intsetValueEncoding(value);
     return valenc <= intrev32ifbe(is->encoding) && intsetSearch(is, value, NULL);
-}
-
-/* Return random member */
-int64_t intsetRandom(intset *is) {
-    uint32_t len = intrev32ifbe(is->length);
-    assert(len); /* avoid division by zero on corrupt intset payload. */
-    return _intsetGet(is, rand() % len);
-}
-
-/* Return the largest member. */
-int64_t intsetMax(intset *is) {
-    uint32_t len = intrev32ifbe(is->length);
-    return _intsetGet(is, len - 1);
-}
-
-/* Return the smallest member. */
-int64_t intsetMin(intset *is) {
-    return _intsetGet(is, 0);
 }
 
 /* Get the value at the given position. When this position is
@@ -295,47 +257,6 @@ size_t intsetBlobLen(intset *is) {
     return sizeof(intset) + (size_t)intrev32ifbe(is->length) * intrev32ifbe(is->encoding);
 }
 
-/* Validate the integrity of the data structure.
- * when `deep` is 0, only the integrity of the header is validated.
- * when `deep` is 1, we make sure there are no duplicate or out of order records. */
-int intsetValidateIntegrity(const unsigned char *p, size_t size, int deep) {
-    intset *is = (intset *)p;
-    /* check that we can actually read the header. */
-    if (size < sizeof(*is)) return 0;
-
-    uint32_t encoding = intrev32ifbe(is->encoding);
-
-    size_t record_size;
-    if (encoding == INTSET_ENC_INT64) {
-        record_size = INTSET_ENC_INT64;
-    } else if (encoding == INTSET_ENC_INT32) {
-        record_size = INTSET_ENC_INT32;
-    } else if (encoding == INTSET_ENC_INT16) {
-        record_size = INTSET_ENC_INT16;
-    } else {
-        return 0;
-    }
-
-    /* check that the size matches (all records are inside the buffer). */
-    uint32_t count = intrev32ifbe(is->length);
-    if (sizeof(*is) + count * record_size != size) return 0;
-
-    /* check that the set is not empty. */
-    if (count == 0) return 0;
-
-    if (!deep) return 1;
-
-    /* check that there are no dup or out of order records. */
-    int64_t prev = _intsetGet(is, 0);
-    for (uint32_t i = 1; i < count; i++) {
-        int64_t cur = _intsetGet(is, i);
-        if (cur <= prev) return 0;
-        prev = cur;
-    }
-
-    return 1;
-}
-
 /* Free an intset */
 void intsetFree(intset *is) {
     if (is) zfree(is);
@@ -354,10 +275,6 @@ intset *intsetDup(intset *is) {
 /* Wrapper functions for gtest to access static internals. */
 uint8_t testOnlyIntsetValueEncoding(int64_t v) {
     return _intsetValueEncoding(v);
-}
-
-int64_t testOnlyIntsetGetEncoded(intset *is, int pos, uint8_t enc) {
-    return _intsetGetEncoded(is, pos, enc);
 }
 
 int64_t testOnlyIntsetGet(intset *is, int pos) {

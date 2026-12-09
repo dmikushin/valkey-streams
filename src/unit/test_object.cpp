@@ -165,33 +165,6 @@ TEST_F(ObjectTest, embedded_value) {
     decrRefCount(raw_obj);
 }
 
-TEST_F(ObjectTest, unembed_value) {
-    const char *short_value = "embedded value";
-    robj *short_val_obj = createStringObject(short_value, strlen(short_value));
-    sds key = sdsnew("embedded key");
-    long long expire = 155;
-
-    robj *obj = objectSetKeyAndExpire(short_val_obj, key, expire);
-    ASSERT_EQ(obj->encoding, (unsigned)OBJ_ENCODING_EMBSTR);
-    ASSERT_EQ(strcmp((const char *)objectGetVal(obj), short_value), 0);
-    ASSERT_EQ(sdscmp(objectGetKey(obj), key), 0);
-    ASSERT_EQ(objectGetExpire(obj), expire);
-    ASSERT_NE(objectGetVal(obj), short_value);
-
-    /* Unembed the value - it uses a separate allocation now.
-     * the other embedded data gets shifted, so check them too */
-    objectUnembedVal(obj);
-    ASSERT_EQ(obj->encoding, (unsigned)OBJ_ENCODING_RAW);
-    ASSERT_EQ(strcmp((const char *)objectGetVal(obj), short_value), 0);
-    ASSERT_EQ(sdscmp(objectGetKey(obj), key), 0);
-    ASSERT_EQ(objectGetExpire(obj), expire);
-    ASSERT_NE(objectGetVal(obj), short_value); /* different allocation, different copy */
-
-    sdsfree(key);
-    decrRefCount(obj);
-}
-
-
 TEST_F(ObjectTest, metadata_disabled) {
     robj *obj_with_key = createKeyValueObject("testkey", "value");
 

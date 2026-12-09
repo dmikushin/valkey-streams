@@ -94,28 +94,6 @@ ConnectionType *connectionTypeTls(void) {
     return ct_tls;
 }
 
-/* Cache Unix connection type, query it by string once */
-ConnectionType *connectionTypeUnix(void) {
-    static ConnectionType *ct_unix = NULL;
-
-    if (ct_unix != NULL) return ct_unix;
-
-    ct_unix = connectionByType(CONN_TYPE_UNIX);
-    return ct_unix;
-}
-
-void connTypeCleanupAll(void) {
-    ConnectionType *ct;
-    int type;
-
-    for (type = 0; type < CONN_TYPE_MAX; type++) {
-        ct = connTypes[type];
-        if (!ct) continue;
-
-        if (ct->cleanup) ct->cleanup();
-    }
-}
-
 /* walk all the connection types until has pending data */
 int connTypeHasPendingData(void) {
     ConnectionType *ct;

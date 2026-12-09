@@ -745,25 +745,6 @@ int string2ld(const char *s, size_t slen, long double *dp) {
     return 1;
 }
 
-/* Convert a string into a double. Returns 1 if the string could be parsed
- * into a (non-overflowing) double, 0 otherwise. The value will be set to
- * the parsed value when appropriate.
- *
- * Note that this function demands that the string strictly represents
- * a double: no spaces or other characters before or after the string
- * representing the number are accepted. */
-int string2d(const char *s, size_t slen, double *dp) {
-    errno = 0;
-    char *eptr;
-    *dp = valkey_strtod_n(s, slen, &eptr);
-    if (slen == 0 || isspace(((const char *)s)[0]) || (size_t)(eptr - (char *)s) != slen ||
-        (errno == ERANGE && (*dp == HUGE_VAL || *dp == -HUGE_VAL || fpclassify(*dp) == FP_ZERO)) || isnan(*dp) || errno == EINVAL) {
-        errno = 0;
-        return 0;
-    }
-    return 1;
-}
-
 /* Returns 1 if the double value can safely be represented in long long without
  * precision loss, in which case the corresponding long long is stored in the out variable. */
 int double2ll(double d, long long *out) {
@@ -831,80 +812,6 @@ int d2string(char *buf, size_t len, double value) {
     return len;
 }
 
-/* Create a string object from a long double.
- * If mode is humanfriendly it does not use exponential format and trims trailing
- * zeroes at the end (may result in loss of precision).
- * If mode is default exp format is used and the output of snprintf()
- * is not modified (may result in loss of precision).
- * If mode is hex hexadecimal format is used (no loss of precision)
- *
- * The function returns the length of the string or zero if there was not
- * enough buffer room to store it. */
-int ld2string(char *buf, size_t len, long double value, ld2string_mode mode) {
-    size_t l = 0;
-
-    if (isinf(value)) {
-        /* Libc in odd systems (Hi Solaris!) will format infinite in a
-         * different way, so better to handle it in an explicit way. */
-        if (len < 5) goto err; /* No room. 5 is "-inf\0" */
-        if (value > 0) {
-            memcpy(buf, "inf", 3);
-            l = 3;
-        } else {
-            memcpy(buf, "-inf", 4);
-            l = 4;
-        }
-    } else if (isnan(value)) {
-        /* Libc in some systems will format nan in a different way,
-         * like nan, -nan, NAN, nan(char-sequence).
-         * So we normalize it and create a single nan form in an explicit way. */
-        if (len < 4) goto err; /* No room. 4 is "nan\0" */
-        memcpy(buf, "nan", 3);
-        l = 3;
-    } else {
-        switch (mode) {
-        case LD_STR_AUTO:
-            l = snprintf(buf, len, "%.17Lg", value);
-            if (l + 1 > len) goto err;
-            ; /* No room. */
-            break;
-        case LD_STR_HEX:
-            l = snprintf(buf, len, "%La", value);
-            if (l + 1 > len) goto err; /* No room. */
-            break;
-        case LD_STR_HUMAN:
-            /* We use 17 digits precision since with 128 bit floats that precision
-             * after rounding is able to represent most small decimal numbers in a
-             * way that is "non surprising" for the user (that is, most small
-             * decimal numbers will be represented in a way that when converted
-             * back into a string are exactly the same as what the user typed.) */
-            l = snprintf(buf, len, "%.17Lf", value);
-            if (l + 1 > len) goto err; /* No room. */
-            /* Now remove trailing zeroes after the '.' */
-            if (strchr(buf, '.') != NULL) {
-                char *p = buf + l - 1;
-                while (*p == '0') {
-                    p--;
-                    l--;
-                }
-                if (*p == '.') l--;
-            }
-            if (l == 2 && buf[0] == '-' && buf[1] == '0') {
-                buf[0] = '0';
-                l = 1;
-            }
-            break;
-        default: goto err; /* Invalid mode. */
-        }
-    }
-    buf[l] = '\0';
-    return l;
-err:
-    /* force add Null termination */
-    if (len > 0) buf[0] = '\0';
-    return 0;
-}
-
 /* Populate the provided seed array by hashing the provided string with SHA256
  * and copying the first outlen bytes of the digest into the seed buffer. */
 void getHashSeedFromString(unsigned char *seed_array, size_t outlen, const char *value, size_t value_len) {
@@ -917,29 +824,6 @@ void getHashSeedFromString(unsigned char *seed_array, size_t outlen, const char 
 
     if (outlen > SHA256_BLOCK_SIZE) outlen = SHA256_BLOCK_SIZE;
     memcpy(seed_array, digest, outlen);
-}
-
-/* Parses a version string on the form "major.minor.patch" and returns an
- * integer on the form 0xMMmmpp. Returns -1 on parse error. */
-int version2num(const char *version) {
-    int v = 0, part = 0, numdots = 0;
-    const char *p = version;
-    do {
-        if (*p >= '0' && *p <= '9') {
-            part = part * 10 + (unsigned)(*p - '0');
-            if (part > 255) return -1;
-        } else if (*p == '.') {
-            if (++numdots > 2) return -1;
-            v = (v << 8) | part;
-            part = 0;
-        } else {
-            return -1;
-        }
-        p++;
-    } while (*p);
-    if (numdots != 2) return -1;
-    v = (v << 8) | part;
-    return v;
 }
 
 /* Global state. */
@@ -976,21 +860,6 @@ void setRandomSeedCString(char *seed_str, size_t len) {
         sscanf(seed_str + (i * 2), "%02hhX", &seed[i]);
     }
     seed_initialized = 1;
-}
-
-/* This function populates a char buffer with 129 bytes with the 64 bytes
- * random seed encoded as 128 hexadecimal digits and a null terminator. */
-void getRandomSeedCString(char *buff, size_t len) {
-    assert(len == (sizeof(seed) * 2 + 1));
-
-    if (!seed_initialized) {
-        initializeRandomSeed();
-    }
-
-    for (size_t i = 0; i < sizeof(seed); i++) {
-        snprintf(buff + (i * 2), 3, "%02hhX", seed[i]);
-    }
-    buff[sizeof(seed) * 2] = '\0';
 }
 
 /* Get random bytes, attempts to get an initial seed from /dev/urandom and
@@ -1201,57 +1070,6 @@ int dirCreateIfMissing(char *dname) {
             return -1;
         }
     }
-    return 0;
-}
-
-int dirRemove(char *dname) {
-    DIR *dir;
-    struct stat stat_entry;
-    struct dirent *entry;
-    char full_path[PATH_MAX + 1];
-
-    if ((dir = opendir(dname)) == NULL) {
-        return -1;
-    }
-
-    while ((entry = readdir(dir)) != NULL) {
-        if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
-
-        snprintf(full_path, sizeof(full_path), "%s/%s", dname, entry->d_name);
-
-        int fd = open(full_path, O_RDONLY | O_NONBLOCK);
-        if (fd == -1) {
-            closedir(dir);
-            return -1;
-        }
-
-        if (fstat(fd, &stat_entry) == -1) {
-            close(fd);
-            closedir(dir);
-            return -1;
-        }
-        close(fd);
-
-        if (S_ISDIR(stat_entry.st_mode) != 0) {
-            if (dirRemove(full_path) == -1) {
-                closedir(dir);
-                return -1;
-            }
-            continue;
-        }
-
-        if (unlink(full_path) != 0) {
-            closedir(dir);
-            return -1;
-        }
-    }
-
-    if (rmdir(dname) != 0) {
-        closedir(dir);
-        return -1;
-    }
-
-    closedir(dir);
     return 0;
 }
 
@@ -1577,20 +1395,3 @@ uint64_t wangHash64(uint64_t hash) {
     return hash;
 }
 
-/* Lock-free, per-thread Bernoulli sampler: advances a thread-local xorshift64*
- * PRNG and returns 1 with probability `percentage`/100, using only a multiply +
- * compare (no modulo, and no glibc rand() internal lock) so it stays cheap on
- * hot paths that call it for every event. */
-int bernoulliSampleHit(int percentage) {
-    static __thread uint64_t s = 0;
-    if (s == 0) {
-        s = (uint64_t)(uintptr_t)&s ^ 0x9E3779B97F4A7C15ULL; /* seed from stack address; multiplier from Vigna's xorshift64* paper */
-        s |= 1;                                              /* xorshift64 needs a nonzero state */
-    }
-    s ^= s >> 12;
-    s ^= s << 25;
-    s ^= s >> 27;
-    uint32_t r = (uint32_t)((s * 0x2545F4914F6CDD1DULL) >> 32); /* multiplier from Vigna's xorshift64* paper */
-    /* r/2^32 < pct/100  <=>  r*100 < pct*2^32  (no division). */
-    return (uint64_t)r * 100 < ((uint64_t)percentage << 32);
-}

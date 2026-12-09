@@ -106,12 +106,6 @@ void xorDigest(unsigned char *digest, const void *ptr, size_t len) {
     for (j = 0; j < 20; j++) digest[j] ^= hash[j];
 }
 
-void xorStringObjectDigest(unsigned char *digest, robj *o) {
-    o = getDecodedObject(o);
-    xorDigest(digest, objectGetVal(o), sdslen(objectGetVal(o)));
-    decrRefCount(o);
-}
-
 /* This function instead of just computing the SHA1 and xoring it
  * against digest, also perform the digest of "digest" itself and
  * replace the old value with the new one.

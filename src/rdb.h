@@ -187,7 +187,6 @@ long long rdbLoadMillisecondTime(rio *rdb, int rdbver);
 uint64_t rdbLoadLen(rio *rdb, int *isencoded);
 int rdbLoadLenByRef(rio *rdb, int *isencoded, uint64_t *lenptr);
 int rdbGetObjectType(robj *o);
-int rdbLoadObjectType(rio *rdb);
 int rdbLoad(char *filename, int rdbflags);
 int rdbSaveBackground(char *filename, int rdbflags);
 int rdbStartBgsave(int bgsave_type);

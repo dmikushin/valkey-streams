@@ -1341,20 +1341,6 @@ void hashtableRelease(hashtable *ht) {
     zfree(ht);
 }
 
-/* Returns the type of the hashtable. */
-hashtableType *hashtableGetType(hashtable *ht) {
-    return ht->type;
-}
-
-/* Set the hashtable type and returns the old type of the hashtable.
- * NOTE that changing the hashtable type can lead to unexpected results.
- * For example, changing the hash function can impact the ability to correctly fetch elements. */
-hashtableType *hashtableSetType(hashtable *ht, hashtableType *type) {
-    hashtableType *oldtype = ht->type;
-    ht->type = type;
-    return oldtype;
-}
-
 /* Returns a pointer to the table's metadata (userdata) section. */
 void *hashtableMetadata(hashtable *ht) {
     return &ht->metadata;
@@ -1597,14 +1583,6 @@ hashtable *hashtableDefragTables(hashtable *ht, void *(*defragfn)(void *)) {
         if (table != NULL) ht->tables[i] = table;
     }
     return ht1;
-}
-
-/* Used for releasing memory to OS to avoid unnecessary CoW. Called when we've
- * forked and memory won't be used again. See zmadvise_dontneed() */
-void dismissHashtable(hashtable *ht) {
-    for (int i = 0; i < 2; i++) {
-        zmadvise_dontneed(ht->tables[i], numBuckets(ht->bucket_exp[i]) * sizeof(bucket));
-    }
 }
 
 /* Returns true if an entry was found matching the key. Also points *found to it,
@@ -1994,37 +1972,6 @@ bool hashtableIncrementalFindGetResult(hashtableIncrementalFindState *state, voi
         assert(data->state == HASHTABLE_NOT_FOUND);
         return false;
     }
-}
-
-/* Provides batch lookup. Compared with serial single-key lookups, it can improve
- * performance by parallelizing memory accesses. Each bit in the returned bitmap
- * indicates whether the key at the same index was found. */
-uint32_t hashtableFindBatch(hashtable *ht, int numkeys, const void **keys, void **found_entries) {
-    assert(numkeys >= 0 && numkeys <= HASHTABLE_FIND_BATCH_MAX_SIZE);
-    if (numkeys == 0) return 0;
-
-    rehashStepOnReadIfNeeded(ht);
-
-    hashtableIncrementalFindState states[numkeys];
-    for (int i = 0; i < numkeys; i++) {
-        hashtableIncrementalFindInit(&states[i], ht, keys[i]);
-    }
-
-    size_t incomplete;
-    do {
-        incomplete = 0;
-        for (int i = 0; i < numkeys; i++) {
-            incomplete += hashtableIncrementalFindStep(&states[i]);
-        }
-    } while (incomplete != 0);
-
-    uint32_t result = 0;
-    for (int i = 0; i < numkeys; i++) {
-        if (hashtableIncrementalFindGetResult(&states[i], &found_entries[i])) {
-            result |= (uint32_t)1 << i;
-        }
-    }
-    return result;
 }
 
 /* --- Scan --- */
@@ -2481,19 +2428,6 @@ bool hashtableRandomEntry(hashtable *ht, void **found) {
     return true;
 }
 
-/* Points 'found' to a random entry in the hash table and returns true. Returns false
- * if the table is empty. This one is more fair than hashtableRandomEntry(). */
-bool hashtableFairRandomEntry(hashtable *ht, void **found) {
-    /* Sample less if it's very sparse. */
-    size_t num_samples = hashtableSize(ht) >= hashtableBuckets(ht) ? FAIR_RANDOM_SAMPLE_SIZE : WEAK_RANDOM_SAMPLE_SIZE;
-    void *samples[num_samples];
-    unsigned count = sampleRandomBuckets(ht, &samples[0], num_samples);
-    if (count == 0) return false;
-    unsigned idx = random() % count;
-    *found = samples[idx];
-    return true;
-}
-
 /* This function samples a sequence of entries starting at a random location in
  * the hash table.
  *
@@ -2609,50 +2543,6 @@ size_t hashtableGetStatsMsg(char *buf, size_t bufsize, hashtableStats *stats, in
     buf[bufsize - 1] = '\0';
     /* Unlike snprintf(), return the number of characters actually written. */
     return strlen(buf);
-}
-
-void hashtableGetStats(char *buf, size_t bufsize, hashtable *ht, int full) {
-    size_t l;
-    char *orig_buf = buf;
-    size_t orig_bufsize = bufsize;
-
-    hashtableStats *mainHtStats = hashtableGetStatsHt(ht, 0, full);
-    l = hashtableGetStatsMsg(buf, bufsize, mainHtStats, full);
-    hashtableFreeStats(mainHtStats);
-    buf += l;
-    bufsize -= l;
-    if (hashtableIsRehashing(ht) && bufsize > 0) {
-        hashtableStats *rehashHtStats = hashtableGetStatsHt(ht, 1, full);
-        hashtableGetStatsMsg(buf, bufsize, rehashHtStats, full);
-        hashtableFreeStats(rehashHtStats);
-    }
-    /* Make sure there is a NULL term at the end. */
-    orig_buf[orig_bufsize - 1] = '\0';
-}
-
-/* --- DEBUG --- */
-
-void hashtableDump(hashtable *ht) {
-    for (int table = 0; table <= 1; table++) {
-        printf("Table %d, used %zu, exp %d, top-level buckets %zu, child buckets %zu\n",
-               table, ht->used[table], ht->bucket_exp[table],
-               numBuckets(ht->bucket_exp[table]), ht->child_buckets[table]);
-        for (size_t idx = 0; idx < numBuckets(ht->bucket_exp[table]); idx++) {
-            bucket *b = &ht->tables[table][idx];
-            int level = 0;
-            do {
-                printf("  Bucket %d:%zu level:%d\n", table, idx, level);
-                for (int pos = 0; pos < ENTRIES_PER_BUCKET; pos++) {
-                    if (isPositionFilled(b, pos)) {
-                        printf("    %d h2 %02x, key \"%s\"\n", pos, b->hashes[pos],
-                               (const char *)entryGetKey(ht, b->entries[pos]));
-                    }
-                }
-                b = getChildBucket(b);
-                level++;
-            } while (b != NULL);
-        }
-    }
 }
 
 /* Prints a histogram-like view of the number of entries in each bucket and

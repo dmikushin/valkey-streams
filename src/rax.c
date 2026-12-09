@@ -70,13 +70,6 @@ void raxDebugShowNode(const char *msg, raxNode *n);
 /* By default log debug info if RAX_DEBUG_MSG is defined. */
 static int raxDebugMsg = 1;
 
-/* When debug messages are enabled, turn them on/off dynamically. By
- * default they are enabled. Set the state to 0 to disable, and 1 to
- * re-enable. */
-void raxSetDebugMsg(int onoff) {
-    raxDebugMsg = onoff;
-}
-
 /* ------------------------- raxStack functions --------------------------
  * The raxStack is a simple stack of pointers that is capable of switching
  * from using a stack-allocated array to dynamic heap once a given number of
@@ -919,49 +912,6 @@ int raxFind(rax *rax, unsigned char *s, size_t len, void **value) {
     return 1;
 }
 
-/* Walk a query once and report every stored key encountered on its path.
- * Unlike repeated raxFind() calls, compressed edges are compared only once,
- * keeping ancestor-prefix enumeration O(len + matches). */
-size_t raxForEachPrefix(rax *rax,
-                        unsigned char *s,
-                        size_t len,
-                        raxPrefixCallback callback,
-                        void *context) {
-    raxNode *h = rax->head;
-    size_t consumed = 0;
-    size_t matches = 0;
-
-    if (h->iskey) {
-        matches++;
-        if (callback && !callback(0, raxGetData(h), context)) return matches;
-    }
-
-    while (consumed < len && h->size) {
-        raxNode **children = raxNodeFirstChildPtr(h);
-        size_t child_index = 0;
-
-        if (h->iscompr) {
-            size_t remaining = len - consumed;
-            size_t compare_len = remaining < h->size ? remaining : h->size;
-            if (memcmp(h->data, s + consumed, compare_len) != 0) break;
-            consumed += compare_len;
-            if (compare_len != h->size) break;
-        } else {
-            unsigned char *edge = memchr(h->data, s[consumed], h->size);
-            if (edge == NULL) break;
-            child_index = (size_t)(edge - h->data);
-            consumed++;
-        }
-
-        memcpy(&h, children + child_index, sizeof(h));
-        if (h->iskey) {
-            matches++;
-            if (callback && !callback(consumed, raxGetData(h), context)) break;
-        }
-    }
-    return matches;
-}
-
 /* Return the memory address where the 'parent' node stores the specified
  * 'child' pointer, so that the caller can update the pointer with another
  * one if needed. The function assumes it will find a match; otherwise, the
@@ -1722,58 +1672,6 @@ int raxPrev(raxIterator *it) {
     return 1;
 }
 
-/* Perform a random walk starting in the current position of the iterator.
- * Return 0 if the tree is empty or on out of memory. Otherwise, 1 is returned
- * and the iterator is set to the node reached after doing a random walk
- * of 'steps' steps. If the 'steps' argument is 0, the random walk is performed
- * using a random number of steps between 1 and two times the logarithm of
- * the number of elements.
- *
- * NOTE: if you use this function to generate random elements from the radix
- * tree, expect a disappointing distribution. A random walk produces good
- * random elements if the tree is not sparse, however in the case of a radix
- * tree certain keys will be reported much more often than others. At least
- * this function should be able to explore every possible element eventually. */
-int raxRandomWalk(raxIterator *it, size_t steps) {
-    if (it->rt->numele == 0) {
-        it->flags |= RAX_ITER_EOF;
-        return 0;
-    }
-
-    if (steps == 0) {
-        size_t fle = 1 + floor(log(it->rt->numele));
-        fle *= 2;
-        steps = 1 + rand() % fle;
-    }
-
-    raxNode *n = it->node;
-    while (steps > 0 || !n->iskey) {
-        int numchildren = n->iscompr ? 1 : n->size;
-        int r = rand() % (numchildren + (n != it->rt->head));
-
-        if (r == numchildren) {
-            /* Go up to parent. */
-            n = raxStackPop(&it->stack);
-            int todel = n->iscompr ? n->size : 1;
-            raxIteratorDelChars(it, todel);
-        } else {
-            /* Select a random child. */
-            if (n->iscompr) {
-                if (!raxIteratorAddChars(it, n->data, n->size)) return 0;
-            } else {
-                if (!raxIteratorAddChars(it, n->data + r, 1)) return 0;
-            }
-            raxNode **cp = raxNodeFirstChildPtr(n) + r;
-            if (!raxStackPush(&it->stack, n)) return 0;
-            memcpy(&n, cp, sizeof(n));
-        }
-        if (n->iskey) steps--;
-    }
-    it->node = n;
-    it->data = raxGetData(it->node);
-    return 1;
-}
-
 /* Free the iterator. */
 void raxStop(raxIterator *it) {
     if (it->key != it->key_static_string) rax_free(it->key);
@@ -1825,46 +1723,6 @@ size_t raxAllocSize(rax *rax) {
  *  [abc] -> "ladin" -> []
  */
 
-/* The actual implementation of raxShow(). */
-void raxRecursiveShow(int level, int lpad, raxNode *n) {
-    char s = n->iscompr ? '"' : '[';
-    char e = n->iscompr ? '"' : ']';
-
-    int numchars = printf("%c%.*s%c", s, n->size, n->data, e);
-    if (n->iskey) {
-        numchars += printf("=%p", raxGetData(n));
-    }
-
-    int numchildren = n->iscompr ? 1 : n->size;
-    /* Note that 7 and 4 magic constants are the string length
-     * of " `-(x) " and " -> " respectively. */
-    if (level) {
-        lpad += (numchildren > 1) ? 7 : 4;
-        if (numchildren == 1) lpad += numchars;
-    }
-    raxNode **cp = raxNodeFirstChildPtr(n);
-    for (int i = 0; i < numchildren; i++) {
-        char *branch = " `-(%c) ";
-        if (numchildren > 1) {
-            printf("\n");
-            for (int j = 0; j < lpad; j++) putchar(' ');
-            printf(branch, n->data[i]);
-        } else {
-            printf(" -> ");
-        }
-        raxNode *child;
-        memcpy(&child, cp, sizeof(child));
-        raxRecursiveShow(level + 1, lpad, child);
-        cp++;
-    }
-}
-
-/* Show a tree, as outlined in the comment above. */
-void raxShow(rax *rax) {
-    raxRecursiveShow(0, 0, rax->head);
-    putchar('\n');
-}
-
 /* Used by debugnode() macro to show info about a given node. */
 void raxDebugShowNode(const char *msg, raxNode *n) {
     if (raxDebugMsg == 0) return;
@@ -1881,43 +1739,3 @@ void raxDebugShowNode(const char *msg, raxNode *n) {
     fflush(stdout);
 }
 
-/* Touch all the nodes of a tree returning a check sum. This is useful
- * in order to make Valgrind detect if there is something wrong while
- * reading the data structure.
- *
- * This function was used in order to identify Rax bugs after a big refactoring
- * using this technique:
- *
- * 1. The rax-test is executed using Valgrind, adding a printf() so that for
- *    the fuzz tester we see what iteration in the loop we are in.
- * 2. After every modification of the radix tree made by the fuzz tester
- *    in rax-test.c, we add a call to raxTouch().
- * 3. Now as soon as an operation will corrupt the tree, raxTouch() will
- *    detect it (via Valgrind) immediately. We can add more calls to narrow
- *    the state.
- * 4. At this point a good idea is to enable Rax debugging messages immediately
- *    before the moment the tree is corrupted, to see what happens.
- */
-unsigned long raxTouch(raxNode *n) {
-    debugf("Touching %p\n", (void *)n);
-    unsigned long sum = 0;
-    if (n->iskey) {
-        sum += (unsigned long)raxGetData(n);
-    }
-
-    int numchildren = n->iscompr ? 1 : n->size;
-    raxNode **cp = raxNodeFirstChildPtr(n);
-    int count = 0;
-    for (int i = 0; i < numchildren; i++) {
-        if (numchildren > 1) {
-            sum += (long)n->data[i];
-        }
-        raxNode *child;
-        memcpy(&child, cp, sizeof(child));
-        if (child == (void *)0x65d1760) count++;
-        if (count > 1) exit(1);
-        sum += raxTouch(child);
-        cp++;
-    }
-    return sum;
-}

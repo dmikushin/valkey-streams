@@ -83,12 +83,6 @@ static inline int dictExpand(dict *d, unsigned long size) {
     return hashtableExpand(d, size) ? DICT_OK : DICT_ERR;
 }
 
-/* Entry accessor functions */
-static inline void dictSetKey(dict *d, dictEntry *de, void *key) {
-    UNUSED(d);
-    de->key = key;
-}
-
 static inline void dictSetVal(dict *d, dictEntry *de, void *val) {
     UNUSED(d);
     de->v.val = val;
@@ -102,23 +96,9 @@ static inline void dictSetUnsignedIntegerVal(dictEntry *de, uint64_t val) {
     de->v.u64 = val;
 }
 
-static inline void dictSetDoubleVal(dictEntry *de, double val) {
-    de->v.d = val;
-}
-
-static inline int64_t dictIncrSignedIntegerVal(dictEntry *de, int64_t val) {
-    de->v.s64 += val;
-    return de->v.s64;
-}
-
 static inline uint64_t dictIncrUnsignedIntegerVal(dictEntry *de, uint64_t val) {
     de->v.u64 += val;
     return de->v.u64;
-}
-
-static inline double dictIncrDoubleVal(dictEntry *de, double val) {
-    de->v.d += val;
-    return de->v.d;
 }
 
 static inline void *dictGetKey(const dictEntry *de) {
@@ -136,22 +116,6 @@ static inline void *dictGetVal(const dictEntry *de) {
 
 static inline int64_t dictGetSignedIntegerVal(const dictEntry *de) {
     return de->v.s64;
-}
-
-static inline uint64_t dictGetUnsignedIntegerVal(const dictEntry *de) {
-    return de->v.u64;
-}
-
-static inline double dictGetDoubleVal(const dictEntry *de) {
-    return de->v.d;
-}
-
-static inline double *dictGetDoubleValPtr(dictEntry *de) {
-    return &de->v.d;
-}
-
-static inline size_t dictMemUsage(const dict *d) {
-    return hashtableMemUsage(d) + hashtableSize(d) * sizeof(dictEntry);
 }
 
 /* Search for a key in the dictionary. Returns the dictEntry if found,
@@ -172,41 +136,6 @@ static inline void *dictFetchValue(dict *d, const void *key) {
  * and removed, DICT_ERR if the key was not found. */
 static inline int dictDelete(dict *d, const void *key) {
     return hashtableDelete(d, key) ? DICT_OK : DICT_ERR;
-}
-
-/* Free an entry that was previously unlinked with dictUnlink().
- * It's safe to call this function with de = NULL. */
-static inline void dictFreeUnlinkedEntry(dict *d, dictEntry *de) {
-    if (de == NULL) return;
-    hashtableType *type = hashtableGetType(d);
-    type->entryDestructor(de);
-}
-
-/* Return a random entry from the hash table. */
-static inline dictEntry *dictGetRandomKey(dict *d) {
-    void *entry = NULL;
-    return hashtableRandomEntry(d, &entry) ? (dictEntry *)entry : NULL;
-}
-
-/* A more fair random entry selection that considers chain lengths.
- * This provides better distribution than dictGetRandomKey(). */
-static inline dictEntry *dictGetFairRandomKey(dict *d) {
-    void *entry = NULL;
-    return hashtableFairRandomEntry(d, &entry) ? (dictEntry *)entry : NULL;
-}
-
-/* Remove an element from the table, but without actually releasing
- * the key, value and dictionary entry. The dictionary entry is returned
- * if the element was found (and unlinked from the table), and the user
- * should later call `dictFreeUnlinkedEntry()` with it in order to release
- * it. Otherwise, if the key is not found, NULL is returned.
- *
- * This function is useful when we want to remove something from the hash
- * table but want to use its value before actually deleting the entry.
- * Without this function the pattern would require two lookups. */
-static inline dictEntry *dictUnlink(dict *d, const void *key) {
-    void *entry = NULL;
-    return hashtablePop(d, key, &entry) ? (dictEntry *)entry : NULL;
 }
 
 /* Add an entry to the dictionary. */
@@ -246,40 +175,6 @@ static inline dictEntry *dictAddRaw(dict *d, void *key, dictEntry **existing) {
     hashtableInsertAtPosition(d, entry, &pos);
     if (existing) *existing = NULL;
     return entry;
-}
-
-/* Adds a key to the dictionary if it doesn't already exists. Returns the
- * dictEntry of the key, whether it was just added or not. */
-static inline dictEntry *dictAddOrFind(dict *d, void *key) {
-    dictEntry *existing = NULL;
-    dictEntry *entry = dictAddRaw(d, key, &existing);
-    return entry ? entry : existing;
-}
-
-/* Adds an element to the dictionary. If the key already exists, the old
- * value is replaced with the new one.
- *
- * Always returns 1 to indicate the key was consumed (either added or used
- * to replace). The caller should not free the key after calling this. */
-static inline int dictReplace(dict *d, void *key, void *val) {
-    dictEntry *entry = (dictEntry *)zmalloc(sizeof(*entry));
-    entry->key = key;
-    entry->v.val = val;
-
-    void *existing = NULL;
-    if (hashtableAddOrFind(d, entry, &existing)) {
-        return 1; /* Entry was added */
-    }
-
-    /* Entry already exists. Put the old value in our new entry and free it. */
-    dictEntry *existing_entry = (dictEntry *)existing;
-    entry->v.val = existing_entry->v.val;
-    hashtableType *type = hashtableGetType(d);
-    type->entryDestructor(entry);
-
-    /* Update the existing entry with the new value. */
-    existing_entry->v.val = val;
-    return 1;
 }
 
 /* Iterator operations */

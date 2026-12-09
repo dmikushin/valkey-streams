@@ -391,16 +391,6 @@ static ConnectionType CT_Socket = {
     .is_closing = connTcpSocketIsClosing,
 };
 
-int connNonBlock(connection *conn) {
-    if (conn->fd == -1) return C_ERR;
-    return anetNonBlock(NULL, conn->fd);
-}
-
-int connKeepAlive(connection *conn, int interval) {
-    if (conn->fd == -1) return C_ERR;
-    return anetKeepAlive(NULL, conn->fd, interval);
-}
-
 int RedisRegisterConnectionTypeSocket(void) {
     return connTypeRegister(&CT_Socket);
 }

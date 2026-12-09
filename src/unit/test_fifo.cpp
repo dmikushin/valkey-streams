@@ -107,60 +107,6 @@ TEST_F(FifoTest, TestFifoPushPopTest) {
     }
 }
 
-/* Test: joinTest */
-TEST_F(FifoTest, TestFifoJoinTest) {
-    fifo *q2 = fifoCreate();
-
-    /* In this test, there are 2 fifos Q and Q2.
-     * Various sizes are tested. For each size, various amounts are popped off the front first.
-     * Q2 is appended to Q. */
-    for (int qLen = 0; qLen <= 21; qLen++) {
-        for (int qPop = 0; qPop < 6 && qPop <= qLen; qPop++) {
-            for (int q2Len = 0; q2Len <= 21; q2Len++) {
-                for (int q2Pop = 0; q2Pop < 6 && q2Pop <= q2Len; q2Pop++) {
-                    intptr_t pushValue = 1;
-                    intptr_t popQValue = 1;
-
-                    for (int i = 0; i < qLen; i++) fifoPush(q, intToPointer(pushValue++));
-                    for (int i = 0; i < qPop; i++) {
-                        void *ptr;
-                        EXPECT_TRUE(fifoPop(q, &ptr) && pointerToInt(ptr) == popQValue++);
-                    }
-
-                    intptr_t popQ2Value = pushValue;
-                    for (int i = 0; i < q2Len; i++) fifoPush(q2, intToPointer(pushValue++));
-                    for (int i = 0; i < q2Pop; i++) {
-                        void *ptr;
-                        EXPECT_TRUE(fifoPop(q2, &ptr) && pointerToInt(ptr) == popQ2Value++);
-                    }
-
-                    fifoJoin(q, q2);
-                    EXPECT_EQ(fifoLength(q), (qLen - qPop) + (q2Len - q2Pop));
-                    EXPECT_EQ(fifoLength(q2), 0);
-
-                    fifo *temp = fifoPopAll(q); /* Exercise fifoPopAll also */
-                    EXPECT_EQ(fifoLength(temp), (qLen - qPop) + (q2Len - q2Pop));
-                    EXPECT_EQ(fifoLength(q), 0);
-
-                    for (int i = 0; i < (qLen - qPop); i++) {
-                        void *ptr;
-                        EXPECT_TRUE(fifoPop(temp, &ptr) && pointerToInt(ptr) == popQValue++);
-                    }
-                    for (int i = 0; i < (q2Len - q2Pop); i++) {
-                        void *ptr;
-                        EXPECT_TRUE(fifoPop(temp, &ptr) && pointerToInt(ptr) == popQ2Value++);
-                    }
-                    EXPECT_EQ(fifoLength(temp), 0);
-
-                    fifoRelease(temp);
-                }
-            }
-        }
-    }
-
-    fifoRelease(q2);
-}
-
 const int LIST_ITEMS = 10000;
 
 static void exerciseList(void) {

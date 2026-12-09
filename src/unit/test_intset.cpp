@@ -16,7 +16,6 @@ extern "C" {
 
 /* Wrapper function declarations for accessing static intset.c internals */
 uint8_t testOnlyIntsetValueEncoding(int64_t v);
-int64_t testOnlyIntsetGetEncoded(intset *is, int pos, uint8_t enc);
 int64_t testOnlyIntsetGet(intset *is, int pos);
 uint8_t testOnlyIntsetSearch(intset *is, int64_t value, uint32_t *pos);
 }
@@ -81,8 +80,6 @@ TEST_F(IntsetTest, TestIntsetBasicAdding) {
     ASSERT_TRUE(success);
     is = intsetAdd(is, 4, &success);
     ASSERT_FALSE(success);
-    ASSERT_EQ(6, intsetMax(is));
-    ASSERT_EQ(4, intsetMin(is));
     zfree(is);
 }
 
@@ -175,22 +172,6 @@ TEST_F(IntsetTest, TestIntsetStressLookups) {
     start = usec();
     for (i = 0; i < num; i++) testOnlyIntsetSearch(is, rand() % ((1 << bits) - 1), nullptr);
     printf("%ld lookups, %ld element set, %lldusec\n", num, size, usec() - start);
-    zfree(is);
-}
-
-TEST_F(IntsetTest, TestIntsetStressAddDelete) {
-    int i, v1, v2;
-    intset *is = intsetNew();
-    for (i = 0; i < 0xffff; i++) {
-        v1 = rand() % 0xfff;
-        is = intsetAdd(is, v1, nullptr);
-        ASSERT_TRUE(intsetFind(is, v1));
-
-        v2 = rand() % 0xfff;
-        is = intsetRemove(is, v2, nullptr);
-        ASSERT_FALSE(intsetFind(is, v2));
-    }
-    ASSERT_EQ(checkConsistency(is), 1);
     zfree(is);
 }
 

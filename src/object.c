@@ -463,28 +463,6 @@ void objectSetVal(robj *o, void *val) {
     o->val_ptr = val;
 }
 
-/* Sometimes it's necessary to grow an object's value without reallocating it.
- * The old embedded value memory becomes wasted for the remaining lifetime of this
- * object. Consider using dbUnshareStringValue() or similar if at all possible */
-void objectUnembedVal(robj *o) {
-    assert(o->hasembval);
-    assert(objectGetEncoding(o) == OBJ_ENCODING_EMBSTR);
-
-    const_sds embedded_sds = objectGetVal(o);
-    assert(sdsAllocSize(embedded_sds) >= sizeof(void *));
-
-    sds new_val = sdsnewlen(embedded_sds, sdslen(embedded_sds));
-
-    /* shift remaining embedded data out of val_ptr location */
-    ptrdiff_t embedded_data_size = (unsigned char *)embedded_sds - objectEmbeddedData(o);
-    embedded_data_size -= sdsHdrSize(SDS_TYPE_8);
-    memmove(objectEmbeddedData(o) + sizeof(void *), objectEmbeddedData(o), embedded_data_size);
-
-    o->hasembval = 0;
-    objectSetEncoding(o, OBJ_ENCODING_RAW);
-    o->val_ptr = new_val;
-}
-
 /* This function may reallocate the value. The new allocation is returned and
  * the old object's reference counter is decremented and possibly freed. Use the
  * returned object instead of 'o' after calling this function. */
@@ -579,18 +557,6 @@ robj *createStringObjectFromLongLongForValue(long long value) {
  * integer encoded (OBJ_ENCODING_INT), and it'll always be an EMBSTR type. */
 robj *createStringObjectFromLongLongWithSds(long long value) {
     return createStringObjectFromLongLongWithOptions(value, LL2STROBJ_NO_INT_ENC);
-}
-
-/* Create a string object from a long double. If humanfriendly is non-zero
- * it does not use exponential format and trims trailing zeroes at the end,
- * however this results in loss of precision. Otherwise, exp format is used
- * and the output of snprintf() is not modified.
- *
- * The 'humanfriendly' option is used for INCRBYFLOAT and HINCRBYFLOAT. */
-robj *createStringObjectFromLongDouble(long double value, int humanfriendly) {
-    char buf[MAX_LONG_DOUBLE_CHARS];
-    int len = ld2string(buf, sizeof(buf), value, humanfriendly ? LD_STR_HUMAN : LD_STR_AUTO);
-    return createStringObject(buf, len);
 }
 
 /* Duplicate a string object, with the guarantee that the returned object
@@ -739,20 +705,6 @@ int checkType(client *c, robj *o, int type) {
         return 1;
     }
     return 0;
-}
-
-int isSdsRepresentableAsLongLong(sds s, long long *llval) {
-    return string2ll(s, sdslen(s), llval) ? C_OK : C_ERR;
-}
-
-int isObjectRepresentableAsLongLong(robj *o, long long *llval) {
-    serverAssertWithInfo(NULL, o, objectGetType(o) == OBJ_STRING);
-    if (objectGetEncoding(o) == OBJ_ENCODING_INT) {
-        if (llval) *llval = (long)objectGetVal(o);
-        return C_OK;
-    } else {
-        return isSdsRepresentableAsLongLong(objectGetVal(o), llval);
-    }
 }
 
 /* Optimize the SDS string inside the string object to require little space,

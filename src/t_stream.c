@@ -235,19 +235,6 @@ int lpGetEdgeStreamID(unsigned char *lp, int first, streamID *primary_id, stream
     return 1;
 }
 
-/* Debugging function to log the full content of a listpack. Useful
- * for development and debugging. */
-void streamLogListpackContent(unsigned char *lp) {
-    unsigned char *p = lpFirst(lp);
-    while (p) {
-        unsigned char buf[LP_INTBUF_SIZE];
-        int64_t v;
-        unsigned char *ele = lpGet(p, &v, buf);
-        serverLog(LL_WARNING, "- [%d] '%.*s'", (int)v, (int)v, ele);
-        p = lpNext(lp, p);
-    }
-}
-
 /* Convert the specified stream entry ID as a 128 bit big endian number, so
  * that the IDs can be sorted lexicographically. */
 void streamEncodeID(void *buf, streamID *id) {

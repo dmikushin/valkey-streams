@@ -169,19 +169,6 @@ void statsRecordSimple(size_t eleSize, size_t eleCount, rdbStats *stats) {
     statsRecordElementSize(eleSize, eleCount, stats);
 }
 
-void statsRecordElementSizeAdd(rdbStats *to, rdbStats *from) {
-    if (!to || !from) return;
-
-    to->all_value_size += from->all_value_size;
-
-    to->all_elements_size += from->all_elements_size;
-    if (to->elements_size_max < from->elements_size_max) {
-        to->elements_size_max = from->elements_size_max;
-    }
-
-    hdr_add(to->element_size_histogram, from->element_size_histogram);
-}
-
 rdbStats *newRdbStats(size_t type) {
     rdbStats *stats = zcalloc(sizeof(rdbStats));
     if (!stats) return NULL;

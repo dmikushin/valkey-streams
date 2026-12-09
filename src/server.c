@@ -392,10 +392,6 @@ void setConfigurableHashSeed(uint8_t *seed) {
     memcpy(configurable_hash_seed, seed, sizeof(configurable_hash_seed));
 }
 
-uint8_t *getConfigurableHashSeed(void) {
-    return configurable_hash_seed;
-}
-
 uint64_t genHashFunctionConfigurableSeed(const char *buf, size_t len) {
     return siphash((const uint8_t *)buf, len, configurable_hash_seed);
 }
@@ -406,11 +402,6 @@ uint64_t sdsHashConfigurableSeed(const void *key) {
 
 uint64_t dictSdsCaseHash(const void *key) {
     return dictGenCaseHashFunction(key, sdslen(key));
-}
-
-/* Dict hash function for null terminated string */
-uint64_t dictCStrHash(const void *key) {
-    return dictGenHashFunction(key, strlen(key));
 }
 
 /* Dict hash function for null terminated string */
@@ -426,11 +417,6 @@ uint64_t hashtableClientHash(const void *key) {
 /* Hashtable compare function for client */
 int hashtableClientKeyCompare(const void *key1, const void *key2) {
     return ((client *)key1)->id == ((client *)key2)->id;
-}
-
-/* Dict compare function for null terminated string */
-int dictCStrKeyCompare(const void *key1, const void *key2) {
-    return strcmp(key1, key2) == 0;
 }
 
 /* Dict case-insensitive compare function for null terminated string */
@@ -570,10 +556,6 @@ hashtableType objectHashtableType = {
     .keyCompare = dictEncObjKeyCompare,
     .entryDestructor = dictObjectDestructor,
 };
-
-uint64_t hashtableSdsHash(const void *key) {
-    return hashtableGenHashFunction((const char *)key, sdslen((char *)key));
-}
 
 const void *hashtableObjectGetKey(const void *entry) {
     return objectGetKey(entry);
@@ -1691,14 +1673,12 @@ void createSharedObjects(void) {
     shared.err = createSharedString("-ERR\r\n");
     shared.nokeyerr = createSharedString("-ERR no such key\r\n");
     shared.syntaxerr = createSharedString("-ERR syntax error\r\n");
-    shared.sameobjecterr = createSharedString("-ERR source and destination objects are the same\r\n");
     createSharedObjectsForCompat(0);
     createSharedObjectsForCompat(1);
     updateSharedObjectsWithCompat();
     shared.noautherr = createSharedString("-NOAUTH Authentication required.\r\n");
     shared.oomerr = createSharedString("-OOM command not allowed when used memory > 'maxmemory'.\r\n");
     shared.execaborterr = createSharedString("-EXECABORT Transaction discarded because of previous errors.\r\n");
-    shared.busykeyerr = createSharedString("-BUSYKEY Target key name already exists.\r\n");
 
     /* The shared NULL depends on the protocol version. */
     shared.null[0] = NULL;
@@ -1710,17 +1690,6 @@ void createSharedObjects(void) {
     shared.nullarray[1] = NULL;
     shared.nullarray[2] = createSharedString("*-1\r\n");
     shared.nullarray[3] = createSharedString("_\r\n");
-
-    shared.emptymap[0] = NULL;
-    shared.emptymap[1] = NULL;
-    shared.emptymap[2] = createSharedString("*0\r\n");
-    shared.emptymap[3] = createSharedString("%0\r\n");
-
-    shared.emptyset[0] = NULL;
-    shared.emptyset[1] = NULL;
-    shared.emptyset[2] = createSharedString("*0\r\n");
-    shared.emptyset[3] = createSharedString("~0\r\n");
-
 
     /* Shared command names */
     shared.del = createSharedString("DEL");
@@ -2214,14 +2183,6 @@ void makeThreadKillable(void) {
 /* Return non-zero if the database is empty  */
 int dbHasNoKeys(int dbid) {
     return dbid < 0 || dbid >= server.dbnum || !server.db[dbid] || kvstoreSize(server.db[dbid]->keys) == 0;
-}
-
-bool dbsHaveNoKeys(void) {
-    for (int i = 0; i < server.dbnum; i++) {
-        if (!dbHasNoKeys(i))
-            return false;
-    }
-    return true;
 }
 
 static serverDb *createDatabase(int id) {
@@ -3694,7 +3655,6 @@ void addReplyFlagsForKeyArgs(client *c, uint64_t flags) {
                                      {CMD_KEY_UPDATE, "update"},
                                      {CMD_KEY_INSERT, "insert"},
                                      {CMD_KEY_DELETE, "delete"},
-                                     {CMD_KEY_NOT_KEY, "not_key"},
                                      {CMD_KEY_INCOMPLETE, "incomplete"},
                                      {CMD_KEY_VARIABLE_FLAGS, "variable_flags"},
                                      {0, NULL}};

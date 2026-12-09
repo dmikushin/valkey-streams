@@ -267,9 +267,6 @@ extern int configOOMScoreAdjValuesDefaults[CONFIG_OOM_COUNT];
 #define CMD_KEY_DELETE (1ULL << 7) /* Explicitly deletes some content \
                                     * from the value of the key. */
 /* Other flags: */
-#define CMD_KEY_NOT_KEY (1ULL << 8)         /* A 'fake' key that should be routed \
-                                             * like a key in cluster mode but is  \
-                                             * excluded from other key checks. */
 #define CMD_KEY_INCOMPLETE (1ULL << 9)      /* Means that the keyspec might not point \
                                              * out to all keys it should cover */
 #define CMD_KEY_VARIABLE_FLAGS (1ULL << 10) /* Means that some keys might have \
@@ -878,11 +875,11 @@ struct saveparam {
 };
 
 struct sharedObjectsStruct {
-    robj *ok, *err, *czero, *cone, *pong, *queued, *null[4], *nullarray[4], *emptymap[4],
-        *emptyset[4], *emptyarray, *wrongtypeerr, *nokeyerr, *syntaxerr, *sameobjecterr,
+    robj *ok, *err, *czero, *cone, *pong, *queued, *null[4], *nullarray[4],
+        *emptyarray, *wrongtypeerr, *nokeyerr, *syntaxerr,
         *loadingerr, *bgsaveerr,
         *loadingerr_variants[2], *bgsaveerr_variants[2],
-        *execaborterr, *noautherr, *busykeyerr, *oomerr,
+        *execaborterr, *noautherr, *oomerr,
         *del, *unlink,
         *multi, *exec,
         *xgroup, *xclaim, *set, *pexpireat, *time, *pxat,
@@ -1790,7 +1787,6 @@ void addReplyBulkCBuffer(client *c, const void *p, size_t len);
 void addReplyBulkLongLong(client *c, long long ll);
 void addReply(client *c, robj *obj);
 void addReplyStatusLength(client *c, const char *s, size_t len);
-void addReplySds(client *c, sds s);
 void addReplyBulkSds(client *c, sds s);
 void setDeferredReplyBulkSds(client *c, void *node, sds s);
 void addReplyErrorObject(client *c, robj *err);
@@ -1798,7 +1794,6 @@ void addReplyOrErrorObject(client *c, robj *reply);
 void afterErrorReply(client *c, const char *s, size_t len, int flags);
 void addReplyErrorFormatInternal(client *c, int flags, const char *fmt, va_list ap);
 void addReplyErrorSdsEx(client *c, sds err, int flags);
-void addReplyErrorSdsExSafe(client *c, sds err, int flags);
 void addReplyErrorSds(client *c, sds err);
 void addReplyErrorSdsSafe(client *c, sds err);
 void addReplyError(client *c, const char *err);
@@ -1807,7 +1802,6 @@ void addReplyErrorExpireTime(client *c);
 void addReplyStatus(client *c, const char *status);
 void addReplyDouble(client *c, double d);
 void addReplyBigNum(client *c, const char *num, size_t len);
-void addReplyHumanLongDouble(client *c, long double d);
 void addReplyLongLong(client *c, long long ll);
 void addReplyArrayLen(client *c, long length);
 void addReplyMapLen(client *c, long length);
@@ -1821,7 +1815,6 @@ void freeClientReplyValue(void *o);
 void *dupClientReplyValue(void *o);
 char *getClientPeerId(client *c);
 char *getClientSockname(client *c);
-int isClientConnIpV6(client *c);
 sds catClientInfoString(sds s, client *client, int hide_user_data);
 client *createCachedResponseClient(int resp);
 void deleteCachedResponseClient(client *recording_client);
@@ -1853,7 +1846,6 @@ void linkClient(client *c);
 void protectClient(client *c);
 void unprotectClient(client *c);
 void initSharedQueryBuf(void);
-void freeSharedQueryBuf(void);
 client *lookupClientByID(uint64_t id);
 int authRequired(client *c);
 void clientSetUser(client *c, user *u, int authenticated);
@@ -1866,11 +1858,9 @@ void resetLastWrittenBuf(client *c);
 
 
 #ifdef __GNUC__
-void addReplyErrorFormatEx(client *c, int flags, const char *fmt, ...) __attribute__((format(printf, 3, 4)));
 void addReplyErrorFormat(client *c, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 void addReplyStatusFormat(client *c, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 #else
-void addReplyErrorFormatEx(client *c, int flags, const char *fmt, ...);
 void addReplyErrorFormat(client *c, const char *fmt, ...);
 void addReplyStatusFormat(client *c, const char *fmt, ...);
 #endif
@@ -1907,8 +1897,6 @@ robj *createRawStringObject(const char *ptr, size_t len);
 robj *tryCreateRawStringObject(const char *ptr, size_t len);
 robj *tryCreateStringObject(const char *ptr, size_t len);
 robj *dupStringObject(const robj *o);
-int isSdsRepresentableAsLongLong(sds s, long long *llval);
-int isObjectRepresentableAsLongLong(robj *o, long long *llongval);
 robj *tryObjectEncoding(robj *o);
 robj *tryObjectEncodingEx(robj *o, int try_trim);
 robj *getDecodedObject(robj *o);
@@ -1917,7 +1905,6 @@ size_t getStringObjectLen(robj *o);
 robj *createStringObjectFromLongLong(long long value);
 robj *createStringObjectFromLongLongForValue(long long value);
 robj *createStringObjectFromLongLongWithSds(long long value);
-robj *createStringObjectFromLongDouble(long double value, int humanfriendly);
 robj *createStreamObject(void);
 int getLongFromObjectOrReply(client *c, robj *o, long *target, const char *msg);
 int getPositiveLongFromObjectOrReply(client *c, robj *o, long *target, const char *msg);
@@ -1938,7 +1925,6 @@ void trimStringObjectIfNeeded(robj *o);
 robj *objectSetKeyAndExpire(robj *o, const_sds key, long long expire);
 robj *objectSetExpire(robj *o, long long expire);
 void objectSetVal(robj *o, void *val);
-void objectUnembedVal(robj *o);
 void *objectGetVal(const robj *o);
 sds objectGetKey(const robj *o);
 mstime_t objectGetExpire(const robj *o);
@@ -1962,7 +1948,6 @@ size_t objectGetMetadataSize(const robj *o);
 void *objectGetMetadata(const robj *o);
 void objectCopyMetadata(robj *dst, const robj *src);
 
-int rdbRegisterAuxField(char *auxfield, rdbAuxFieldEncoder encoder, rdbAuxFieldDecoder decoder);
 
 /* Generic persistence functions */
 void startLoadingFile(size_t size, char *filename);
@@ -2000,7 +1985,6 @@ void aofOpenIfNeededOnServerStart(void);
 void aofManifestFree(aofManifest *am);
 int aofDelHistoryFiles(void);
 int aofRewriteLimited(void);
-int rewriteSlotToAppendOnlyFileRio(rio *aof, int db_num, int hashslot, size_t *key_count);
 int rewriteSelectDbRio(rio *aof, int db_num);
 
 /* Child info */
@@ -2155,7 +2139,6 @@ long long getInstantaneousMetric(int metric);
 int dbExpand(serverDb *db, uint64_t db_size, int try_expand);
 int dbExpandExpires(serverDb *db, uint64_t db_size, int try_expand);
 robj *dbFind(serverDb *db, sds key);
-robj *dbFindExpires(serverDb *db, sds key);
 robj *dbFindExpiresWithDictIndex(serverDb *db, sds key, int dict_index);
 unsigned long long dbSize(serverDb *db);
 
@@ -2240,7 +2223,6 @@ int objectSetLRUOrLFU(robj *val, long long lfu_freq, long long lru_idle_secs);
 
 void dbAdd(serverDb *db, robj *key, robj **valref);
 int dbAddRDBLoad(serverDb *db, sds key, robj **valref);
-void dbReplaceValue(serverDb *db, robj *key, robj **valref);
 
 #define SETKEY_KEEPTTL 1
 #define SETKEY_NO_SIGNAL 2
@@ -2250,8 +2232,6 @@ void dbReplaceValue(serverDb *db, robj *key, robj **valref);
 void setKey(serverDb *db, robj *key, robj **valref, int flags);
 int dbGenericDelete(serverDb *db, robj *key, int async);
 int dbSyncDelete(serverDb *db, robj *key);
-int dbDelete(serverDb *db, robj *key);
-robj *dbUnshareStringValue(serverDb *db, robj *key, robj *o);
 
 #define EMPTYDB_NO_FLAGS 0           /* No flags. */
 #define EMPTYDB_ASYNC (1 << 0)       /* Reclaim memory in another thread. */
@@ -2276,7 +2256,6 @@ void freeObjAsync(robj *obj);
 
 /* API to get key arguments from commands */
 #define GET_KEYSPEC_DEFAULT 0
-#define GET_KEYSPEC_INCLUDE_NOT_KEYS (1 << 0) /* Consider 'fake' keys as keys */
 #define GET_KEYSPEC_RETURN_PARTIAL (1 << 1)   /* Return all keys that can be found */
 
 int getKeysFromCommandWithSpecs(struct serverCommand *cmd,
@@ -2288,7 +2267,6 @@ keyReference *getKeysPrepareResult(getKeysResult *result, int numkeys);
 int getKeysFromCommand(struct serverCommand *cmd, robj **argv, int argc, getKeysResult *result);
 int doesCommandHaveKeys(struct serverCommand *cmd);
 void getKeysFreeResult(getKeysResult *result);
-int msetexGetKeys(struct serverCommand *cmd, robj **argv, int argc, getKeysResult *result);
 int xreadGetKeys(struct serverCommand *cmd, robj **argv, int argc, getKeysResult *result);
 int setGetKeys(struct serverCommand *cmd, robj **argv, int argc, getKeysResult *result);
 
@@ -2340,17 +2318,14 @@ int performEvictions(void);
 void startEvictionTimeProc(void);
 
 /* Keys hashing/comparison functions for dict.c and hashtable.c hash tables. */
-uint8_t *getConfigurableHashSeed(void);
 uint64_t dictSdsHash(const void *key);
 uint64_t dictSdsCaseHash(const void *key);
 uint64_t dictObjHash(const void *key);
-uint64_t dictCStrHash(const void *key);
 uint64_t dictCStrCaseHash(const void *key);
 uint64_t dictEncObjHash(const void *key);
 int dictSdsKeyCompare(const void *key1, const void *key2);
 int dictSdsKeyCaseCompare(const void *key1, const void *key2);
 int dictObjKeyCompare(const void *key1, const void *key2);
-int dictCStrKeyCompare(const void *key1, const void *key2);
 int dictCStrKeyCaseCompare(const void *key1, const void *key2);
 int dictEncObjKeyCompare(const void *key1, const void *key2);
 void dictSdsDestructor(void *val);
@@ -2362,7 +2337,6 @@ void dictEntryDestructorSdsKeyListValue(void *entry);
 char *serverGitSHA1(void);
 char *serverGitDirty(void);
 uint64_t serverBuildId(void);
-const char *serverBuildIdRaw(void);
 char *serverBuildIdString(void);
 
 /* Commands prototypes */
@@ -2483,7 +2457,6 @@ void debugDelay(int usec);
 void killThreads(void);
 void makeThreadKillable(void);
 int dbHasNoKeys(int dbid);
-bool dbsHaveNoKeys(void);
 serverDb *createDatabaseIfNeeded(int id);
 sds getVersion(void);
 

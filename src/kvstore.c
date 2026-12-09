@@ -116,11 +116,6 @@ static hashtable **kvstoreGetHashtableRef(kvstore *kvs, int didx) {
     return &kvs->hashtables[didx];
 }
 
-static bool kvstoreHashtableIsRehashingPaused(kvstore *kvs, int didx) {
-    hashtable *ht = kvstoreGetHashtable(kvs, didx);
-    return ht ? hashtableIsRehashingPaused(ht) : false;
-}
-
 /* Returns total (cumulative) number of keys up until given hashtable-index (inclusive).
  * Time complexity is O(log(kvs->num_hashtables)). */
 static unsigned long long cumulativeKeyCountRead(kvstore *kvs, int didx) {
@@ -203,22 +198,6 @@ static hashtable *createHashtableIfNeeded(kvstore *kvs, int didx) {
     kvs->overhead_hashtable_lut += hashtableMemUsage(kvs->hashtables[didx]);
     kvs->allocated_hashtables++;
     return kvs->hashtables[didx];
-}
-
-/* Called when the hashtable will delete entries, the function will check
- * KVSTORE_FREE_EMPTY_HASHTABLES to determine whether the empty hashtable needs
- * to be freed.
- *
- * Note that for rehashing hashtables, that is, in the case of safe iterators
- * and Scan, we won't delete the hashtable. We will check whether it needs
- * to be deleted when we're releasing the iterator. */
-static void freeHashtableIfNeeded(kvstore *kvs, int didx) {
-    if (!(kvs->flags & KVSTORE_FREE_EMPTY_HASHTABLES) || !kvstoreGetHashtable(kvs, didx) || kvstoreHashtableSize(kvs, didx) != 0 ||
-        kvstoreHashtableIsRehashingPaused(kvs, didx))
-        return;
-    hashtableRelease(kvs->hashtables[didx]);
-    kvs->hashtables[didx] = NULL;
-    kvs->allocated_hashtables--;
 }
 
 /*************************************/
@@ -319,7 +298,6 @@ void kvstoreEmpty(kvstore *kvs, void(callback)(hashtable *)) {
         kvstoreHashtableMetadata *metadata = (kvstoreHashtableMetadata *)hashtableMetadata(ht);
         if (metadata->rehashing_node) metadata->rehashing_node = NULL;
         hashtableEmpty(ht, callback);
-        freeHashtableIfNeeded(kvs, didx);
     }
 
     hashtableEmpty(kvs->importing, NULL);
@@ -445,8 +423,6 @@ unsigned long long kvstoreScan(kvstore *kvs,
         ht_cursor = 0;
     } else {
         ht_cursor = hashtableScan(ht, ht_cursor, hashtableScanToKvstoreScanCallback, &cb_data);
-        /* In hashtableScan, scan_cb may delete entries (e.g., in active expire case). */
-        freeHashtableIfNeeded(kvs, didx);
     }
     /* scanning done for the current hash table or if the scanning wasn't possible, move to the next hashtable index. */
     if (ht_cursor == 0) {
@@ -611,10 +587,6 @@ int kvstoreNumNonEmptyHashtables(kvstore *kvs) {
     return kvs->non_empty_hashtables;
 }
 
-int kvstoreNumAllocatedHashtables(kvstore *kvs) {
-    return kvs->allocated_hashtables;
-}
-
 int kvstoreNumHashtables(kvstore *kvs) {
     return kvs->num_hashtables;
 }
@@ -637,10 +609,6 @@ kvstoreIterator *kvstoreIteratorInit(kvstore *kvs, uint8_t flags) {
 void kvstoreIteratorRelease(kvstoreIterator *kvs_it) {
     hashtableIterator *iter = &kvs_it->di;
     hashtableCleanupIterator(iter);
-    /* In the safe iterator context, we may delete entries. */
-    if (kvs_it->didx != KVSTORE_INDEX_NOT_FOUND) {
-        freeHashtableIfNeeded(kvs_it->kvs, kvs_it->didx);
-    }
     if (kvs_it->importing_iter) {
         hashtableReleaseIterator(kvs_it->importing_iter);
     }
@@ -681,8 +649,6 @@ static hashtable *kvstoreIteratorNextHashtable(kvstoreIterator *kvs_it) {
         /* Before we move to the next hashtable, reset the iter of the previous hashtable. */
         hashtableIterator *iter = &kvs_it->di;
         hashtableCleanupIterator(iter);
-        /* In the safe iterator context, we may delete entries. */
-        freeHashtableIfNeeded(kvs_it->kvs, kvs_it->didx);
     }
 
     kvs_it->didx = next_hashtable_index;
@@ -775,44 +741,10 @@ unsigned long kvstoreHashtableBuckets(kvstore *kvs, int didx) {
     return hashtableBuckets(ht);
 }
 
-kvstoreHashtableIterator *kvstoreGetHashtableIterator(kvstore *kvs, int didx, uint8_t flags) {
-    kvstoreHashtableIterator *kvs_di = zmalloc(sizeof(*kvs_di));
-    kvs_di->kvs = kvs;
-    kvs_di->didx = didx;
-    hashtableInitIterator(&kvs_di->di, kvstoreGetHashtable(kvs, didx), flags);
-    return kvs_di;
-}
-
-/* Free the kvs_di returned by kvstoreGetHashtableIterator. */
-void kvstoreReleaseHashtableIterator(kvstoreHashtableIterator *kvs_di) {
-    /* The hashtable may be deleted during the iteration process, so here need to check for NULL. */
-    if (kvstoreGetHashtable(kvs_di->kvs, kvs_di->didx)) {
-        hashtableCleanupIterator(&kvs_di->di);
-        /* In the safe iterator context, we may delete entries. */
-        freeHashtableIfNeeded(kvs_di->kvs, kvs_di->didx);
-    }
-
-    zfree(kvs_di);
-}
-
-/* Get the next element of the hashtable through kvstoreHashtableIterator and hashtableNext. */
-bool kvstoreHashtableIteratorNext(kvstoreHashtableIterator *kvs_di, void **next) {
-    /* The hashtable may be deleted during the iteration process, so here need to check for NULL. */
-    hashtable *ht = kvstoreGetHashtable(kvs_di->kvs, kvs_di->didx);
-    if (!ht) return false;
-    return hashtableNext(&kvs_di->di, next);
-}
-
 bool kvstoreHashtableRandomEntry(kvstore *kvs, int didx, void **entry) {
     hashtable *ht = kvstoreGetHashtable(kvs, didx);
     if (!ht) return false;
     return hashtableRandomEntry(ht, entry);
-}
-
-bool kvstoreHashtableFairRandomEntry(kvstore *kvs, int didx, void **entry) {
-    hashtable *ht = kvstoreGetHashtable(kvs, didx);
-    if (!ht) return false;
-    return hashtableFairRandomEntry(ht, entry);
 }
 
 unsigned int kvstoreHashtableSampleEntries(kvstore *kvs, int didx, void **dst, unsigned int count) {
@@ -871,10 +803,6 @@ unsigned long kvstoreHashtableDefragTables(kvstore *kvs, unsigned long cursor, v
     return 0;
 }
 
-uint64_t kvstoreGetHash(kvstore *kvs, const void *key) {
-    return kvs->dtype->hashFunction(key);
-}
-
 bool kvstoreHashtableFind(kvstore *kvs, int didx, void *key, void **found) {
     hashtable *ht = kvstoreGetHashtable(kvs, didx);
     if (!ht) return false;
@@ -917,7 +845,6 @@ void kvstoreHashtableTwoPhasePopDelete(kvstore *kvs, int didx, void *position) {
     hashtable *ht = kvstoreGetHashtable(kvs, didx);
     hashtableTwoPhasePopDelete(ht, position);
     cumulativeKeyCountAdd(kvs, didx, -1);
-    freeHashtableIfNeeded(kvs, didx);
 }
 
 bool kvstoreHashtablePop(kvstore *kvs, int didx, const void *key, void **popped) {
@@ -926,7 +853,6 @@ bool kvstoreHashtablePop(kvstore *kvs, int didx, const void *key, void **popped)
     bool ret = hashtablePop(ht, key, popped);
     if (ret) {
         cumulativeKeyCountAdd(kvs, didx, -1);
-        freeHashtableIfNeeded(kvs, didx);
     }
     return ret;
 }
@@ -937,30 +863,7 @@ bool kvstoreHashtableDelete(kvstore *kvs, int didx, const void *key) {
     bool ret = hashtableDelete(ht, key);
     if (ret) {
         cumulativeKeyCountAdd(kvs, didx, -1);
-        freeHashtableIfNeeded(kvs, didx);
     }
     return ret;
 }
 
-/* kvstoreSetIsImporting sets a hashtable as importing. Importing hashtables
- * are not included in hashtable metrics and are excluded from scanning and
- * random key lookup. */
-void kvstoreSetIsImporting(kvstore *kvs, int didx, int is_importing) {
-    assert(didx >= 0 && didx < kvs->num_hashtables);
-
-    hashtable *ht = kvstoreGetHashtable(kvs, didx);
-
-    if (is_importing) {
-        /* Importing should only be marked on empty hashtables */
-        assert(!ht || hashtableSize(ht) == 0);
-        hashtableAdd(kvs->importing, (void *)(intptr_t)didx);
-        return;
-    }
-
-    /* Once we mark a hashtable as not importing, we need to begin tracking in
-     * the kvstore metadata */
-    if (hashtableDelete(kvs->importing, (void *)(intptr_t)didx) && ht && hashtableSize(ht) != 0) {
-        cumulativeKeyCountAdd(kvs, didx, hashtableSize(ht));
-        kvs->importing_key_count -= hashtableSize(ht);
-    }
-}

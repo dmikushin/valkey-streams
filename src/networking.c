@@ -647,18 +647,6 @@ void addReply(client *c, robj *obj) {
     }
 }
 
-/* Add the SDS 's' string to the client output buffer, as a side effect
- * the SDS string is freed. */
-void addReplySds(client *c, sds s) {
-    if (prepareClientToWrite(c) != C_OK) {
-        /* The caller expects the sds to be free'd. */
-        sdsfree(s);
-        return;
-    }
-    _addReplyToBufferOrList(c, s, sdslen(s));
-    sdsfree(s);
-}
-
 /* This low level function just adds whatever protocol you send it to the
  * client buffer, trying the static buffer initially, and using the string
  * of objects if not possible.
@@ -798,16 +786,6 @@ void addReplyErrorSdsSafe(client *c, sds err) {
     addReplyErrorSdsEx(c, err, 0);
 }
 
-/* Add error reply to the given client.
- * Supported flags:
- * ERR_REPLY_FLAG_NO_STATS_UPDATE - indicate not to perform any error stats updates
- * As a side effect the SDS string is freed. */
-void addReplyErrorSdsExSafe(client *c, sds err, int flags) {
-    err = sdstrim(err, "\r\n");
-    err = sdsmapchars(err, "\r\n", "  ", 2);
-    addReplyErrorSdsEx(c, err, flags);
-}
-
 /* Internal function used by addReplyErrorFormat, addReplyErrorFormatEx and RM_ReplyWithErrorFormat.
  * Refer to afterErrorReply for more information about the flags. */
 void addReplyErrorFormatInternal(client *c, int flags, const char *fmt, va_list ap) {
@@ -823,13 +801,6 @@ void addReplyErrorFormatInternal(client *c, int flags, const char *fmt, va_list 
     addReplyErrorLength(c, s, sdslen(s));
     afterErrorReply(c, s, sdslen(s), flags);
     sdsfree(s);
-}
-
-void addReplyErrorFormatEx(client *c, int flags, const char *fmt, ...) {
-    va_list ap;
-    va_start(ap, fmt);
-    addReplyErrorFormatInternal(c, flags, fmt, ap);
-    va_end(ap);
 }
 
 /* See addReplyErrorLength for expectations from the formatted string.
@@ -1070,23 +1041,6 @@ void addReplyBigNum(client *c, const char *num, size_t len) {
     } else {
         addReplyProto(c, "(", 1);
         addReplyProto(c, num, len);
-        addReplyProto(c, "\r\n", 2);
-    }
-}
-
-/* Add a long double as a bulk reply, but uses a human readable formatting
- * of the double instead of exposing the crude behavior of doubles to the
- * dear user. */
-void addReplyHumanLongDouble(client *c, long double d) {
-    if (c->resp == 2) {
-        robj *o = createStringObjectFromLongDouble(d, 1);
-        addReplyBulk(c, o);
-        decrRefCount(o);
-    } else {
-        char buf[MAX_LONG_DOUBLE_CHARS];
-        int len = ld2string(buf, sizeof(buf), d, LD_STR_HUMAN);
-        addReplyProto(c, ",", 1);
-        addReplyProto(c, buf, len);
         addReplyProto(c, "\r\n", 2);
     }
 }
@@ -2575,11 +2529,6 @@ void initSharedQueryBuf(void) {
     thread_shared_qb = querybuf;
 }
 
-void freeSharedQueryBuf(void) {
-    sdsfree(thread_shared_qb);
-    thread_shared_qb = NULL;
-}
-
 /* This function is used when we want to re-enter the event loop but there
  * is the risk that the client we are dealing with will be freed in some
  * way. This happens for instance in:
@@ -3393,23 +3342,6 @@ char *getClientSockname(client *c) {
         c->sockname = sdsnew(sockname);
     }
     return c->sockname;
-}
-
-int isClientConnIpV6(client *c) {
-    /* The cached client peer id is on the form "[IPv6]:port" for IPv6
-     * addresses, so we just check for '[' here. */
-    if (c->flag.fake && server.current_client) {
-        /* Fake client? Use current client instead, if we have one. */
-        c = server.current_client;
-    }
-
-    if (c->flag.fake || !c->conn) {
-        /* If we still don't have a client with a real connection, default to
-         * IPv4 to avoid crashing. */
-        return 0;
-    }
-
-    return getClientPeerId(c)[0] == '[';
 }
 
 /* Concatenate a string representing the state of a client in a human
@@ -4632,48 +4564,12 @@ void testOnlyUpdateClientArgv(client *c, int new_argc, robj **new_argv) {
     updateClientArgv(c, new_argc, new_argv);
 }
 
-size_t testOnlyUpsertPayloadHeader(char *buf, size_t *bufpos, payloadHeader **last_header, uint8_t type, size_t len, size_t available) {
-    return upsertPayloadHeader(buf, bufpos, last_header, type, len, available);
-}
-
-int testOnlyIsCopyAvoidPreferred(client *c, robj *obj) {
-    return isCopyAvoidPreferred(c, obj);
-}
-
-size_t testOnlyAddReplyPayloadToBuffer(client *c, const void *payload, size_t len, uint8_t payload_type) {
-    return _addReplyPayloadToBuffer(c, payload, len, payload_type);
-}
-
-size_t testOnlyAddBulkStrRefToBuffer(client *c, const void *payload, size_t len) {
-    return _addBulkStrRefToBuffer(c, payload, len);
-}
-
-void testOnlyAddReplyPayloadToList(client *c, list *reply_list, const char *payload, size_t len, uint8_t payload_type) {
-    _addReplyPayloadToList(c, reply_list, payload, len, payload_type);
-}
-
-void testOnlyAddBulkStrRefToToList(client *c, const void *payload, size_t len) {
-    _addBulkStrRefToToList(c, payload, len);
-}
-
 void testOnlyAddBulkStrRefToBufferOrList(client *c, robj *obj) {
     _addBulkStrRefToBufferOrList(c, obj);
 }
 
 void testOnlyInitReplyIOV(client *c, int iovsize, struct iovec *iov_arr, char (*prefixes)[BULK_STR_LEN_PREFIX_MAX_SIZE], char *crlf, replyIOV *reply) {
     initReplyIOV(c, iovsize, iov_arr, prefixes, crlf, reply);
-}
-
-void testOnlyAddPlainBufferToReplyIOV(char *buf, size_t buf_len, replyIOV *reply, bufWriteMetadata *metadata) {
-    addPlainBufferToReplyIOV(buf, buf_len, reply, metadata);
-}
-
-void testOnlyAddBulkStringToReplyIOV(char *buf, size_t buf_len, replyIOV *reply, bufWriteMetadata *metadata) {
-    addBulkStringToReplyIOV(buf, buf_len, reply, metadata);
-}
-
-void testOnlyAddEncodedBufferToReplyIOV(char *buf, size_t bufpos, replyIOV *reply, bufWriteMetadata *metadata) {
-    addEncodedBufferToReplyIOV(buf, bufpos, reply, metadata);
 }
 
 void testOnlyAddBufferToReplyIOV(int encoded, char *buf, size_t bufpos, replyIOV *reply, bufWriteMetadata *metadata) {
