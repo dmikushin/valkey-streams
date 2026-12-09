@@ -33,7 +33,6 @@
 #include "crc64.h"
 #include "bio.h"
 #include "threads_mngr.h"
-#include "io_threads.h"
 #include "sds.h"
 
 #include "tls.h"
@@ -1810,7 +1809,6 @@ static void killMainThread(void) {
 void killThreads(void) {
     killMainThread();
     bioKillThreads();
-    killIOThreads();
 }
 
 void doFastMemoryTest(void) {
@@ -2007,7 +2005,6 @@ void removeSigSegvHandlers(void) {
 }
 
 void printCrashReport(void) {
-    server.crashed = 1;
     /* Log INFO and CLIENT LIST */
     logServerInfo();
 

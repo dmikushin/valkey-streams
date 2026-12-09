@@ -77,7 +77,6 @@
 #include "expire.h"     /* Expiration public API */
 #include "rax.h"        /* Radix tree */
 #include "connection.h" /* Connection abstraction */
-#include "memory_prefetch.h"
 #include "lrulfu.h"
 
 /*
@@ -769,12 +768,6 @@ typedef struct {
 } clientReqResInfo;
 #endif
 
-typedef enum {
-    CLIENT_IDLE = 0,        /* Initial state: client is idle. */
-    CLIENT_PENDING_IO = 1,  /* Main-thread sets this state when client is sent to IO-thread for read/write. */
-    CLIENT_COMPLETED_IO = 2 /* IO-thread sets this state after completing IO operation. */
-} clientIOState;
-
 typedef struct ClientFlags {
     uint64_t multi : 1;                    /* This client is in a MULTI context */
     uint64_t blocked : 1;                  /* The client is waiting in a blocking operation */
@@ -787,7 +780,6 @@ typedef struct ClientFlags {
     uint64_t force_aof : 1;                /* Force AOF propagation of current cmd. */
     uint64_t prevent_prop : 1;             /* Don't propagate to AOF. */
     uint64_t pending_write : 1;            /* Client has output to send but a write handler is yet not installed. */
-    uint64_t pending_read : 1;             /* Client has output to send but a write handler is yet not installed. */
     uint64_t buf_encoded : 1;              /* True if c->buf content is encoded (e.g. for copy avoidance) */
     uint64_t protected : 1;                /* Client should not be freed for now. */
     uint64_t executing_command : 1;        /* Indicates that the client is currently in the process of handling a command. */
@@ -865,8 +857,6 @@ typedef struct client {
     char *buf;                           /* Output buffer */
     size_t buf_usable_size;              /* Usable size of buffer. */
     list *reply;                         /* List of reply objects to send to the client. */
-    listNode *io_last_reply_block;       /* Last client reply block when sent to IO thread */
-    size_t io_last_bufpos;               /* The client's bufpos at the time it was sent to the IO thread */
     LastWrittenBuf io_last_written;      /* Track state for last written buffer */
     unsigned long long reply_bytes;      /* Tot bytes of objects in reply list. */
     listNode clients_pending_write_node; /* list node in clients_pending_write or in clients_pending_io_write list */
@@ -881,10 +871,7 @@ typedef struct client {
         struct ClientFlags flag;
     };
     uint16_t write_flags;                 /* Client Write flags - used to communicate the client write state. */
-    volatile uint8_t io_read_state;       /* Indicate the IO read state of the client */
-    volatile uint8_t io_write_state;      /* Indicate the IO write state of the client */
     uint8_t resp;                         /* RESP protocol version. Can be 2 or 3. */
-    uint8_t cur_tid;                      /* ID of IO thread currently performing IO for this client */
     /* In updateClientMemoryUsage() we track the memory usage of
      * each client and add it to the sum of all the clients of a given type,
      * however we need to remember what was the old contribution of each
@@ -894,7 +881,7 @@ typedef struct client {
     unsigned long long net_input_bytes;           /* Total network input bytes read from this client. */
     unsigned long long net_output_bytes;          /* Total network output bytes sent to this client. */
     unsigned long long commands_processed;        /* Total count of commands this client executed. */
-    _Atomic(size_t) io_tracked_reply_len;         /* Total size of BULK_STR_REF replies tracked by I/O threads. */
+    _Atomic(size_t) io_tracked_reply_len;         /* Total size of BULK_STR_REF replies tracked for output buffer accounting. */
     size_t buf_peak;                              /* Peak used size of buffer in last 5 sec interval. */
     int nwritten;                                 /* Number of bytes of the last write. */
     int nread;                                    /* Number of bytes of the last read. */
@@ -923,14 +910,6 @@ typedef struct client {
     clientReqResInfo reqres;
 #endif
 } client;
-
-/* Absolute postpone mask from client IO offload state (not artificial READ hold). */
-static inline int clientConnPostponeMaskFromIOState(client *c) {
-    int mask = 0;
-    if (c->io_read_state != CLIENT_IDLE) mask |= CONN_POSTPONE_READ;
-    if (c->io_write_state != CLIENT_IDLE) mask |= CONN_POSTPONE_WRITE;
-    return mask;
-}
 
 /* ACL information */
 typedef struct aclInfo {
@@ -1154,7 +1133,6 @@ struct valkeyServer {
     sds command_response_cache[RESP_CACHE_INDEX_MAX]; /* Cached COMMAND response: [0]=RESP2, [1]=RESP3 */
     aeEventLoop *el;                                  /* Main event loop */
     _Atomic(AeIoState) io_poll_state;                 /* Indicates the state of the IO polling. */
-    int io_ae_fired_events;                           /* Number of poll events received by the IO thread. */
     rax *errors;                                      /* Errors table */
     volatile sig_atomic_t shutdown_asap;              /* Shutdown ordered by signal handler. */
     int last_sig_received;                            /* Indicates the last SIGNAL received, if any (e.g., SIGINT or SIGTERM). */
@@ -1206,9 +1184,6 @@ struct valkeyServer {
     char neterr[ANET_ERR_LEN];                /* Error buffer for anet.c */
     _Atomic(uint64_t) next_client_id;         /* Next client unique ID. Incremental. */
     int protected_mode;                       /* Don't accept external connections. */
-    int io_threads_num;                       /* Number of IO threads to use. */
-    int active_io_threads_num;                /* Current number of active IO threads, includes main thread. */
-    int io_threads_always_active;             /* Activate all IO threads regardless of load size. */
     int prefetch_batch_max_size;              /* Maximum number of keys to prefetch in a single batch */
     long long events_processed_while_blocked; /* processEventsWhileBlocked() */
     int enable_protected_configs;             /* Enable the modification of protected configs, see PROTECTED_ACTION_ALLOWED_* */
@@ -1216,9 +1191,7 @@ struct valkeyServer {
     int enable_debug_assert;                  /* Enable debug asserts */
     int debug_client_enforce_reply_list;      /* Force client to always use the reply list */
     /* Reply construction copy avoidance */
-    int min_io_threads_copy_avoid;           /* Minimum number of IO threads for copy avoidance in reply construction */
-    int min_string_size_copy_avoid_threaded; /* Minimum bulk string size for copy avoidance in reply construction when IO threads enabled */
-    int min_string_size_copy_avoid;          /* Minimum bulk string size for copy avoidance in reply construction when IO threads disabled */
+    int min_string_size_copy_avoid;          /* Minimum bulk string size for copy avoidance in reply construction */
     /* RDB / AOF loading information */
     volatile sig_atomic_t loading;       /* We are loading data from disk if true */
     off_t loading_total_bytes;
@@ -1273,19 +1246,10 @@ struct valkeyServer {
         stat_unexpected_error_replies;                 /* Number of unexpected (aof-loading, replica to primary, etc.) error replies */
     long long stat_total_error_replies;                /* Total number of issued error replies ( command + rejected errors ) */
     long long stat_dump_payload_sanitizations;         /* Number deep dump payloads integrity validations. */
-    long long stat_io_reads_processed;                 /* Number of read events processed by IO threads */
-    long long stat_io_reads_pending;                   /* Number of read events pending in IO threads */
-    long long stat_io_writes_processed;                /* Number of write events processed by IO threads */
-    long long stat_io_writes_pending;                  /* Number of write events pending in IO threads */
-    long long stat_io_freed_objects;                   /* Number of objects freed by IO threads */
-    long long stat_io_accept_offloaded;                /* Number of offloaded accepts */
-    long long stat_poll_processed_by_io_threads;       /* Total number of poll jobs processed by IO */
     long long stat_total_reads_processed;              /* Total number of read events processed */
     long long stat_total_writes_processed;             /* Total number of write events processed */
     long long stat_client_qbuf_limit_disconnections;   /* Total number of clients reached query buf length limit */
     long long stat_client_outbuf_limit_disconnections; /* Total number of clients reached output buf length limit */
-    long long stat_total_prefetch_entries;             /* Total number of prefetched dict entries */
-    long long stat_total_prefetch_batches;             /* Total number of prefetched batches */
     /* The following two are used to track instantaneous metrics, like
      * number of operations per second, network traffic. */
     struct {
@@ -1428,8 +1392,6 @@ struct valkeyServer {
     int syslog_facility;      /* Syslog facility */
     int crashlog_enabled;     /* Enable signal handler for crashlog.
                                * disable for clean core dumps. */
-    volatile int crashed;     /* True if the server has crashed, used in catClientInfoString
-                               * to indicate that no wait for IO threads is needed. */
     int memcheck_enabled;     /* Enable memory check on crash. */
     int use_exit_on_panic;    /* Use exit() on panic and assert rather than
                                * abort(). useful for Valgrind. */
@@ -1876,7 +1838,6 @@ void dictVanillaFree(void *val);
 #define READ_FLAGS_INLINE_ZERO_QUERY_LEN (1 << 11)
 #define READ_FLAGS_PARSING_NEGATIVE_MBULK_LEN (1 << 12)
 #define READ_FLAGS_PARSING_COMPLETED (1 << 13)
-#define READ_FLAGS_DONT_PARSE (1 << 15)
 #define READ_FLAGS_AUTH_REQUIRED (1 << 16)
 #define READ_FLAGS_COMMAND_NOT_FOUND (1 << 17)
 #define READ_FLAGS_BAD_ARITY (1 << 18)
@@ -1990,19 +1951,13 @@ void protectClient(client *c);
 void unprotectClient(client *c);
 void initSharedQueryBuf(void);
 void freeSharedQueryBuf(void);
-int isSharedQueryBufRegistered(int tid);
 client *lookupClientByID(uint64_t id);
 int authRequired(client *c);
 void clientSetUser(client *c, user *u, int authenticated);
 void putClientInPendingWriteQueue(client *c);
 client *createCachedResponseClient(int resp);
 void deleteCachedResponseClient(client *recording_client);
-void waitForClientIO(client *c);
-void ioThreadReadQueryFromClient(client *c);
-void ioThreadWriteToClient(client *c);
 int canParseCommand(client *c);
-void processClientIOReadsDone(client *c);
-void processClientIOWriteDone(client *c);
 void releaseReplyReferences(client *c);
 void resetLastWrittenBuf(client *c);
 

@@ -18,7 +18,6 @@
 extern "C" {
 #include "ae.h"
 #include "connection.h"
-#include "io_threads.h"
 #include "monotonic.h"
 #include "server.h"
 }
@@ -590,35 +589,6 @@ TEST_F(SocketPrioritizationTest, FallbackMaskSanitization) {
     close(fds[0]);
     close(fds[1]);
     aeDeleteEventLoop(standalone_el);
-}
-
-TEST_F(SocketPrioritizationTest, PostponedStateDynamicPriorityUpdate) {
-    ConnectionType *ct = connectionByType(CONN_TYPE_SOCKET);
-    ASSERT_NE(ct, (ConnectionType *)NULL);
-
-    int fds[2];
-    ASSERT_EQ(pipe(fds), 0);
-
-    connection *conn = createBlankConnection(ct);
-    ASSERT_NE(conn, (connection *)NULL);
-    conn->fd = fds[0];
-
-    int ret = connSetReadHandler(conn, dummyConnectionHandler);
-    EXPECT_EQ(ret, C_OK);
-    EXPECT_FALSE(connIsPriority(conn));
-
-    /* Set postponed state (e.g. while offloaded to IO threads) */
-    conn->flags |= CONN_FLAG_POSTPONE_UPDATE_STATE;
-
-    /* Upgrading priority while postponed must update priority field but defer event loop migration */
-    ret = connSetPriority(conn, true);
-    EXPECT_EQ(ret, C_OK);
-    EXPECT_TRUE(connIsPriority(conn));
-
-    conn->flags &= ~CONN_FLAG_POSTPONE_UPDATE_STATE;
-    conn->state = CONN_STATE_NONE;
-    connClose(conn);
-    close(fds[1]);
 }
 
 TEST_F(SocketPrioritizationTest, WriteBarrierPreservation) {

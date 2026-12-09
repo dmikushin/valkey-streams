@@ -1,7 +1,4 @@
 start_server {tags {"obuf-limits external:skip logreqres:skip"}} {
-    # Disable copy avoidance because it affects memory usage
-    r config set min-io-threads-avoid-copy-reply 0
-
     test {CONFIG SET client-output-buffer-limit} {
         set oldval [lindex [r config get client-output-buffer-limit] 1]
 
@@ -232,8 +229,7 @@ start_server {tags {"obuf-limits external:skip logreqres:skip"}} {
     }
 
     test {Obuf hard limit with copy avoidance enabled} {
-        # Enable copy avoidance
-        r config set min-io-threads-avoid-copy-reply 1
+        # Copy avoidance applies to values of min-string-size-avoid-copy-reply (16 KB) or more
         r config set client-output-buffer-limit {normal 200000 0 0}
         
         # Create large value (1MB each)
@@ -316,72 +312,7 @@ start_server {tags {"obuf-limits external:skip logreqres:skip"}} {
         }
     }
 
-    test {Copy avoidance obuf tracking with IO threads} {
-        # Enable copy avoidance and IO threads
-        r config set min-io-threads-avoid-copy-reply 1
-        r config set io-threads 4
-        r config set client-output-buffer-limit {normal 200000 0 0}
-        
-        # Use 1MB value
-        set value [string repeat "w" [expr 1*1024*1024]]
-        r set iothread_key $value
-        
-        set rd [valkey_deferring_client]
-        $rd client setname iothread_test
-        assert {[$rd read] eq "OK"}
-        
-        # Send multiple GETs without reading, until the output-buffer limit
-        # enforcement is observable: either we see omem exceed the limit, or
-        # the server has already disconnected the client (with IO threads the
-        # disconnect can happen between polls, and a write to the closed
-        # connection raises an error). The loop is bounded so a broken
-        # accounting path fails the test instead of hanging it.
-        set omem 0
-        set disconnected 0
-        for {set i 0} {$i < 500} {incr i} {
-            if {[catch {
-                $rd get iothread_key
-                $rd flush
-            }]} {
-                # Write failed: the server closed the connection, meaning the
-                # output buffer limit was enforced.
-                set disconnected 1
-                break
-            }
-            after 10
-            set found 0
-            foreach client_info [split [r client list] "\r\n"] {
-                if {[string match "*name=iothread_test*" $client_info]} {
-                    set found 1
-                    regexp {omem=([0-9]+)} $client_info _ omem
-                    break
-                }
-            }
-            if {!$found} {
-                set disconnected 1
-                break
-            }
-            if {$omem >= 200000} break
-        }
-
-        if {!$disconnected} {
-            assert {$omem >= 200000}
-            # We observed omem over the limit; the server must now disconnect.
-            wait_for_condition 50 100 {
-                [lsearch [split [r client list] "\r\n"] *name=iothread_test*] == -1
-            } else {
-                fail "Client not disconnected with IO threads (omem=$omem)"
-            }
-        }
-        
-        # Restore settings
-        r config set min-io-threads-avoid-copy-reply 0
-        r config set io-threads 1
-    }
-
     test {Copy avoidance spill to reply list returns omem to zero after drain} {
-        r config set min-io-threads-avoid-copy-reply 1
-        r config set io-threads 4
         r config set client-output-buffer-limit {normal 0 0 0}
 
         set value [string repeat "q" [expr 16*1024]]
@@ -411,7 +342,7 @@ start_server {tags {"obuf-limits external:skip logreqres:skip"}} {
         $rd flush
 
         set spilled_to_reply_list 0
-        # Generous budget: valgrind slows IO-thread reply processing 10-50x.
+        # Generous budget: valgrind slows reply processing 10-50x.
         for {set i 0} {$i < 200} {incr i} {
             set oll [get_field_in_client_list $client_id [r client list] oll]
             if {$oll ne "" && $oll > 0} {
@@ -436,7 +367,7 @@ start_server {tags {"obuf-limits external:skip logreqres:skip"}} {
         }
 
         set fully_drained 0
-        # Generous budget: valgrind slows IO-thread reply processing 10-50x.
+        # Generous budget: valgrind slows reply processing 10-50x.
         for {set i 0} {$i < 200} {incr i} {
             set client_list [r client list]
             set obl [get_field_in_client_list $client_id $client_list obl]
@@ -454,8 +385,6 @@ start_server {tags {"obuf-limits external:skip logreqres:skip"}} {
         set omem [get_field_in_client_list $client_id [r client list] omem]
 
         $rd close
-        r config set min-io-threads-avoid-copy-reply 0
-        r config set io-threads 1
 
         assert_equal 0 $omem
     }

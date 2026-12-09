@@ -93,7 +93,9 @@ void zlibc_free(void *ptr) {
 
 #define thread_local _Thread_local
 
-#define MAX_THREADS_NUM (IO_THREADS_MAX_NUM + 3 + 1)
+/* The main thread and the bio threads; any further thread shares
+ * used_memory_for_additional_threads. */
+#define MAX_THREADS_NUM (1 + 3)
 /* A thread-local storage which keep the current thread's index in the used_memory_thread array. */
 static thread_local int thread_index = -1;
 /* Element in used_memory_thread array should only be written by a single thread which

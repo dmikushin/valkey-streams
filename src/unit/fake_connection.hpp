@@ -49,8 +49,6 @@ typedef struct fakeConnection {
 
     /* Recorded calls, for tests that assert on connection lifecycle. */
     int close_calls;
-    int postpone_state;
-    int update_calls;
 } fakeConnection;
 
 inline int fakeConnGetType(void) {
@@ -123,22 +121,6 @@ inline int fakeConnSetReadHandler(connection *conn, ConnectionCallbackFunc handl
     return C_OK;
 }
 
-inline void fakeConnPostponeUpdateState(connection *conn, int val) {
-    ((fakeConnection *)conn)->postpone_state = val;
-}
-
-/* Mimics TLSHandleAcceptResult(): runs and clears conn_handler once the
- * handshake is no longer in progress. */
-inline void fakeConnUpdateState(connection *conn) {
-    ((fakeConnection *)conn)->update_calls++;
-    if (conn->state == CONN_STATE_ACCEPTING) return;
-    ConnectionCallbackFunc handler = conn->conn_handler;
-    if (handler) {
-        conn->conn_handler = NULL;
-        handler(conn);
-    }
-}
-
 inline void fakeConnClose(connection *conn) {
     ((fakeConnection *)conn)->close_calls++;
     conn->state = CONN_STATE_CLOSED;
@@ -173,8 +155,6 @@ inline ConnectionType *fakeConnType(void) {
         ct.read = fakeConnRead;
         ct.set_write_handler = fakeConnSetWriteHandler;
         ct.set_read_handler = fakeConnSetReadHandler;
-        ct.postpone_update_state = fakeConnPostponeUpdateState;
-        ct.update_state = fakeConnUpdateState;
         initialized = true;
     }
     return &ct;

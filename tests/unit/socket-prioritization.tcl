@@ -77,34 +77,6 @@ start_server {tags {"socket-prioritization"}} {
         }
     } {} {external:skip}
 
-    foreach io_threads {1 4} {
-        test "Verify replication connection upgrade (io-threads=$io_threads)" {
-            set primary [srv 0 client]
-            set primary_host [srv 0 host]
-            set primary_port [srv 0 port]
-
-            $primary CONFIG SET io-threads $io_threads
-
-            set replica_mock [valkey $primary_host $primary_port 0 $::tls]
-            $replica_mock client setname replica_mock_$io_threads
-            
-            set res [$primary client list not-flags H name replica_mock_$io_threads]
-            assert_match "*name=replica_mock_$io_threads*flags=N*" $res
-            assert_equal "" [$primary client list flags H name replica_mock_$io_threads]
-            
-            $replica_mock write "PSYNC ? -1\r\n"
-            $replica_mock flush
-            
-            wait_for_condition 50 100 {
-                [string match "*name=replica_mock_${io_threads}*flags=*H*" [$primary client list flags H name replica_mock_$io_threads]]
-            } else {
-                fail "Replica connection was not upgraded to QoS priority (io-threads=$io_threads)"
-            }
-            
-            $replica_mock close
-            $primary CONFIG SET io-threads 1
-        }
-    }
 }
 
 start_server {tags {"socket-prioritization external:skip"}} {

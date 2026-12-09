@@ -39,7 +39,6 @@
 #include "syscheck.h"
 #include "threads_mngr.h"
 #include "fmtargs.h"
-#include "io_threads.h"
 #include "compression.h"
 #include "tls.h"
 #include "sds.h"
@@ -828,7 +827,7 @@ int clientsCronResizeOutputBuffer(client *c, mstime_t now_ms) {
     /* in case the resizing is disabled return immediately */
     if (!server.reply_buffer_resizing_enabled) return 0;
 
-    if (c->io_write_state != CLIENT_IDLE || c->flag.buf_encoded) return 0;
+    if (c->flag.buf_encoded) return 0;
 
     size_t new_buffer_size = 0;
     char *oldbuf = NULL;
@@ -1078,7 +1077,6 @@ static void clientsCron(int clients_this_cycle) {
         head = listFirst(server.clients);
         c = listNodeValue(head);
         listRotateHeadToTail(server.clients);
-        if (c->io_read_state != CLIENT_IDLE || c->io_write_state != CLIENT_IDLE) continue;
 
         /* The following functions do different service checks on the client.
          * The protocol is that they return non-zero if the client was
@@ -1586,9 +1584,6 @@ extern int ProcessingEventsWhileBlocked;
 void beforeSleep(struct aeEventLoop *eventLoop) {
     UNUSED(eventLoop);
 
-    /* When I/O threads are enabled and there are pending I/O jobs, the poll is offloaded to one of the I/O threads. */
-    trySendPollJobToIOThreads();
-
     size_t zmalloc_used = zmalloc_used_memory();
     if (zmalloc_used > server.stat_peak_memory) server.stat_peak_memory = zmalloc_used;
 
@@ -1599,24 +1594,13 @@ void beforeSleep(struct aeEventLoop *eventLoop) {
      * events to handle. */
     if (ProcessingEventsWhileBlocked) {
         uint64_t processed = 0;
-        processed += processIOThreadsResponses();
         processed += connTypeProcessPendingData();
         if (server.aof_state == AOF_ON || server.aof_state == AOF_WAIT_REWRITE) flushAppendOnlyFile(0);
         processed += handleClientsWithPendingWrites();
-        int last_processed = 0;
-        do {
-            /* Try to process all the pending IO events. */
-            last_processed = processIOThreadsResponses();
-            processed += last_processed;
-        } while (last_processed != 0);
         processed += freeClientsInAsyncFreeQueue();
         server.events_processed_while_blocked += processed;
         return;
     }
-
-    /* We should handle pending reads clients ASAP after event loop. */
-    int io_responses = processIOThreadsResponses();
-    if (io_responses > 0) server.el_iteration_active = true;
 
     /* Handle pending data(typical TLS). (must be done before flushAppendOnlyFile) */
     int conn_pending = connTypeProcessPendingData();
@@ -1663,16 +1647,6 @@ void beforeSleep(struct aeEventLoop *eventLoop) {
     int client_writes = handleClientsWithPendingWrites();
     if (client_writes > 0) server.el_iteration_active = true;
 
-    /* Try to process more IO reads that are ready to be processed. */
-    if (server.aof_fsync != AOF_FSYNC_ALWAYS) {
-        int io_responses_after = processIOThreadsResponses();
-        if (io_responses_after > 0) {
-            server.el_iteration_active = true;
-
-            /* Any responses that failed to enqueue to IO threads need to be handled now */
-            handleClientsWithPendingWrites();
-        }
-    }
     /* Record cron time in beforeSleep. This does not include the time consumed by AOF writing and IO writing above. */
     monotime cron_start_time_after_write = getMonotonicUs();
 
@@ -1713,8 +1687,6 @@ void beforeSleep(struct aeEventLoop *eventLoop) {
     /* Don't sleep at all before the next beforeSleep() if needed (e.g. a
      * connection has pending data) */
     aeSetDontWait(server.el, dont_sleep);
-
-    IOThreadsBeforeSleep(current_time);
 }
 
 /* This function is called immediately after the event loop multiplexing
@@ -1741,8 +1713,6 @@ void afterSleep(struct aeEventLoop *eventLoop, int numevents) {
     if (!ProcessingEventsWhileBlocked) {
         server.cmd_time_snapshot = server.mstime;
     }
-
-    IOThreadsAfterSleep(numevents);
 }
 
 /* Callback invoked by the event loop after draining priority events.
@@ -2304,12 +2274,7 @@ void resetServerStats(void) {
     server.stat_total_forks = 0;
     server.stat_rejected_conn = 0;
     server.stat_rejected_priority_conn = 0;
-    server.stat_io_reads_processed = 0;
     server.stat_total_reads_processed = 0;
-    server.stat_io_writes_processed = 0;
-    server.stat_io_freed_objects = 0;
-    server.stat_io_accept_offloaded = 0;
-    server.stat_poll_processed_by_io_threads = 0;
     server.stat_total_writes_processed = 0;
     server.stat_client_qbuf_limit_disconnections = 0;
     server.stat_client_outbuf_limit_disconnections = 0;
@@ -2336,8 +2301,6 @@ void resetServerStats(void) {
     server.priority_el_cmd_cnt_prev = 0;
     server.stat_active_time = 0;
     server.el_iteration_active = false;
-    server.stat_total_prefetch_batches = 0;
-    server.stat_total_prefetch_entries = 0;
     server.acl_info.invalid_cmd_accesses = 0;
     server.acl_info.invalid_key_accesses = 0;
     server.acl_info.user_auth_failures = 0;
@@ -2490,7 +2453,6 @@ void initServer(void) {
     server.rdb_last_load_keys_expired = 0;
     server.rdb_last_load_keys_loaded = 0;
     server.dirty = 0;
-    server.crashed = 0;
     resetServerStats();
     /* A few stats we don't want to reset: server startup time, and peak mem. */
     server.stat_starttime = time(NULL);
@@ -2633,7 +2595,6 @@ void initListeners(void) {
  * threads, and the baseline of the initial memory usage. */
 void InitServerLast(void) {
     bioInit();
-    initIOThreads(1);
     set_jemalloc_bg_thread(server.jemalloc_bg_thread);
 
     /* First set initial_memory_usage to zero as baseline for getMemoryOverheadData(). */
@@ -3387,8 +3348,7 @@ int commandCheckArity(struct serverCommand *cmd, int argc, sds *err) {
 
 /* Helper for prepareCommand() and prepareCommandQueue(). Prepares a command for
  * processing, including looking up the command and checking arity. This should
- * be done before calling processCommand() and can be done by I/O threads to
- * offload the main-thread. */
+ * be done before calling processCommand(). */
 static void prepareCommandGeneric(robj **argv, int argc, int *read_flags, struct serverCommand **cmd) {
     if (!(*read_flags & READ_FLAGS_PARSING_COMPLETED) || argc == 0) return;
     /* Make sure we don't do this twice. */
@@ -3730,8 +3690,6 @@ int prepareForShutdown(client *c, int flags) {
 
     /* Close the listening sockets. Apparently this allows faster restarts. */
     closeListeningSockets(1);
-
-    killIOThreads();
 
     serverLog(LL_WARNING, "Valkey is now ready to exit, bye bye...");
     return C_OK;
@@ -4767,7 +4725,6 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                 "lru_clock:%u\r\n", (unsigned int)(server.unixtime & ((1 << LRULFU_BITS) - 1)),
                 "executable:%s\r\n", server.executable ? server.executable : "",
                 "config_file:%s\r\n", server.configfile ? server.configfile : "",
-                "io_threads_active:%i\r\n", server.active_io_threads_num > 1,
                 "availability_zone:%s\r\n", server.availability_zone));
 
         /* get all the listeners information */
@@ -5050,13 +5007,6 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                 "dump_payload_sanitizations:%lld\r\n", server.stat_dump_payload_sanitizations,
                 "total_reads_processed:%lld\r\n", server.stat_total_reads_processed,
                 "total_writes_processed:%lld\r\n", server.stat_total_writes_processed,
-                "io_threaded_reads_processed:%lld\r\n", server.stat_io_reads_processed,
-                "io_threaded_writes_processed:%lld\r\n", server.stat_io_writes_processed,
-                "io_threaded_freed_objects:%lld\r\n", server.stat_io_freed_objects,
-                "io_threaded_accept_processed:%lld\r\n", server.stat_io_accept_offloaded,
-                "io_threaded_poll_processed:%lld\r\n", server.stat_poll_processed_by_io_threads,
-                "io_threaded_total_prefetch_batches:%lld\r\n", server.stat_total_prefetch_batches,
-                "io_threaded_total_prefetch_entries:%lld\r\n", server.stat_total_prefetch_entries,
                 "client_query_buffer_limit_disconnections:%lld\r\n", server.stat_client_qbuf_limit_disconnections,
                 "client_output_buffer_limit_disconnections:%lld\r\n", server.stat_client_outbuf_limit_disconnections,
                 "reply_buffer_shrinks:%lld\r\n", server.stat_reply_buffer_shrinks,
@@ -5102,14 +5052,6 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
         info = sdscatprintf(info,
                             "used_active_time_main_thread:%lld.%06lld\r\n",
                             active_seconds, active_microseconds);
-        for (int i = 1; i < server.io_threads_num; i++) {
-            ustime_t used_active_time_io_thread = getIOThreadActiveTimeMicroseconds(i);
-            info = sdscatprintf(info,
-                                "used_active_time_io_thread_%d:%lld.%06lld\r\n",
-                                i,
-                                used_active_time_io_thread / 1000000,
-                                used_active_time_io_thread % 1000000);
-        }
     }
 
     /* Command statistics */
@@ -5166,9 +5108,7 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                 "eventloop_duration_max:%llu\r\n", server.duration_stats[EL_DURATION_TYPE_EL].max,
                 "eventloop_cmd_per_cycle_max:%lld\r\n", server.el_cmd_cnt_max,
                 "eventloop_priority_duration_max:%llu\r\n", server.duration_stats[EL_DURATION_TYPE_PRIORITY_EL].max,
-                "eventloop_priority_cmd_per_cycle_max:%lld\r\n", server.priority_el_cmd_cnt_max,
-                "io_threaded_reads_pending:%lld\r\n", server.stat_io_reads_pending,
-                "io_threaded_writes_pending:%lld\r\n", server.stat_io_writes_pending));
+                "eventloop_priority_cmd_per_cycle_max:%lld\r\n", server.priority_el_cmd_cnt_max));
 
         info = forkless_catDebugInfo(info);
     }

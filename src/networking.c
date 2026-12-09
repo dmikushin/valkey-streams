@@ -33,7 +33,6 @@
 #include "sds.h"
 #include "fpconv_dtoa.h"
 #include "fmtargs.h"
-#include "io_threads.h"
 #include "compression_stream.h"
 #include "connection.h"
 #include "zmalloc.h"
@@ -119,13 +118,12 @@ typedef struct __attribute__((__packed__)) payloadHeader {
  * we store pointers to object and string itself */
 typedef struct __attribute__((__packed__)) bulkStrRef {
     robj *obj; /* pointer to object used for reference count management */
-    sds str;   /* pointer to string to optimize memory access by I/O thread */
+    sds str;   /* pointer to string to optimize memory access */
 } bulkStrRef;
 
 static void setProtocolError(const char *errstr, client *c);
 static void trackBufReferences(char *buf, size_t bufpos, client *c);
 static void releaseBufReferences(char *buf, size_t bufpos, client *c);
-int postponeClientRead(client *c);
 char *getClientSockname(client *c);
 static int parseClientFiltersOrReply(client *c, int index, clientFilter *filter);
 static int clientMatchesFilter(client *client, clientFilter *client_filter);
@@ -142,13 +140,7 @@ static int parseMultibulk(client *c,
                           size_t *argv_len_sum);
 
 int ProcessingEventsWhileBlocked = 0; /* See processEventsWhileBlocked(). */
-_Thread_local sds thread_shared_qb = NULL;
-
-/* fork() only preserves the calling thread's TLS. Keep a process-wide reference
- * to each thread's shared query buffer so allocations owned by vanished worker
- * threads remain reachable in the child. The registry is otherwise used only
- * to verify worker cleanup. */
-static _Atomic(sds) shared_querybuf_registry[IO_THREADS_MAX_NUM];
+static sds thread_shared_qb = NULL;
 
 typedef enum {
     PARSE_OK = 0,
@@ -245,30 +237,16 @@ int authRequired(client *c) {
     return auth_required;
 }
 
-/* Decides if copy avoidance is preferred according to client type, number of I/O threads, object size
- * Maybe called with NULL obj for evaluation with no regard to object size
+/* Decides if copy avoidance is preferred according to client type and object size
  * Copy avoidance can be allowed only for regular Valkey clients
  * that use _writeToClient handler to write replies to client connection */
 static int isCopyAvoidPreferred(client *c, robj *obj) {
     if (c->flag.fake) return 0;
+    if (obj->encoding != OBJ_ENCODING_RAW) return 0;
+    if (obj->refcount == OBJ_STATIC_REFCOUNT) return 0;
 
-    if (obj) {
-        if (obj->encoding != OBJ_ENCODING_RAW) return 0;
-        if (obj->refcount == OBJ_STATIC_REFCOUNT) return 0;
-    }
-
-    /* Copy avoidance is preferred for any string size starting certain number of I/O threads  */
-    if (server.min_io_threads_copy_avoid && server.io_threads_num >= server.min_io_threads_copy_avoid) return 1;
-
-    if (!obj) return 0;
-
-    /* Main thread only. No I/O threads */
-    if (server.io_threads_num == 1) {
-        /* Copy avoidance is preferred starting certain string size */
-        return server.min_string_size_copy_avoid && sdslen(objectGetVal(obj)) >= (size_t)server.min_string_size_copy_avoid;
-    }
-    /* Main thread + I/O threads */
-    return server.min_string_size_copy_avoid_threaded && sdslen(objectGetVal(obj)) >= (size_t)server.min_string_size_copy_avoid_threaded;
+    /* Copy avoidance is preferred starting certain string size */
+    return server.min_string_size_copy_avoid && sdslen(objectGetVal(obj)) >= (size_t)server.min_string_size_copy_avoid;
 }
 
 client *createClient(connection *conn) {
@@ -281,7 +259,6 @@ client *createClient(connection *conn) {
     if (conn) {
         connSetReadHandler(conn, readQueryFromClient);
         connSetPrivateData(conn, c);
-        conn->flags |= CONN_FLAG_ALLOW_ACCEPT_OFFLOAD;
     }
     c->buf = zmalloc_usable(PROTO_REPLY_CHUNK_BYTES, &c->buf_usable_size);
     selectDb(c, 0);
@@ -332,9 +309,6 @@ client *createClient(connection *conn) {
     c->peerid = NULL;
     c->sockname = NULL;
     c->client_list_node = NULL;
-    c->io_read_state = CLIENT_IDLE;
-    c->io_write_state = CLIENT_IDLE;
-    c->cur_tid = 0;
     c->nwritten = 0;
     c->last_memory_usage = 0;
     listInitNode(&c->clients_pending_write_node, c);
@@ -345,8 +319,6 @@ client *createClient(connection *conn) {
     c->net_output_bytes = 0;
     c->io_tracked_reply_len = 0;
     c->commands_processed = 0;
-    c->io_last_reply_block = NULL;
-    c->io_last_bufpos = 0;
     c->io_last_written.buf = NULL;
     c->io_last_written.bufpos = 0;
     c->io_last_written.data_len = 0;
@@ -547,7 +519,7 @@ static size_t _addReplyPayloadToBuffer(client *c, const void *payload, size_t le
 static size_t _addReplyToBuffer(client *c, const char *s, size_t len) {
     if (!len) return 0;
     if (!c->bufpos) {
-        c->flag.buf_encoded = isCopyAvoidPreferred(c, NULL);
+        c->flag.buf_encoded = 0;
     }
     return _addReplyPayloadToBuffer(c, s, len, PLAIN_REPLY);
 }
@@ -568,7 +540,7 @@ static void _addReplyPayloadToList(client *c, list *reply_list, const char *payl
     listNode *ln = listLast(reply_list);
     clientReplyBlock *tail = ln ? listNodeValue(ln) : NULL;
     /* Determine if encoded buffer is required */
-    int encoded = payload_type == BULK_STR_REF || isCopyAvoidPreferred(c, NULL);
+    int encoded = payload_type == BULK_STR_REF;
 
     /* Note that 'tail' may be NULL even if we have a tail node, because when
      * addReplyDeferredLen() is used, it sets a dummy node to NULL just
@@ -923,13 +895,8 @@ void trimReplyUnusedTailSpace(client *c) {
      * Also, to avoid large memmove which happens as part of realloc, we only do
      * that if the used part is small.
      *
-     * Two conditions gate the realloc, for two distinct reasons:
-     *  - io_write_state != CLIENT_PENDING_IO: while an IO thread is writing it
-     *    concurrently walks the whole reply list, so mutating any block races
-     *    with it. This is a thread-safety requirement, independent of which
-     *    block we touch.
-     *  - tail->buf != io_last_written.buf: never free/move the block the write
-     *    bookmark points at. If we did, the allocator could hand the same
+     * Never free/move the block the write bookmark points at
+     * (tail->buf != io_last_written.buf). If we did, the allocator could hand the same
      *    address back for a new reply block; the bookmark would then match an
      *    unrelated, shorter block while its data_len still claims more bytes
      *    were sent, and the next write would over-skip (empty IOV) and drop the
@@ -938,7 +905,7 @@ void trimReplyUnusedTailSpace(client *c) {
      *    robust fix is to not free the bookmarked block in the first place.
      * See https://github.com/valkey-io/valkey/pull/4060 */
     if (tail->size - tail->used > tail->size / 4 && tail->used < PROTO_REPLY_CHUNK_BYTES &&
-        c->io_write_state != CLIENT_PENDING_IO && tail->buf != c->io_last_written.buf && !tail->flag.buf_encoded) {
+        tail->buf != c->io_last_written.buf && !tail->flag.buf_encoded) {
         size_t usable_size;
         size_t old_size = tail->size;
         tail = zrealloc_usable(tail, tail->used + sizeof(clientReplyBlock), &usable_size);
@@ -987,13 +954,11 @@ void setDeferredReply(client *c, void *node, const char *s, size_t length) {
      * - The next node is non-NULL,
      * - It has enough room already allocated
      * - And not too large (avoid large memmove)
-     * - And it is safe to mutate the target node: the client is not
-     *   CLIENT_PENDING_IO (an IO thread is not concurrently walking the reply
-     *   list) AND the target node is not the one io_last_written references
+     * - And the target node is not the one io_last_written references
      *   (mutating the bookmarked block desyncs the write bookmark).
      *   See https://github.com/valkey-io/valkey/pull/4060 */
     if (ln->prev != NULL && (prev = listNodeValue(ln->prev)) && prev->size > prev->used &&
-        c->io_write_state != CLIENT_PENDING_IO && prev->buf != c->io_last_written.buf && !prev->flag.buf_encoded) {
+        prev->buf != c->io_last_written.buf && !prev->flag.buf_encoded) {
         size_t len_to_copy = prev->size - prev->used;
         if (len_to_copy > length) len_to_copy = length;
         memcpy(prev->buf + prev->used, s, len_to_copy);
@@ -1007,7 +972,7 @@ void setDeferredReply(client *c, void *node, const char *s, size_t length) {
     }
 
     if (ln->next != NULL && (next = listNodeValue(ln->next)) && next->size - next->used >= length &&
-        next->used < PROTO_REPLY_CHUNK_BYTES * 4 && c->io_write_state != CLIENT_PENDING_IO &&
+        next->used < PROTO_REPLY_CHUNK_BYTES * 4 &&
         next->buf != c->io_last_written.buf && !next->flag.buf_encoded) {
         memmove(next->buf + length, next->buf, next->used);
         memcpy(next->buf, s, length);
@@ -1640,10 +1605,8 @@ void acceptCommonHandler(connection *conn, struct ClientFlags flags, char *ip) {
 }
 
 void freeClientArgv(client *c) {
-    if (tryOffloadFreeArgvToIOThreads(c, c->argc, c->argv) == C_ERR) {
-        for (int j = 0; j < c->argc; j++) decrRefCount(c->argv[j]);
-        zfree(c->argv);
-    }
+    for (int j = 0; j < c->argc; j++) decrRefCount(c->argv[j]);
+    zfree(c->argv);
     c->argc = 0;
     c->cmd = NULL;
     c->parsed_cmd = NULL;
@@ -1679,7 +1642,6 @@ void unlinkClient(client *c) {
                 }
             }
         }
-        removeClientFromPendingCommandsBatch(c);
 
         /* Only use shutdown when the fork is active and we are the parent. */
         if (server.child_type) connShutdown(c->conn);
@@ -1693,8 +1655,6 @@ void unlinkClient(client *c) {
         listUnlinkNode(server.clients_pending_write, &c->clients_pending_write_node);
         c->flag.pending_write = 0;
     }
-
-    serverAssert(c->io_read_state != CLIENT_PENDING_IO && c->io_write_state != CLIENT_PENDING_IO);
 
     /* When client was just unblocked because of a blocking operation,
      * remove it from the list of unblocked clients. */
@@ -1741,7 +1701,7 @@ int freeClient(client *c) {
 
     /* If a client is protected, yet we need to free it right now, make sure
      * to at least use asynchronous freeing. */
-    if (c->flag.protected || clientHasPendingIO(c)) {
+    if (c->flag.protected) {
         freeClientAsync(c);
         return 0;
     }
@@ -1879,8 +1839,7 @@ void trimClientQueryBuffer(client *c) {
 
 /* Perform processing of the client before moving on to processing the next client.
  * This is useful for performing operations that affect the global state but can't
- * wait until we're done with all clients. In other words, it can't wait until beforeSleep().
- * With IO threads enabled, this function offloads the write to the IO threads if possible. */
+ * wait until we're done with all clients. In other words, it can't wait until beforeSleep(). */
 void beforeNextClient(client *c) {
     /* Notice, this code is also called from 'processUnblockedClients'. */
 
@@ -1897,11 +1856,6 @@ void beforeNextClient(client *c) {
     }
 
     updateClientMemUsageAndBucket(c);
-    /* If IO threads are enabled try to write immediately the reply instead of waiting to beforeSleep,
-     * unless aof_fsync is set to always in which case we need to wait for beforeSleep after writing the aof buffer. */
-    if (server.aof_fsync != AOF_FSYNC_ALWAYS) {
-        trySendWriteToIOThreads(c);
-    }
 }
 
 /* Free the clients marked as CLOSE_ASAP, return the number of clients
@@ -1915,7 +1869,7 @@ int freeClientsInAsyncFreeQueue(void) {
     while ((ln = listNext(&li)) != NULL) {
         client *c = listNodeValue(ln);
 
-        if (c->flag.protected || clientHasPendingIO(c)) continue;
+        if (c->flag.protected) continue;
 
         c->flag.close_asap = 0;
         freeClient(c);
@@ -2115,8 +2069,7 @@ static void proceedToUnwritten(replyIOV *reply, int nwritten) {
 /* This function should be called from _writeToClient when the reply list is not empty,
  * it gathers the scattered buffers from reply list and sends them away with connWritev.
  * If we write successfully, it returns C_OK; otherwise, C_ERR is returned.
- * Sets the c->nwritten to the number of bytes the server wrote to the client.
- * Can be called from the main thread or an I/O thread */
+ * Sets the c->nwritten to the number of bytes the server wrote to the client. */
 static int writevToClient(client *c) {
     int iovmax = min(IOV_MAX, c->conn->iovcnt);
     struct iovec iov_arr[iovmax];
@@ -2131,15 +2084,8 @@ static int writevToClient(client *c) {
     char crlf[2] = {'\r', '\n'};
     size_t bufcnt = 0;
 
-    size_t bufpos = 0;
-    listNode *lastblock;
-    if (inMainThread()) {
-        lastblock = listLast(c->reply);
-        bufpos = c->bufpos;
-    } else {
-        lastblock = c->io_last_reply_block;
-        bufpos = lastblock ? (size_t)c->bufpos : c->io_last_bufpos;
-    }
+    size_t bufpos = c->bufpos;
+    listNode *lastblock = listLast(c->reply);
 
     int reply_blocks = (lastblock ? listLength(c->reply) : 0);
     /* +1 is for c->buf */
@@ -2166,11 +2112,6 @@ static int writevToClient(client *c) {
             clientReplyBlock *o = listNodeValue(next);
 
             size_t used = o->used;
-            /* Use c->io_last_bufpos as the currently used portion of the block.
-             * We use io_last_bufpos instead of o->used to ensure that we only access data guaranteed to be visible to the
-             * current thread. Using o->used, which may have been updated by the main thread, could lead to accessing data
-             * that may not yet be visible to the current thread*/
-            if (!inMainThread() && next == lastblock) used = c->io_last_bufpos;
 
             if (used == 0) { /* empty node, skip over it. */
                 if (next == lastblock) break;
@@ -2234,18 +2175,8 @@ static int writevToClient(client *c) {
  * If we write successfully, it returns C_OK; otherwise, C_ERR is returned,
  * and 'c->nwritten' is set to the number of bytes the server wrote to the client. */
 int _writeToClient(client *c) {
-    listNode *lastblock;
-    size_t bufpos;
-
-    if (inMainThread()) {
-        /* In the main thread, access bufpos and lastblock directly */
-        lastblock = listLast(c->reply);
-        bufpos = (size_t)c->bufpos;
-    } else {
-        /* If there is a last block, use bufpos directly; otherwise, use io_last_bufpos */
-        bufpos = c->io_last_reply_block ? (size_t)c->bufpos : c->io_last_bufpos;
-        lastblock = c->io_last_reply_block;
-    }
+    listNode *lastblock = listLast(c->reply);
+    size_t bufpos = (size_t)c->bufpos;
 
     /* If the reply list is not empty or buffer is encoded,
      * use writev to save system calls and TCP packets */
@@ -2283,7 +2214,7 @@ void resetLastWrittenBuf(client *c) {
 
 /* Track BULK_STR_REF sizes.
  * Calculates reply_len for BULK_STR_REFs if not already set, and adds to client's tracking counter.
- * This is called from I/O thread before writing to account for actual reply sizes. */
+ * This is called before writing to account for actual reply sizes. */
 static void trackBufReferences(char *buf, size_t bufpos, client *c) {
     serverAssert(c);
 
@@ -2430,8 +2361,6 @@ static void _postWriteToClient(client *c) {
  * If a write handler is installed , it will attempt to clear the write event.
  * If the client is no longer valid, it will return C_ERR; otherwise, C_OK. */
 int postWriteToClient(client *c) {
-    c->io_last_reply_block = NULL;
-    c->io_last_bufpos = 0;
     /* Update total number of writes on server */
     server.stat_total_writes_processed++;
     _postWriteToClient(c);
@@ -2468,10 +2397,8 @@ int postWriteToClient(client *c) {
  * is still valid after the call, C_ERR if it was freed because of some
  * error.
  *
- * This function is called by main-thread only */
+ */
 int writeToClient(client *c) {
-    if (c->io_write_state != CLIENT_IDLE || c->io_read_state != CLIENT_IDLE) return C_OK;
-
     c->nwritten = 0;
     c->write_flags = 0;
 
@@ -2483,7 +2410,6 @@ int writeToClient(client *c) {
 /* Write event handler. Just send data to the client. */
 void sendReplyToClient(connection *conn) {
     client *c = connGetPrivateData(conn);
-    if (trySendWriteToIOThreads(c) == C_OK) return;
     writeToClient(c);
 }
 
@@ -2504,15 +2430,11 @@ void handleQbLimitReached(client *c) {
 
 /* Handle read errors and update statistics.
  *
- * Called only from the main thread.
- * If the read was done in an I/O thread, this function is invoked after the
- * read job has completed, in the main thread context.
  *
  * Returns:
  *   - C_OK if the querybuf can be further processed.
  *   - C_ERR if not. */
 int handleReadResult(client *c) {
-    serverAssert(inMainThread());
     server.stat_total_reads_processed++;
     if (c->nread <= 0) {
         if (c->nread == -1) {
@@ -2624,45 +2546,6 @@ parseResult handleParseResults(client *c) {
     }
 }
 
-/* Process the completion of an IO write operation for a client.
- * This function handles various post-write tasks, including updating client state,
- * allow_async_writes - A flag indicating whether I/O threads can handle pending writes for this client.
- * returns 1 if processing completed successfully, 0 if processing is skipped. */
-void processClientIOWriteDone(client *c) {
-    if (c->io_write_state == CLIENT_IDLE) return; /* Already handled */
-    serverAssert(c->io_write_state == CLIENT_COMPLETED_IO);
-    c->io_write_state = CLIENT_IDLE;
-
-    int mask = 0;
-    if (c->io_read_state == CLIENT_PENDING_IO || c->io_read_state == CLIENT_COMPLETED_IO)
-        mask |= CONN_POSTPONE_READ;
-
-    connSetPostponeUpdateState(c->conn, mask);
-
-    /* Closing client: skip post-write, but drop the write handler or it resends from a stale cursor. Must follow the postpone reset for TLS. */
-    if (c->flag.close_asap) {
-        connSetWriteHandler(c->conn, NULL);
-        return;
-    }
-
-    if (postWriteToClient(c) == C_ERR) return;
-
-    connUpdateState(c->conn);
-
-    if (!clientHasPendingReplies(c)) return;
-
-    if (c->write_flags & WRITE_FLAGS_WRITE_ERROR) {
-        /* Install the write handler if there are pending writes in some of the clients as a result of not being
-         * able to write everything in one go. */
-        installClientWriteHandler(c);
-    } else {
-        /* If we can send the client to the I/O thread, let it handle the write. */
-        if (trySendWriteToIOThreads(c) == C_OK) return;
-        /* Try again in the next eventloop */
-        putClientInPendingWriteQueue(c);
-    }
-}
-
 /* This function is called just before entering the event loop, in the hope
  * we can just write the replies to the client output buffer without any
  * need to use a syscall in order to install the writable event handler,
@@ -2686,18 +2569,10 @@ int handleClientsWithPendingWrites(void) {
         /* Don't write to clients that are going to be closed anyway. */
         if (c->flag.close_asap) continue;
 
-        if (c->io_read_state == CLIENT_PENDING_IO) continue;
-
         c->flag.pending_write = 0;
         listUnlinkNode(server.clients_pending_write, ln);
 
         if (!clientHasPendingReplies(c)) continue;
-
-        /* If we can send the client to the I/O thread, let it handle the write. */
-        if (trySendWriteToIOThreads(c) == C_OK) continue;
-
-        /* We can't write to the client while IO operation is in progress. */
-        if (c->io_write_state != CLIENT_IDLE) continue;
 
         processed++;
 
@@ -2734,18 +2609,12 @@ void resetClient(client *c) {
 void initSharedQueryBuf(void) {
     sds querybuf = sdsnewlen(NULL, PROTO_IOBUF_LEN);
     sdsclear(querybuf);
-    atomic_store_explicit(&shared_querybuf_registry[getCurTid()], querybuf, memory_order_relaxed);
     thread_shared_qb = querybuf;
 }
 
 void freeSharedQueryBuf(void) {
     sdsfree(thread_shared_qb);
     thread_shared_qb = NULL;
-    atomic_store_explicit(&shared_querybuf_registry[getCurTid()], NULL, memory_order_relaxed);
-}
-
-int isSharedQueryBufRegistered(int tid) {
-    return atomic_load_explicit(&shared_querybuf_registry[tid], memory_order_relaxed) != NULL;
 }
 
 /* This function is used when we want to re-enter the event loop but there
@@ -3195,8 +3064,6 @@ int processPendingCommandAndInputBuffer(client *c) {
 
 /* Parse one or more commands from the query buf.
  *
- * This function may be called from the main thread or from the I/O thread.
- *
  * Sets the client's read_flags to indicate the parsing outcome. If multiple
  * commands could be parsed, additional parsed commands are stored in the
  * client's command queue. */
@@ -3282,9 +3149,7 @@ static bool consumeCommandQueue(client *c) {
     c->argv_len_sum = p->argv_len_sum;
     c->parsed_cmd = p->cmd;
     if (queue->off == queue->len) {
-        /* The queue is empty. Don't free it here, because if parsing is done in
-         * I/O threads, we want to free it in I/O threads too, to avoid
-         * fragmentation. */
+        /* The queue is empty. Keep its allocation for the next parse. */
         queue->off = queue->len = 0;
     }
     return true;
@@ -3329,10 +3194,7 @@ static int addKeysToIncrFindBatch(client *c,
     return num;
 }
 
-/* Prefetches the keys for the commands queued up in the client.
- *
- * TODO: Avoid the logic duplicated with the code in memory_prefetch.c which
- * is used with I/O threading. */
+/* Prefetches the keys for the commands queued up in the client. */
 static void prefetchCommandQueueKeys(client *c) {
     if (c->read_flags & READ_FLAGS_PREFETCHED) return;
     c->read_flags |= READ_FLAGS_PREFETCHED;
@@ -3454,8 +3316,7 @@ int processInputBuffer(client *c) {
     return C_OK;
 }
 
-/* This function can be called from the main-thread or from the IO-thread.
- * The function allocates query-buf for the client if required and reads to it from the network.
+/* The function allocates query-buf for the client if required and reads to it from the network.
  * It will set c->nread to the bytes read from the network.
  * Returns true if the buffer was filled (more data may be available). */
 static bool readToQueryBuf(client *c) {
@@ -3536,11 +3397,6 @@ static bool readToQueryBuf(client *c) {
 
 void readQueryFromClient(connection *conn) {
     client *c = connGetPrivateData(conn);
-    /* Check if we can send the client to be handled by the IO-thread */
-    if (postponeClientRead(c)) return;
-
-    if (c->io_write_state != CLIENT_IDLE || c->io_read_state != CLIENT_IDLE) return;
-
     readToQueryBuf(c);
     if (handleReadResult(c) == C_OK) {
         if (processInputBuffer(c) == C_ERR) return;
@@ -3612,7 +3468,6 @@ int isClientConnIpV6(client *c) {
 /* Concatenate a string representing the state of a client in a human
  * readable format, into the sds string 's'. */
 sds catClientInfoString(sds s, client *client, int hide_user_data) {
-    if (!server.crashed) waitForClientIO(client);
     char flags[32], events[3], conninfo[CONN_INFO_LEN], *p;
 
     p = flags;
@@ -3680,7 +3535,6 @@ sds catClientInfoString(sds s, client *client, int hide_user_data) {
  * This is a simplified and shortened version of catClientInfoString,
  * it only added some basic fields for tracking clients. */
 sds catClientInfoShortString(sds s, client *client, int hide_user_data) {
-    if (!server.crashed) waitForClientIO(client);
     char conninfo[CONN_INFO_LEN];
 
     sds ret = sdscatfmt(
@@ -4849,79 +4703,6 @@ void processEventsWhileBlocked(void) {
     server.cmd_time_snapshot = prev_cmd_time_snapshot;
 }
 
-/* Return 1 if the client read is handled using threaded I/O.
- * 0 otherwise. */
-int postponeClientRead(client *c) {
-    if (ProcessingEventsWhileBlocked) return 0;
-
-    return (trySendReadToIOThreads(c) == C_OK);
-}
-
-void processClientIOReadsDone(client *c) {
-    serverAssert(c->io_read_state == CLIENT_COMPLETED_IO);
-
-    if (ProcessingEventsWhileBlocked) {
-        /* When ProcessingEventsWhileBlocked we may call processIOThreadsReadDone recursively.
-         * In this case, there may be some clients left in the batch waiting to be processed. */
-        processClientsCommandsBatch();
-    }
-
-    c->flag.pending_read = 0;
-    c->io_read_state = CLIENT_IDLE;
-
-    /* Don't post-process-reads from clients that are going to be closed anyway. */
-    if (c->flag.close_asap) return;
-
-    /* If a client is protected, don't do anything,
-     * that may trigger read/write error or recreate handler. */
-    if (c->flag.protected) return;
-
-    /* Save the current conn state, as connUpdateState may modify it */
-    int in_accept_state = (connGetState(c->conn) == CONN_STATE_ACCEPTING);
-
-    /* Always call update_state, including ACCEPTING. */
-    if (c->conn) {
-        int mask = 0;
-        /* An IO thread may still be writing, keep WRITE postponed until processClientIOWriteDone. */
-        if (c->io_write_state != CLIENT_IDLE) mask |= CONN_POSTPONE_WRITE;
-        connSetPostponeUpdateState(c->conn, mask);
-        connUpdateState(c->conn);
-    }
-
-    /* In accept state, no client's data was read - stop here. */
-    if (in_accept_state) return;
-
-    /* On read error - stop here. */
-    if (handleReadResult(c) == C_ERR) {
-        return;
-    }
-
-    if (!(c->read_flags & READ_FLAGS_DONT_PARSE)) {
-        parseResult res = handleParseResults(c);
-        /* On parse error - stop here. */
-        if (res == PARSE_ERR) {
-            return;
-        } else if (res == PARSE_NEEDMORE) {
-            beforeNextClient(c);
-            return;
-        }
-    }
-
-    /* With READ_FLAGS_DONT_PARSE nothing was parsed, so argc may belong to a
-     * partial command left over from an earlier read. Only a completed parse
-     * may mark a command as pending. */
-    if (c->argc > 0 && !(c->read_flags & READ_FLAGS_DONT_PARSE)) {
-        c->flag.pending_command = 1;
-    }
-
-    /* try to add the command to the batch */
-    int ret = addCommandToBatchAndProcessIfFull(c);
-    /* If the command was not added to the commands batch, process it immediately */
-    if (ret == C_ERR) {
-        if (processPendingCommandAndInputBuffer(c) == C_OK) beforeNextClient(c);
-    }
-}
-
 /* Returns the actual client eviction limit based on current configuration or
  * 0 if no limit. */
 size_t getClientEvictionLimit(void) {
@@ -4993,64 +4774,6 @@ void evictClients(void) {
             listRewind(server.client_mem_usage_buckets[curr_bucket].clients, &bucket_iter);
         }
     }
-}
-
-/* IO threads functions */
-
-void ioThreadReadQueryFromClient(client *c) {
-    serverAssert(c->io_read_state == CLIENT_PENDING_IO);
-
-    /* Read */
-    readToQueryBuf(c);
-
-    if (c->flag.close_asap) {
-        goto done;
-    }
-
-    /* Check for read errors. */
-    if (c->nread <= 0) {
-        goto done;
-    }
-
-    /* Skip command parsing if the READ_FLAGS_DONT_PARSE flag is set. */
-    if (c->read_flags & READ_FLAGS_DONT_PARSE) {
-        goto done;
-    }
-
-    /* Handle QB limit */
-    if (c->read_flags & READ_FLAGS_QB_LIMIT_REACHED) {
-        goto done;
-    }
-
-    parseInputBuffer(c);
-    trimCommandQueue(c);
-    prepareCommandQueue(c);
-
-    /* Parsing was not completed - let the main-thread handle it. */
-    if (!(c->read_flags & READ_FLAGS_PARSING_COMPLETED)) {
-        goto done;
-    }
-
-    /* Empty command - Multibulk processing could see a <= 0 length. */
-    if (c->argc == 0) {
-        goto done;
-    }
-
-done:
-    trimClientQueryBuffer(c);
-
-    c->io_read_state = CLIENT_COMPLETED_IO;
-    c->cur_tid = getCurTid();
-    sendToMainThread(c, JOB_RES_READ_CLIENT);
-}
-
-void ioThreadWriteToClient(client *c) {
-    serverAssert(c->io_write_state == CLIENT_PENDING_IO);
-    c->nwritten = 0;
-    _writeToClient(c);
-
-    c->io_write_state = CLIENT_COMPLETED_IO;
-    sendToMainThread(c, JOB_RES_WRITE_CLIENT);
 }
 
 void testOnlyUpdateClientArgv(client *c, int new_argc, robj **new_argv) {

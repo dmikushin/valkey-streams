@@ -30,7 +30,6 @@
 #include "server.h"
 #include "connhelpers.h"
 #include "adlist.h"
-#include "io_threads.h"
 #include "bio.h"
 
 #ifdef USE_OPENSSL
@@ -1008,7 +1007,6 @@ static ConnectionType CT_TLS;
 
 #define TLS_CONN_FLAG_READ_WANT_WRITE (1 << 0)
 #define TLS_CONN_FLAG_WRITE_WANT_READ (1 << 1)
-#define TLS_CONN_FLAG_POSTPONE_UPDATE_STATE (1 << 3)
 #define TLS_CONN_FLAG_HAS_PENDING (1 << 4)
 #define TLS_CONN_FLAG_ACCEPT_ERROR (1 << 5)
 #define TLS_CONN_FLAG_ACCEPT_SUCCESS (1 << 6)
@@ -1167,18 +1165,7 @@ static void registerSSLEvent(tls_connection *conn) {
     }
 }
 
-static void postPoneUpdateSSLState(connection *conn_, int postpone_mask) {
-    tls_connection *conn = (tls_connection *)conn_;
-    if (postpone_mask) {
-        conn->flags |= TLS_CONN_FLAG_POSTPONE_UPDATE_STATE;
-    } else {
-        conn->flags &= ~TLS_CONN_FLAG_POSTPONE_UPDATE_STATE;
-    }
-}
-
 static void updatePendingData(tls_connection *conn) {
-    if (conn->flags & TLS_CONN_FLAG_POSTPONE_UPDATE_STATE) return;
-
     /* If SSL has pending data, already read from the socket, we're at risk of not calling the read handler again, make
      * sure to add it to a list of pending connection that should be handled anyway. */
     if (conn->flags & TLS_CONN_FLAG_HAS_PENDING) {
@@ -1201,8 +1188,6 @@ void updateSSLPendingFlag(tls_connection *conn) {
 }
 
 static void updateSSLEvent(tls_connection *conn) {
-    if (conn->flags & TLS_CONN_FLAG_POSTPONE_UPDATE_STATE) return;
-
     int priority_flag = connGetAEPriorityFlag(&conn->c);
     int mask = aeGetFileEvents(server.el, conn->c.fd);
     bool priority_changed = ((mask & AE_HIGH_PRIORITY) != (priority_flag & AE_HIGH_PRIORITY));
@@ -1553,15 +1538,6 @@ static int connTLSAccept(connection *_conn, ConnectionCallbackFunc accept_handle
         call_handler_on_error = 0;
     }
 
-    /* We're in IO thread - just call accept and return, the main thread will handle the rest */
-    if (!inMainThread()) {
-        TLSAccept(conn);
-        return C_OK;
-    }
-
-    /* Try to offload accept to IO threads */
-    if (trySendAcceptToIOThreads(_conn) == C_OK) return C_OK;
-
     TLSAccept(conn);
     return TLSHandleAcceptResult(conn, call_handler_on_error);
 }
@@ -1716,12 +1692,6 @@ static int tlsProcessPendingData(void) {
         tls_connection *conn = listNodeValue(ln);
         listDelNode(pending_list, ln);
         conn->pending_list_node = NULL;
-        if (conn->flags & TLS_CONN_FLAG_POSTPONE_UPDATE_STATE) {
-            /* Not handled now, but keep it pending for a later call. */
-            listAddNodeTail(pending_list, conn);
-            conn->pending_list_node = listLast(pending_list);
-            continue;
-        }
         tlsHandleEvent(conn, AE_READABLE);
         processed++;
     }
@@ -1799,7 +1769,6 @@ static ConnectionType CT_TLS = {
     /* pending data */
     .has_pending_data = tlsHasPendingData,
     .process_pending_data = tlsProcessPendingData,
-    .postpone_update_state = postPoneUpdateSSLState,
     .update_state = updateSSLState,
 
     /* TLS specified methods */

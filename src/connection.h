@@ -63,13 +63,6 @@ typedef enum {
 
 #define CONN_FLAG_CLOSE_SCHEDULED (1 << 0)        /* Closed scheduled by a handler */
 #define CONN_FLAG_WRITE_BARRIER (1 << 1)          /* Write barrier requested */
-#define CONN_FLAG_ALLOW_ACCEPT_OFFLOAD (1 << 2)   /* Connection accept can be offloaded to IO threads. */
-#define CONN_FLAG_POSTPONE_UPDATE_STATE (1 << 4)  /* Connection update state is postponed by IO threads   \
-                                                   * to prevent main thread event loop races while worker \
-                                                   * threads access the socket buffers. */
-
-#define CONN_POSTPONE_READ (1 << 0)
-#define CONN_POSTPONE_WRITE (1 << 1)
 
 typedef enum {
     CONN_TYPE_INVALID = -1,
@@ -131,10 +124,7 @@ typedef struct ConnectionType {
     int (*has_pending_data)(void);
     int (*process_pending_data)(void);
 
-    /* Postpone update state - with IO threads & TLS we don't want the IO threads to update the event loop events - let
-     * the main-thread do it */
-    void (*postpone_update_state)(struct connection *conn, int postpone_mask);
-    /* Called by the main-thread */
+    /* Re-register the transport's event loop events (e.g. after a priority change) */
     void (*update_state)(struct connection *conn);
 
     /* TLS specified methods */
@@ -472,24 +462,6 @@ int RedisRegisterConnectionTypeTLS(void);
 /* Return 1 if connection is using TLS protocol, 0 if otherwise. */
 static inline int connIsTLS(connection *conn) {
     return conn && conn->type == connectionTypeTls();
-}
-
-static inline void connUpdateState(connection *conn) {
-    if (conn->type->update_state) {
-        conn->type->update_state(conn);
-    }
-}
-
-static inline void connSetPostponeUpdateState(connection *conn, int postpone_mask) {
-    if (conn) {
-        if (postpone_mask)
-            conn->flags |= CONN_FLAG_POSTPONE_UPDATE_STATE;
-        else
-            conn->flags &= ~CONN_FLAG_POSTPONE_UPDATE_STATE;
-        if (conn->type && conn->type->postpone_update_state) {
-            conn->type->postpone_update_state(conn, postpone_mask);
-        }
-    }
 }
 
 static inline int connIsIntegrityChecked(connection *conn) {

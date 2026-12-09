@@ -167,8 +167,7 @@ sds getListensInfoString(sds info) {
 }
 /* Set connection priority. If the connection already has active events
  * registered in the event loop, migrate them to the new priority level.
- * Handles postponed state safely if the socket is offloaded to IO threads,
- * and preserves AE_BARRIER ordering flags.
+ * Preserves AE_BARRIER ordering flags.
  * Returns C_OK on success, or C_ERR if event migration fails. */
 int connSetPriority(connection *conn, bool is_priority) {
     serverAssert(conn != NULL);
@@ -182,13 +181,6 @@ int connSetPriority(connection *conn, bool is_priority) {
 
     int mask = aeGetFileEvents(server.el, conn->fd);
     if (mask == AE_NONE) {
-        conn->is_priority = is_priority;
-        return C_OK;
-    }
-
-    /* If socket state update is postponed by IO threads, update priority field only;
-     * connUpdateState() will register with the new priority upon IO completion. */
-    if (conn->flags & CONN_FLAG_POSTPONE_UPDATE_STATE) {
         conn->is_priority = is_priority;
         return C_OK;
     }

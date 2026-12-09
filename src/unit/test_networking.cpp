@@ -57,7 +57,6 @@ typedef struct replyIOV {
 
 /* Forward declarations for helper functions from networking.c */
 void _addReplyToBufferOrList(client *c, const char *s, size_t len);
-int inMainThread(void);
 
 /* Wrapper functions for static functions in networking.c */
 void testOnlyUpdateClientArgv(client *c, int new_argc, robj **new_argv);
@@ -272,37 +271,27 @@ TEST_F(NetworkingTest, TestAddRepliesWithOffloadsToBuffer) {
 }
 
 TEST_F(NetworkingTest, TestAddRepliesWithOffloadsToList) {
-    /* Required for isCopyAvoidPreferred / isCopyAvoidIndicatedByIOThreads */
-    int io_threads_num = server.io_threads_num;
-    int min_io_threads_for_copy_avoid = server.min_io_threads_copy_avoid;
-    server.io_threads_num = 1;
-    server.min_io_threads_copy_avoid = 1;
-
     client *c = createTestClient();
 
     // Mock ACL
     user u;
     DefaultUser = &u;
     DefaultUser->flags = USER_FLAG_NOPASS;
-    /* Test 1: Add bulk offloads to the reply list */
-    /* Select reply length so that there is place for 2 headers and 4 bytes only
-     * 4 bytes is not enough for object pointer(s)
-     * This will force bulk offload to be added to reply list
-     */
-    size_t reply_len = c->buf_usable_size - 2 * sizeof(payloadHeader) - 4;
+    /* Test 1: Add bulk offloads to the reply list
+     * A plain reply fills c->buf, so c->buf stays unencoded and cannot take a
+     * bulk string reference: it goes to a new encoded block in c->reply. */
+    size_t reply_len = c->buf_usable_size;
     char *reply = (char *)zmalloc(reply_len);
     memset(reply, 'a', reply_len);
     _addReplyToBufferOrList(c, reply, reply_len);
-    ASSERT_TRUE(c->flag.buf_encoded);
-    ASSERT_EQ(c->bufpos, sizeof(payloadHeader) + reply_len);
+    ASSERT_FALSE(c->flag.buf_encoded);
+    ASSERT_EQ((size_t)c->bufpos, reply_len);
     ASSERT_EQ(listLength(c->reply), 0u);
 
-    /* As bulk offload header+pointer can't be accommodated in c->buf
-     * then one block is expected in c->reply */
     robj *obj = createObject(OBJ_STRING, sdscatfmt(sdsempty(), "test"));
     testOnlyAddBulkStrRefToBufferOrList(c, obj);
     ASSERT_EQ(obj->refcount, 2u);
-    ASSERT_EQ(c->bufpos, sizeof(payloadHeader) + reply_len);
+    ASSERT_EQ((size_t)c->bufpos, reply_len);
     ASSERT_EQ(listLength(c->reply), 1u);
 
     /* Check bulk offload header+pointer inside c->reply */
@@ -311,6 +300,7 @@ TEST_F(NetworkingTest, TestAddRepliesWithOffloadsToList) {
     listNode *next = listNext(&iter);
     clientReplyBlock *blk = (clientReplyBlock *)(listNodeValue(next));
 
+    ASSERT_TRUE(blk->flag.buf_encoded);
     ASSERT_EQ(blk->used, sizeof(payloadHeader) + PTRS_LEN);
     payloadHeader *header1 = blk->last_header;
     ASSERT_EQ(header1->payload_type, BULK_STR_REF);
@@ -328,32 +318,30 @@ TEST_F(NetworkingTest, TestAddRepliesWithOffloadsToList) {
     ASSERT_EQ(header1->payload_type, BULK_STR_REF);
     ASSERT_EQ(header1->payload_len, 2 * PTRS_LEN);
 
-    /* Test 3: Add plain replies to cause reply list grow */
-    while (reply_len < blk->size - blk->used) _addReplyToBufferOrList(c, reply, reply_len);
-    _addReplyToBufferOrList(c, reply, reply_len);
+    /* Test 3: A plain reply larger than the room left in the encoded tail
+     * fills the tail under a PLAIN_REPLY header and spills the rest into a new
+     * unencoded block. */
+    size_t spill_len = blk->size - blk->used + 100;
+    char *spill = (char *)zmalloc(spill_len);
+    memset(spill, 'b', spill_len);
+    _addReplyToBufferOrList(c, spill, spill_len);
 
     ASSERT_EQ(listLength(c->reply), 2u);
-    /* last header in 1st block */
     payloadHeader *header2 = blk->last_header;
     listRewind(c->reply, &iter);
     listNext(&iter);
     next = listNext(&iter);
     clientReplyBlock *blk2 = (clientReplyBlock *)(listNodeValue(next));
-    /* last header in 2nd block */
-    payloadHeader *header3 = blk2->last_header;
     ASSERT_EQ(header2->payload_type, PLAIN_REPLY);
-    ASSERT_EQ(header3->payload_type, PLAIN_REPLY);
-    ASSERT_EQ((header2->payload_len + header3->payload_len) % reply_len, 0u);
+    ASSERT_FALSE(blk2->flag.buf_encoded);
+    ASSERT_EQ(header2->payload_len + blk2->used, spill_len);
 
+    zfree(spill);
     zfree(reply);
     decrRefCount(obj);
 
     releaseReplyReferences(c);
     freeReplyOffloadClient(c);
-
-    /* Restore modified values */
-    server.io_threads_num = io_threads_num;
-    server.min_io_threads_copy_avoid = min_io_threads_for_copy_avoid;
 }
 
 TEST_F(NetworkingTest, TestAddBufferToReplyIOV) {
@@ -446,13 +434,12 @@ static clientReplyBlock *makePlainReplyBlock(size_t size, size_t used, char fill
 
 /* trimReplyUnusedTailSpace must not realloc the tail when the write bookmark
  * (io_last_written.buf) points at it, since freeing/moving it desyncs the
- * bookmark. The guard is pointer-based, so it fires regardless of io_write_state
- * (COMPLETED_IO or IDLE), and it allows the trim when the bookmark points
- * elsewhere. See https://github.com/valkey-io/valkey/pull/4060 */
+ * bookmark. The guard is pointer-based and it allows the trim when the bookmark
+ * points elsewhere. See https://github.com/valkey-io/valkey/pull/4060 */
 TEST_F(NetworkingTest, TestTrimReplyGuardsIoLastWritten) {
     size_t alloc_size = PROTO_REPLY_CHUNK_BYTES * 2; /* waste > size/4, used small */
 
-    /* --- Case 1: tail IS the bookmarked block, CLIENT_COMPLETED_IO -> refuse --- */
+    /* --- Case 1: tail IS the bookmarked block -> refuse --- */
     {
         client *c = createTestClient();
         clientReplyBlock *blk = makePlainReplyBlock(alloc_size, 32, 'X');
@@ -461,7 +448,6 @@ TEST_F(NetworkingTest, TestTrimReplyGuardsIoLastWritten) {
         c->io_last_written.buf = blk->buf; /* bookmark on the tail */
         c->io_last_written.bufpos = blk->used;
         c->io_last_written.data_len = blk->used;
-        c->io_write_state = CLIENT_COMPLETED_IO;
 
         testOnlyTrimReplyUnusedTailSpace(c);
 
@@ -471,9 +457,9 @@ TEST_F(NetworkingTest, TestTrimReplyGuardsIoLastWritten) {
         freeReplyOffloadClient(c);
     }
 
-    /* --- Case 2: tail IS the bookmarked block, CLIENT_IDLE -> still refuse ---
-     * A partial main-thread write leaves the bookmark live (bufpos = 0 sentinel)
-     * while the state is IDLE; the pointer guard must still protect the block. */
+    /* --- Case 2: tail IS the bookmarked block after a partial write -> still refuse ---
+     * A partial write leaves the bookmark live (bufpos = 0 sentinel); the
+     * pointer guard must still protect the block. */
     {
         client *c = createTestClient();
         clientReplyBlock *blk = makePlainReplyBlock(alloc_size, 32, 'X');
@@ -482,7 +468,6 @@ TEST_F(NetworkingTest, TestTrimReplyGuardsIoLastWritten) {
         c->io_last_written.buf = blk->buf; /* bookmark on the tail */
         c->io_last_written.bufpos = 0;     /* partial-write sentinel */
         c->io_last_written.data_len = 16;
-        c->io_write_state = CLIENT_IDLE;
 
         testOnlyTrimReplyUnusedTailSpace(c);
 
@@ -491,9 +476,8 @@ TEST_F(NetworkingTest, TestTrimReplyGuardsIoLastWritten) {
         freeReplyOffloadClient(c);
     }
 
-    /* --- Case 3: bookmark points at a DIFFERENT block, CLIENT_COMPLETED_IO ->
-     * proceed. The tail is not the bookmarked block, so trimming it is safe even
-     * though an IO write just completed. --- */
+    /* --- Case 3: bookmark points at a DIFFERENT block -> proceed. The tail is
+     * not the bookmarked block, so trimming it is safe. --- */
     {
         client *c = createTestClient();
         clientReplyBlock *head = makePlainReplyBlock(64, 20, 'H'); /* bookmarked */
@@ -504,7 +488,6 @@ TEST_F(NetworkingTest, TestTrimReplyGuardsIoLastWritten) {
         c->io_last_written.buf = head->buf; /* bookmark on the head, not the tail */
         c->io_last_written.bufpos = head->used;
         c->io_last_written.data_len = head->used;
-        c->io_write_state = CLIENT_COMPLETED_IO;
 
         testOnlyTrimReplyUnusedTailSpace(c);
 
@@ -515,13 +498,12 @@ TEST_F(NetworkingTest, TestTrimReplyGuardsIoLastWritten) {
         freeReplyOffloadClient(c);
     }
 
-    /* --- Case 4: no bookmark, CLIENT_IDLE -> proceed --- */
+    /* --- Case 4: no bookmark -> proceed --- */
     {
         client *c = createTestClient();
         clientReplyBlock *blk = makePlainReplyBlock(alloc_size, 32, 'X');
         listAddNodeTail(c->reply, blk);
         c->reply_bytes = alloc_size;
-        c->io_write_state = CLIENT_IDLE;
         resetLastWrittenBuf(c);
 
         testOnlyTrimReplyUnusedTailSpace(c);
@@ -531,26 +513,6 @@ TEST_F(NetworkingTest, TestTrimReplyGuardsIoLastWritten) {
         ASSERT_EQ(after->used, 32u);
         freeReplyOffloadClient(c);
     }
-}
-
-/* Even when the tail is not the bookmarked block, the trim must be refused while
- * CLIENT_PENDING_IO, because an IO thread is concurrently walking the reply list
- * and reallocating any block would race with it. */
-TEST_F(NetworkingTest, TestTrimReplyRefusedWhilePendingIO) {
-    client *c = createTestClient();
-    size_t alloc_size = PROTO_REPLY_CHUNK_BYTES * 2;
-    clientReplyBlock *blk = makePlainReplyBlock(alloc_size, 32, 'X');
-    listAddNodeTail(c->reply, blk);
-    c->reply_bytes = alloc_size;
-
-    resetLastWrittenBuf(c);                /* no bookmark on the tail */
-    c->io_write_state = CLIENT_PENDING_IO; /* IO thread actively writing */
-
-    testOnlyTrimReplyUnusedTailSpace(c);
-
-    clientReplyBlock *after = (clientReplyBlock *)listNodeValue(listLast(c->reply));
-    ASSERT_EQ(after->size, alloc_size); /* not reallocated */
-    freeReplyOffloadClient(c);
 }
 
 /* setDeferredReply's prev-merge (appending the length header into the node
@@ -573,7 +535,6 @@ TEST_F(NetworkingTest, TestSetDeferredReplyPrevMergeGuardsIoLastWritten) {
         c->io_last_written.buf = prev->buf; /* bookmark on prev */
         c->io_last_written.bufpos = prev->used;
         c->io_last_written.data_len = prev->used;
-        c->io_write_state = CLIENT_COMPLETED_IO;
 
         setDeferredReply(c, placeholder, hdr, hdr_len);
 
@@ -599,7 +560,6 @@ TEST_F(NetworkingTest, TestSetDeferredReplyPrevMergeGuardsIoLastWritten) {
         c->reply_bytes = prev->size;
         listNode *placeholder = listLast(c->reply);
 
-        c->io_write_state = CLIENT_COMPLETED_IO; /* non-PENDING; bookmark not on prev */
         resetLastWrittenBuf(c);
 
         setDeferredReply(c, placeholder, hdr, hdr_len);
@@ -634,7 +594,6 @@ TEST_F(NetworkingTest, TestSetDeferredReplyNextMergeGuardsIoLastWritten) {
         c->io_last_written.buf = next->buf; /* bookmark on next */
         c->io_last_written.bufpos = next->used;
         c->io_last_written.data_len = next->used;
-        c->io_write_state = CLIENT_COMPLETED_IO;
 
         setDeferredReply(c, placeholder, hdr, hdr_len);
 
@@ -661,7 +620,6 @@ TEST_F(NetworkingTest, TestSetDeferredReplyNextMergeGuardsIoLastWritten) {
         listAddNodeTail(c->reply, next);
         c->reply_bytes = next->size;
 
-        c->io_write_state = CLIENT_COMPLETED_IO; /* non-PENDING; bookmark not on next */
         resetLastWrittenBuf(c);
 
         setDeferredReply(c, placeholder, hdr, hdr_len);
@@ -679,48 +637,3 @@ TEST_F(NetworkingTest, TestSetDeferredReplyNextMergeGuardsIoLastWritten) {
     }
 }
 
-/* An IO thread can still be writing to a client whose read has completed but
- * not yet been processed. Finishing the read must keep the connection's update
- * state postponed for the write, otherwise TLS lets the IO thread's SSL_write
- * path modify the main thread's event loop. */
-TEST_F(NetworkingTest, TestReadDoneKeepsPostponeWhileWritePending) {
-    fakeConnection *fc = connCreateFake();
-    fc->conn.state = CONN_STATE_CONNECTED;
-    client *c = (client *)zcalloc(sizeof(client));
-    c->conn = &fc->conn;
-    c->io_read_state = CLIENT_COMPLETED_IO;
-    c->io_write_state = CLIENT_PENDING_IO;
-    c->nread = -1; /* EAGAIN on a connected socket: stop after handleReadResult */
-    connSetPostponeUpdateState(c->conn, CONN_POSTPONE_READ | CONN_POSTPONE_WRITE);
-
-    processClientIOReadsDone(c);
-
-    ASSERT_EQ(c->io_read_state, CLIENT_IDLE);
-    ASSERT_EQ(fc->postpone_state, CONN_POSTPONE_WRITE);
-    ASSERT_TRUE(c->conn->flags & CONN_FLAG_POSTPONE_UPDATE_STATE);
-
-    zfree(c);
-    connFreeFake(fc);
-}
-
-/* A close_asap client must lose its write handler and its write postpone after an IO write; fails if the check moves above connSetPostponeUpdateState(). */
-TEST_F(NetworkingTest, TestWriteDoneStopsWritesToCloseAsapClient) {
-    fakeConnection *fc = connCreateFake();
-    fc->conn.state = CONN_STATE_CONNECTED;
-    client *c = (client *)zcalloc(sizeof(client));
-    c->conn = &fc->conn;
-    c->flag.close_asap = 1;
-    c->io_write_state = CLIENT_COMPLETED_IO;
-    connSetWriteHandler(c->conn, sendReplyToClient);
-    connSetPostponeUpdateState(c->conn, CONN_POSTPONE_WRITE);
-
-    processClientIOWriteDone(c);
-
-    EXPECT_EQ(c->io_write_state, CLIENT_IDLE);
-    EXPECT_EQ(c->conn->write_handler, nullptr);
-    EXPECT_EQ(fc->postpone_state, 0);
-    EXPECT_FALSE(c->conn->flags & CONN_FLAG_POSTPONE_UPDATE_STATE);
-
-    zfree(c);
-    connFreeFake(fc);
-}

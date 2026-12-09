@@ -3,9 +3,7 @@ start_server {tags {"maxmemory external:skip"}} {
     r config set maxmemory-policy allkeys-lru
     set server_pid [s process_id]
     # Disable copy avoidance because it affects memory usage
-    r config set min-io-threads-avoid-copy-reply 0
     r config set min-string-size-avoid-copy-reply 0
-    r config set min-string-size-avoid-copy-reply-threaded 0
 
     proc init_test {client_eviction} {
         r flushdb sync
@@ -102,7 +100,7 @@ start_server {tags {"maxmemory external:skip"}} {
                         $rr write "\r\n"
                         $rr flush
                     }
-                    after 100; # give the server some time to process the input buffer - this was added to make sure the test pass with io-threads active.
+                    after 100; # give the server some time to process the input buffer
                 }]} {
                     lremove clients $rr
                 }

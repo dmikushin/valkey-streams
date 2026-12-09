@@ -904,7 +904,6 @@ start_server {tags {"introspection"}} {
             supervised
             syslog-facility
             databases
-            io-threads
             logfile
             unixsocketperm
             unixsocketgroup

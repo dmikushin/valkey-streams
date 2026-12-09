@@ -175,7 +175,7 @@ start_server {tags {"info" "external:skip" "debug_defrag:skip"}} {
             if {$::verbose} { puts "eventloop metrics cmd_sum1: $cmd_sum1, cmd_sum2: $cmd_sum2" }
             assert_morethan $cmd_sum2 $cmd_sum1
             assert_lessthan $cmd_sum2 [expr $cmd_sum1+15000] ;# we expect about tens of ms here, but allow some tolerance
-        } {} {io-threads:skip} ; # skip with io-threads as the eventloop metrics are different in that case.
+        }
 
         test {stats: instantaneous metrics} {
             r config resetstat
@@ -194,7 +194,7 @@ start_server {tags {"info" "external:skip" "debug_defrag:skip"}} {
             if {$::verbose} { puts "instantaneous metrics instantaneous_eventloop_duration_usec: $value" }
             assert_morethan $value 0
             assert_lessthan $value 22000 ;# Sanity check to make sure the duration is within a couple of ms
-        } {} {io-threads:skip} ; # skip with io-threads as the eventloop metrics are different in that case.
+        }
         
 
         test {stats: debug metrics} {

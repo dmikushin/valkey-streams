@@ -271,10 +271,6 @@ proc tags_acceptable {tags err_return} {
         return 0
     }
 
-    if {$::io_threads && [lsearch -exact $tags "io-threads:skip"] >= 0} {
-        set err "Not supported in io-threads mode"
-        return 0
-    }
 
     if {$::tcl_version < 8.6 && [lsearch -exact $tags "ipv6"] >= 0} {
         set err "TCL version is too low and does not support this"
@@ -574,12 +570,6 @@ proc start_server {options {code undefined}} {
         dict set config "tls-dh-params-file" [format "%s/tests/tls/valkey.dh" [pwd]]
         dict set config "tls-ca-cert-file" [format "%s/tests/tls/ca.crt" [pwd]]
         dict set config "loglevel" "debug"
-    }
-
-    if {$::io_threads} {
-        dict set config "io-threads" 2
-        dict set config "io-threads-always-active" yes
-        dict set config "min-io-threads-avoid-copy-reply" 2
     }
 
     foreach line $data {

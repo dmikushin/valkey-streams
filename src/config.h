@@ -376,7 +376,6 @@ void setcpuaffinity(const char *cpulist);
 #endif
 #endif
 
-#define IO_THREADS_MAX_NUM 256
 
 #ifndef CACHE_LINE_SIZE
 #if defined(__aarch64__) && defined(__APPLE__)

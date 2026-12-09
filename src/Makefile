@@ -457,7 +457,6 @@ ENGINE_SERVER_OBJ = \
 	forkless.o \
     hashtable.o \
     intset.o \
-    io_threads.o \
     kvstore.o \
     lazyfree.o \
     listpack.o \
@@ -466,7 +465,6 @@ ENGINE_SERVER_OBJ = \
     lrulfu.o \
     lzf_c.o \
     lzf_d.o \
-    memory_prefetch.o \
     memtest.o \
     monotonic.o \
     mt19937-64.o \
@@ -499,8 +497,7 @@ ENGINE_SERVER_OBJ = \
     valkey-check-rdb.o \
     valkey_strtod.o \
     vector.o \
-    zmalloc.o \
-    queues.o
+    zmalloc.o
 ENGINE_CLI_NAME=$(ENGINE_NAME)-cli$(PROG_SUFFIX)
 ENGINE_CLI_OBJ = \
     adlist.o \

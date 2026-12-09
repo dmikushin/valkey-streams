@@ -40,7 +40,6 @@ set ::traceleaks 0
 set ::valgrind 0
 set ::durable 0
 set ::tls 0
-set ::io_threads 0
 set ::leaks 1
 set ::stack_logging 0
 set ::verbose 0
@@ -751,7 +750,6 @@ proc print_help_screen {} {
         "--wait-server      Wait after server is started (so that you can attach a"
         "                   debugger)."
         "--dump-logs        Dump server log on test failure."
-        "--io-threads       Run tests with IO threads."
         "--tls              Run tests in TLS mode."
         "--host <addr>      Run tests against an external host."
         "--port <port>      TCP port to use against external host."
@@ -822,8 +820,6 @@ for {set j 0} {$j < [llength $argv]} {incr j} {
         }
     } elseif {$opt eq {--quiet}} {
         set ::quiet 1
-    } elseif {$opt eq {--io-threads}} {
-        set ::io_threads 1
     } elseif {$opt eq {--tls}} {
         package require tls
         set ::tls 1

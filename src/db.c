@@ -29,7 +29,6 @@
 
 #include "server.h"
 #include "listpack.h"
-#include "io_threads.h"
 #include "vector.h"
 #include "expire.h"
 #include "bgiteration.h"
@@ -282,10 +281,7 @@ static void dbSetValue(serverDb *db, robj *key, robj **valref, int overwrite, vo
         }
     }
 
-    /* For efficiency, let the I/O thread that allocated an object also deallocate it. */
-    if (tryOffloadFreeObjToIOThreads(old) == C_OK) {
-        /* OK */
-    } else if (server.lazyfree_lazy_server_del) {
+    if (server.lazyfree_lazy_server_del) {
         freeObjAsync(old);
     } else {
         decrRefCount(old);
