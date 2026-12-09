@@ -1,0 +1,3 @@
+[submodule "third_party/libvalkey"]
+	path = third_party/libvalkey
+	url = https://github.com/dmikushin/libvalkey.git

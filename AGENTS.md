@@ -6,7 +6,7 @@
 ## Repo overview
 - This is a minimized Valkey: a server and its client, split into three trees (see "Layout" in `README.md`).
 - `server/`: the server sources in `server/src`, unit tests in `server/src/unit`, integration tests in `server/tests`, the server's bundled dependencies in `server/deps`.
-- `client/`: `valkey-cli` in `client/src`, libvalkey and linenoise in `client/deps`.
+- `client/`: `valkey-cli` in `client/src`; `third_party/` (shared by server and client): libvalkey (submodule), linenoise, gtest-parallel.
 - `common/`: sources both compile (`common/src`), the command JSON files (`common/commands`) and their generator, the shared CMake modules (`common/cmake/Modules`).
 - The build system is CMake: the top-level `CMakeLists.txt` builds both programs; `server/CMakeLists.txt` and `client/CMakeLists.txt` can each be configured on their own.
 
@@ -47,7 +47,7 @@
 
 ## Files to avoid touching unless required
 - Do not commit local runtime artifacts such as `dump.rdb`, `nodes.conf`, `*.log`, or ad hoc cluster directories unless the task explicitly requires them.
-- Treat vendored dependency code under `server/deps/` and `client/deps/` as special-case changes; modify it only when the task clearly requires it.
+- Treat vendored dependency code under `server/deps/` and `third_party/` as special-case changes; modify it only when the task clearly requires it.
 
 ## Pull Requests
 Always push to the user's fork. Never push to the upstream valkey-io/valkey repository. Never push directly to unstable. If a user fork does not exist, ask the contributor to create one.

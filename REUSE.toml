@@ -67,7 +67,7 @@ SPDX-FileCopyrightText = "2000-2010, Marc Alexander Lehmann <schmorp@schmorp.de>
 SPDX-License-Identifier = "BSD-2-Clause"
 
 [[annotations]]
-path = "client/deps/libvalkey/**"
+path = "third_party/libvalkey/**"
 precedence = "aggregate"
 SPDX-FileCopyrightText = ["2024-present, libvalkey contributors", "2009-2022, Salvatore Sanfilippo <antirez@gmail.com>", "2009-2022, Pieter Noordhuis <pcnoordhuis@gmail.com>", "2020-2022, Bjorn Svensson <bjorn.a.svensson@est.tech>", "2020-2022, Viktor Söderqvist <viktor.soderqvist@est.tech>", "2021, Red Hat"]
 SPDX-License-Identifier = "BSD-3-Clause"
@@ -79,13 +79,13 @@ SPDX-FileCopyrightText = ["2002-present, Jason Evans <jasone@canonware.com>", "2
 SPDX-License-Identifier = "BSD-2-Clause"
 
 [[annotations]]
-path = "client/deps/linenoise/**"
+path = "third_party/linenoise/**"
 precedence = "aggregate"
 SPDX-FileCopyrightText = ["2010-2016, Redis Ltd.", "2010-2013, Pieter Noordhuis <pcnoordhuis@gmail.com>", "2024-present, Valkey contributors"]
 SPDX-License-Identifier = "BSD-2-Clause"
 
 [[annotations]]
-path = "server/deps/gtest-parallel/**"
+path = "third_party/gtest-parallel/**"
 precedence = "aggregate"
 SPDX-FileCopyrightText = "2013, Google Inc."
 SPDX-License-Identifier = "Apache-2.0"

@@ -11,8 +11,10 @@ if (CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
     add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../common" "${CMAKE_BINARY_DIR}/common")
 endif ()
 
-# libvalkey and linenoise keep their own compiler flags
-add_subdirectory(deps)
+# third_party/ is shared by the server and the client. libvalkey and linenoise
+# keep their own compiler flags.
+set(VALKEY_THIRD_PARTY_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../third_party")
+include("${VALKEY_THIRD_PARTY_DIR}/libvalkey-for-cli.cmake")
 
 set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} ${VALKEY_CFLAGS}")
 message(STATUS "Client CFLAGS: ${CMAKE_C_FLAGS}")
@@ -39,8 +41,8 @@ list(APPEND CLI_LIBS "valkey_common_client")
 get_valkey_linker_option(VALKEY_CLIENT_LDFLAGS)
 valkey_build_and_install_bin(valkey-cli "${VALKEY_CLI_SRCS}" "${VALKEY_CLIENT_LDFLAGS}" "${CLI_LIBS}")
 target_include_directories(valkey-cli PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src"
-                                              "${CMAKE_CURRENT_SOURCE_DIR}/deps/libvalkey/include"
-                                              "${CMAKE_CURRENT_SOURCE_DIR}/deps/linenoise")
+                                              "${VALKEY_THIRD_PARTY_DIR}/libvalkey/include"
+                                              "${VALKEY_THIRD_PARTY_DIR}/linenoise")
 add_dependencies(valkey-cli client_commands_def)
 
 if (VALKEY_RELEASE_BUILD)
@@ -62,7 +64,7 @@ include(ExternalProject)
 set(LIBVALKEY_EMBEDDED_LIB "${CMAKE_CURRENT_BINARY_DIR}/libvalkey/libvalkey$<$<CONFIG:Debug>:d>.a")
 ExternalProject_Add(
     libvalkey_embedded
-    SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/deps/libvalkey"
+    SOURCE_DIR "${VALKEY_THIRD_PARTY_DIR}/libvalkey"
     BINARY_DIR "${CMAKE_CURRENT_BINARY_DIR}/libvalkey"
     # libvalkey asks for an old CMake policy version, which CMake reports as deprecated
     CMAKE_ARGS -Wno-deprecated
@@ -86,7 +88,7 @@ find_package(Threads REQUIRED)
 add_executable(mailbox-probe "${CMAKE_CURRENT_SOURCE_DIR}/examples/mailbox-probe.c"
                              "${CMAKE_CURRENT_SOURCE_DIR}/../common/src/siphash.c")
 add_dependencies(mailbox-probe libvalkey_embedded)
-target_include_directories(mailbox-probe PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/deps/libvalkey/include")
+target_include_directories(mailbox-probe PRIVATE "${VALKEY_THIRD_PARTY_DIR}/libvalkey/include")
 target_link_libraries(mailbox-probe PRIVATE "${LIBVALKEY_EMBEDDED_LIB}" Threads::Threads
                                             ${VALKEY_CLIENT_LDFLAGS})
 set_target_properties(mailbox-probe PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
@@ -96,7 +98,7 @@ set_target_properties(mailbox-probe PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE
 add_executable(valkey-router "${CMAKE_CURRENT_SOURCE_DIR}/router/valkey-router.c"
                              "${CMAKE_CURRENT_SOURCE_DIR}/../common/src/siphash.c")
 add_dependencies(valkey-router libvalkey_embedded)
-target_include_directories(valkey-router PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/deps/libvalkey/include")
+target_include_directories(valkey-router PRIVATE "${VALKEY_THIRD_PARTY_DIR}/libvalkey/include")
 target_link_libraries(valkey-router PRIVATE "${LIBVALKEY_EMBEDDED_LIB}" Threads::Threads
                                             ${VALKEY_CLIENT_LDFLAGS})
 set_target_properties(valkey-router PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")

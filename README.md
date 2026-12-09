@@ -19,10 +19,13 @@ The repository holds two programs that share one piece of code:
   (GoogleTest unit tests), `server/tests` (the Tcl integration suite, including
   the mailbox acceptance test `unit/type/stream-mailbox.tcl`), `server/runtest`,
   `server/valkey.conf`, `server/utils` (install and service scripts, test
-  certificates, footprint measurement) and `server/deps` (jemalloc, its allocator, and gtest-parallel).
-- `client/` is what talks to the server: `client/src` (`valkey-cli`) and
-  `client/deps` (libvalkey, the C client library that `valkey-cli` uses and that
-  C/C++ programs embed, and linenoise, the line editor of `valkey-cli`).
+  certificates, footprint measurement) and `server/deps` (jemalloc, its allocator).
+- `client/` is what talks to the server: `client/src` (`valkey-cli`),
+  `client/router` (`valkey-router`) and `client/examples` (`mailbox-probe`).
+- `third_party/` is shared by both: libvalkey (git submodule; the C client
+  library that `valkey-cli` uses and that C/C++ programs embed), linenoise (the
+  line editor of `valkey-cli`) and gtest-parallel (runs the server's unit
+  tests). After cloning: `git submodule update --init`.
 - `common/` is the code both compile: data structures (sds, hashtable, adlist),
   the event loop, socket helpers, the allocator wrapper, hashing and CRC
   helpers, the version, and the command table. The command table is defined
