@@ -11,8 +11,10 @@
  *
  * Data model (prefix P, default "probe:"):
  *   P mbox:<addr>   stream, one per address; fields mid, from, body, sent_us
- *   P dedup:<mid>   idempotency key, SET NX PX
- *   P lease:<addr>  owner token, SET NX PX / renew SET XX PX IFEQ / DELIFEQ
+ *   P dedup:<to>:<mid>  idempotency key per recipient, SET NX PX
+ *                   (design-docs/hierarchical-routing.md: a mid fanned out to
+ *                   several recipients must reach each of them)
+ *   P lease:<addr>  owner token, SET NX PX / renew SET PX IFEQ / DELIFEQ
  *   P wake          stream of addresses that got mail while unleased
  *
  * Send = WATCH dedup lease; GET dedup; EXISTS lease  (one round trip)
@@ -158,7 +160,7 @@ static long send_retries = 0;
 static int mail_send(valkeyContext *c, const char *addr, const char *mid, int64_t *sent_at, int *woke) {
     char mbox[256], dedup[256], lease[256], wake[256];
     snprintf(mbox, sizeof(mbox), "%smbox:%s", P, addr);
-    snprintf(dedup, sizeof(dedup), "%sdedup:%s", P, mid);
+    snprintf(dedup, sizeof(dedup), "%sdedup:%s:%s", P, addr, mid);
     snprintf(lease, sizeof(lease), "%slease:%s", P, addr);
     snprintf(wake, sizeof(wake), "%swake", P);
     for (;;) {

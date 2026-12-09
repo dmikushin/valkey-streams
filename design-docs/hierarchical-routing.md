@@ -187,7 +187,29 @@ At 300 messages per minute over a 7-day horizon one kind of key reaches
 accepts client sends and receives link copies holds both kinds. That does
 not fit `maxmemory 256mb`; see "Open questions".
 
-## 8. Security and operations
+## 8. Measured latency
+
+`server/utils/routing-testbed.sh` starts r, r/e and r/d (each with
+`appendfsync always` and its router) on one host;
+`server/utils/measure-hop-latency.py` sends 300 messages one at a time with
+the client protocol and times them to a consumer blocked in XREADGROUP.
+Latency in ms, p50 / p95 / p99:
+
+| path | this workstation (NVMe) | oracle (static build) |
+|---|---|---|
+| r/d -> r/d, through the router | 0.52 / 2.3 / 3.0 | 4.4 / 60 / 79 |
+| r/d -> r (one hop up) | 1.0 / 3.2 / 4.5 | 9.0 / 70 / 82 |
+| r -> r/d (one hop down) | 1.0 / 4.4 / 7.4 | 9.6 / 70 / 77 |
+| r/d -> r/e (up and down) | 1.9 / 7.3 / 12.6 | 15.0 / 89 / 108 |
+
+PING was 42-55 us on oracle, so the time is fsync: every step is an EXEC
+that the server fsyncs before replying (oracle's disk: `fdatasync` p50 1.6
+ms, p99 27 ms, measured earlier), and a hop is the send, the routing step,
+the copy into the far inbox, its acknowledgement and the routing step there.
+No message was lost or duplicated in any run. A router's RSS on oracle was
+284-328 KiB.
+
+## 9. Security and operations
 
 Each child authenticates to its parent as its own ACL user, limited to what
 its links do:
@@ -229,7 +251,9 @@ static build has no TLS.
   the lease, orphaned mailboxes removed), per-recipient keys for fan-out
   (done), a per-link cap (done), a memory budget check (done, does not fit:
   see below), the restricted link user (done) and WireGuard links tested,
-  ASan/valgrind, a run on oracle, hop latency. Open unless marked done.
+  ASan/valgrind (ASan and UBSan done; valgrind does not run on the build
+  host), a run on oracle (done: three servers on separate ports, not the
+  deployed instance), hop latency (done, section 8). WireGuard is open.
 
 ## Open questions
 
