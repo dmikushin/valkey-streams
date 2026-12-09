@@ -78,9 +78,22 @@ exactly-once into every stream through idempotency keys.
 - PELs: the `outbox` PEL on the sending server (entries forwarded but not yet
   confirmed by the upstream), the `inbox` PEL on the receiving server (only
   between XREADGROUP and the MULTI that moves it), the mailbox PELs at the
-  recipient's server. On restart the router first re-reads its own pending
-  entries (`XREADGROUP ... 0`), then new ones. One router per server, enforced
-  by `router-lock` (SET NX PX, renewed with SET IFEQ).
+  recipient's server. The router reads its own pending entries
+  (`XREADGROUP ... 0`) on start and again whenever a read comes back empty,
+  so entries a replaced predecessor left pending under the shared consumer
+  name are picked up without a restart. One router per server, enforced
+  by `router-lock` (SET NX PX, renewed with SET IFEQ) and fenced: the inbox
+  step WATCHes `router-lock` and checks it still holds the router's token
+  before its MULTI, so a router that stalled past its lease and was replaced
+  cannot route an entry its successor routes too (the inbox step has no
+  idempotency key of its own); it exits instead. The uplink needs no fence:
+  `fwd:<mid>` makes a double forward harmless.
+- A target of the wrong type (e.g. a string at `mbox:<to>`) is checked with
+  `TYPE` before the MULTI and the entry goes to `dead` with `reason
+  wrongtype`. If the type changes between the check and `EXEC` (the `XADD`
+  fails while the `XACK` runs), a copy goes to `dead` with `reason
+  write-failed`; on the uplink the `fwd:<mid>` that was set is deleted again
+  so the resend is not mistaken for a duplicate.
 - Guarantee: no loss of acknowledged messages; no duplicates as long as a
   retry happens within the dedup horizon (`--dedup-ttl`, default 7 days) — a
   copy resent after its `dedup:<mid>` expired would be accepted again.

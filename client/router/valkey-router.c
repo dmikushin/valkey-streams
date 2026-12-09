@@ -40,7 +40,8 @@ static volatile sig_atomic_t stopping = 0;
 static void logmsg(const char *fmt, ...) {
     char ts[32];
     time_t t = time(NULL);
-    strftime(ts, sizeof(ts), "%Y-%m-%d %H:%M:%S", gmtime(&t));
+    struct tm tm;
+    strftime(ts, sizeof(ts), "%Y-%m-%d %H:%M:%S", gmtime_r(&t, &tm));
     va_list ap;
     va_start(ap, fmt);
     fprintf(stderr, "%s router[%s] ", ts, opt_id);
@@ -49,9 +50,26 @@ static void logmsg(const char *fmt, ...) {
     va_end(ap);
 }
 
+/* Allocation failure: there is nothing sensible to continue with; exit and
+ * let the supervisor restart us (every entry is still in a PEL). */
+static void *xcheck(void *p) {
+    if (!p) {
+        fputs("valkey-router: out of memory\n", stderr);
+        abort();
+    }
+    return p;
+}
+
+static char *memdup0(const char *s, size_t len) {
+    char *d = xcheck(malloc(len + 1));
+    memcpy(d, s, len);
+    d[len] = '\0';
+    return d;
+}
+
 static char *key(const char *a, const char *b) {
     size_t n = strlen(P) + strlen(a) + (b ? strlen(b) : 0) + 1;
-    char *k = malloc(n);
+    char *k = xcheck(malloc(n));
     snprintf(k, n, "%s%s%s", P, a, b ? b : "");
     return k;
 }
@@ -67,11 +85,15 @@ static char *read_pass_file(const char *path) {
         fprintf(stderr, "cannot read %s: %s\n", path, strerror(errno));
         exit(2);
     }
-    char buf[512];
-    if (!fgets(buf, sizeof(buf), f)) buf[0] = '\0';
+    char *line = NULL;
+    size_t cap = 0;
+    if (getline(&line, &cap, f) < 0) {
+        fprintf(stderr, "%s is empty\n", path);
+        exit(2);
+    }
     fclose(f);
-    buf[strcspn(buf, "\r\n")] = '\0';
-    return strdup(buf);
+    line[strcspn(line, "\r\n")] = '\0';
+    return line;
 }
 
 /* Connect and authenticate; NULL on failure (logged). */
@@ -114,6 +136,10 @@ static int is_err(valkeyReply *r, const char *prefix) {
     return r && r->type == VALKEY_REPLY_ERROR && !strncmp(r->str, prefix, strlen(prefix));
 }
 
+static int is_stream_or_none(const valkeyReply *t) {
+    return t && t->type == VALKEY_REPLY_STATUS && (!strcmp(t->str, "stream") || !strcmp(t->str, "none"));
+}
+
 static void ensure_group(valkeyContext *c, const char *stream) {
     valkeyReply *r = valkeyCommand(c, "XGROUP CREATE %s router 0 MKSTREAM", stream);
     if (r && r->type == VALKEY_REPLY_ERROR && !is_err(r, "BUSYGROUP")) logmsg("XGROUP CREATE %s: %s", stream, r->str);
@@ -125,11 +151,13 @@ typedef struct {
     char *id;
     int nf; /* number of strings in f, field/value pairs; -1: deleted while pending */
     char **f;
+    size_t *l; /* lengths: values are binary-safe, bodies may hold any bytes */
 } entry_t;
 
 static void entry_free(entry_t *e) {
     for (int i = 0; i < e->nf; i++) free(e->f[i]);
     free(e->f);
+    free(e->l);
     free(e->id);
 }
 
@@ -161,19 +189,23 @@ static int parse_entries(valkeyReply *r, entry_t **out) {
     if (!r || r->type != VALKEY_REPLY_ARRAY || r->elements == 0) return 0;
     valkeyReply *entries = r->element[0]->element[1];
     int n = 0;
-    *out = calloc(entries->elements ? entries->elements : 1, sizeof(entry_t));
+    *out = xcheck(calloc(entries->elements ? entries->elements : 1, sizeof(entry_t)));
     for (size_t i = 0; i < entries->elements; i++) {
         valkeyReply *en = entries->element[i];
         entry_t *e = &(*out)[n++];
-        e->id = strdup(en->element[0]->str);
+        e->id = memdup0(en->element[0]->str, en->element[0]->len);
         valkeyReply *kv = en->element[1];
         if (kv->type != VALKEY_REPLY_ARRAY) { /* deleted while pending: only needs its XACK */
             e->nf = -1;
             continue;
         }
         e->nf = (int)kv->elements;
-        e->f = calloc(e->nf ? e->nf : 1, sizeof(char *));
-        for (int j = 0; j < e->nf; j++) e->f[j] = strdup(kv->element[j]->str);
+        e->f = xcheck(calloc(e->nf ? e->nf : 1, sizeof(char *)));
+        e->l = xcheck(calloc(e->nf ? e->nf : 1, sizeof(size_t)));
+        for (int j = 0; j < e->nf; j++) {
+            e->f[j] = memdup0(kv->element[j]->str, kv->element[j]->len);
+            e->l[j] = kv->element[j]->len;
+        }
     }
     return n;
 }
@@ -185,14 +217,18 @@ typedef struct {
     size_t *len;
 } argv_t;
 
-static void av_push(argv_t *a, const char *s) {
+static void av_pushn(argv_t *a, const char *s, size_t len) {
     if (a->argc == a->cap) {
         a->cap = a->cap ? a->cap * 2 : 16;
-        a->argv = realloc(a->argv, a->cap * sizeof(char *));
-        a->len = realloc(a->len, a->cap * sizeof(size_t));
+        a->argv = xcheck(realloc(a->argv, a->cap * sizeof(char *)));
+        a->len = xcheck(realloc(a->len, a->cap * sizeof(size_t)));
     }
     a->argv[a->argc] = s;
-    a->len[a->argc++] = strlen(s);
+    a->len[a->argc++] = len;
+}
+
+static void av_push(argv_t *a, const char *s) {
+    av_pushn(a, s, strlen(s));
 }
 
 static void av_free(argv_t *a) {
@@ -210,8 +246,8 @@ static void build_xadd(argv_t *a, const char *stream, const entry_t *e, const ch
         for (int j = 0; j + 1 < nextra; j += 2)
             if (!strcmp(e->f[i], extra[j])) overridden = 1;
         if (overridden) continue;
-        av_push(a, e->f[i]);
-        av_push(a, e->f[i + 1]);
+        av_pushn(a, e->f[i], e->l[i]);
+        av_pushn(a, e->f[i + 1], e->l[i + 1]);
     }
     for (int j = 0; j < nextra; j++) av_push(a, extra[j]);
 }
@@ -251,6 +287,21 @@ static int dead_letter(valkeyContext *c, const char *stream, const entry_t *e, c
     return ok;
 }
 
+/* Append a copy of an entry to the dead-letter stream; 0 on any failure. */
+static int dead_letter_copy(valkeyContext *c, const entry_t *e, const char *reason) {
+    char *dead = key("dead", NULL);
+    const char *extra[] = {"reason", reason, "at", opt_id};
+    argv_t xa = {0};
+    build_xadd(&xa, dead, e, extra, 4);
+    valkeyReply *r = valkeyCommandArgv(c, xa.argc, xa.argv, xa.len);
+    av_free(&xa);
+    free(dead);
+    int ok = r && r->type == VALKEY_REPLY_STRING;
+    if (r) freeReplyObject(r);
+    if (ok) logmsg("dead-lettered a copy of %s: %s", e->id, reason);
+    return ok;
+}
+
 /* ---- uplink: outbox -> upstream inbox ---- */
 
 /* Returns 1 accepted (or duplicate), 0 retry later, -1 connection lost. */
@@ -265,7 +316,7 @@ static int send_upstream(valkeyContext *up, const entry_t *e) {
     const char *hops_s = entry_get(e, "hops");
     char hops[16], ttl[32];
     size_t plen = (path ? strlen(path) : 0) + strlen(opt_id) + 2;
-    char *newpath = malloc(plen);
+    char *newpath = xcheck(malloc(plen));
     snprintf(newpath, plen, "%s%s%s", path && *path ? path : "", path && *path ? "," : "", opt_id);
     snprintf(hops, sizeof(hops), "%d", (hops_s ? atoi(hops_s) : 0) + 1);
     snprintf(ttl, sizeof(ttl), "%lld", opt_dedup_ttl);
@@ -273,15 +324,28 @@ static int send_upstream(valkeyContext *up, const entry_t *e) {
     for (;;) {
         valkeyAppendCommand(up, "WATCH %s", dedup);
         valkeyAppendCommand(up, "GET %s", dedup);
-        valkeyReply *w = NULL, *g = NULL;
-        if (valkeyGetReply(up, (void **)&w) != VALKEY_OK || valkeyGetReply(up, (void **)&g) != VALKEY_OK) break;
-        int dup = g->type == VALKEY_REPLY_STRING;
-        int werr = w->type == VALKEY_REPLY_ERROR || g->type == VALKEY_REPLY_ERROR;
-        if (werr) logmsg("upstream refused WATCH/GET for %s: %s", mid, w->type == VALKEY_REPLY_ERROR ? w->str : g->str);
-        freeReplyObject(w);
-        freeReplyObject(g);
-        if (werr) {
-            freeReplyObject(valkeyCommand(up, "UNWATCH"));
+        valkeyAppendCommand(up, "TYPE %s", inbox);
+        valkeyReply *q[3] = {0};
+        int qio = 0;
+        for (int i = 0; i < 3 && !qio; i++)
+            if (valkeyGetReply(up, (void **)&q[i]) != VALKEY_OK) qio = 1;
+        if (qio) {
+            for (int i = 0; i < 3; i++)
+                if (q[i]) freeReplyObject(q[i]);
+            break;
+        }
+        int dup = q[1]->type == VALKEY_REPLY_STRING;
+        valkeyReply *qerr = NULL;
+        for (int i = 0; i < 3; i++)
+            if (q[i]->type == VALKEY_REPLY_ERROR && !qerr) qerr = q[i];
+        int inbox_ok = is_stream_or_none(q[2]);
+        if (qerr) logmsg("upstream refused WATCH/GET/TYPE for %s: %s", mid, qerr->str);
+        else if (!inbox_ok) logmsg("upstream %s is not a stream: keeping %s pending", inbox, mid);
+        for (int i = 0; i < 3; i++) freeReplyObject(q[i]);
+        if (qerr || !inbox_ok) {
+            valkeyReply *u = valkeyCommand(up, "UNWATCH");
+            if (!u) break;
+            freeReplyObject(u);
             rc = 0;
             break;
         }
@@ -312,9 +376,21 @@ static int send_upstream(valkeyContext *up, const entry_t *e) {
         int aborted = r[3]->type == VALKEY_REPLY_NIL;
         int err = r[3]->type == VALKEY_REPLY_ERROR;
         if (err) logmsg("upstream refused %s: %s", mid, r[3]->str);
+        /* EXEC ran both commands; the XADD may still have failed on its own
+         * (inbox changed type after the TYPE check). Then the fwd key must not
+         * stay, or every resend would be taken for a duplicate. */
+        int xadd_failed = r[3]->type == VALKEY_REPLY_ARRAY && r[3]->elements == 2 &&
+                          r[3]->element[1]->type == VALKEY_REPLY_ERROR;
+        int set_done = xadd_failed && r[3]->element[0]->type == VALKEY_REPLY_STATUS;
+        if (xadd_failed) logmsg("upstream XADD of %s failed: %s", mid, r[3]->element[1]->str);
         for (int i = 0; i < 4; i++) freeReplyObject(r[i]);
         if (aborted) continue; /* someone touched fwd:<mid>: re-check */
-        rc = err ? 0 : 1;
+        if (set_done) {
+            valkeyReply *d = valkeyCommand(up, "DEL %s", dedup);
+            if (!d) break;
+            freeReplyObject(d);
+        }
+        rc = err || xadd_failed ? 0 : 1;
         break;
     }
     free(newpath);
@@ -360,7 +436,11 @@ static void *uplink_main(void *arg) {
         }
         entry_t *es;
         int n = parse_entries(r, &es);
-        if (r->type == VALKEY_REPLY_ARRAY && n == 0 && !strcmp(from_id, "0")) from_id = ">";
+        /* Alternate between our pending entries and new ones whenever a read
+         * comes back empty: entries can be left pending under the shared
+         * consumer name by a predecessor that stalled and exited after we
+         * started (it read them, then found router-lock gone). */
+        if (n == 0) from_id = strcmp(from_id, "0") ? "0" : ">";
         freeReplyObject(r);
         for (int i = 0; i < n && !stopping; i++) {
             if (es[i].nf < 0 || !entry_get(&es[i], "mid") || !entry_get(&es[i], "to")) {
@@ -409,13 +489,15 @@ static void *uplink_main(void *arg) {
 
 /* ---- inbox: route entries forwarded by downstream routers ---- */
 
-/* Returns 1 routed, 0 aborted (retry), -1 connection lost. */
+/* Returns 1 routed, 0 not done (retry), -1 connection lost, -2 router-lock lost. */
 static int route_entry(valkeyContext *c, const entry_t *e) {
-    char *inbox = key("inbox", NULL);
+    char *inbox = key("inbox", NULL), *dead = key("dead", NULL), *outbox = key("outbox", NULL);
+    char *lock = key("router-lock", NULL), *wake = key("wake", NULL);
     const char *to = entry_get(e, "to");
     const char *path = entry_get(e, "path");
     const char *hops = entry_get(e, "hops");
-    char *sub = key("sub:", to ? to : ""), *lease = key("lease:", to ? to : "");
+    char *sub = key("sub:", to ? to : ""), *lease = key("lease:", to ? to : ""), *mbox = key("mbox:", to ? to : "");
+    char *target = NULL;
     const char *reason = NULL;
     if (!to || !entry_get(e, "mid"))
         reason = "malformed";
@@ -424,32 +506,56 @@ static int route_entry(valkeyContext *c, const entry_t *e) {
     else if (hops && atoi(hops) > opt_max_hops)
         reason = "hops";
     int rc = -1;
-    valkeyAppendCommand(c, "WATCH %s %s", sub, lease);
+    /* Fencing: router-lock is watched and must still hold our token at EXEC,
+     * so a router whose lease lapsed (stalled, then replaced) cannot route an
+     * entry its successor routes too. Our own renewals abort the EXEC now and
+     * then; the entry is simply retried. */
+    valkeyAppendCommand(c, "WATCH %s %s %s", sub, lease, lock);
     valkeyAppendCommand(c, "EXISTS %s", sub);
     valkeyAppendCommand(c, "EXISTS %s", lease);
-    valkeyReply *w = NULL, *s = NULL, *l = NULL;
-    if (valkeyGetReply(c, (void **)&w) != VALKEY_OK || valkeyGetReply(c, (void **)&s) != VALKEY_OK ||
-        valkeyGetReply(c, (void **)&l) != VALKEY_OK) {
-        if (w) freeReplyObject(w);
-        if (s) freeReplyObject(s);
+    valkeyAppendCommand(c, "GET %s", lock);
+    valkeyAppendCommand(c, "TYPE %s", mbox);
+    valkeyAppendCommand(c, "TYPE %s", outbox);
+    valkeyAppendCommand(c, "TYPE %s", dead);
+    valkeyReply *q[7] = {0};
+    for (int i = 0; i < 7; i++)
+        if (valkeyGetReply(c, (void **)&q[i]) != VALKEY_OK) {
+            for (int j = 0; j < 7; j++)
+                if (q[j]) freeReplyObject(q[j]);
+            goto out;
+        }
+    int sane = q[1]->type == VALKEY_REPLY_INTEGER && q[2]->type == VALKEY_REPLY_INTEGER;
+    int local = sane && q[1]->integer == 1, leased = sane && q[2]->integer == 1;
+    /* Another router's token: we were replaced. No token at all: the lease
+     * lapsed (e.g. the server restarted from an AOF after the key's expiry
+     * time) and our lock thread has not re-acquired it yet: wait for it. */
+    int fenced = q[3]->type == VALKEY_REPLY_STRING && strcmp(q[3]->str, lock_token) != 0;
+    int unlocked = q[3]->type != VALKEY_REPLY_STRING;
+    int mbox_ok = is_stream_or_none(q[4]), outbox_ok = is_stream_or_none(q[5]), dead_ok = is_stream_or_none(q[6]);
+    if (!sane) logmsg("unexpected EXISTS reply while routing %s", e->id);
+    for (int j = 0; j < 7; j++) freeReplyObject(q[j]);
+    if (!sane || fenced || unlocked || !dead_ok) {
+        freeReplyObject(valkeyCommand(c, "UNWATCH"));
+        if (!dead_ok) logmsg("%s is not a stream: cannot route %s, keeping it pending", dead, e->id);
+        if (!sane || !dead_ok) sleep_ms(1000);
+        if (unlocked) sleep_ms(100);
+        rc = fenced ? -2 : 0;
         goto out;
     }
-    int local = s->integer == 1, leased = l->integer == 1;
-    freeReplyObject(w);
-    freeReplyObject(s);
-    freeReplyObject(l);
     if (!reason && !local && !up_ep.host && !up_ep.sock) reason = "noroute";
+    if (!reason && local && !mbox_ok) reason = "wrongtype";
+    if (!reason && !local && !outbox_ok) reason = "wrongtype";
 
-    char *target = reason ? key("dead", NULL) : local ? key("mbox:", to) : key("outbox", NULL);
+    target = reason ? dead : local ? mbox : outbox;
     const char *extra[] = {"reason", reason, "at", opt_id};
     argv_t xa = {0};
     build_xadd(&xa, target, e, extra, reason ? 4 : 0);
-    char *wake = key("wake", NULL);
     int queued = 0;
     valkeyAppendCommand(c, "MULTI");
     valkeyAppendCommandArgv(c, xa.argc, xa.argv, xa.len);
     queued++;
-    if (!reason && local && !leased) {
+    int with_wake = !reason && local && !leased;
+    if (with_wake) {
         valkeyAppendCommand(c, "XADD %s * addr %s", wake, to);
         queued++;
     }
@@ -458,7 +564,7 @@ static int route_entry(valkeyContext *c, const entry_t *e) {
     valkeyAppendCommand(c, "EXEC");
     queued += 2;
     av_free(&xa);
-    int io = 0, aborted = 0, failed = 0;
+    int io = 0, aborted = 0, failed = 0, write_failed = 0;
     for (int i = 0; i < queued + 2; i++) {
         valkeyReply *x = NULL;
         if (valkeyGetReply(c, (void **)&x) != VALKEY_OK) {
@@ -467,21 +573,47 @@ static int route_entry(valkeyContext *c, const entry_t *e) {
         }
         if (i == queued + 1) {
             aborted = x->type == VALKEY_REPLY_NIL;
-            failed = x->type == VALKEY_REPLY_ERROR; /* e.g. EXECABORT on OOM: retry later */
+            failed = x->type == VALKEY_REPLY_ERROR; /* e.g. EXECABORT on OOM: nothing ran, retry later */
             if (failed) logmsg("routing %s failed: %s", e->id, x->str);
+            /* EXEC ran every command; one may still have failed on its own */
+            if (x->type == VALKEY_REPLY_ARRAY && x->elements > 0 && x->element[0]->type == VALKEY_REPLY_ERROR) {
+                write_failed = 1;
+                logmsg("XADD %s for %s failed after the entry was acknowledged: %s", target, e->id, x->element[0]->str);
+            }
+            if (with_wake && x->type == VALKEY_REPLY_ARRAY && x->elements > 1 && x->element[1]->type == VALKEY_REPLY_ERROR)
+                logmsg("wake entry for %s failed: %s", to, x->element[1]->str);
         }
         freeReplyObject(x);
     }
-    free(target);
-    free(wake);
     if (io) goto out;
+    if (write_failed) {
+        /* The entry left the inbox but did not reach its target (the key's type
+         * changed between the TYPE check and EXEC): park it, and log it whole
+         * if even that fails, so it is never lost without a trace. */
+        if (target == dead || !dead_letter_copy(c, e, "write-failed")) {
+            fprintf(stderr, "router[%s] LOST ENTRY %s:", opt_id, e->id);
+            for (int i = 0; i < e->nf; i++) {
+                fputc(' ', stderr);
+                fwrite(e->f[i], 1, e->l[i], stderr);
+            }
+            fputc('\n', stderr);
+        }
+        rc = 1;
+        goto out;
+    }
     if (failed) sleep_ms(1000);
-    if (reason && !aborted && !failed) logmsg("dead-lettered %s (mid %s): %s", e->id, entry_get(e, "mid") ? entry_get(e, "mid") : "-", reason);
+    if (reason && !aborted && !failed)
+        logmsg("dead-lettered %s (mid %s): %s", e->id, entry_get(e, "mid") ? entry_get(e, "mid") : "-", reason);
     rc = aborted || failed ? 0 : 1;
 out:
     free(sub);
     free(lease);
+    free(mbox);
     free(inbox);
+    free(dead);
+    free(outbox);
+    free(lock);
+    free(wake);
     return rc;
 }
 
@@ -515,7 +647,11 @@ static void *inbox_main(void *arg) {
         }
         entry_t *es;
         int n = parse_entries(r, &es);
-        if (r->type == VALKEY_REPLY_ARRAY && n == 0 && !strcmp(from_id, "0")) from_id = ">";
+        /* Alternate between our pending entries and new ones whenever a read
+         * comes back empty: entries can be left pending under the shared
+         * consumer name by a predecessor that stalled and exited after we
+         * started (it read them, then found router-lock gone). */
+        if (n == 0) from_id = strcmp(from_id, "0") ? "0" : ">";
         freeReplyObject(r);
         for (int i = 0; i < n; i++) {
             int rc;
@@ -524,6 +660,10 @@ static void *inbox_main(void *arg) {
             else
                 while ((rc = route_entry(c, &es[i])) == 0 && !stopping) {
                 }
+            if (rc == -2) {
+                logmsg("router-lock no longer ours; exiting so that only one router runs");
+                exit(3);
+            }
             if (rc == -1) {
                 valkeyFree(c);
                 c = NULL;

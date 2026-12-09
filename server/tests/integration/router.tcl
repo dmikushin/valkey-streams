@@ -123,7 +123,10 @@ start_server [list overrides $aof_overrides] {
             lappend mids a$i
             assert_equal sent [mailbox_send 0 a$i bob m$i]
         }
-        after 500
+        # Stay down longer than the 2 s router-lock lease, so that U comes back
+        # from its AOF with the lock already expired and U's router has to
+        # take it again before it routes.
+        after 2500
         assert_equal 50 [r xlen outbox]
         restart_server -1 true false
         r -1 select 0
@@ -178,6 +181,57 @@ start_server [list overrides $aof_overrides] {
         assert_equal U [field_of -1 dead n1 at]
         assert_equal 0 [r xlen outbox]
         assert_equal 0 [r -1 xlen outbox]
+    }
+
+    test {Router: a target key of the wrong type dead-letters the message instead of losing it} {
+        r -1 set sub:wt 1
+        r -1 set mbox:wt not-a-stream
+        mailbox_send 0 w1 wt x
+        wait_for_condition 50 100 {
+            [count_mids -1 dead w1] == 1
+        } else {
+            fail "w1 not dead-lettered: [router_state]"
+        }
+        assert_equal wrongtype [field_of -1 dead w1 reason]
+        assert_equal 0 [r -1 xlen inbox]
+        assert_equal 0 [lindex [r -1 xpending inbox router] 0]
+        assert_equal not-a-stream [r -1 get mbox:wt]
+    }
+
+    test {Router: message bodies are forwarded byte for byte} {
+        set body "a\x00b\r\n\xffz"
+        mailbox_send 0 b1 bob $body
+        wait_for_condition 50 100 {
+            [count_mids -1 mbox:bob b1] == 1
+        } else {
+            fail "b1 not forwarded"
+        }
+        assert_equal $body [field_of -1 mbox:bob b1 body]
+    }
+
+    test {Router: a stalled router whose lock was taken over stops routing} {
+        set stalled [lindex $rd 0]
+        exec kill -STOP $stalled
+        # Let its 2 s lease lapse, then start its successor.
+        after 2500
+        set rd [router_start D 0 -1]
+        set mids {}
+        for {set i 0} {$i < 10} {incr i} {
+            lappend mids s$i
+            mailbox_send 0 s$i bob x
+        }
+        exec kill -CONT $stalled
+        wait_for_condition 50 100 {
+            [catch {exec ps -o stat= -p $stalled} st] || [string match Z* $st]
+        } else {
+            fail "the stalled router kept running after losing router-lock"
+        }
+        wait_for_condition 100 100 {
+            [count_mids -1 mbox:bob $mids] == 10 && [r xlen outbox] == 0
+        } else {
+            fail "messages not delivered by the successor"
+        }
+        foreach mid $mids { assert_equal 1 [count_mids -1 mbox:bob $mid] }
     }
 
     test {Router: a forwarding loop is refused} {
