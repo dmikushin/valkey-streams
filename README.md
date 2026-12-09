@@ -219,23 +219,11 @@ and its pkg-config file (`pkg-config valkey`). This is a complete build of
 libvalkey with its own sds, separate from the copy linked into `valkey-cli`,
 which shares the sds of `common/`.
 
-`cmake --install` will just install binaries in your system, but will not configure
-init scripts and configuration files in the appropriate place. This is not
-needed if you just want to play a bit with Valkey, but if you are installing
-it the proper way for a production system, we have a script that does this
-for Ubuntu and Debian systems:
-
-    % cd server/utils
-    % ./install_server.sh
-
-_Note_: `install_server.sh` will not work on macOS; it is built for Linux only.
-
-The script will ask you a few questions and will setup everything you need
-to run Valkey properly as a background daemon that will start again on
-system reboots.
-
-You'll be able to stop and start Valkey using the script named
-`/etc/init.d/valkey_<portnumber>`, for instance `/etc/init.d/valkey_6379`.
+`cmake --install` also installs the service's configuration into
+`/etc/valkey-streams` and its systemd units into `/lib/systemd/system`
+(absolute paths, so run it as root or with `DESTDIR`), but it does not create
+the service user, the password or enable the units: for a production host,
+install the Debian package described next, which does.
 
 ## Deploying the mailbox server as a systemd service
 
