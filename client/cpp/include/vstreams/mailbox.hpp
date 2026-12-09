@@ -18,6 +18,14 @@
 //             for an unregistered address is refused and bounced.
 //
 // All of them keep a reference to their Connection, which must outlive them.
+//
+// Addresses and server locators are segments separated by '/': no segment is
+// empty (no leading, trailing or double '/'), and ',' and the NUL byte are
+// reserved (',' separates router ids in a message's path; NUL separates the
+// recipient from the mid in the idempotency key). ':' is an ordinary
+// character. Every function here that takes an address or a locator throws
+// std::invalid_argument for one that breaks these rules, before anything is
+// sent; a message id (mid) must be non-empty and free of NUL.
 #pragma once
 
 #include "vstreams/connection.hpp"
@@ -59,6 +67,9 @@ struct Message {
 };
 
 using Fields = std::vector<std::pair<std::string, std::string>>;
+
+// Whether `s` is a well-formed address or server locator (see above).
+bool valid_locator(std::string_view s);
 
 class Sender {
   public:

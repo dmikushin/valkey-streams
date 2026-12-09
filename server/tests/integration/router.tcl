@@ -240,7 +240,7 @@ start_server [list overrides $aof_overrides] {
         } else {
             fail "bounce not delivered: [router_state]"
         }
-        set b bounce:r/d/nobody:n1
+        set b bounce:r/d/nobody,n1
         assert_equal bounce [field_of -1 mbox:r/e/carol $b kind]
         assert_equal unknown [field_of -1 mbox:r/e/carol $b reason]
         assert_equal r/d/nobody [field_of -1 mbox:r/e/carol $b orig_to]
@@ -256,7 +256,7 @@ start_server [list overrides $aof_overrides] {
             fail "o1 not dead-lettered and bounced: [router_state]"
         }
         assert_equal noroute [field_of -2 dead o1 reason]
-        assert_equal noroute [field_of 0 mbox:r/d/alice bounce:other/x:o1 reason]
+        assert_equal noroute [field_of 0 mbox:r/d/alice bounce:other/x,o1 reason]
     }
 
     test {Router: a child that is not registered gets noroute} {
@@ -269,11 +269,32 @@ start_server [list overrides $aof_overrides] {
         assert_equal noroute [field_of -2 dead c1 reason]
     }
 
+    test {Router: malformed locators and a NUL byte in an address are refused, not misrouted} {
+        # A NUL inside to would cut the address short in C: r/d/alice\0x must
+        # not be delivered to r/d/alice.
+        foreach {mid to} [list v1 "r/d/alice\x00x" v2 "r//x" v3 "r/d/" v4 "r,d/x"] {
+            mailbox_send 0 $mid $to r/d/alice x
+        }
+        wait_for_condition 50 100 {
+            [count_mids 0 dead {v1 v2 v3 v4}] == 4
+        } else {
+            fail "not all refused: [router_state]"
+        }
+        foreach mid {v1 v2 v3 v4} { assert_equal invalid [field_of 0 dead $mid reason] }
+        assert_equal 0 [count_mids 0 mbox:r/d/alice {v1 v2 v3 v4}]
+        # each is bounced to the sender
+        wait_for_condition 50 100 {
+            [count_field 0 mbox:r/d/alice {v1 v2 v3 v4} orig_mid] == 4
+        } else {
+            fail "not all bounced"
+        }
+    }
+
     test {Router: a bounce is never bounced} {
         # The sender does not exist either: the message and its bounce both
         # end in dead, and nothing more is generated.
         mailbox_send 0 g1 r/d/nobody r/d/ghost x
-        set b bounce:r/d/nobody:g1
+        set b bounce:r/d/nobody,g1
         wait_for_condition 50 100 {
             [count_mids 0 dead g1] == 1 && [count_mids 0 dead $b] == 1
         } else {

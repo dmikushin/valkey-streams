@@ -195,6 +195,29 @@ static const char *entry_get(const entry_t *e, const char *field) {
     return NULL;
 }
 
+/* Index of a field's name in e->f (its value is at +1), or -1. */
+static int entry_find(const entry_t *e, const char *field) {
+    for (int i = 0; i + 1 < e->nf; i += 2)
+        if (!strcmp(e->f[i], field)) return i;
+    return -1;
+}
+
+/* A field value that is usable as a C string: present and without a NUL
+ * byte inside (it would silently cut the value short). */
+static const char *entry_text(const entry_t *e, const char *field) {
+    for (int i = 0; i + 1 < e->nf; i += 2)
+        if (!strcmp(e->f[i], field)) return strlen(e->f[i + 1]) == e->l[i + 1] ? e->f[i + 1] : NULL;
+    return NULL;
+}
+
+/* Locators (server ids and addresses, design: "Addressing"): non-empty
+ * segments separated by '/', and no ',' (it separates the router ids in
+ * path). A NUL byte is ruled out by the callers (entry_text, C strings). */
+static int locator_valid(const char *s) {
+    size_t n = strlen(s);
+    return n > 0 && !strchr(s, ',') && s[0] != '/' && s[n - 1] != '/' && !strstr(s, "//");
+}
+
 /* Copy the entries of an XREADGROUP reply for one stream; returns count. */
 static int parse_entries(valkeyReply *r, entry_t **out) {
     *out = NULL;
@@ -282,8 +305,8 @@ enum { R_LOCAL, R_DOWN, R_UP, R_INVALID };
 /* How `to` is reached from this server. For R_DOWN, *child is set to the
  * locator of the child server (malloc'd). */
 static int classify(const char *to, char **child) {
-    size_t n = strlen(opt_id), tl = strlen(to);
-    if (tl == 0 || strchr(to, ',') || to[0] == '/' || to[tl - 1] == '/' || strstr(to, "//")) return R_INVALID;
+    size_t n = strlen(opt_id);
+    if (!locator_valid(to)) return R_INVALID;
     if (!strncmp(to, opt_id, n) && to[n] == '/') {
         const char *rest = to + n + 1;
         const char *slash = strchr(rest, '/');
@@ -338,32 +361,48 @@ static int is_bounce(const entry_t *e) {
  * bounced, and a message without a valid sender locator has nobody to bounce
  * to. Returns the number of commands queued (0 or 1). */
 static int queue_bounce(valkeyContext *c, const entry_t *e, const char *reason) {
-    const char *from = entry_get(e, "from"), *mid = entry_get(e, "mid"), *to = entry_get(e, "to");
-    char *dummy = NULL;
-    if (is_bounce(e) || !from || !mid || !to) return 0;
-    if (classify(from, &dummy) == R_INVALID) return 0;
-    free(dummy);
+    const char *from = entry_text(e, "from"), *mid = entry_text(e, "mid");
+    int ti = entry_find(e, "to");
+    if (is_bounce(e) || !from || !mid || ti < 0 || !locator_valid(from)) return 0;
     char *inbox = key("inbox", NULL);
-    size_t n = strlen(to) + strlen(mid) + 9;
-    char *bmid = xcheck(malloc(n));
-    snprintf(bmid, n, "bounce:%s:%s", to, mid);
+    /* "bounce:<to>,<mid>": an address has no ',', so the pair is unambiguous
+     * (with ':', which an address may contain, "a:b"+"c" and "a"+"b:c" would
+     * meet). An address refused for a NUL byte inside is written with it
+     * escaped (\0, and \\ for a backslash), so that the bounce's mid stays
+     * text. orig_to carries the address byte for byte. */
+    const char *to = e->f[ti + 1];
+    size_t tl = e->l[ti + 1], ml = strlen(mid);
+    char *bmid = xcheck(malloc(7 + 2 * tl + 1 + ml + 1)), *p = bmid;
+    memcpy(p, "bounce:", 7);
+    p += 7;
+    for (size_t k = 0; k < tl; k++) {
+        if (to[k] == '\0' || to[k] == '\\') {
+            *p++ = '\\';
+            *p++ = to[k] ? '\\' : '0';
+        } else {
+            *p++ = to[k];
+        }
+    }
+    *p++ = ',';
+    memcpy(p, mid, ml + 1);
     argv_t a = {0};
     av_push(&a, "XADD");
     av_push(&a, inbox);
     av_push(&a, "*");
-    const char *pairs[] = {"kind", "bounce", "mid", bmid, "to", from, "from", opt_id,
-                           "reason", reason, "orig_mid", mid, "orig_to", to};
-    for (size_t i = 0; i < sizeof(pairs) / sizeof(pairs[0]); i++) av_push(&a, pairs[i]);
-    const char *from_id = entry_get(e, "from_id");
-    if (from_id) {
+    const char *pairs[] = {"kind", "bounce", "mid", bmid, "to", from, "from", opt_id, "reason", reason, "orig_mid", mid};
+    for (size_t k = 0; k < sizeof(pairs) / sizeof(pairs[0]); k++) av_push(&a, pairs[k]);
+    av_push(&a, "orig_to");
+    av_pushn(&a, to, tl);
+    int fi = entry_find(e, "from_id");
+    if (fi >= 0) {
         av_push(&a, "to_id");
-        av_push(&a, from_id);
+        av_pushn(&a, e->f[fi + 1], e->l[fi + 1]);
     }
-    for (int i = 0; i + 1 < e->nf; i += 2)
-        if (!strcmp(e->f[i], "body")) {
-            av_push(&a, "orig_body");
-            av_pushn(&a, e->f[i + 1], e->l[i + 1]);
-        }
+    int bi = entry_find(e, "body");
+    if (bi >= 0) {
+        av_push(&a, "orig_body");
+        av_pushn(&a, e->f[bi + 1], e->l[bi + 1]);
+    }
     valkeyAppendCommandArgv(c, a.argc, a.argv, a.len);
     av_free(&a);
     free(bmid);
@@ -553,8 +592,10 @@ static void *link_main(void *arg) {
         if (n == 0) from_id = strcmp(from_id, "0") ? "0" : ">";
         freeReplyObject(r);
         for (int i = 0; i < n && !stopping; i++) {
-            if (es[i].nf < 0 || !entry_get(&es[i], "mid") || !entry_get(&es[i], "to")) {
-                /* deleted while pending, or not a message: nothing to forward */
+            if (es[i].nf < 0 || !entry_text(&es[i], "mid") || !entry_text(&es[i], "to")) {
+                /* deleted while pending, or not a message (a field missing or
+                 * with a NUL byte, which the key digest could not represent):
+                 * nothing to forward */
                 int ok = es[i].nf < 0 ? ack_del(src, l->src_stream, es[i].id)
                                       : dead_letter(src, l->src_stream, &es[i], "malformed");
                 if (!ok) {
@@ -597,15 +638,17 @@ static void *link_main(void *arg) {
 
 /* Returns 1 routed, 0 not done (retry), -1 connection lost, -2 router-lock lost. */
 static int route_entry(valkeyContext *c, const entry_t *e) {
-    const char *to = entry_get(e, "to");
-    const char *mid = entry_get(e, "mid");
+    const char *to = entry_text(e, "to");
+    const char *mid = entry_text(e, "mid");
     const char *path = entry_get(e, "path");
     const char *hops = entry_get(e, "hops");
     const char *reason = NULL;
     char *child = NULL;
     int cls = R_INVALID;
-    if (!to || !mid)
+    if (!entry_get(e, "to") || !mid)
         reason = "malformed";
+    else if (!to)
+        reason = "invalid"; /* a NUL byte inside the address */
     else if (path && path_contains(path, opt_id))
         reason = "loop";
     else if (hops && atoi(hops) > opt_max_hops)
@@ -1125,7 +1168,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--mem-alert-pct")) opt_mem_alert_pct = atoi(v);
         else usage();
     }
-    if (!opt_id || !*opt_id || strchr(opt_id, ',') || opt_id[0] == '/' || opt_id[strlen(opt_id) - 1] == '/') usage();
+    if (!opt_id || !locator_valid(opt_id)) usage();
     signal(SIGTERM, on_signal);
     signal(SIGINT, on_signal);
     signal(SIGPIPE, SIG_IGN);

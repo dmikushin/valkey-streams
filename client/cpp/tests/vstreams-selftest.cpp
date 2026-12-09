@@ -56,6 +56,33 @@ int main(int argc, char **argv) {
               "the retry with the same mid is stored, not refused as a duplicate");
         check(c.call("XLEN", "mbox:self/a").integer() == 1, "exactly one copy");
 
+        // Malformed addresses and mids are refused before anything is sent.
+        int refused_addr = 0;
+        for (std::string bad : {std::string(""), std::string("/a"), std::string("a/"), std::string("a//b"),
+                                std::string("a,b"), std::string("a\0b", 3)}) {
+            try {
+                s.send(bad, "m-" + run, "x");
+            } catch (const std::invalid_argument &) {
+                refused_addr++;
+            }
+        }
+        check(refused_addr == 6, "6 malformed recipient addresses are refused");
+        bool bad_mid = false;
+        try {
+            s.send("self/a", std::string("m\0x", 3), "x");
+        } catch (const std::invalid_argument &) {
+            bad_mid = true;
+        }
+        check(bad_mid, "a mid with a NUL byte is refused");
+        bool bad_box = false;
+        try {
+            vstreams::Mailbox::of(c, "self//a", "g", "c");
+        } catch (const std::invalid_argument &) {
+            bad_box = true;
+        }
+        check(bad_box, "a mailbox of a malformed address is refused");
+        check(vstreams::valid_locator("r/site:01/agent:x"), "':' is an ordinary character");
+
         // Protocol fields cannot be overridden through `extra`.
         bool refused = false;
         try {

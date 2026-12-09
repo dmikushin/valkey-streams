@@ -181,8 +181,17 @@ static size_t dedup_key(char *out, size_t cap, const char *addr, const char *mid
     return pl + 6 + 16;
 }
 
+/* Addresses (design-docs/hierarchical-routing.md, "Addressing"): non-empty
+ * segments separated by '/', no ','. A C string cannot hold the reserved NUL. */
+static int locator_valid(const char *s) {
+    size_t n = strlen(s);
+    return n > 0 && !strchr(s, ',') && s[0] != '/' && s[n - 1] != '/' && !strstr(s, "//");
+}
+
 static int mail_send(valkeyContext *c, const char *addr, const char *mid, int64_t *sent_at, int *woke) {
     char mbox[256], dedup[256], lease[256], wake[256];
+    if (!locator_valid(addr)) die("not a valid address: '%s'", addr);
+    if (!*mid) die("empty mid");
     snprintf(mbox, sizeof(mbox), "%smbox:%s", P, addr);
     size_t dlen = dedup_key(dedup, sizeof(dedup), addr, mid);
     snprintf(lease, sizeof(lease), "%slease:%s", P, addr);

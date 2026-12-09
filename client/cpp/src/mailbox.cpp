@@ -43,6 +43,15 @@ std::string join_key(std::string_view prefix, std::string_view kind, std::string
 
 } // namespace
 
+bool valid_locator(std::string_view s) {
+    return !s.empty() && s.front() != '/' && s.back() != '/' && s.find("//") == std::string_view::npos &&
+           s.find(',') == std::string_view::npos && s.find('\0') == std::string_view::npos;
+}
+
+static void require_locator(std::string_view s, const char *what) {
+    if (!valid_locator(s)) throw std::invalid_argument(std::string(what) + " \"" + std::string(s) + "\" is not a valid locator");
+}
+
 // ---- Message ----
 
 const std::string *Message::find(std::string_view name) const {
@@ -79,7 +88,10 @@ std::vector<Message> parse_entries(const Reply &entries) {
 
 Sender::Sender(Connection &c, std::string server, std::string from, std::string from_id, std::string prefix)
     : conn_(c), server_(std::move(server)), from_(std::move(from)), from_id_(std::move(from_id)),
-      prefix_(std::move(prefix)) {}
+      prefix_(std::move(prefix)) {
+    require_locator(server_, "server");
+    require_locator(from_, "sender address");
+}
 
 bool Sender::is_local(std::string_view to) const {
     return to.size() > server_.size() + 1 && to.compare(0, server_.size(), server_) == 0 && to[server_.size()] == '/' &&
@@ -87,6 +99,9 @@ bool Sender::is_local(std::string_view to) const {
 }
 
 Sender::Result Sender::send(std::string_view to, std::string_view mid, std::string_view body, const Fields &extra) {
+    require_locator(to, "recipient address");
+    if (mid.empty() || mid.find('\0') != std::string_view::npos)
+        throw std::invalid_argument("Sender::send: a mid must be non-empty and free of NUL");
     for (const auto &[k, v] : extra)
         for (const char *reserved : {"mid", "to", "from", "body", "from_id", "kind", "path", "hops"})
             if (k == reserved) throw std::invalid_argument("Sender::send: \"" + k + "\" is a protocol field");
@@ -128,6 +143,7 @@ Sender::Result Sender::send(std::string_view to, std::string_view mid, std::stri
 
 Mailbox Mailbox::of(Connection &c, std::string_view address, std::string group, std::string consumer,
                     std::string_view prefix) {
+    require_locator(address, "mailbox address");
     return Mailbox(c, join_key(prefix, "mbox:", address), std::move(group), std::move(consumer));
 }
 
@@ -196,6 +212,7 @@ long long Mailbox::pending() const {
 std::optional<Presence> Presence::claim(Connection &c, std::string address, std::string agent_id,
                                         std::chrono::milliseconds lease_ttl, std::chrono::milliseconds registration_ttl,
                                         std::string_view prefix) {
+    require_locator(address, "address");
     auto lease = Lease::acquire(c, join_key(prefix, "lease:", address), agent_id, lease_ttl);
     if (!lease) return std::nullopt;
     register_address(c, address, agent_id, registration_ttl, prefix);
@@ -221,6 +238,7 @@ bool Presence::renew() {
 
 void register_address(Connection &c, std::string_view address, std::string_view agent_id, std::chrono::milliseconds ttl,
                       std::string_view prefix) {
+    require_locator(address, "address");
     c.call("SET", join_key(prefix, "sub:", address), agent_id, "PX", ttl.count());
 }
 

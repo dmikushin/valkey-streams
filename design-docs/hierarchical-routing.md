@@ -60,6 +60,25 @@ For server `S` and address `to`:
 - not a well-formed locator (empty segment, leading or trailing `/`, a
   comma): `invalid`.
 
+Reserved characters. In a locator (a server id or an address):
+- `/` separates segments; no segment is empty (no leading, trailing or
+  doubled `/`). Routing compares segments, so `/` cannot be part of a name.
+- `,` separates the router ids in a message's `path`, so it cannot appear in
+  a server id; it is reserved in addresses too, so that `bounce:<to>,<mid>`
+  (the mid of a bounce) is unambiguous.
+- NUL separates `<to>` from `<mid>` in the input of the idempotency digest,
+  and the router handles addresses as C strings; an address with a NUL byte
+  would be cut short there and could reach another address.
+A message whose `to` breaks these rules is dead-lettered with reason
+`invalid` and bounced; the router refuses to start with such an `--id`; the
+clients (`vstreams`, `mailbox-probe`) refuse it before sending. A `mid` must
+be non-empty and free of NUL (it is part of the digest and of a bounce's
+mid); a message without one is `malformed`.
+
+`:` is not reserved: keys are built as `<kind>:<address>` (`mbox:`, `sub:`,
+`lease:`, `down:`) and never split again; the router strips a known prefix
+of fixed length when it scans keys. An address may contain `:`.
+
 Routing is a prefix match on the locator; no route table is replicated. The
 server where a leaf is registered is authoritative for it, a parent for which
 children exist (`child:` keys, set when a child is provisioned together with
@@ -130,7 +149,7 @@ parked and its sender told.
 
 Every message that is dead-lettered for a reason other than `malformed` is
 answered, in the same MULTI, with a bounce: a new message in the local
-`inbox` with `kind bounce`, `mid bounce:<orig_to>:<orig_mid>`, `to` = the
+`inbox` with `kind bounce`, `mid bounce:<orig_to>,<orig_mid>`, `to` = the
 original `from` (and `to_id` = its `from_id`), `from` = the server's locator,
 `reason`, `orig_mid`, `orig_to`, `orig_body`. It is routed like any message.
 A bounce is never bounced: a bounce that cannot be delivered only goes to
