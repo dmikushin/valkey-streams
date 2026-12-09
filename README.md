@@ -204,7 +204,8 @@ then in another terminal try the following:
 
 # Installing Valkey
 
-In order to install Valkey binaries into /usr/local/bin, just use:
+To install the programs into `/opt/valkey-streams/bin` (the default prefix:
+the server lives next to anything else on a host), use:
 
     % cmake --install build
 
@@ -238,19 +239,34 @@ You'll be able to stop and start Valkey using the script named
 
 ## Deploying the mailbox server as a systemd service
 
-`server/deploy/` installs the static server as `valkey-streams.service` next
-to anything else running on the host: its own user, paths, port and socket.
+The server is deployed as the Debian package `valkey-streams`, which CPack
+builds from a static build on any host (no dpkg needed there):
 
-    % server/utils/build-static.sh /tmp/vs-static
-    % mkdir -p pkg/bin && cp server/deploy/* pkg/ && cp /tmp/vs-static/bin/valkey-{server,cli} pkg/bin/
-    % scp -r pkg host: && ssh host 'cd pkg && sudo ./install.sh'
+    % cmake --preset static && cmake --build --preset static && cpack --preset static
+    % scp build-static/valkey-streams_*_amd64.deb host:
+    % ssh host 'sudo dpkg -i valkey-streams_*_amd64.deb'
 
-It installs `/opt/valkey-streams/bin`, `/etc/valkey-streams/` (configuration
-and a generated `requirepass` in `auth.conf`), keeps data in
-`/var/lib/valkey-streams` and listens on `127.0.0.1:6390` and
-`/run/valkey-streams/valkey.sock`, with `appendonly yes`, `appendfsync always`
-and `maxmemory-policy noeviction`. It refuses to start on a port another
-process holds, and keeps the password across upgrades.
+The package installs the programs (`valkey-server` with its `valkey-check-aof`
+/ `valkey-check-rdb` links, `valkey-cli`, `valkey-router` and the units' helper
+`valkey-streams-ctl`) under `/opt/valkey-streams/bin`, the configuration
+`/etc/valkey-streams/valkey-streams.conf` (a conffile: local changes survive
+upgrades) and the systemd units `valkey-streams.service`,
+`valkey-streams-aofrw.service` and `valkey-streams-aofrw.timer`. Its maintainer
+scripts (`server/deploy/debian/`) create the `valkey-streams` system user,
+generate a `requirepass` once into `/etc/valkey-streams/auth.conf` (kept across
+upgrades; read it with `sudo cat`), enable the service and the timer and
+(re)start them; on a host without a running systemd (a container) the units
+are only enabled. `dpkg -r` stops and removes the service; `dpkg --purge` also
+removes the configuration, the password and the user, but keeps the data in
+`/var/lib/valkey-streams`.
+
+The server runs next to anything else on the host, with its own user, paths,
+port and socket: it keeps its data in `/var/lib/valkey-streams` and listens on
+`127.0.0.1:6390` and `/run/valkey-streams/valkey.sock`, with `appendonly yes`,
+`appendfsync always` and `maxmemory-policy noeviction`. If another process
+already holds the port, the package's configuration step fails without
+starting anything; free the port or change it in `valkey-streams.conf`, then
+`sudo dpkg --configure -a`.
 
 The unit caps the memory of the server and its AOF-rewrite child together
 (`MemoryMax=640M`, `OOMPolicy=stop`, then `Restart=on-failure`), and

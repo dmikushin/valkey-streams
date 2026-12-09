@@ -12,7 +12,7 @@
 # VALKEYCLI_AUTH, so it never appears on a command line visible in ps.
 
 set -eu
-bin=/opt/valkey-streams/bin
+bin=@VALKEY_DEPLOY_BINDIR@
 sock=/run/valkey-streams/valkey.sock
 VALKEYCLI_AUTH=$(awk '$1 == "requirepass" {print $2}' /etc/valkey-streams/auth.conf)
 export VALKEYCLI_AUTH

@@ -1,0 +1,15 @@
+#!/bin/sh
+# prerm of the valkey-streams package: stop the service and its timer when
+# the package is removed. An upgrade keeps them running; postinst restarts the
+# service with the new programs.
+set -e
+
+case "$1" in
+remove | deconfigure)
+    if [ -d /run/systemd/system ] && command -v systemctl >/dev/null; then
+        systemctl stop valkey-streams-aofrw.timer valkey-streams.service || true
+    fi
+    ;;
+esac
+
+exit 0

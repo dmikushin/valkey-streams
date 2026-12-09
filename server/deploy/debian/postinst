@@ -1,0 +1,75 @@
+#!/bin/sh
+# postinst of the valkey-streams package: what a host needs beyond the files
+# the package ships. Runs as root on install and upgrade.
+#   - the valkey-streams system user and group;
+#   - /etc/valkey-streams readable by that group only, and a requirepass
+#     generated once into auth.conf and kept across upgrades
+#     (read it with: sudo cat /etc/valkey-streams/auth.conf);
+#   - the service enabled and (re)started, unless another process holds the
+#     configured port: then the configuration fails and nothing is started.
+# Without a running systemd (a container, a chroot) the units are enabled but
+# nothing is started.
+set -e
+
+user=valkey-streams
+confdir=/etc/valkey-streams
+unit=valkey-streams.service
+timer=valkey-streams-aofrw.timer
+
+systemd_running() {
+    [ -d /run/systemd/system ] && command -v systemctl >/dev/null
+}
+
+# 1 if a socket other than ours listens on TCP port $1 (from /proc, which
+# needs no tools that may be missing on a minimal host).
+port_taken() {
+    hex=$(printf '%04X' "$1")
+    awk -v p=":$hex" 'FNR > 1 && $4 == "0A" && substr($2, length($2) - 4) == p { found = 1 }
+                      END { exit !found }' /proc/net/tcp /proc/net/tcp6 2>/dev/null
+}
+
+case "$1" in
+configure)
+    if ! getent passwd "$user" >/dev/null; then
+        adduser --system --group --no-create-home --home /var/lib/valkey-streams \
+            --shell /usr/sbin/nologin --quiet "$user"
+    fi
+
+    chown root:"$user" "$confdir" "$confdir/valkey-streams.conf"
+    chmod 0750 "$confdir"
+    chmod 0640 "$confdir/valkey-streams.conf"
+    if [ ! -f "$confdir/auth.conf" ]; then
+        (
+            umask 077
+            pass=$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')
+            printf 'requirepass %s\n' "$pass" > "$confdir/auth.conf"
+        )
+        chown root:"$user" "$confdir/auth.conf"
+        chmod 0640 "$confdir/auth.conf"
+    fi
+
+    # The data directory; systemd's StateDirectory= keeps its ownership right
+    # from then on, but a server started by hand needs it too.
+    install -d -m 0750 -o "$user" -g "$user" /var/lib/valkey-streams
+
+    deb-systemd-helper unmask "$unit" >/dev/null || true
+    deb-systemd-helper enable "$unit" "$timer" >/dev/null || true
+
+    if systemd_running; then
+        systemctl daemon-reload
+        port=$(awk '$1 == "port" {print $2}' "$confdir/valkey-streams.conf")
+        if ! systemctl is-active --quiet "$unit" && [ -n "$port" ] && port_taken "$port"; then
+            echo "valkey-streams: port $port is already in use by another process; not starting." >&2
+            echo "Free the port or change it in $confdir/valkey-streams.conf, then: dpkg --configure -a" >&2
+            exit 1
+        fi
+        # Returns once ExecStartPost has seen the server answer.
+        systemctl restart "$unit"
+        systemctl restart "$timer"
+    else
+        echo "valkey-streams: systemd is not running; the service is enabled but not started." >&2
+    fi
+    ;;
+esac
+
+exit 0

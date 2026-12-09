@@ -1,0 +1,36 @@
+#!/bin/sh
+# postrm of the valkey-streams package.
+#   remove: the units are gone; systemd forgets them.
+#   purge:  also the configuration (with the generated password) and the
+#           valkey-streams user. The data in /var/lib/valkey-streams is kept:
+#           it holds the mailboxes, which a purge of the program must not
+#           destroy; delete it by hand if it is no longer wanted. A later
+#           install creates the user again, and systemd's StateDirectory=
+#           hands the directory to it.
+set -e
+
+if [ -d /run/systemd/system ] && command -v systemctl >/dev/null; then
+    systemctl daemon-reload || true
+fi
+
+case "$1" in
+remove)
+    deb-systemd-helper mask valkey-streams.service >/dev/null 2>&1 || true
+    ;;
+purge)
+    deb-systemd-helper purge valkey-streams.service valkey-streams-aofrw.timer >/dev/null 2>&1 || true
+    deb-systemd-helper unmask valkey-streams.service >/dev/null 2>&1 || true
+    rm -rf /etc/valkey-streams
+    if getent passwd valkey-streams >/dev/null; then
+        deluser --quiet --system valkey-streams || true
+    fi
+    if getent group valkey-streams >/dev/null; then
+        delgroup --quiet --system valkey-streams || true
+    fi
+    if [ -d /var/lib/valkey-streams ]; then
+        echo "valkey-streams: kept the data in /var/lib/valkey-streams" >&2
+    fi
+    ;;
+esac
+
+exit 0

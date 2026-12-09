@@ -1,31 +1,3 @@
-# Return the current host distro name. For example: ubuntu, debian, amzn etc
-function (valkey_get_distro_name DISTRO_NAME)
-    if (LINUX AND NOT APPLE)
-        execute_process(
-            COMMAND /bin/bash "-c" "cat /etc/os-release |grep ^ID=|cut -d = -f 2"
-            OUTPUT_VARIABLE _OUT_VAR
-            OUTPUT_STRIP_TRAILING_WHITESPACE)
-        # clean the output
-        string(REPLACE "\"" "" _OUT_VAR "${_OUT_VAR}")
-        string(REPLACE "." "" _OUT_VAR "${_OUT_VAR}")
-        set(${DISTRO_NAME}
-            "${_OUT_VAR}"
-            PARENT_SCOPE)
-    elseif (APPLE)
-        set(${DISTRO_NAME}
-            "darwin"
-            PARENT_SCOPE)
-    elseif (IS_FREEBSD)
-        set(${DISTRO_NAME}
-            "freebsd"
-            PARENT_SCOPE)
-    else ()
-        set(${DISTRO_NAME}
-            "unknown"
-            PARENT_SCOPE)
-    endif ()
-endfunction ()
-
 function (valkey_parse_version OUT_MAJOR OUT_MINOR OUT_PATCH)
     # Read and parse package version from version.h file
     file(STRINGS ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../../src/version.h VERSION_LINES)

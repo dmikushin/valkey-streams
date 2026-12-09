@@ -1,6 +1,16 @@
 # Settings shared by the server and the client builds: output directories,
 # build type, compiler and linker flags, TLS and sanitizers. Each of the
 # top-level, server/ and client/ CMakeLists.txt includes this once.
+
+# Everything installs under its own prefix, next to anything else on the host
+# (the systemd units in server/deploy name the programs by this path). Set
+# before GNUInstallDirs computes the full install paths from it.
+if (CMAKE_INSTALL_PREFIX_INITIALIZED_TO_DEFAULT)
+    set(CMAKE_INSTALL_PREFIX
+        "/opt/valkey-streams"
+        CACHE PATH "Install prefix" FORCE)
+endif ()
+
 include(CheckIncludeFiles)
 include(GNUInstallDirs)
 include(ProcessorCount)
