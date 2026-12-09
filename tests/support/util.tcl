@@ -771,17 +771,6 @@ proc config_get_set {param value {options {}}} {
     return $config
 }
 
-# Return whether a CONFIG parameter accepts a value without changing its
-# current setting.
-proc config_value_supported {client param value} {
-    set old [lindex [$client config get $param] 1]
-    set supported [expr {[catch {$client config set $param $value}] == 0}]
-    if {$supported} {
-        $client config set $param $old
-    }
-    return $supported
-}
-
 proc get_nonloopback_addr {} {
     set addrlist [list {}]
     catch { set addrlist [exec hostname -I] }

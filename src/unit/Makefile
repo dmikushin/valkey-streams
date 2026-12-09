@@ -98,9 +98,6 @@ endif
 VALKEY_SERVER_LIB := ../libvalkey.a
 HIREDIS_LIB := ../../deps/libvalkey/lib/libvalkey.a
 JEMALLOC_LIB := ../../deps/jemalloc/lib/libjemalloc.a
-HDR_HISTOGRAM_LIB := ../../deps/hdr_histogram/libhdrhistogram.a
-FPCONV_LIB := ../../deps/fpconv/libfpconv.a
-LZ4_LIB := ../../deps/lz4/liblz4.a
 TLS_LIBS := ../../deps/libvalkey/lib/libvalkey_tls.a -lssl -lcrypto
 PKG_CONFIG ?= pkg-config
 GTEST_CFLAGS ?=
@@ -112,26 +109,6 @@ endif
 
 ifeq ($(strip $(GTEST_LIBS)),)
     $(error googletest not found. Install gtest or set GTEST_CFLAGS/GTEST_LIBS explicitly)
-endif
-
-ZSTD_LD_LIBS :=
-
-ifeq ($(BUILD_ZSTD),yes)
-ifdef ZSTD_PREFIX
-	ZSTD_STATIC_ARCHIVE := $(firstword $(wildcard \
-	    $(ZSTD_PREFIX)/lib/libzstd.a \
-	    $(ZSTD_PREFIX)/lib64/libzstd.a))
-	TEST_CFLAGS += -DHAVE_ZSTD -I$(ZSTD_PREFIX)/include
-	ZSTD_LD_LIBS := $(ZSTD_STATIC_ARCHIVE)
-else
-	ZSTD_PKGCONFIG_LIBDIR := $(shell $(PKG_CONFIG) --variable=libdir libzstd 2>/dev/null)
-	ZSTD_PKGCONFIG_PCFILEDIR := $(shell $(PKG_CONFIG) --variable=pcfiledir libzstd 2>/dev/null)
-	ZSTD_STATIC_ARCHIVE := $(firstword $(wildcard \
-	    $(if $(ZSTD_PKGCONFIG_LIBDIR),$(ZSTD_PKGCONFIG_LIBDIR)/libzstd.a) \
-	    $(if $(ZSTD_PKGCONFIG_PCFILEDIR),$(abspath $(ZSTD_PKGCONFIG_PCFILEDIR)/..)/libzstd.a)))
-	TEST_CFLAGS += -DHAVE_ZSTD $(shell $(PKG_CONFIG) --cflags libzstd)
-	ZSTD_LD_LIBS := $(ZSTD_STATIC_ARCHIVE) $(filter-out -lzstd,$(shell $(PKG_CONFIG) --libs --static libzstd))
-endif
 endif
 
 # On Darwin (macOS), the linker does not support -Wl,--wrap,
@@ -221,10 +198,7 @@ endif
 LD_LIBS := $(HIREDIS_LIB) \
 	$(JEMALLOC_LIB) \
 	$(GTEST_LIBS) \
-	$(HDR_HISTOGRAM_LIB) \
-	$(FPCONV_LIB) \
-	$(LZ4_LIB) \
-	$(ZSTD_LD_LIBS)
+	$(EXTRA_LD_LIBS)
 
 # Add libbacktrace support if enabled
 ifeq ($(USE_LIBBACKTRACE),yes)
@@ -244,7 +218,7 @@ endif
 # Compile C++ test files, recompile if generated_wrappers or compiler flags change
 %.o: %.cpp generated_wrappers.cpp .flags
 	$(CXX) -MD -MP -std=c++17 -faligned-new -Wno-write-strings -fpermissive $(GCC_FLAGS) $(OPT) $(DEBUG) $(TEST_CFLAGS) -Wall -Wno-deprecated-declarations -c \
-	-isystem .. -I ../../deps/hdr_histogram/ -I ../../deps/fpconv/ $(JEMALLOC_CFLAGS) \
+	-isystem .. $(JEMALLOC_CFLAGS) \
 	$(GTEST_CFLAGS) $<
 
 $(ALL_OBJECTS): generated_wrappers.o

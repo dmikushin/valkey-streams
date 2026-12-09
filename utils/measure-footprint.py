@@ -1,14 +1,22 @@
 #!/usr/bin/env python3
 """Footprint measurement for a valkey-server binary.
 
-Usage: utils/measure-footprint.py <valkey-server> [label]
+Usage: utils/measure-footprint.py [--churn] <valkey-server> [label]
 Reports: stripped size, RSS idle after start, RSS after loading
 10 000 stream keys x 1 consumer group x 100 entries, idle CPU ticks over 10s.
+
+--churn then runs the mailbox retention pattern on that dataset: 5 rounds of
+XTRIM MAXLEN 10 + 90 XADD of varying size on every key, then DEL of half the
+keys, and reports RSS after each round. It shows how well the allocator
+returns memory under constant trim/append, which the static load hides.
 """
 import os, socket, subprocess, sys, tempfile, time, shutil
 
-srv = os.path.abspath(sys.argv[1])
-label = sys.argv[2] if len(sys.argv) > 2 else srv
+args = sys.argv[1:]
+churn_phase = "--churn" in args
+args = [a for a in args if a != "--churn"]
+srv = os.path.abspath(args[0])
+label = args[1] if len(args) > 1 else srv
 
 def rss_kb(pid):
     with open(f"/proc/{pid}/status") as f:
@@ -86,9 +94,29 @@ try:
         errs += read_replies(s, NE + 1)
     time.sleep(1.0)
     loaded = rss_kb(p.pid)
+    churn = []
+    if churn_phase:
+        for rnd in range(5):
+            for k in range(NK):
+                key = b"mbox:%d" % k
+                cmds = [enc("XTRIM", key, "MAXLEN", "10")]
+                cmds += [enc("XADD", key, "*", "from", "a", "body", "y" * (16 + (k * 7 + rnd * 13) % 200))
+                         for _ in range(90)]
+                s.sendall(b"".join(cmds))
+                errs += read_replies(s, 91)
+            time.sleep(1.0)
+            churn.append(rss_kb(p.pid))
+        for k in range(0, NK, 2):
+            s.sendall(enc("DEL", b"mbox:%d" % k))
+            errs += read_replies(s, 1)
+        time.sleep(1.0)
+        churn.append(rss_kb(p.pid))
     s.sendall(enc("DBSIZE")); dbsize = s.recv(100).strip().decode()
     print(f"{label}: stripped={size} B ({size/1048576:.2f} MiB) rss_idle={idle} KiB "
           f"idle_cpu_10s={idle_cpu} ticks rss_10k_streams={loaded} KiB dbsize={dbsize} errors={errs}")
+    if churn_phase:
+        print(f"{label}: churn rss after each trim+add round, then after DEL of half the keys: "
+              f"{' '.join(str(c) for c in churn)} KiB")
 finally:
     p.terminate(); p.wait()
     os.unlink(stripped); shutil.rmtree(d)

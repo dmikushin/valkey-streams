@@ -39,7 +39,6 @@
 #include "syscheck.h"
 #include "threads_mngr.h"
 #include "fmtargs.h"
-#include "compression.h"
 #include "tls.h"
 #include "sds.h"
 #include "util.h"

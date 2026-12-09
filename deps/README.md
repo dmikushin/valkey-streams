@@ -2,11 +2,8 @@ This directory contains all Valkey dependencies, except for the libc that
 should be provided by the operating system.
 
 * **Jemalloc** is our memory allocator, used as replacement for libc malloc on Linux by default. It has good performances and excellent fragmentation behavior. This component is upgraded from time to time.
-* **libvalkey** is the official C client library for Valkey. It is used by valkey-cli and valkey-benchmark. It is managed in a separate project and updated as needed.
+* **libvalkey** is the official C client library for Valkey. It is used by valkey-cli. It is managed in a separate project and updated as needed.
 * **linenoise** is a readline replacement. It is developed by the same authors of Valkey but is managed as a separated project and updated as needed.
-* **LZ4** is the v1.10.0 streaming compression library.
-* **hdr_histogram** Used for per-command latency tracking histograms.
-* **ffc.h** is a C99 port of the fast_float library, used as a replacement for strtod to convert strings to floats efficiently.
 * **gtest-parallel** is a script for running googletest tests in parallel.
 
 How to upgrade the above dependencies
@@ -45,7 +42,7 @@ cd deps/jemalloc
 Libvalkey
 ---
 
-Libvalkey is used by `valkey-cli` and `valkey-benchmark`.
+Libvalkey is used by `valkey-cli`.
 The library is built without its own version of the sds and dict type and uses the Valkey provided variant instead.
 
 1. `git subtree pull --prefix deps/libvalkey https://github.com/valkey-io/libvalkey.git <version-tag> --squash`<br>
@@ -61,44 +58,6 @@ following:
 
 1. Remove the linenoise directory.
 2. Substitute it with the new linenoise source tree.
-
-LZ4
----
-
-LZ4 is imported from the upstream release archive. The vendored version is
-defined by the `LZ4_VERSION_MAJOR`, `LZ4_VERSION_MINOR`, and
-`LZ4_VERSION_RELEASE` macros in `lz4.h`. `Makefile` and `CMakeLists.txt` are
-maintained locally for the Valkey build, and xxHash symbols are namespaced to
-avoid conflicts with modules loaded by Valkey.
-
-To upgrade LZ4:
-
-1. Download the new release archive from https://github.com/lz4/lz4/releases.
-2. Replace `lz4.c`, `lz4.h`, `lz4hc.c`, `lz4hc.h`, `lz4frame.c`,
-   `lz4frame.h`, `xxhash.c`, `xxhash.h`, and `LICENSE` with the versions from
-   the release's `lib` directory.
-3. Preserve the local `Makefile` and `CMakeLists.txt`, including the
-   `XXH_NAMESPACE` definition.
-4. Verify that the `LZ4_VERSION_*` macros in `lz4.h` match the imported release
-   and update the version in the dependency summary above.
-
-Hdr_Histogram
----
-
-Updated source can be found here: https://github.com/HdrHistogram/HdrHistogram_c
-We use a customized version based on master branch commit e4448cf6d1cd08fff519812d3b1e58bd5a94ac42.
-1. Compare all changes under /hdr_histogram directory to upstream master commit e4448cf6d1cd08fff519812d3b1e58bd5a94ac42
-2. Copy updated files from newer version onto files in /hdr_histogram.
-3. Apply the changes from 1 above to the updated files.
-
-ffc.h
----
-ffc.h is a pure C99 port of the fast_float library, providing fast string-to-double
-conversion without requiring a C++ compiler.
-
-To upgrade the library,
-1. Download the latest ffc.h from https://github.com/kolemannix/ffc.h/releases
-2. Copy ffc.h to "deps/fast_float/".
 
 gtest-parallel
 ---

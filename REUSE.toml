@@ -61,12 +61,6 @@ SPDX-FileCopyrightText = "1998, 2015, Todd C. Miller <millert@openbsd.org>"
 SPDX-License-Identifier = "ISC"
 
 [[annotations]]
-path = ["src/pqsort.c", "src/pqsort.h"]
-precedence = "aggregate"
-SPDX-FileCopyrightText = ["1992, 1993, The Regents of the University of California", "2009-2012, Redis Ltd."]
-SPDX-License-Identifier = "BSD-3-Clause"
-
-[[annotations]]
 path = ["src/lzf.h", "src/lzfP.h", "src/lzf_c.c", "src/lzf_d.c"]
 precedence = "aggregate"
 SPDX-FileCopyrightText = "2000-2010, Marc Alexander Lehmann <schmorp@schmorp.de>"
@@ -89,30 +83,6 @@ path = "deps/linenoise/**"
 precedence = "aggregate"
 SPDX-FileCopyrightText = ["2010-2016, Redis Ltd.", "2010-2013, Pieter Noordhuis <pcnoordhuis@gmail.com>", "2024-present, Valkey contributors"]
 SPDX-License-Identifier = "BSD-2-Clause"
-
-[[annotations]]
-path = "deps/lz4/**"
-precedence = "aggregate"
-SPDX-FileCopyrightText = "2011-2023, Yann Collet"
-SPDX-License-Identifier = "BSD-2-Clause"
-
-[[annotations]]
-path = "deps/hdr_histogram/**"
-precedence = "aggregate"
-SPDX-FileCopyrightText = ["2012-2014, Gil Tene", "2014, Michael Barker", "2014, Matt Warren", "2020-2022, Redis Ltd."]
-SPDX-License-Identifier = "CC0-1.0 AND BSD-2-Clause"
-
-[[annotations]]
-path = "deps/fast_float/**"
-precedence = "aggregate"
-SPDX-FileCopyrightText = "2021, The fast_float authors"
-SPDX-License-Identifier = "MIT"
-
-[[annotations]]
-path = "deps/fpconv/**"
-precedence = "aggregate"
-SPDX-FileCopyrightText = ["2013-2019, Andreas Samoljuk <as.smljk@gmail.com>", "2009, Florian Loitsch <florian.loitsch@inria.fr>"]
-SPDX-License-Identifier = "BSL-1.0"
 
 [[annotations]]
 path = "deps/gtest-parallel/**"

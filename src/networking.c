@@ -31,9 +31,7 @@
 #include "bgiteration.h"
 #include "intset.h"
 #include "sds.h"
-#include "fpconv_dtoa.h"
 #include "fmtargs.h"
-#include "compression_stream.h"
 #include "connection.h"
 #include "zmalloc.h"
 #include <strings.h>

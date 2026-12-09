@@ -36,12 +36,9 @@
 #include "server.h"
 #include "lzf.h" /* LZF compression library */
 #include "endianconv.h"
-#include "fpconv_dtoa.h"
 #include "stream.h"
 #include "bio.h"
 #include "zmalloc.h"
-#include "compression.h"
-#include "compression_stream.h"
 #include "forkless.h"
 
 #include <math.h>
@@ -76,30 +73,8 @@ void rdbCheckError(const char *fmt, ...);
 void rdbCheckSetError(const char *fmt, ...);
 static int rdbLoadRioInternal(rio *rdb, int rdbflags);
 
-/* Resolve the configured policy to an algorithm. The `yes` policy follows the
- * default algorithm, while explicit algorithm names remain pinned. */
-compressionAlgo rdbCompressionAlgorithm(rdb_compression_mode mode) {
-    switch (mode) {
-    case RDB_COMPRESSION_NO:
-        return ALGO_NONE;
-    case RDB_COMPRESSION_YES:
-        return ALGO_LZF;
-    case RDB_COMPRESSION_LZF:
-        return ALGO_LZF;
-    case RDB_COMPRESSION_LZ4:
-        return ALGO_LZ4;
-    case RDB_COMPRESSION_ZSTD:
-        return ALGO_ZSTD;
-    default:
-        serverPanic("Unknown RDB compression mode: %d", mode);
-    }
-}
-
 bool rdbHasFileSignature(const char *buf, size_t len) {
-    return (len >= 6 &&
-            (memcmp(buf, "REDIS0", 6) == 0 ||
-             memcmp(buf, "VALKEY", 6) == 0)) ||
-           (len >= VCS_MAGIC_SIZE && memcmp(buf, "VCS", VCS_MAGIC_SIZE) == 0);
+    return len >= 6 && (memcmp(buf, "REDIS0", 6) == 0 || memcmp(buf, "VALKEY", 6) == 0);
 }
 
 /* Returns true if the RDB version is valid and accepted, false otherwise. This
@@ -162,13 +137,6 @@ void rdbReportError(int corruption_error, int linenum, char *reason, ...) {
     }
     serverLog(LL_WARNING, "Terminating server after rdb file reading failure.");
     exit(1);
-}
-
-/* Route a corrupt compressed frame through the parser's fatal path, so a bad
- * stream logs and terminates instead of driving a full-sync retry loop. */
-void rdbReportCorruptCompressedStream(const char *source) {
-    serverLog(LL_WARNING, "Corrupt streaming-compressed RDB input. Unrecoverable error, aborting now.");
-    rdbReportCorruptRDB("Corrupt compressed RDB stream from %s", source);
 }
 
 typedef struct {
@@ -532,12 +500,8 @@ ssize_t rdbSaveRawString(rio *rdb, unsigned char *s, size_t len) {
         }
     }
 
-    /* Try LZF compression. Values under 20 bytes don't compress, skip those.
-     * Skip per-string LZF when the rio has whole-stream compression so we
-     * don't compress twice; standalone rios (DUMP, AOF rewrite, diskless)
-     * still hit this path. rdb may be NULL when rdbSavedObjectLen() calculates
-     * the encoded length without writing the object. */
-    if (server.rdb_compression != RDB_COMPRESSION_NO && len > 20 && !(rdb && rdb->stream_writer)) {
+    /* Try LZF compression. Values under 20 bytes don't compress, skip those. */
+    if (server.rdb_compression && len > 20) {
         n = rdbSaveLzfStringObject(rdb, s, len);
         if (n == -1) return -1;
         if (n > 0) return n;
@@ -1072,7 +1036,7 @@ werr:
  * When the function returns C_ERR and if 'error' is not NULL, the
  * integer pointed by 'error' is set to the value of errno just after the I/O
  * error. */
-static int rdbSaveRioInternal(int rdbver, rio *rdb, int *error, int rdbflags) {
+int rdbSaveRio(int rdbver, rio *rdb, int *error, int rdbflags) {
     long key_counter = 0;
     int j;
 
@@ -1090,74 +1054,12 @@ werr:
     return C_ERR;
 }
 
-static int rdbCompressionWrite(void *ctx, const uint8_t *data, size_t len) {
-    return rioWriteRaw((rio *)ctx, data, len) ? C_OK : C_ERR;
-}
-
-static int rdbCompressionInit(rio *rdb,
-                              streamWriter *writer,
-                              compressionAlgo algo,
-                              bool codec_checksum) {
-    if (streamWriterInit(writer, algo, codec_checksum, rdbCompressionWrite, rdb) == C_ERR) return C_ERR;
-    rioAttachStreamWriter(rdb, writer);
-    return C_OK;
-}
-
-static void rdbCompressionFree(rio *rdb, streamWriter *writer) {
-    rioDetachStreamWriter(rdb);
-    streamWriterFree(writer);
-}
-
-/* Save logical RDB bytes, applying whole-stream compression when requested.
- * ALGO_NONE and ALGO_LZF write a plain RDB; per-string LZF remains controlled
- * by rdbcompression in rdbSaveRawString() and is disabled while a stream writer
- * is attached.
- *
- * With streaming compression, rdbSaveRioInternal() writes logical bytes
- * through the attached streamWriter, which emits encoded bytes directly to the
- * rio backend:
- *
- *   rdbSaveRioInternal -> streamWriter -> rioWriteRaw -> rio backend
- *
- * rioWriteRaw() bypasses the attached writer so its output is not compressed
- * recursively. The CRC64 trailer is zero whenever the stream is compressed or
- * rdbchecksum is disabled; the codec checksum is written only when rdbchecksum
- * is enabled. */
-int rdbSaveRio(compressionAlgo compression_algo, int rdbver, rio *rdb, int *error, int rdbflags) {
-    streamWriter compression_writer;
-    bool use_streaming_compression = compression_algo != ALGO_NONE && compression_algo != ALGO_LZF;
-
-    if (use_streaming_compression) {
-        if (rdbCompressionInit(rdb, &compression_writer, compression_algo, server.rdb_checksum) == C_ERR) {
-            if (error) *error = EIO;
-            return C_ERR;
-        }
-    }
-
-    if (use_streaming_compression || !server.rdb_checksum) {
-        rdb->flags |= RIO_FLAG_SKIP_RDB_CHECKSUM;
-        rdb->update_cksum = NULL;
-        rdb->cksum = 0;
-    }
-
-    int retval = rdbSaveRioInternal(rdbver, rdb, error, rdbflags);
-    if (retval == C_OK && use_streaming_compression && streamWriterFinish(&compression_writer) == C_ERR) {
-        rdb->flags |= RIO_FLAG_WRITE_ERROR;
-        if (error) *error = EIO;
-        retval = C_ERR;
-    }
-
-    if (use_streaming_compression) rdbCompressionFree(rdb, &compression_writer);
-    return retval;
-}
-
 static int rdbSaveInternal(const char *filename, int rdbflags) {
     char cwd[MAXPATHLEN]; /* Current working dir path for error messages. */
     rio rdb;
     int error = 0;
     int saved_errno;
     char *err_op; /* For a detailed log */
-    compressionAlgo compression_algo = rdbCompressionAlgorithm(server.rdb_compression);
 
     FILE *fp = fopen(filename, "w");
     if (!fp) {
@@ -1179,7 +1081,7 @@ static int rdbSaveInternal(const char *filename, int rdbflags) {
         if (!(rdbflags & RDBFLAGS_KEEP_CACHE)) rioSetReclaimCache(&rdb, 1);
     }
 
-    if (rdbSaveRio(compression_algo, RDB_VERSION, &rdb, &error, rdbflags) == C_ERR) {
+    if (rdbSaveRio(RDB_VERSION, &rdb, &error, rdbflags) == C_ERR) {
         errno = error;
         err_op = "rdbSaveRio";
         goto werr;
@@ -1736,146 +1638,21 @@ void rdbLoadProgressCallback(rio *r, const void *buf, size_t len) {
     if (server.rdb_checksum && !(r->flags & RIO_FLAG_SKIP_RDB_CHECKSUM))
         rioGenericUpdateChecksum(r, buf, len);
 
-    /* Event scheduling uses decoded (logical) bytes so that
-     * processEventsWhileBlocked() fires based on actual parsing work, even
-     * when the stream reader is draining its internal decompressed buffer
-     * without advancing the transport position. */
-    off_t decoded_pos = (off_t)(r->processed_bytes + len);
-
     if (server.loading_process_events_interval_bytes &&
-        decoded_pos / server.loading_process_events_interval_bytes >
-            (off_t)r->processed_bytes / server.loading_process_events_interval_bytes) {
-        /* Progress reporting uses transport bytes for decompression paths so the
-         * loading percentage stays consistent with the file size passed to
-         * startLoadingFile(); plain paths report decoded bytes. */
-        off_t report_pos = r->stream_reader ? rioTell(r) : decoded_pos;
-        loadingAbsProgress(report_pos);
+        (r->processed_bytes + len) / server.loading_process_events_interval_bytes >
+            r->processed_bytes / server.loading_process_events_interval_bytes) {
+        loadingAbsProgress(r->processed_bytes + len);
         processEventsWhileBlocked();
     }
 }
 
-bool rdbRioHasCorruptCompressedInput(rio *rdb) {
-    /* rdbLoadRio also accepts raw rios, for example AOF preamble loads. */
-    if (!rdb->stream_reader) return false;
-    return rdb->stream_reader->error_kind == STREAM_READER_ERROR_CORRUPT;
-}
-
-bool rdbRioHasInternalStreamReaderError(rio *rdb) {
-    if (!rdb->stream_reader) return false;
-    return rdb->stream_reader->error_kind == STREAM_READER_ERROR_INTERNAL;
-}
-
-static ssize_t rdbStreamReadRaw(void *ctx, void *buf, size_t len) {
-    return rioReadRawPartial((rio *)ctx, buf, len);
-}
-
-rdbStreamReaderInitResult rdbInitStreamReader(rio *rdb,
-                                              streamReader *reader,
-                                              bool skip_codec_checksum_validation,
-                                              compressionAlgo *algo) {
-    streamReaderConfig cfg = {
-        .allow_passthrough = true,
-        .skip_codec_checksum_validation = skip_codec_checksum_validation,
-        .buffer_size = STREAM_READER_BUFFER_SIZE_DEFAULT,
-    };
-    compressionAlgo detected_algo = ALGO_NONE;
-
-    if (algo) *algo = ALGO_NONE;
-    if (streamReaderInit(reader, &cfg, rdbStreamReadRaw, rdb, &detected_algo) == C_ERR) {
-        streamReaderErrorKind error_kind = reader->error_kind;
-        streamReaderFree(reader);
-        return error_kind == STREAM_READER_ERROR_INCOMPATIBLE
-                   ? RDB_STREAM_READER_INIT_INCOMPATIBLE
-                   : RDB_STREAM_READER_INIT_ERROR;
-    }
-
-    if (detected_algo == ALGO_NONE && rioCheckType(rdb) == RIO_TYPE_FILE) {
-        size_t probe_len = reader->probe.header_len;
-        off_t rewind_len = (off_t)probe_len;
-
-        /* File-backed RDB loads can replay the probe through the native rio
-         * path. This keeps plain RDBs out of the stream-reader passthrough
-         * path while retaining it for sources that cannot be rewound. */
-        if ((size_t)rewind_len == probe_len &&
-            probe_len <= rdb->stream_processed_bytes &&
-            fseeko(rdb->io.file.fp, -rewind_len, SEEK_CUR) == 0) {
-            rdb->stream_processed_bytes -= probe_len;
-        } else {
-            rioAttachStreamReader(rdb, reader);
-        }
-    } else {
-        rioAttachStreamReader(rdb, reader);
-    }
-
-    if (detected_algo != ALGO_NONE) {
-        rdb->flags |= RIO_FLAG_STREAMING_COMPRESSION | RIO_FLAG_SKIP_RDB_CHECKSUM;
-        if (algo) *algo = detected_algo;
-    }
-    return RDB_STREAM_READER_INIT_OK;
-}
-
-void rdbFreeStreamReader(rio *rdb, streamReader *reader) {
-    rioDetachStreamReader(rdb);
-    rdb->flags &= ~RIO_FLAG_STREAMING_COMPRESSION;
-    streamReaderFree(reader);
-}
-
-/* Load a plain or VCS-wrapped RDB from 'rdb'. For file-backed input, the stream
- * must be positioned at the RDB start. The initial probe is rewound for plain
- * files so they use the native rio path; non-rewindable plain input continues
- * through the stream-reader passthrough path, while compressed input is decoded
- * through the attached stream reader.
- *
- * On success, file-backed input is left exactly after the complete RDB. The
- * compressed reader limits source reads to the codec's input_hint so it does
- * not consume trailing data, allowing callers to continue with content such as
- * an old-style AOF tail. */
-int rdbLoadRio(rio *rdb, int rdbflags, const char *filename) {
-    streamReader stream_reader;
-    compressionAlgo compression_algo = ALGO_NONE;
-    int retval;
-
-    bool skip_codec_checksum_validation =
-        (rdb->flags & RIO_FLAG_SKIP_RDB_CHECKSUM) ||
-        !server.rdb_checksum ||
-        server.skip_checksum_validation;
-    rdbStreamReaderInitResult init_rc =
-        rdbInitStreamReader(rdb, &stream_reader, skip_codec_checksum_validation, &compression_algo);
-    if (init_rc == RDB_STREAM_READER_INIT_INCOMPATIBLE) {
-        serverLog(LL_WARNING,
-                  "Invalid or unsupported RDB stream envelope from %s. "
-                  "The input may require a Valkey version with streaming RDB "
-                  "compression support.",
-                  filename);
-        return RDB_INCOMPATIBLE;
-    }
-    if (init_rc == RDB_STREAM_READER_INIT_ERROR) {
-        serverLog(LL_WARNING, "Failed to initialize RDB stream reader for %s", filename);
-        return RDB_FAILED;
-    }
-
-    if (rdb->flags & RIO_FLAG_STREAMING_COMPRESSION) {
-        serverLog(LL_NOTICE, "Loading compressed RDB (algo=%s) from %s",
-                  compressionAlgoName(compression_algo), filename);
-    }
-
+/* Load an RDB from the rio stream 'rdb', making it the server's loading rio
+ * for the duration of the load. */
+int rdbLoadRio(rio *rdb, int rdbflags) {
     rio *prev_rio = server.loading_rio;
     server.loading_rio = rdb;
-    retval = rdbLoadRioInternal(rdb, rdbflags);
+    int retval = rdbLoadRioInternal(rdb, rdbflags);
     server.loading_rio = prev_rio;
-    if (retval == RDB_OK && streamReaderFinish(&stream_reader) == C_ERR) {
-        if (stream_reader.error_kind == STREAM_READER_ERROR_TRUNCATED) {
-            serverLog(LL_WARNING, "Compressed RDB stream from %s was truncated", filename);
-        } else if (stream_reader.error_kind == STREAM_READER_ERROR_CORRUPT) {
-            /* Treat a corrupt frame end like mid-parse corruption via the fatal path. */
-            rdbReportCorruptCompressedStream(filename);
-        } else {
-            serverLog(LL_WARNING, "Compressed RDB stream from %s did not end cleanly", filename);
-        }
-        retval = RDB_FAILED;
-    }
-
-    rdbFreeStreamReader(rdb, &stream_reader);
     return retval;
 }
 
@@ -2134,9 +1911,7 @@ static int rdbLoadRioInternal(rio *rdb, int rdbflags) {
         uint64_t cksum, expected = rdb->cksum;
 
         if (rioRead(rdb, &cksum, 8) == 0) goto eoferr;
-        if (rdb->flags & RIO_FLAG_STREAMING_COMPRESSION) {
-            serverLog(LL_NOTICE, "Logical RDB CRC64 skipped for streaming-compressed input.");
-        } else if (server.rdb_checksum && !server.skip_checksum_validation) {
+        if (server.rdb_checksum && !server.skip_checksum_validation) {
             memrev64ifbe(&cksum);
             if (rdb->flags & RIO_FLAG_SKIP_RDB_CHECKSUM) {
                 serverLog(LL_NOTICE, "RDB file was saved with checksum disabled: skipped checksum for this transfer");
@@ -2164,16 +1939,6 @@ loaderr:
      * this will in turn either abort the server in most cases, or if we are
      * in the context of a RESTORE, report the error to the caller. */
 eoferr:
-    if (rdbRioHasInternalStreamReaderError(rdb)) {
-        serverLog(LL_WARNING, "Internal error while decoding streaming-compressed RDB input. Aborting now.");
-        rdbReportReadError("Internal error decoding compressed RDB stream");
-        return RDB_FAILED;
-    }
-    if (rdbRioHasCorruptCompressedInput(rdb)) {
-        serverLog(LL_WARNING, "Corrupt streaming-compressed RDB input. Unrecoverable error, aborting now.");
-        rdbReportCorruptRDB("Corrupt compressed RDB stream");
-        return RDB_FAILED;
-    }
     serverLog(LL_WARNING, "Short read or OOM loading DB. Unrecoverable error, aborting now.");
     rdbReportReadError("Unexpected EOF reading RDB file");
     return RDB_FAILED;
@@ -2203,7 +1968,7 @@ int rdbLoad(char *filename, int rdbflags) {
     startLoadingFile(sb.st_size, filename);
     rioInitWithFile(&rdb, fp);
 
-    retval = rdbLoadRio(&rdb, rdbflags, filename);
+    retval = rdbLoadRio(&rdb, rdbflags);
 
     fclose(fp);
     stopLoading();

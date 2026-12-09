@@ -32,7 +32,6 @@
 
 #include "fmacros.h"
 #include "config.h"
-#include "compression.h"
 #include "solarisfixes.h"
 #include "rio.h"
 #include "commands.h"
@@ -414,14 +413,6 @@ typedef enum {
     RDB_VERSION_CHECK_STRICT = 0,
     RDB_VERSION_CHECK_RELAXED
 } rdb_version_check_type;
-
-typedef enum {
-    RDB_COMPRESSION_NO = 0, /* Disable RDB compression. */
-    RDB_COMPRESSION_YES,    /* Use the default compression algorithm. */
-    RDB_COMPRESSION_LZF,    /* Pin legacy per-string LZF compression. */
-    RDB_COMPRESSION_LZ4,    /* Pin whole-stream LZ4 compression. */
-    RDB_COMPRESSION_ZSTD    /* Pin whole-stream Zstandard compression. */
-} rdb_compression_mode;
 
 /* Structure representing a non-owning view of a buffer.
  * A stringRef struct does not manage the underlying memory, so its destruction
@@ -1301,7 +1292,7 @@ struct valkeyServer {
     struct saveparam *saveparams;         /* Save points array for RDB */
     int saveparamslen;                    /* Number of saving points */
     char *rdb_filename;                   /* Name of RDB file */
-    int rdb_compression;                  /* RDB compression mode */
+    int rdb_compression;                  /* Use LZF compression in RDB files */
     int rdb_checksum;                     /* Use RDB checksum? */
     int forkless_infrastructure_enabled;  /* Enable forkless options support. */
     time_t lastsave;                      /* Unix time of last successful save */
@@ -1752,9 +1743,6 @@ void dictVanillaFree(void *val);
 
 /* Write flags for various write errors and states */
 #define WRITE_FLAGS_WRITE_ERROR (1 << 0)
-/* Unlike a retryable socket write error, a compression error is fatal. The IO
- * thread reports it here for the main thread to disconnect the replica. */
-#define WRITE_FLAGS_COMPRESSION_ERROR (1 << 2)
 
 client *createClient(connection *conn);
 int freeClient(client *c);

@@ -29,7 +29,6 @@
  */
 
 #include "fmacros.h"
-#include "fpconv_dtoa.h"
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
@@ -52,7 +51,6 @@
 #include "config.h"
 #include "zmalloc.h"
 #include "serverassert.h"
-#include "valkey_strtod.h"
 #include "monotonic.h"
 
 #ifdef HAVE_OPENSSL_PROVIDERS
@@ -777,8 +775,7 @@ int double2ll(double d, long long *out) {
 /* Convert a double to a string representation. Returns the number of bytes
  * required. The representation should always be parsable by strtod(3).
  * This function does not support human-friendly formatting like ld2string
- * does. It is intended mainly to be used inside t_zset.c when writing scores
- * into a listpack representing a sorted set. */
+ * does. It is used for RESP3 double replies. */
 int d2string(char *buf, size_t len, double value) {
     if (isnan(value)) {
         /* Libc in some systems will format nan in a different way,
@@ -804,8 +801,13 @@ int d2string(char *buf, size_t len, double value) {
         if (double2ll(value, &lvalue))
             len = ll2string(buf, len, lvalue);
         else {
-            len = fpconv_dtoa(value, buf);
-            buf[len] = '\0';
+            /* Use the shortest representation that reads back as the same
+             * double: 17 significant digits always do. */
+            size_t size = len;
+            for (int precision = 1; precision <= 17; precision++) {
+                len = snprintf(buf, size, "%.*g", precision, value);
+                if (strtod(buf, NULL) == value) break;
+            }
         }
     }
 

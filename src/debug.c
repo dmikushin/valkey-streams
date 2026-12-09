@@ -44,7 +44,6 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
-#include "valkey_strtod.h"
 
 #ifdef HAVE_BACKTRACE
 #ifdef HAVE_EXECINFO
@@ -539,7 +538,7 @@ void debugCommand(client *c) {
                              "string|integer|double|bignum|null|array|set|map|attrib|verbatim|true|false");
         }
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "sleep") && c->argc == 3) {
-        double dtime = valkey_strtod_sds(objectGetVal(c->argv[2]), NULL);
+        double dtime = strtod(objectGetVal(c->argv[2]), NULL);
         long long utime = dtime * 1000000;
         struct timespec tv;
 

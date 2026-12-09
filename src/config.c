@@ -144,13 +144,6 @@ configEnum rdb_version_check_enum[] = {{"strict", RDB_VERSION_CHECK_STRICT},
                                        {"relaxed", RDB_VERSION_CHECK_RELAXED},
                                        {NULL, 0}};
 
-configEnum rdb_compression_enum[] = {{"no", RDB_COMPRESSION_NO},
-                                     {"yes", RDB_COMPRESSION_YES},
-                                     {"lzf", RDB_COMPRESSION_LZF},
-                                     {"lz4", RDB_COMPRESSION_LZ4},
-                                     {"zstd", RDB_COMPRESSION_ZSTD},
-                                     {NULL, 0}};
-
 configEnum forkless_policy_enum[] = {{"require-fork", FORKLESS_POLICY_REQUIRE_FORK},
                                      {"prefer-forkless", FORKLESS_POLICY_PREFER_FORKLESS},
                                      {NULL, 0}};
@@ -2190,19 +2183,6 @@ static int isValidActiveDefrag(int val, const char **err) {
     return 1;
 }
 
-static int isZstdCompressionAvailable(const char **err) {
-    if (!streamCodecIsSupported(ALGO_ZSTD)) {
-        *err = "Zstandard compression is not available in this build";
-        return 0;
-    }
-    return 1;
-}
-
-static int isValidRdbCompression(int val, const char **err) {
-    if (val == RDB_COMPRESSION_ZSTD) return isZstdCompressionAvailable(err);
-    return 1;
-}
-
 static int isValidDBfilename(char *val, const char **err) {
     if (!strcmp(val, "")) {
         *err = "dbfilename can't be empty";
@@ -2792,7 +2772,7 @@ standardConfig static_configs[] = {
     createEnumConfig("log-format", NULL, MODIFIABLE_CONFIG, log_format_enum, server.log_format, LOG_FORMAT_LEGACY, NULL, NULL),
     createEnumConfig("log-timestamp-format", NULL, MODIFIABLE_CONFIG, log_timestamp_format_enum, server.log_timestamp_format, LOG_TIMESTAMP_LEGACY, NULL, NULL),
     createEnumConfig("rdb-version-check", NULL, MODIFIABLE_CONFIG, rdb_version_check_enum, server.rdb_version_check, RDB_VERSION_CHECK_STRICT, NULL, NULL),
-    createEnumConfig("rdbcompression", NULL, MODIFIABLE_CONFIG, rdb_compression_enum, server.rdb_compression, RDB_COMPRESSION_YES, isValidRdbCompression, NULL),
+    createBoolConfig("rdbcompression", NULL, MODIFIABLE_CONFIG, server.rdb_compression, 1, NULL, NULL),
     createEnumConfig("forkless-policy", NULL, MODIFIABLE_CONFIG, forkless_policy_enum, server.forkless_policy, FORKLESS_POLICY_REQUIRE_FORK, isValidForklessPolicy, NULL),
 
     /* Integer configs */

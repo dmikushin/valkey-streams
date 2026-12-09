@@ -31,7 +31,7 @@ endif
 ifneq ($(OPTIMIZATION),-O0)
 	OPTIMIZATION+=-fno-omit-frame-pointer
 endif
-DEPENDENCY_TARGETS=libvalkey linenoise hdr_histogram fpconv lz4
+DEPENDENCY_TARGETS=libvalkey linenoise
 NODEPS:=clean distclean
 CLEAN_ONLY := $(if $(MAKECMDGOALS),$(if $(filter-out $(NODEPS),$(MAKECMDGOALS)),,yes))
 
@@ -257,47 +257,8 @@ ifdef OPENSSL_PREFIX
 endif
 
 # Include paths to dependencies
-FINAL_CFLAGS+= -I../deps/libvalkey/include -I../deps/linenoise -I../deps/hdr_histogram -I../deps/fpconv -I../deps/fast_float -I../deps/lz4
+FINAL_CFLAGS+= -I../deps/libvalkey/include -I../deps/linenoise
 
-# Zstandard support is disabled by default.
-BUILD_ZSTD ?= no
-
-ifneq ($(CLEAN_ONLY),yes)
-ifneq ($(filter $(BUILD_ZSTD),yes no),$(BUILD_ZSTD))
-$(error BUILD_ZSTD must be yes or no)
-endif
-endif
-
-ifeq ($(BUILD_ZSTD),yes)
-ifneq ($(CLEAN_ONLY),yes)
-ifdef ZSTD_PREFIX
-ZSTD_STATIC_ARCHIVE := $(firstword $(wildcard \
-    $(ZSTD_PREFIX)/lib/libzstd.a \
-    $(ZSTD_PREFIX)/lib64/libzstd.a))
-	ZSTD_CFLAGS := -I$(ZSTD_PREFIX)/include
-	ZSTD_LIBS := $(ZSTD_STATIC_ARCHIVE)
-else
-ZSTD_PKGCONFIG_LIBDIR := $(shell $(PKG_CONFIG) --variable=libdir libzstd 2>/dev/null)
-ZSTD_PKGCONFIG_PCFILEDIR := $(shell $(PKG_CONFIG) --variable=pcfiledir libzstd 2>/dev/null)
-# Debian and Ubuntu ship libzstd.pc with libdir=/usr/lib while installing the
-# archive to the multiarch directory, so also probe next to the .pc file.
-ZSTD_STATIC_ARCHIVE := $(firstword $(wildcard \
-    $(if $(ZSTD_PKGCONFIG_LIBDIR),$(ZSTD_PKGCONFIG_LIBDIR)/libzstd.a) \
-    $(if $(ZSTD_PKGCONFIG_PCFILEDIR),$(abspath $(ZSTD_PKGCONFIG_PCFILEDIR)/..)/libzstd.a)))
-ZSTD_PKGCONFIG := $(shell $(PKG_CONFIG) --atleast-version=1.4.7 libzstd >/dev/null 2>&1 && test -n "$(ZSTD_STATIC_ARCHIVE)" && echo $$?)
-ifneq ($(ZSTD_PKGCONFIG),0)
-$(error BUILD_ZSTD=yes requires static Zstandard 1.4.7 or newer)
-endif
-	ZSTD_CFLAGS := $(shell $(PKG_CONFIG) --cflags libzstd)
-	ZSTD_LIBS := $(ZSTD_STATIC_ARCHIVE) $(filter-out -lzstd,$(shell $(PKG_CONFIG) --libs --static libzstd))
-endif
-ifeq ($(ZSTD_STATIC_ARCHIVE),)
-$(error BUILD_ZSTD=yes requires a static Zstandard library)
-endif
-	FINAL_CFLAGS += -DHAVE_ZSTD $(ZSTD_CFLAGS)
-	FINAL_LIBS += $(ZSTD_LIBS)
-endif
-endif
 
 # Determine systemd support and/or build preference (defaulting to auto-detection)
 BUILD_WITH_SYSTEMD=no
@@ -431,10 +392,6 @@ ENGINE_SERVER_OBJ = \
     blocked.o \
     childinfo.o \
     commands.o \
-    compression.o \
-    compression_lz4.o \
-    compression_zstd.o \
-    compression_stream.o \
     config.o \
     connection.o \
     crc64.o \
@@ -486,7 +443,6 @@ ENGINE_SERVER_OBJ = \
     util.o \
     valkey-check-aof.o \
     valkey-check-rdb.o \
-    valkey_strtod.o \
     vector.o \
     zmalloc.o
 ENGINE_CLI_NAME=$(ENGINE_NAME)-cli$(PROG_SUFFIX)
@@ -510,7 +466,6 @@ ENGINE_CLI_OBJ = \
     strl.o \
     util.o \
     valkey-cli.o \
-    valkey_strtod.o \
     zmalloc.o
 ENGINE_CHECK_RDB_NAME=$(ENGINE_NAME)-check-rdb$(PROG_SUFFIX)
 ENGINE_CHECK_AOF_NAME=$(ENGINE_NAME)-check-aof$(PROG_SUFFIX)
@@ -557,8 +512,6 @@ persist-settings: distclean
 	echo MALLOC=$(MALLOC) >> .make-settings
 	echo BUILD_TLS=$(BUILD_TLS) >> .make-settings
 	echo OPENSSL_PREFIX=$(OPENSSL_PREFIX) >> .make-settings
-	echo BUILD_ZSTD=$(BUILD_ZSTD) >> .make-settings
-	echo ZSTD_PREFIX=$(ZSTD_PREFIX) >> .make-settings
 	echo USE_SYSTEMD=$(USE_SYSTEMD) >> .make-settings
 	echo USE_LIBBACKTRACE=$(USE_LIBBACKTRACE) >> .make-settings
 	echo LIBBACKTRACE_PREFIX=$(LIBBACKTRACE_PREFIX) >> .make-settings
@@ -589,7 +542,7 @@ endif
 
 # valkey-server
 $(SERVER_NAME): $(ENGINE_SERVER_OBJ)
-	$(SERVER_LD) -o $@ $(ENGINE_SERVER_OBJ) ../deps/libvalkey/lib/libvalkey.a ../deps/hdr_histogram/libhdrhistogram.a ../deps/fpconv/libfpconv.a ../deps/lz4/liblz4.a $(FINAL_LIBS)
+	$(SERVER_LD) -o $@ $(ENGINE_SERVER_OBJ) ../deps/libvalkey/lib/libvalkey.a $(FINAL_LIBS)
 
 # Valkey static library, used to compile against for unit testing
 $(ENGINE_LIB_NAME): $(ENGINE_SERVER_OBJ)
@@ -606,7 +559,7 @@ $(ENGINE_CHECK_AOF_NAME): $(SERVER_NAME)
 
 # valkey-cli
 $(ENGINE_CLI_NAME): $(ENGINE_CLI_OBJ)
-	$(SERVER_LD) -o $@ $^ ../deps/libvalkey/lib/libvalkey.a ../deps/linenoise/linenoise.o ../deps/fpconv/libfpconv.a $(FINAL_LIBS)
+	$(SERVER_LD) -o $@ $^ ../deps/libvalkey/lib/libvalkey.a ../deps/linenoise/linenoise.o $(FINAL_LIBS)
 
 DEP = $(ENGINE_SERVER_OBJ:%.o=%.d) $(ENGINE_CLI_OBJ:%.o=%.d)
 -include $(DEP)

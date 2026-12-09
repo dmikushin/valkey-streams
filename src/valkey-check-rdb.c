@@ -30,7 +30,6 @@
 #include "mt19937-64.h"
 #include "server.h"
 #include "rdb.h"
-#include "hdr_histogram.h"
 
 #include <stdarg.h>
 #include <sys/time.h>
@@ -47,10 +46,6 @@ int rdbCheckStats = 0;
 int rdbCheckOutput = 0;
 long long now;
 
-#define LOW_TRACKE_VALUE 1
-#define MAX_ELEMENTS_TRACKE 200 * 1024
-#define MAX_ELEMENTS_SIZE_TRACKE 1024 * 1024
-
 typedef struct rdbStats {
     size_t type;
     unsigned long keys;
@@ -65,9 +60,6 @@ typedef struct rdbStats {
 
     unsigned long elements_max;
     unsigned long elements_size_max;
-
-    struct hdr_histogram *element_count_histogram;
-    struct hdr_histogram *element_size_histogram;
 } rdbStats;
 
 struct {
@@ -96,13 +88,7 @@ static unsigned long long rdbCheckOffset(void) {
 }
 
 static void rdbCheckPrintOffset(const char *msg) {
-    if (rdbstate.rio && (rdbstate.rio->flags & RIO_FLAG_STREAMING_COMPRESSION)) {
-        printf("[logical offset %llu, physical offset %llu] %s\n",
-               (unsigned long long)rdbstate.rio->processed_bytes,
-               (unsigned long long)rdbstate.rio->stream_processed_bytes, msg);
-    } else {
-        printf("[offset %llu] %s\n", rdbCheckOffset(), msg);
-    }
+    printf("[offset %llu] %s\n", rdbCheckOffset(), msg);
 }
 
 /* At every loading step try to remember what we were about to do, so that
@@ -148,7 +134,6 @@ void statsRecordCount(size_t eleCount, rdbStats *stats) {
     if (stats->elements_max < eleCount) {
         stats->elements_max = eleCount;
     }
-    hdr_record_value(stats->element_count_histogram, (int64_t)eleCount);
 }
 
 void statsRecordElementSize(size_t eleSize, size_t count, rdbStats *stats) {
@@ -160,8 +145,6 @@ void statsRecordElementSize(size_t eleSize, size_t count, rdbStats *stats) {
     if (stats->elements_size_max < eleSize) {
         stats->elements_size_max = eleSize;
     }
-
-    hdr_record_value(stats->element_size_histogram, (int64_t)eleSize);
 }
 
 void statsRecordSimple(size_t eleSize, size_t eleCount, rdbStats *stats) {
@@ -174,14 +157,10 @@ rdbStats *newRdbStats(size_t type) {
     if (!stats) return NULL;
 
     stats->type = type;
-    hdr_init(LOW_TRACKE_VALUE, MAX_ELEMENTS_TRACKE, 3, &stats->element_count_histogram);
-    hdr_init(LOW_TRACKE_VALUE, MAX_ELEMENTS_SIZE_TRACKE, 3, &stats->element_size_histogram);
     return stats;
 }
 
 void deleteRdbStats(rdbStats *stats) {
-    hdr_close(stats->element_count_histogram);
-    hdr_close(stats->element_size_histogram);
     zfree(stats);
 }
 
@@ -267,14 +246,8 @@ char *stats_field_string[] = {
     "elements.size",
     "elements.num.max",
     "elements.num.avg",
-    "elements.num.p99",
-    "elements.num.p90",
-    "elements.num.p50",
     "elements.size.max",
     "elements.size.avg",
-    "elements.size.p99",
-    "elements.size.p90",
-    "elements.size.p50",
     NULL};
 
 void rdbStatsPrintInfo(rdbStats *stats, char *field_string, char *value, size_t value_len) {
@@ -298,22 +271,10 @@ void rdbStatsPrintInfo(rdbStats *stats, char *field_string, char *value, size_t 
         snprintf(value, value_len, "%lu", stats->elements_max);
     } else if (!strcasecmp(field_string, "elements.num.avg")) {
         snprintf(value, value_len, "%.2lf", (stats->keys > 0 ? (float)stats->elements / (float)stats->keys : 0));
-    } else if (!strcasecmp(field_string, "elements.num.p99")) {
-        snprintf(value, value_len, "%.2lf", (float)hdr_value_at_percentile(stats->element_count_histogram, 99.0));
-    } else if (!strcasecmp(field_string, "elements.num.p90")) {
-        snprintf(value, value_len, "%.2lf", (float)hdr_value_at_percentile(stats->element_count_histogram, 90.0));
-    } else if (!strcasecmp(field_string, "elements.num.p50")) {
-        snprintf(value, value_len, "%.2lf", (float)hdr_value_at_percentile(stats->element_count_histogram, 50.0));
     } else if (!strcasecmp(field_string, "elements.size.max")) {
         snprintf(value, value_len, "%lu", stats->elements_size_max);
     } else if (!strcasecmp(field_string, "elements.size.avg")) {
         snprintf(value, value_len, "%.2lf", (stats->elements > 0 ? (float)stats->all_elements_size / (float)stats->elements : 0));
-    } else if (!strcasecmp(field_string, "elements.size.p99")) {
-        snprintf(value, value_len, "%.2lf", (float)hdr_value_at_percentile(stats->element_size_histogram, 99.0));
-    } else if (!strcasecmp(field_string, "elements.size.p90")) {
-        snprintf(value, value_len, "%.2lf", (float)hdr_value_at_percentile(stats->element_size_histogram, 90.0));
-    } else if (!strcasecmp(field_string, "elements.size.p50")) {
-        snprintf(value, value_len, "%.2lf", (float)hdr_value_at_percentile(stats->element_size_histogram, 50.0));
     }
 }
 
@@ -478,8 +439,6 @@ int redis_check_rdb(char *rdbfilename, FILE *fp) {
     long long expiretime;
     static rio file_rdb;
     rio *rdb = &file_rdb; /* Pointed by global struct riostate. */
-    streamReader stream_reader;
-    bool stream_reader_initialized = false;
     struct stat sb;
 
     now = mstime();
@@ -490,20 +449,6 @@ int redis_check_rdb(char *rdbfilename, FILE *fp) {
 
     startLoadingFile(sb.st_size, rdbfilename);
     rioInitWithFile(&file_rdb, fp);
-
-    /* Support both plain RDB files and VCS-wrapped streaming-compressed RDBs. */
-    rdbStreamReaderInitResult init_rc = rdbInitStreamReader(&file_rdb, &stream_reader, false, NULL);
-    if (init_rc == RDB_STREAM_READER_INIT_INCOMPATIBLE) {
-        rdbCheckError("Invalid or unsupported RDB stream envelope. "
-                      "File may require a Valkey version with streaming RDB "
-                      "compression support.");
-        goto err;
-    }
-    if (init_rc != RDB_STREAM_READER_INIT_OK) {
-        rdbCheckError("Failed to inspect RDB stream metadata");
-        goto err;
-    }
-    stream_reader_initialized = true;
 
     rdbstate.rio = rdb;
     rdb->update_cksum = rdbLoadProgressCallback;
@@ -654,9 +599,7 @@ int redis_check_rdb(char *rdbfilename, FILE *fp) {
 
         rdbstate.doing = RDB_CHECK_DOING_CHECK_SUM;
         if (rioRead(rdb, &cksum, 8) == 0) goto eoferr;
-        if (rdb->flags & RIO_FLAG_STREAMING_COMPRESSION) {
-            rdbCheckInfo("Logical RDB CRC64 skipped for streaming-compressed input.");
-        } else if (server.rdb_checksum) {
+        if (server.rdb_checksum) {
             memrev64ifbe(&cksum);
             if (rdb->flags & RIO_FLAG_SKIP_RDB_CHECKSUM) {
                 rdbCheckInfo("RDB file was saved with checksum disabled: skipped checksum for this transfer.");
@@ -671,12 +614,6 @@ int redis_check_rdb(char *rdbfilename, FILE *fp) {
         }
     }
 
-    if (stream_reader_initialized && streamReaderFinish(&stream_reader) == C_ERR) {
-        rdbCheckError("Compressed RDB stream did not end cleanly");
-        goto err;
-    }
-
-    if (stream_reader_initialized) rdbFreeStreamReader(&file_rdb, &stream_reader);
     if (closefile) fclose(fp);
     stopLoading();
     return 0;
@@ -684,15 +621,10 @@ int redis_check_rdb(char *rdbfilename, FILE *fp) {
 eoferr: /* unexpected end of file is handled here with a fatal exit */
     if (rdbstate.error_set) {
         rdbCheckError(rdbstate.error);
-    } else if (rdbRioHasInternalStreamReaderError(rdb)) {
-        rdbCheckError("Internal error decoding compressed RDB stream");
-    } else if (rdbRioHasCorruptCompressedInput(rdb)) {
-        rdbCheckError("Corrupt compressed RDB stream");
     } else {
         rdbCheckError("Unexpected EOF reading RDB file");
     }
 err:
-    if (stream_reader_initialized) rdbFreeStreamReader(&file_rdb, &stream_reader);
     if (closefile) fclose(fp);
     stopLoading();
     return 1;

@@ -1563,10 +1563,10 @@ int loadSingleAppendOnlyFile(char *filename) {
     fakeClient = createAOFClient();
     server.current_client = server.executing_client = fakeClient;
 
-    /* Check if the AOF starts with a plain or streaming-compressed RDB (it may
-     * be an RDB-encoded base AOF or old-style RDB-preamble AOF). In that case,
-     * load the RDB and then continue with any old-style AOF tail. */
-    char sig[6]; /* "REDIS0", "VALKEY", or the three-byte "VCS" prefix. */
+    /* Check if the AOF starts with an RDB (it may be an RDB-encoded base AOF or
+     * old-style RDB-preamble AOF). In that case, load the RDB and then continue
+     * with any old-style AOF tail. */
+    char sig[6]; /* "REDIS0" or "VALKEY" */
     size_t siglen = fread(sig, 1, sizeof(sig), fp);
     if (!rdbHasFileSignature(sig, siglen)) {
         /* Not in RDB format, seek back at 0 offset. */
@@ -1582,7 +1582,7 @@ int loadSingleAppendOnlyFile(char *filename) {
 
         if (fseek(fp, 0, SEEK_SET) == -1) goto readerr;
         rioInitWithFile(&rdb, fp);
-        if (rdbLoadRio(&rdb, RDBFLAGS_AOF_PREAMBLE, aof_filepath) != RDB_OK) {
+        if (rdbLoadRio(&rdb, RDBFLAGS_AOF_PREAMBLE) != RDB_OK) {
             if (old_style)
                 serverLog(LL_WARNING, "Error reading the RDB preamble of the AOF file %s, AOF loading aborted",
                           filename);
@@ -2179,8 +2179,7 @@ int rewriteAppendOnlyFile(char *filename) {
 
     if (server.aof_use_rdb_preamble) {
         int error;
-        compressionAlgo compression_algo = rdbCompressionAlgorithm(server.rdb_compression);
-        if (rdbSaveRio(compression_algo, RDB_VERSION, &aof, &error, RDBFLAGS_AOF_PREAMBLE) == C_ERR) {
+        if (rdbSaveRio(RDB_VERSION, &aof, &error, RDBFLAGS_AOF_PREAMBLE) == C_ERR) {
             errno = error;
             goto werr;
         }

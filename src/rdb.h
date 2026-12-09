@@ -32,7 +32,6 @@
 
 #include <stdio.h>
 #include "rio.h"
-#include "compression_stream.h"
 
 /* TBD: include only necessary headers. */
 #include "server.h"
@@ -174,8 +173,7 @@ enum RdbType {
 #define RDB_LOAD_ERR_OTHER 3        /* Any other errors */
 
 bool rdbIsVersionAccepted(int rdbver, bool is_valkey_magic, bool is_redis_magic);
-/* Recognize plain Redis/Valkey RDB headers and the streaming-compression
- * envelope prefix. The loader validates the complete header or envelope. */
+/* Recognize the Redis/Valkey RDB magic. The loader validates the version. */
 bool rdbHasFileSignature(const char *buf, size_t len);
 ssize_t rdbWriteRaw(rio *rdb, void *p, size_t len);
 int rdbSaveType(rio *rdb, unsigned char type);
@@ -192,7 +190,6 @@ int rdbSaveBackground(char *filename, int rdbflags);
 int rdbStartBgsave(int bgsave_type);
 int resolveBgsaveType(void);
 void rdbRemoveTempFile(pid_t childpid, int from_signal);
-compressionAlgo rdbCompressionAlgorithm(rdb_compression_mode mode);
 int rdbSave(char *filename, int rdbflags);
 ssize_t rdbSaveObject(rio *rdb, robj *o);
 size_t rdbSavedObjectLen(robj *o);
@@ -203,27 +200,8 @@ robj *rdbLoadStringObject(rio *rdb);
 ssize_t rdbSaveStringObject(rio *rdb, robj *obj);
 ssize_t rdbSaveRawString(rio *rdb, unsigned char *s, size_t len);
 void *rdbGenericLoadStringObject(rio *rdb, int flags, size_t *lenptr);
-int rdbLoadRio(rio *rdb, int rdbflags, const char *filename);
-bool rdbRioHasCorruptCompressedInput(rio *rdb);
-bool rdbRioHasInternalStreamReaderError(rio *rdb);
-void rdbReportCorruptCompressedStream(const char *source);
-
-typedef enum {
-    RDB_STREAM_READER_INIT_ERROR = -1,
-    RDB_STREAM_READER_INIT_OK = 0,
-    RDB_STREAM_READER_INIT_INCOMPATIBLE = 1,
-} rdbStreamReaderInitResult;
-
-/* Attaches a probing stream reader that accepts both plain and VCS-wrapped
- * RDB input. When non-NULL, algo receives the detected codec or ALGO_NONE for
- * plain input. The caller must detach and release a successfully initialized
- * reader with rdbFreeStreamReader. */
-rdbStreamReaderInitResult rdbInitStreamReader(rio *rdb,
-                                              streamReader *reader,
-                                              bool skip_codec_checksum_validation,
-                                              compressionAlgo *algo);
-void rdbFreeStreamReader(rio *rdb, streamReader *reader);
-int rdbSaveRio(compressionAlgo compression_algo, int rdbver, rio *rdb, int *error, int rdbflags);
+int rdbLoadRio(rio *rdb, int rdbflags);
+int rdbSaveRio(int rdbver, rio *rdb, int *error, int rdbflags);
 int rdbSaveInfoAuxFields(rio *rdb, int rdbflags);
 ssize_t rdbSaveAuxFieldStrStr(rio *rdb, char *key, char *val);
 ssize_t rdbSaveAuxFieldStrInt(rio *rdb, char *key, long long val);
