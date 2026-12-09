@@ -21,7 +21,10 @@ The repository holds two programs that share one piece of code:
   `server/valkey.conf`, `server/deploy` (systemd units and Debian maintainer scripts packaged by CPack), `server/utils` (test
   certificates, measurement and routing test-bed scripts).
 - `client/` is what talks to the server: `client/src` (`valkey-cli`),
-  `client/router` (`valkey-router`) and `client/examples` (`mailbox-probe`).
+  `client/router` (`valkey-router`), `client/cpp` (`vstreams`, the C++
+  interface), `client/examples/cpp` (eight examples of it, from a first
+  command to an agent started on demand) and `client/tools` (`mailbox-probe`,
+  the C end-to-end check and measurement of the mailbox protocol).
 - `third_party/` is shared by both: libvalkey (git submodule; the C client
   library that `valkey-cli` uses and that C/C++ programs embed), linenoise (the
   line editor of `valkey-cli`) and gtest-parallel (runs the server's unit

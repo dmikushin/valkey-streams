@@ -1,0 +1,49 @@
+# vstreams: the C++ interface (C++17) of valkey-streams, a static library on
+# libvalkey, and the numbered examples that introduce it step by step.
+# Included from client/CMakeLists.txt when BUILD_CLIENT_CXX is ON.
+
+add_library(vstreams STATIC
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/connection.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/lease.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/mailbox.cpp"
+    # the assertion handler of the common code, which valkey-cli has in its own sources
+    "${CMAKE_CURRENT_SOURCE_DIR}/../src/serverassert.c")
+target_compile_features(vstreams PUBLIC cxx_std_17)
+set_target_properties(vstreams PROPERTIES CXX_EXTENSIONS OFF)
+target_compile_options(vstreams PRIVATE -Wall -Wextra -Wpedantic)
+target_include_directories(vstreams PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include"
+                                    PRIVATE "${VALKEY_THIRD_PARTY_DIR}/libvalkey/include")
+# libvalkey as linked into the other client programs, with Valkey's common
+# code (its sds, and the SipHash of the idempotency keys). CMake archives the
+# common objects into libvstreams.a, but libvalkey.a, which comes after it on
+# the link line, needs common's sds too; a static archive is not searched
+# again, so programs also link the common objects themselves: VSTREAMS_LIBS.
+target_link_libraries(vstreams PUBLIC valkey::valkey valkey_common_client)
+set(VSTREAMS_LIBS vstreams valkey::valkey valkey_common_client)
+
+set(VSTREAMS_EXAMPLES 01-hello 02-stream 03-consumer-group 04-long-poll 05-lease 06-idempotent-send 07-redelivery 08-agent)
+find_package(Threads REQUIRED)
+foreach (example ${VSTREAMS_EXAMPLES})
+    set(target "vstreams-example-${example}")
+    add_executable(${target} "${CMAKE_CURRENT_SOURCE_DIR}/../examples/cpp/${example}.cpp")
+    target_compile_options(${target} PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -Wpedantic>)
+    target_link_libraries(${target} PRIVATE ${VSTREAMS_LIBS} Threads::Threads ${VALKEY_CLIENT_LDFLAGS})
+    set_target_properties(${target} PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+    if (BUILD_SANITIZER)
+        target_compile_options(${target} PRIVATE ${VALKEY_SANITIZER_CFLAGS})
+        target_link_options(${target} PRIVATE ${VALKEY_SANITIZER_LDFLAGS})
+    endif ()
+endforeach ()
+if (BUILD_SANITIZER)
+    target_compile_options(vstreams PRIVATE ${VALKEY_SANITIZER_CFLAGS})
+endif ()
+
+# Edge cases of the interface (run by server/tests/integration/cpp-examples.tcl)
+add_executable(vstreams-selftest "${CMAKE_CURRENT_SOURCE_DIR}/tests/vstreams-selftest.cpp")
+target_compile_options(vstreams-selftest PRIVATE -Wall -Wextra -Wpedantic)
+target_link_libraries(vstreams-selftest PRIVATE ${VSTREAMS_LIBS} ${VALKEY_CLIENT_LDFLAGS})
+set_target_properties(vstreams-selftest PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+if (BUILD_SANITIZER)
+    target_compile_options(vstreams-selftest PRIVATE ${VALKEY_SANITIZER_CFLAGS})
+    target_link_options(vstreams-selftest PRIVATE ${VALKEY_SANITIZER_LDFLAGS})
+endif ()

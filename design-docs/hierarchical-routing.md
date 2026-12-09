@@ -46,7 +46,7 @@ link, `path` (the ids of the routers that put it on a link, in order) and
 `hops`. Idempotency keys cover the recipient because a message fanned out to
 several recipients shares its `mid`: `<digest>` is 16 bytes of SipHash-2-4
 over `<to>` NUL `<mid>` (keys `valkey-streams-1` and `-2`, see
-`client/examples/mailbox-probe.c` and the router), which costs 74.8 instead
+`client/tools/mailbox-probe.c` and the router), which costs 74.8 instead
 of 122.8 bytes per key ("Memory budget").
 
 ## 1. Addressing

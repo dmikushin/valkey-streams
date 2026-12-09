@@ -59,9 +59,9 @@ endif ()
 find_package(Threads REQUIRED)
 set(VALKEY_CLIENT_PROGRAM_LIBS valkey::valkey valkey_common_client Threads::Threads)
 
-# mailbox-probe: end-to-end check of the mailbox usage (idempotent send, groups,
+# mailbox-probe (client/tools): end-to-end check and measurement of the mailbox usage (idempotent send, groups,
 # redelivery, leases, wake queue, long-poll latency).
-add_executable(mailbox-probe "${CMAKE_CURRENT_SOURCE_DIR}/examples/mailbox-probe.c"
+add_executable(mailbox-probe "${CMAKE_CURRENT_SOURCE_DIR}/tools/mailbox-probe.c"
                              "${CMAKE_CURRENT_SOURCE_DIR}/src/serverassert.c")
 target_include_directories(mailbox-probe PRIVATE "${VALKEY_THIRD_PARTY_DIR}/libvalkey/include")
 target_link_libraries(mailbox-probe PRIVATE ${VALKEY_CLIENT_PROGRAM_LIBS} ${VALKEY_CLIENT_LDFLAGS})
@@ -81,3 +81,11 @@ if (BUILD_SANITIZER)
     endforeach ()
 endif ()
 valkey_install_bin(valkey-router)
+
+# The C++ interface and its examples. Off for a build without a C++ compiler
+# for the target (e.g. the static preset with musl-gcc, which wraps only gcc).
+option(BUILD_CLIENT_CXX "Build the C++ interface (vstreams) and its examples" ON)
+if (BUILD_CLIENT_CXX)
+    enable_language(CXX)
+    add_subdirectory(cpp)
+endif ()

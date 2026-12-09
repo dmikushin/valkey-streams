@@ -24,6 +24,9 @@ endif ()
 # (cmake -S third_party/libvalkey), which gives the complete library with its
 # own sds.
 set(SDS_INCLUDE_DIR ${VALKEY_COMMON_INCLUDE_DIR})
+# libvalkey 0.5.0 declares cmake_minimum_required(VERSION 3.7.0), which CMake 4
+# reports as deprecated; it builds unchanged with the 3.10 policies.
+set(CMAKE_POLICY_VERSION_MINIMUM 3.10)
 add_subdirectory("${VALKEY_THIRD_PARTY_DIR}/libvalkey" "${CMAKE_CURRENT_BINARY_DIR}/libvalkey" EXCLUDE_FROM_ALL)
 # Keep it out of the build's lib/ directory, where it could be mistaken for a
 # library to link programs against.
@@ -32,6 +35,8 @@ if (TARGET valkey_tls)
     set_target_properties(valkey_tls PROPERTIES ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/libvalkey")
 endif ()
 add_subdirectory("${VALKEY_THIRD_PARTY_DIR}/linenoise" "${CMAKE_CURRENT_BINARY_DIR}/linenoise")
+
+unset(CMAKE_POLICY_VERSION_MINIMUM)
 
 # Clear any cached variables passed to libvalkey from the cache
 unset(BUILD_SHARED_LIBS CACHE)

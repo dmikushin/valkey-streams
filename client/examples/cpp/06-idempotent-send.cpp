@@ -1,0 +1,47 @@
+// 06 - Sending with an idempotency key.
+//
+// A client that is not sure its send went through (timeout, reconnect)
+// simply sends again with the same mid: the message is stored once. The key
+// includes the recipient, so one mid can still go to several recipients.
+//
+// This server's locator is "example"; "example/alice" and "example/bob" are
+// its leaves. A message for an address elsewhere goes to the router through
+// the inbox stream (no router runs here, so it just waits there).
+#include "example.hpp"
+
+using namespace std::chrono_literals;
+
+int main(int argc, char **argv) {
+    return example::run([&] {
+        vstreams::Connection c(example::options(argc, argv));
+        c.call("DEL", "mbox:example/alice", "mbox:example/bob", "inbox", "wake");
+        vstreams::register_address(c, "example/alice", "agent-alice", 1h);
+        vstreams::register_address(c, "example/bob", "agent-bob", 1h);
+
+        vstreams::Sender sender(c, "example", "example/carol");
+        const std::string msg1 = example::unique("msg-1"), msg2 = example::unique("msg-2");
+        using R = vstreams::Sender::Result;
+
+        auto first = sender.send("example/alice", msg1, "hello");
+        auto again = sender.send("example/alice", msg1, "hello"); // a retry
+        std::cout << "first send: " << (first == R::Sent ? "sent" : "duplicate")
+                  << ", retry: " << (again == R::Sent ? "sent" : "duplicate") << "\n";
+        example::check(first == R::Sent && again == R::Duplicate, "the retry is recognised");
+        example::check(c.call("XLEN", "mbox:example/alice").integer() == 1, "stored once");
+
+        // Same mid, another recipient: a different message.
+        example::check(sender.send("example/bob", msg1, "hello") == R::Sent, "the same mid reaches bob too");
+        std::cout << "msg-1 also sent to example/bob\n";
+
+        // Nobody holds alice's lease: the send also queued a wake entry.
+        example::check(c.call("XLEN", "wake").integer() == 2, "both unleased recipients were woken");
+        std::cout << "wake queue: " << c.call("XLEN", "wake").integer() << " entries\n";
+
+        // Not a leaf of this server: handed to the router.
+        sender.send("elsewhere/dave", msg2, "far away");
+        example::check(c.call("XLEN", "inbox").integer() == 1, "remote mail goes to the router's inbox");
+        std::cout << "a message for elsewhere/dave waits in the router's inbox\n";
+
+        c.call("DEL", "mbox:example/alice", "mbox:example/bob", "inbox", "wake", "sub:example/alice", "sub:example/bob");
+    });
+}

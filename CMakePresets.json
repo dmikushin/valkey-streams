@@ -13,7 +13,7 @@
       "displayName": "Release build, fully static against musl, for packaging",
       "binaryDir": "${sourceDir}/build-static",
       "toolchainFile": "${sourceDir}/common/cmake/toolchains/musl.cmake",
-      "cacheVariables": { "CMAKE_BUILD_TYPE": "Release", "BUILD_STATIC": "ON" }
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Release", "BUILD_STATIC": "ON", "BUILD_CLIENT_CXX": "OFF" }
     },
     {
       "name": "debug",
