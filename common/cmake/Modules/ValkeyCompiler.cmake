@@ -1,0 +1,12 @@
+# Included before project(): on macOS, force the clang compiler.
+if (APPLE)
+    find_program(CLANGPP "clang++")
+    find_program(CLANG "clang")
+    if (CLANG AND CLANGPP)
+        message(STATUS "Found ${CLANGPP}, ${CLANG}")
+        set(CMAKE_CXX_COMPILER ${CLANGPP})
+        set(CMAKE_C_COMPILER ${CLANG})
+    endif ()
+    unset(CLANGPP CACHE)
+    unset(CLANG CACHE)
+endif ()

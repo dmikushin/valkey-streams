@@ -11,16 +11,12 @@ dump*.rdb
 doc-tools
 release
 misc/*
-src/release.h
 appendonly.aof*
 appendonlydir*
 SHORT_TERM_TODO
-release.h
-src/transfer.sh
-src/configs
 redis.ds
-src/*.conf
-tests/tls/*
+server/src/*.conf
+server/tests/tls/*
 *.dSYM
 .vscode/*
 .idea/*
@@ -37,4 +33,3 @@ tags
 build/
 build-*/
 __pycache__
-src/.idea/*

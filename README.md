@@ -10,10 +10,40 @@ This README is just a fast *quick start* document. More details can be found und
 Valkey is a high-performance data structure server that primarily serves key/value workloads.
 It supports a wide range of native structures and an extensible plugin system for adding new data structures and access patterns.
 
+# Layout
+
+The repository holds two programs that share one piece of code:
+
+- `server/` is the minimized Valkey server: `server/src` (the server sources
+  and its `valkey-check-aof` / `valkey-check-rdb` modes), `server/src/unit`
+  (GoogleTest unit tests), `server/tests` (the Tcl integration suite, including
+  the mailbox acceptance test `unit/type/stream-mailbox.tcl`), `server/runtest`,
+  `server/valkey.conf`, `server/utils` (install and service scripts, test
+  certificates, footprint measurement) and `server/deps` (jemalloc, its allocator, and gtest-parallel).
+- `client/` is what talks to the server: `client/src` (`valkey-cli`) and
+  `client/deps` (libvalkey, the C client library that `valkey-cli` uses and that
+  C/C++ programs embed, and linenoise, the line editor of `valkey-cli`).
+- `common/` is the code both compile: data structures (sds, hashtable, adlist),
+  the event loop, socket helpers, the allocator wrapper, hashing and CRC
+  helpers, the version, and the command table. The command table is defined
+  once, in `common/commands/*.json`; the server builds its command dispatch
+  table from it and the client its command hints, each generating its own
+  `commands.def` with `common/generate-command-code.py` into its build
+  directory. `common/cmake` holds the CMake settings both builds share.
+
+The split follows the code: a file is in `common/` only if both programs
+compile it. The server build needs only `common/` and `server/`, and the client
+build only `common/` and `client/`. The client uses libc malloc, so jemalloc
+belongs to the server.
+
+The server's integration suite runs `valkey-cli` as a tool in some tests, so
+running the suite needs both binaries, while building the server does not.
+
 # Building Valkey
 
 Valkey is built with CMake (3.24 or newer) and a C11 compiler. It is
-developed and tested on Linux.
+developed and tested on Linux. From the repository root, this builds both the
+server and the client:
 
     % cmake -B build
     % cmake --build build -j
@@ -24,13 +54,23 @@ build type is `Release` (`-O3` with link time optimization, assertions, frame
 pointers and debug info kept); pass `-DCMAKE_BUILD_TYPE=Debug` for an
 unoptimized build.
 
+`-DBUILD_CLIENT=OFF` builds only the server and `-DBUILD_SERVER=OFF` only the
+client. Each of `server/` and `client/` can also be configured on its own, and
+then pulls in `common/` from next to it:
+
+    % cmake -S server -B build-server
+    % cmake -S client -B build-client
+
 Build options, passed as `-D<option>=<value>` when configuring:
 
 - `BUILD_TLS=yes|no` enable TLS support; needs the OpenSSL development
   libraries (e.g. libssl-dev on Debian/Ubuntu). Default: `no`
-- `BUILD_MALLOC=jemalloc|libc|tcmalloc|tcmalloc_minimal` choose the allocator.
-  Default: `jemalloc`, which has proven to fragment less than libc malloc
+- `BUILD_MALLOC=jemalloc|libc|tcmalloc|tcmalloc_minimal` choose the server's
+  allocator. Default: `jemalloc`, which has proven to fragment less than libc
+  malloc
 - `BUILD_SANITIZER=address|thread|undefined` build with a sanitizer
+- `BUILD_SERVER=ON|OFF`, `BUILD_CLIENT=ON|OFF` build the server, the client.
+  Default: both
 - `BUILD_UNIT_GTESTS=yes|no` also build the `valkey-unit-gtests` executable;
   needs GoogleTest and GoogleMock installed. Default: `no`
 - `USE_SYSTEMD=yes|no` systemd supervision support. Default: used when
@@ -53,19 +93,23 @@ editors use for code completion (via `clangd`).
 
 ## Testing
 
-After building Valkey, it is a good idea to test it. From the repository root:
+After building Valkey, it is a good idea to test it. The integration suite
+runs from `server/`:
 
+    % cd server
     % ./runtest
 
-The tests use the binaries in `build/bin`; to test another build directory, set
-`VALKEY_BIN_DIR`, e.g. `VALKEY_BIN_DIR=build-tls/bin ./runtest --tls`. Unit tests
-need a build configured with `-DBUILD_UNIT_GTESTS=yes`:
+The tests use the binaries in `../build/bin`; to test another build directory,
+set `VALKEY_BIN_DIR` (absolute, or relative to `server/`), e.g.
+`VALKEY_BIN_DIR=../build-tls/bin ./runtest --tls`. It must contain both
+`valkey-server` and `valkey-cli`. Unit tests need a build configured with
+`-DBUILD_UNIT_GTESTS=yes`:
 
     % cmake --build build -j --target test-unit
 
 More about running the integration tests can be found in
-[tests/README.md](tests/README.md) and for unit tests, see
-[src/unit/README.md](src/unit/README.md).
+[server/tests/README.md](server/tests/README.md) and for unit tests, see
+[server/src/unit/README.md](server/src/unit/README.md).
 
 ## Monotonic clock
 
@@ -88,8 +132,9 @@ To run Valkey with the default configuration, just type:
 
     % ./build/bin/valkey-server
 
-If you want to provide your valkey.conf, you have to run it using an additional
-parameter (the path of the configuration file):
+If you want to provide your valkey.conf (an annotated example is
+`server/valkey.conf`), you have to run it using an additional parameter (the
+path of the configuration file):
 
     % ./build/bin/valkey-server /path/to/valkey.conf
 
@@ -106,15 +151,15 @@ line, with exactly the same name.
 
 ## Running manually
 
-To manually run a Valkey server with TLS mode (assuming `./utils/gen-test-certs.sh`
-was invoked so sample certificates/keys are available):
+To manually run a Valkey server with TLS mode (assuming `server/utils/gen-test-certs.sh`
+was invoked from `server/` so sample certificates/keys are available in `server/tests/tls`):
 
 * TLS built-in mode:
     ```
     ./build/bin/valkey-server --tls-port 6379 --port 0 \
-        --tls-cert-file ./tests/tls/valkey.crt \
-        --tls-key-file ./tests/tls/valkey.key \
-        --tls-ca-cert-file ./tests/tls/ca.crt
+        --tls-cert-file ./server/tests/tls/valkey.crt \
+        --tls-key-file ./server/tests/tls/valkey.key \
+        --tls-ca-cert-file ./server/tests/tls/ca.crt
     ```
 
 Note that you can disable TCP by specifying `--port 0` explicitly.
@@ -124,9 +169,9 @@ but you'll have to assign different ports.
 Use `valkey-cli` to connect to the Valkey server:
 ```
 ./build/bin/valkey-cli --tls \
-    --cert ./tests/tls/valkey.crt \
-    --key ./tests/tls/valkey.key \
-    --cacert ./tests/tls/ca.crt
+    --cert ./server/tests/tls/valkey.crt \
+    --key ./server/tests/tls/valkey.key \
+    --cacert ./server/tests/tls/ca.crt
 ```
 
 
@@ -157,13 +202,20 @@ In order to install Valkey binaries into /usr/local/bin, just use:
 Use `cmake --install build --prefix /some/other/directory` if you wish to use a
 different destination.
 
+Besides the binaries, `cmake --install` installs libvalkey for C and C++
+programs: its headers under `include/valkey`, the static `libvalkey.a` (and
+`libvalkey_tls.a` with `BUILD_TLS=yes`), its CMake package (`find_package(valkey)`)
+and its pkg-config file (`pkg-config valkey`). This is a complete build of
+libvalkey with its own sds, separate from the copy linked into `valkey-cli`,
+which shares the sds of `common/`.
+
 `cmake --install` will just install binaries in your system, but will not configure
 init scripts and configuration files in the appropriate place. This is not
 needed if you just want to play a bit with Valkey, but if you are installing
 it the proper way for a production system, we have a script that does this
 for Ubuntu and Debian systems:
 
-    % cd utils
+    % cd server/utils
     % ./install_server.sh
 
 _Note_: `install_server.sh` will not work on macOS; it is built for Linux only.

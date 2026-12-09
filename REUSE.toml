@@ -7,85 +7,85 @@ SPDX-FileCopyrightText = ["2024-present, Valkey contributors", "2006-2020, Redis
 SPDX-License-Identifier = "BSD-3-Clause"
 
 [[annotations]]
-path = "src/setproctitle.c"
+path = "server/src/setproctitle.c"
 precedence = "aggregate"
 SPDX-FileCopyrightText = ["2010, William Ahern", "2013, Redis Ltd.", "2013, Stam He"]
 SPDX-License-Identifier = "MIT"
 
 [[annotations]]
-path = ["src/crc64.c", "src/crc64.h"]
+path = ["common/src/crc64.c", "common/src/crc64.h"]
 precedence = "aggregate"
 SPDX-FileCopyrightText = ["2014, Matt Stancliff <matt@genges.com>", "2020, Amazon Web Services"]
 SPDX-License-Identifier = "BSD-3-Clause"
 
 [[annotations]]
-path = ["src/sha1.c", "src/sha1.h"]
+path = ["server/src/sha1.c", "server/src/sha1.h"]
 precedence = "aggregate"
 SPDX-FileCopyrightText = "Steve Reid <steve@edmweb.com>"
 SPDX-License-Identifier = "CC0-1.0"
 
 [[annotations]]
-path = ["src/sha256.c", "src/sha256.h"]
+path = ["common/src/sha256.c", "common/src/sha256.h"]
 precedence = "aggregate"
 SPDX-FileCopyrightText = "Brad Conte <brad@bradconte.com>"
 SPDX-License-Identifier = "CC0-1.0"
 
 [[annotations]]
-path = "src/siphash.c"
+path = "common/src/siphash.c"
 precedence = "aggregate"
 SPDX-FileCopyrightText = ["2012-2016, Jean-Philippe Aumasson <jeanphilippe.aumasson@gmail.com>", "2012-2014, Daniel J. Bernstein <djb@cr.yp.to>", "2017, Redis Ltd."]
 SPDX-License-Identifier = "CC0-1.0"
 
 [[annotations]]
-path = ["src/mt19937-64.c", "src/mt19937-64.h"]
+path = ["common/src/mt19937-64.c", "common/src/mt19937-64.h"]
 precedence = "aggregate"
 SPDX-FileCopyrightText = "2004, Makoto Matsumoto and Takuji Nishimura"
 SPDX-License-Identifier = "BSD-3-Clause"
 
 [[annotations]]
-path = ["src/crcspeed.c", "src/crcspeed.h"]
+path = ["common/src/crcspeed.c", "common/src/crcspeed.h"]
 precedence = "aggregate"
 SPDX-FileCopyrightText = ["2013, Mark Adler", "2019-2024, Josiah Carlson <josiah.carlson@gmail.com>"]
 SPDX-License-Identifier = "Zlib"
 
 [[annotations]]
-path = ["src/crccombine.c", "src/crccombine.h"]
+path = ["common/src/crccombine.c", "common/src/crccombine.h"]
 precedence = "aggregate"
 SPDX-FileCopyrightText = ["2013, Mark Adler", "2019-2024, Josiah Carlson <josiah.carlson@gmail.com>"]
 SPDX-License-Identifier = "Zlib"
 
 [[annotations]]
-path = "src/strl.c"
+path = "common/src/strl.c"
 precedence = "aggregate"
 SPDX-FileCopyrightText = "1998, 2015, Todd C. Miller <millert@openbsd.org>"
 SPDX-License-Identifier = "ISC"
 
 [[annotations]]
-path = ["src/lzf.h", "src/lzfP.h", "src/lzf_c.c", "src/lzf_d.c"]
+path = ["server/src/lzf.h", "server/src/lzfP.h", "server/src/lzf_c.c", "server/src/lzf_d.c"]
 precedence = "aggregate"
 SPDX-FileCopyrightText = "2000-2010, Marc Alexander Lehmann <schmorp@schmorp.de>"
 SPDX-License-Identifier = "BSD-2-Clause"
 
 [[annotations]]
-path = "deps/libvalkey/**"
+path = "client/deps/libvalkey/**"
 precedence = "aggregate"
 SPDX-FileCopyrightText = ["2024-present, libvalkey contributors", "2009-2022, Salvatore Sanfilippo <antirez@gmail.com>", "2009-2022, Pieter Noordhuis <pcnoordhuis@gmail.com>", "2020-2022, Bjorn Svensson <bjorn.a.svensson@est.tech>", "2020-2022, Viktor Söderqvist <viktor.soderqvist@est.tech>", "2021, Red Hat"]
 SPDX-License-Identifier = "BSD-3-Clause"
 
 [[annotations]]
-path = "deps/jemalloc/**"
+path = "server/deps/jemalloc/**"
 precedence = "aggregate"
 SPDX-FileCopyrightText = ["2002-present, Jason Evans <jasone@canonware.com>", "2007-2012, Mozilla Foundation", "2009-present, Facebook, Inc.", "2024-present, Valkey contributors"]
 SPDX-License-Identifier = "BSD-2-Clause"
 
 [[annotations]]
-path = "deps/linenoise/**"
+path = "client/deps/linenoise/**"
 precedence = "aggregate"
 SPDX-FileCopyrightText = ["2010-2016, Redis Ltd.", "2010-2013, Pieter Noordhuis <pcnoordhuis@gmail.com>", "2024-present, Valkey contributors"]
 SPDX-License-Identifier = "BSD-2-Clause"
 
 [[annotations]]
-path = "deps/gtest-parallel/**"
+path = "server/deps/gtest-parallel/**"
 precedence = "aggregate"
 SPDX-FileCopyrightText = "2013, Google Inc."
 SPDX-License-Identifier = "Apache-2.0"
