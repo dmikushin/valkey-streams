@@ -1,10 +1,12 @@
 /* valkey-router: the routing process of one mailbox server.
  *
- * Design: design-docs/hierarchical-routing.md. Two loops, each in its own
- * thread with its own connections:
- *   uplink: outbox (local server) -> inbox (upstream), then XACK+XDEL locally
- *   inbox:  inbox (local server)  -> mbox:<to> | outbox | dead, in one MULTI
- * A lease on router-lock keeps the router single per server.
+ * Design: design-docs/hierarchical-routing.md. The server's id is its locator
+ * (e.g. root/site); addresses are locators of agents below some server
+ * (root/site/agent). Threads, each with its own connections:
+ *   inbox:    inbox -> mbox:<to> | down:<child> | outbox | dead (+ bounce), one MULTI
+ *   uplink:   outbox (here) -> inbox (upstream), then XACK+XDEL here
+ *   downlink: down:<id> (upstream) -> inbox (here), then XACK+XDEL upstream
+ *   lock:     router-lock lease, one router per server
  */
 #include <errno.h>
 #include <pthread.h>
@@ -34,6 +36,7 @@ static long long opt_dedup_ttl = 7LL * 24 * 3600 * 1000;
 static int opt_max_hops = 16;
 static int opt_block_ms = 1000;
 static long long opt_lock_ttl = 10000;
+static long long opt_link_max = 20000; /* entries in a link stream (outbox, down:<child>, inbox) */
 static char lock_token[128];
 static volatile sig_atomic_t stopping = 0;
 
@@ -264,7 +267,83 @@ static int path_contains(const char *path, const char *id) {
     return 0;
 }
 
-/* Move an entry of `stream` to the dead-letter stream with a reason; 0 on I/O error. */
+/* ---- locators: root/site/agent (design: "Addressing") ---- */
+enum { R_LOCAL, R_DOWN, R_UP, R_INVALID };
+
+/* How `to` is reached from this server. For R_DOWN, *child is set to the
+ * locator of the child server (malloc'd). */
+static int classify(const char *to, char **child) {
+    size_t n = strlen(opt_id), tl = strlen(to);
+    if (tl == 0 || strchr(to, ',') || to[0] == '/' || to[tl - 1] == '/' || strstr(to, "//")) return R_INVALID;
+    if (!strncmp(to, opt_id, n) && to[n] == '/') {
+        const char *rest = to + n + 1;
+        const char *slash = strchr(rest, '/');
+        if (!slash) return R_LOCAL;
+        *child = memdup0(to, (size_t)(slash - to));
+        return R_DOWN;
+    }
+    return R_UP;
+}
+
+static int has_upstream(void) {
+    return up_ep.host || up_ep.sock;
+}
+
+/* Per-recipient idempotency key of a forwarded copy: a message fanned out to
+ * several recipients shares its mid, so the key must name the recipient. */
+static char *fwd_key(const entry_t *e) {
+    const char *to = entry_get(e, "to"), *mid = entry_get(e, "mid");
+    size_t n = strlen(P) + strlen(to) + strlen(mid) + 6;
+    char *k = xcheck(malloc(n));
+    snprintf(k, n, "%sfwd:%s:%s", P, to, mid);
+    return k;
+}
+
+static int is_bounce(const entry_t *e) {
+    const char *kind = entry_get(e, "kind");
+    return kind && !strcmp(kind, "bounce");
+}
+
+/* Queue (inside a MULTI) the bounce for a message that is being dead-lettered:
+ * a new message to its sender, routed like any other. A bounce is never
+ * bounced, and a message without a valid sender locator has nobody to bounce
+ * to. Returns the number of commands queued (0 or 1). */
+static int queue_bounce(valkeyContext *c, const entry_t *e, const char *reason) {
+    const char *from = entry_get(e, "from"), *mid = entry_get(e, "mid"), *to = entry_get(e, "to");
+    char *dummy = NULL;
+    if (is_bounce(e) || !from || !mid || !to) return 0;
+    if (classify(from, &dummy) == R_INVALID) return 0;
+    free(dummy);
+    char *inbox = key("inbox", NULL);
+    size_t n = strlen(to) + strlen(mid) + 9;
+    char *bmid = xcheck(malloc(n));
+    snprintf(bmid, n, "bounce:%s:%s", to, mid);
+    argv_t a = {0};
+    av_push(&a, "XADD");
+    av_push(&a, inbox);
+    av_push(&a, "*");
+    const char *pairs[] = {"kind", "bounce", "mid", bmid, "to", from, "from", opt_id,
+                           "reason", reason, "orig_mid", mid, "orig_to", to};
+    for (size_t i = 0; i < sizeof(pairs) / sizeof(pairs[0]); i++) av_push(&a, pairs[i]);
+    const char *from_id = entry_get(e, "from_id");
+    if (from_id) {
+        av_push(&a, "to_id");
+        av_push(&a, from_id);
+    }
+    for (int i = 0; i + 1 < e->nf; i += 2)
+        if (!strcmp(e->f[i], "body")) {
+            av_push(&a, "orig_body");
+            av_pushn(&a, e->f[i + 1], e->l[i + 1]);
+        }
+    valkeyAppendCommandArgv(c, a.argc, a.argv, a.len);
+    av_free(&a);
+    free(bmid);
+    free(inbox);
+    return 1;
+}
+
+/* Move an entry of `stream` (pending in group router) to dead with a reason,
+ * bouncing it to its sender, in one MULTI. 0 on I/O error. */
 static int dead_letter(valkeyContext *c, const char *stream, const entry_t *e, const char *reason) {
     char *dead = key("dead", NULL);
     const char *extra[] = {"reason", reason, "at", opt_id};
@@ -272,13 +351,15 @@ static int dead_letter(valkeyContext *c, const char *stream, const entry_t *e, c
     build_xadd(&xa, dead, e, extra, 4);
     valkeyAppendCommand(c, "MULTI");
     valkeyAppendCommandArgv(c, xa.argc, xa.argv, xa.len);
+    int queued = 1 + queue_bounce(c, e, reason);
     valkeyAppendCommand(c, "XACK %s router %s", stream, e->id);
     valkeyAppendCommand(c, "XDEL %s %s", stream, e->id);
     valkeyAppendCommand(c, "EXEC");
+    queued += 2;
     av_free(&xa);
     free(dead);
     int ok = 1;
-    for (int k = 0; k < 5 && ok; k++) {
+    for (int k = 0; k < queued + 2 && ok; k++) {
         valkeyReply *x = NULL;
         if (valkeyGetReply(c, (void **)&x) != VALKEY_OK) ok = 0;
         if (x) freeReplyObject(x);
@@ -287,7 +368,7 @@ static int dead_letter(valkeyContext *c, const char *stream, const entry_t *e, c
     return ok;
 }
 
-/* Append a copy of an entry to the dead-letter stream; 0 on any failure. */
+/* Append a copy of an entry to the dead-letter stream (no PEL involved). */
 static int dead_letter_copy(valkeyContext *c, const entry_t *e, const char *reason) {
     char *dead = key("dead", NULL);
     const char *extra[] = {"reason", reason, "at", opt_id};
@@ -302,72 +383,65 @@ static int dead_letter_copy(valkeyContext *c, const entry_t *e, const char *reas
     return ok;
 }
 
-/* ---- uplink: outbox -> upstream inbox ---- */
+/* ---- links: copy an entry into another server's inbox ---- */
 
-/* Returns 1 accepted (or duplicate), 0 retry later, -1 connection lost. */
-static int send_upstream(valkeyContext *up, const entry_t *e) {
+/* Forward one entry into `dst_inbox` on `dst`, under the per-recipient
+ * fwd:<to>:<mid> key there. Returns 1 accepted (or duplicate), 0 retry later
+ * (refused, wrong type, inbox at its cap), -1 connection lost. */
+static int forward(valkeyContext *dst, const char *what, const entry_t *e) {
+    char *fwd = fwd_key(e), *inbox = key("inbox", NULL);
     const char *mid = entry_get(e, "mid");
-    /* fwd:<mid>, not dedup:<mid>: the upstream's own clients' idempotency keys
-     * are a separate namespace, so a message coming back around a loop is
-     * accepted into the inbox and dead-lettered there, not dropped as a
-     * duplicate of what a client sent. */
-    char *dedup = key("fwd:", mid), *inbox = key("inbox", NULL);
-    const char *path = entry_get(e, "path");
-    const char *hops_s = entry_get(e, "hops");
-    char hops[16], ttl[32];
-    size_t plen = (path ? strlen(path) : 0) + strlen(opt_id) + 2;
-    char *newpath = xcheck(malloc(plen));
-    snprintf(newpath, plen, "%s%s%s", path && *path ? path : "", path && *path ? "," : "", opt_id);
-    snprintf(hops, sizeof(hops), "%d", (hops_s ? atoi(hops_s) : 0) + 1);
+    char ttl[32];
     snprintf(ttl, sizeof(ttl), "%lld", opt_dedup_ttl);
     int rc = -1;
     for (;;) {
-        valkeyAppendCommand(up, "WATCH %s", dedup);
-        valkeyAppendCommand(up, "GET %s", dedup);
-        valkeyAppendCommand(up, "TYPE %s", inbox);
-        valkeyReply *q[3] = {0};
+        valkeyAppendCommand(dst, "WATCH %s", fwd);
+        valkeyAppendCommand(dst, "GET %s", fwd);
+        valkeyAppendCommand(dst, "TYPE %s", inbox);
+        valkeyAppendCommand(dst, "XLEN %s", inbox);
+        valkeyReply *q[4] = {0};
         int qio = 0;
-        for (int i = 0; i < 3 && !qio; i++)
-            if (valkeyGetReply(up, (void **)&q[i]) != VALKEY_OK) qio = 1;
+        for (int i = 0; i < 4 && !qio; i++)
+            if (valkeyGetReply(dst, (void **)&q[i]) != VALKEY_OK) qio = 1;
         if (qio) {
-            for (int i = 0; i < 3; i++)
+            for (int i = 0; i < 4; i++)
                 if (q[i]) freeReplyObject(q[i]);
             break;
         }
         int dup = q[1]->type == VALKEY_REPLY_STRING;
         valkeyReply *qerr = NULL;
-        for (int i = 0; i < 3; i++)
+        for (int i = 0; i < 4; i++)
             if (q[i]->type == VALKEY_REPLY_ERROR && !qerr) qerr = q[i];
         int inbox_ok = is_stream_or_none(q[2]);
-        if (qerr) logmsg("upstream refused WATCH/GET/TYPE for %s: %s", mid, qerr->str);
-        else if (!inbox_ok) logmsg("upstream %s is not a stream: keeping %s pending", inbox, mid);
-        for (int i = 0; i < 3; i++) freeReplyObject(q[i]);
-        if (qerr || !inbox_ok) {
-            valkeyReply *u = valkeyCommand(up, "UNWATCH");
+        int full = q[3]->type == VALKEY_REPLY_INTEGER && q[3]->integer >= opt_link_max;
+        if (qerr) logmsg("%s refused WATCH/GET/TYPE/XLEN for %s: %s", what, mid, qerr->str);
+        else if (!inbox_ok) logmsg("%s %s is not a stream: keeping %s pending", what, inbox, mid);
+        for (int i = 0; i < 4; i++) freeReplyObject(q[i]);
+        if (qerr || !inbox_ok || (full && !dup)) {
+            valkeyReply *u = valkeyCommand(dst, "UNWATCH");
             if (!u) break;
             freeReplyObject(u);
             rc = 0;
             break;
         }
         if (dup) {
-            valkeyReply *u = valkeyCommand(up, "UNWATCH");
+            valkeyReply *u = valkeyCommand(dst, "UNWATCH");
             if (!u) break;
             freeReplyObject(u);
             rc = 1;
             break;
         }
-        const char *extra[] = {"path", newpath, "hops", hops};
         argv_t xa = {0};
-        build_xadd(&xa, inbox, e, extra, 4);
-        valkeyAppendCommand(up, "MULTI");
-        valkeyAppendCommand(up, "SET %s 1 NX PX %s", dedup, ttl);
-        valkeyAppendCommandArgv(up, xa.argc, xa.argv, xa.len);
-        valkeyAppendCommand(up, "EXEC");
+        build_xadd(&xa, inbox, e, NULL, 0);
+        valkeyAppendCommand(dst, "MULTI");
+        valkeyAppendCommand(dst, "SET %s 1 NX PX %s", fwd, ttl);
+        valkeyAppendCommandArgv(dst, xa.argc, xa.argv, xa.len);
+        valkeyAppendCommand(dst, "EXEC");
         av_free(&xa);
         valkeyReply *r[4] = {0};
         int io = 0;
-        for (int i = 0; i < 4; i++)
-            if (valkeyGetReply(up, (void **)&r[i]) != VALKEY_OK) io = 1;
+        for (int i = 0; i < 4 && !io; i++)
+            if (valkeyGetReply(dst, (void **)&r[i]) != VALKEY_OK) io = 1;
         if (io) {
             for (int i = 0; i < 4; i++)
                 if (r[i]) freeReplyObject(r[i]);
@@ -375,165 +449,182 @@ static int send_upstream(valkeyContext *up, const entry_t *e) {
         }
         int aborted = r[3]->type == VALKEY_REPLY_NIL;
         int err = r[3]->type == VALKEY_REPLY_ERROR;
-        if (err) logmsg("upstream refused %s: %s", mid, r[3]->str);
+        if (err) logmsg("%s refused %s: %s", what, mid, r[3]->str);
         /* EXEC ran both commands; the XADD may still have failed on its own
-         * (inbox changed type after the TYPE check). Then the fwd key must not
-         * stay, or every resend would be taken for a duplicate. */
+         * (inbox changed type after the TYPE check). The fwd key must not
+         * stay then, or every resend would be taken for a duplicate. */
         int xadd_failed = r[3]->type == VALKEY_REPLY_ARRAY && r[3]->elements == 2 &&
                           r[3]->element[1]->type == VALKEY_REPLY_ERROR;
         int set_done = xadd_failed && r[3]->element[0]->type == VALKEY_REPLY_STATUS;
-        if (xadd_failed) logmsg("upstream XADD of %s failed: %s", mid, r[3]->element[1]->str);
+        if (xadd_failed) logmsg("%s XADD of %s failed: %s", what, mid, r[3]->element[1]->str);
         for (int i = 0; i < 4; i++) freeReplyObject(r[i]);
-        if (aborted) continue; /* someone touched fwd:<mid>: re-check */
+        if (aborted) continue; /* someone touched the fwd key: re-check */
         if (set_done) {
-            valkeyReply *d = valkeyCommand(up, "DEL %s", dedup);
+            valkeyReply *d = valkeyCommand(dst, "DEL %s", fwd);
             if (!d) break;
             freeReplyObject(d);
         }
         rc = err || xadd_failed ? 0 : 1;
         break;
     }
-    free(newpath);
-    free(dedup);
+    free(fwd);
     free(inbox);
     return rc;
 }
 
-static void *uplink_main(void *arg) {
-    (void)arg;
-    char *outbox = key("outbox", NULL);
-    valkeyContext *lc = NULL, *up = NULL;
-    const char *from_id = "0"; /* first our own pending entries, then new ones */
+/* The two link directions share one loop: read `src_stream` on `*src`, forward
+ * each entry into the inbox of `*dst`, then XACK+XDEL it on `*src`.
+ *   uplink:   src = this server's outbox,       dst = the upstream
+ *   downlink: src = the upstream's down:<id>,   dst = this server */
+typedef struct {
+    const char *name;
+    const endpoint_t *src_ep, *dst_ep;
+    char *src_stream;
+} link_t;
+
+static void *link_main(void *arg) {
+    link_t *l = arg;
+    valkeyContext *src = NULL, *dst = NULL;
+    const char *from_id = "0"; /* our pending entries first, then new ones */
     long backoff = 100;
     while (!stopping) {
-        if (!lc) {
-            lc = connect_retry(&local_ep, "local");
-            if (!lc) break;
-            ensure_group(lc, outbox);
+        if (!src) {
+            src = connect_retry(l->src_ep, l->name);
+            if (!src) break;
+            ensure_group(src, l->src_stream);
             from_id = "0";
         }
-        if (!up) {
-            up = connect_retry(&up_ep, "upstream");
-            if (!up) break;
-            logmsg("connected to upstream");
+        if (!dst) {
+            dst = connect_retry(l->dst_ep, l->name);
+            if (!dst) break;
+            logmsg("%s connected", l->name);
             backoff = 100;
         }
-        valkeyReply *r = valkeyCommand(lc, "XREADGROUP GROUP router router COUNT 100 BLOCK %d STREAMS %s %s",
-                                       opt_block_ms, outbox, from_id);
+        valkeyReply *r = valkeyCommand(src, "XREADGROUP GROUP router router COUNT 100 BLOCK %d STREAMS %s %s",
+                                       opt_block_ms, l->src_stream, from_id);
         if (!r) {
-            logmsg("local: %s", lc->errstr);
-            valkeyFree(lc);
-            lc = NULL;
+            logmsg("%s: %s", l->name, src->errstr);
+            valkeyFree(src);
+            src = NULL;
             continue;
         }
         if (r->type == VALKEY_REPLY_ERROR) { /* e.g. NOGROUP after FLUSHALL */
-            logmsg("XREADGROUP outbox: %s", r->str);
+            logmsg("XREADGROUP %s: %s", l->src_stream, r->str);
             freeReplyObject(r);
             sleep_ms(1000);
-            ensure_group(lc, outbox);
+            ensure_group(src, l->src_stream);
             from_id = "0";
             continue;
         }
         entry_t *es;
         int n = parse_entries(r, &es);
         /* Alternate between our pending entries and new ones whenever a read
-         * comes back empty: entries can be left pending under the shared
-         * consumer name by a predecessor that stalled and exited after we
-         * started (it read them, then found router-lock gone). */
+         * comes back empty: a replaced predecessor may have left entries
+         * pending under the shared consumer name. */
         if (n == 0) from_id = strcmp(from_id, "0") ? "0" : ">";
         freeReplyObject(r);
         for (int i = 0; i < n && !stopping; i++) {
             if (es[i].nf < 0 || !entry_get(&es[i], "mid") || !entry_get(&es[i], "to")) {
                 /* deleted while pending, or not a message: nothing to forward */
-                if (es[i].nf >= 0 && !dead_letter(lc, outbox, &es[i], "malformed")) {
-                    valkeyFree(lc);
-                    lc = NULL;
-                    break;
-                }
-                if (es[i].nf < 0 && !ack_del(lc, outbox, es[i].id)) {
-                    valkeyFree(lc);
-                    lc = NULL;
+                int ok = es[i].nf < 0 ? ack_del(src, l->src_stream, es[i].id)
+                                      : dead_letter(src, l->src_stream, &es[i], "malformed");
+                if (!ok) {
+                    valkeyFree(src);
+                    src = NULL;
                     break;
                 }
                 continue;
             }
-            int rc = send_upstream(up, &es[i]);
+            int rc = forward(dst, l->name, &es[i]);
             if (rc == -1) {
-                logmsg("upstream: %s; retrying", up->errstr);
-                valkeyFree(up);
-                up = NULL;
+                logmsg("%s: %s; retrying", l->name, dst->errstr);
+                valkeyFree(dst);
+                dst = NULL;
                 from_id = "0";
                 break;
             }
-            if (rc == 0) { /* refused (e.g. OOM upstream): keep pending, retry from PEL */
+            if (rc == 0) { /* refused, or the far inbox is full: keep pending, retry in order */
                 from_id = "0";
                 sleep_ms(backoff);
                 if (backoff < 5000) backoff *= 2;
                 break;
             }
             backoff = 100;
-            if (!ack_del(lc, outbox, es[i].id)) { /* stays pending; the resend is a duplicate upstream */
-                valkeyFree(lc);
-                lc = NULL;
+            if (!ack_del(src, l->src_stream, es[i].id)) { /* stays pending; the resend is a duplicate */
+                valkeyFree(src);
+                src = NULL;
                 break;
             }
         }
         for (int i = 0; i < n; i++) entry_free(&es[i]);
         free(es);
     }
-    if (lc) valkeyFree(lc);
-    if (up) valkeyFree(up);
-    free(outbox);
+    if (src) valkeyFree(src);
+    if (dst) valkeyFree(dst);
     return NULL;
 }
 
-/* ---- inbox: route entries forwarded by downstream routers ---- */
+/* ---- inbox: route every message this server does not deliver directly ---- */
 
 /* Returns 1 routed, 0 not done (retry), -1 connection lost, -2 router-lock lost. */
 static int route_entry(valkeyContext *c, const entry_t *e) {
-    char *inbox = key("inbox", NULL), *dead = key("dead", NULL), *outbox = key("outbox", NULL);
-    char *lock = key("router-lock", NULL), *wake = key("wake", NULL);
     const char *to = entry_get(e, "to");
+    const char *mid = entry_get(e, "mid");
     const char *path = entry_get(e, "path");
     const char *hops = entry_get(e, "hops");
-    char *sub = key("sub:", to ? to : ""), *lease = key("lease:", to ? to : ""), *mbox = key("mbox:", to ? to : "");
-    char *target = NULL;
     const char *reason = NULL;
-    if (!to || !entry_get(e, "mid"))
+    char *child = NULL;
+    int cls = R_INVALID;
+    if (!to || !mid)
         reason = "malformed";
     else if (path && path_contains(path, opt_id))
         reason = "loop";
     else if (hops && atoi(hops) > opt_max_hops)
         reason = "hops";
+    else if ((cls = classify(to, &child)) == R_INVALID)
+        reason = "invalid";
+    else if (cls == R_UP && !has_upstream())
+        reason = "noroute";
+
+    char *inbox = key("inbox", NULL), *dead = key("dead", NULL), *outbox = key("outbox", NULL);
+    char *lock = key("router-lock", NULL), *wake = key("wake", NULL);
+    char *sub = key("sub:", to ? to : ""), *lease = key("lease:", to ? to : ""), *mbox = key("mbox:", to ? to : "");
+    char *childk = key("child:", child ? child : ""), *down = key("down:", child ? child : "");
+    const char *link = cls == R_UP ? outbox : cls == R_DOWN ? down : mbox;
     int rc = -1;
     /* Fencing: router-lock is watched and must still hold our token at EXEC,
      * so a router whose lease lapsed (stalled, then replaced) cannot route an
      * entry its successor routes too. Our own renewals abort the EXEC now and
      * then; the entry is simply retried. */
-    valkeyAppendCommand(c, "WATCH %s %s %s", sub, lease, lock);
+    valkeyAppendCommand(c, "WATCH %s %s %s %s", sub, lease, lock, childk);
     valkeyAppendCommand(c, "EXISTS %s", sub);
     valkeyAppendCommand(c, "EXISTS %s", lease);
     valkeyAppendCommand(c, "GET %s", lock);
-    valkeyAppendCommand(c, "TYPE %s", mbox);
-    valkeyAppendCommand(c, "TYPE %s", outbox);
+    valkeyAppendCommand(c, "EXISTS %s", childk);
+    valkeyAppendCommand(c, "TYPE %s", link);
     valkeyAppendCommand(c, "TYPE %s", dead);
-    valkeyReply *q[7] = {0};
-    for (int i = 0; i < 7; i++)
+    valkeyAppendCommand(c, "XLEN %s", link);
+    enum { NQ = 8 };
+    valkeyReply *q[NQ] = {0};
+    for (int i = 0; i < NQ; i++)
         if (valkeyGetReply(c, (void **)&q[i]) != VALKEY_OK) {
-            for (int j = 0; j < 7; j++)
+            for (int j = 0; j < NQ; j++)
                 if (q[j]) freeReplyObject(q[j]);
             goto out;
         }
-    int sane = q[1]->type == VALKEY_REPLY_INTEGER && q[2]->type == VALKEY_REPLY_INTEGER;
+    int sane = q[1]->type == VALKEY_REPLY_INTEGER && q[2]->type == VALKEY_REPLY_INTEGER &&
+               q[4]->type == VALKEY_REPLY_INTEGER;
     int local = sane && q[1]->integer == 1, leased = sane && q[2]->integer == 1;
+    int child_known = sane && q[4]->integer == 1;
     /* Another router's token: we were replaced. No token at all: the lease
      * lapsed (e.g. the server restarted from an AOF after the key's expiry
      * time) and our lock thread has not re-acquired it yet: wait for it. */
     int fenced = q[3]->type == VALKEY_REPLY_STRING && strcmp(q[3]->str, lock_token) != 0;
     int unlocked = q[3]->type != VALKEY_REPLY_STRING;
-    int mbox_ok = is_stream_or_none(q[4]), outbox_ok = is_stream_or_none(q[5]), dead_ok = is_stream_or_none(q[6]);
+    int link_ok = is_stream_or_none(q[5]), dead_ok = is_stream_or_none(q[6]);
+    int full = q[7]->type == VALKEY_REPLY_INTEGER && q[7]->integer >= opt_link_max;
     if (!sane) logmsg("unexpected EXISTS reply while routing %s", e->id);
-    for (int j = 0; j < 7; j++) freeReplyObject(q[j]);
+    for (int j = 0; j < NQ; j++) freeReplyObject(q[j]);
     if (!sane || fenced || unlocked || !dead_ok) {
         freeReplyObject(valkeyCommand(c, "UNWATCH"));
         if (!dead_ok) logmsg("%s is not a stream: cannot route %s, keeping it pending", dead, e->id);
@@ -542,28 +633,47 @@ static int route_entry(valkeyContext *c, const entry_t *e) {
         rc = fenced ? -2 : 0;
         goto out;
     }
-    if (!reason && !local && !up_ep.host && !up_ep.sock) reason = "noroute";
-    if (!reason && local && !mbox_ok) reason = "wrongtype";
-    if (!reason && !local && !outbox_ok) reason = "wrongtype";
+    if (!reason && cls == R_LOCAL && !local) reason = "unknown";
+    if (!reason && cls == R_DOWN && !child_known) reason = "noroute";
+    if (!reason && !link_ok) reason = "wrongtype";
+    /* A full link (an unreachable child or upstream) must not take this server
+     * down under noeviction: refuse, and tell the sender. */
+    if (!reason && cls != R_LOCAL && full) reason = "linkfull";
 
-    target = reason ? dead : local ? mbox : outbox;
-    const char *extra[] = {"reason", reason, "at", opt_id};
+    const char *target = reason ? dead : link;
+    char hopsbuf[16];
+    char *newpath = NULL;
     argv_t xa = {0};
-    build_xadd(&xa, target, e, extra, reason ? 4 : 0);
+    if (reason) {
+        const char *extra[] = {"reason", reason, "at", opt_id};
+        build_xadd(&xa, target, e, extra, 4);
+    } else if (cls == R_LOCAL) {
+        build_xadd(&xa, target, e, NULL, 0);
+    } else {
+        /* Into a link stream: record this router in the path. */
+        size_t plen = (path ? strlen(path) : 0) + strlen(opt_id) + 2;
+        newpath = xcheck(malloc(plen));
+        snprintf(newpath, plen, "%s%s%s", path && *path ? path : "", path && *path ? "," : "", opt_id);
+        snprintf(hopsbuf, sizeof(hopsbuf), "%d", (hops ? atoi(hops) : 0) + 1);
+        const char *extra[] = {"path", newpath, "hops", hopsbuf};
+        build_xadd(&xa, target, e, extra, 4);
+    }
     int queued = 0;
     valkeyAppendCommand(c, "MULTI");
     valkeyAppendCommandArgv(c, xa.argc, xa.argv, xa.len);
     queued++;
-    int with_wake = !reason && local && !leased;
+    int with_wake = !reason && cls == R_LOCAL && !leased;
     if (with_wake) {
         valkeyAppendCommand(c, "XADD %s * addr %s", wake, to);
         queued++;
     }
+    if (reason && strcmp(reason, "malformed")) queued += queue_bounce(c, e, reason);
     valkeyAppendCommand(c, "XACK %s router %s", inbox, e->id);
     valkeyAppendCommand(c, "XDEL %s %s", inbox, e->id);
     valkeyAppendCommand(c, "EXEC");
     queued += 2;
     av_free(&xa);
+    free(newpath);
     int io = 0, aborted = 0, failed = 0, write_failed = 0;
     for (int i = 0; i < queued + 2; i++) {
         valkeyReply *x = NULL;
@@ -602,13 +712,15 @@ static int route_entry(valkeyContext *c, const entry_t *e) {
         goto out;
     }
     if (failed) sleep_ms(1000);
-    if (reason && !aborted && !failed)
-        logmsg("dead-lettered %s (mid %s): %s", e->id, entry_get(e, "mid") ? entry_get(e, "mid") : "-", reason);
+    if (reason && !aborted && !failed) logmsg("dead-lettered %s (mid %s): %s", e->id, mid ? mid : "-", reason);
     rc = aborted || failed ? 0 : 1;
 out:
+    free(child);
     free(sub);
     free(lease);
     free(mbox);
+    free(childk);
+    free(down);
     free(inbox);
     free(dead);
     free(outbox);
@@ -647,10 +759,6 @@ static void *inbox_main(void *arg) {
         }
         entry_t *es;
         int n = parse_entries(r, &es);
-        /* Alternate between our pending entries and new ones whenever a read
-         * comes back empty: entries can be left pending under the shared
-         * consumer name by a predecessor that stalled and exited after we
-         * started (it read them, then found router-lock gone). */
         if (n == 0) from_id = strcmp(from_id, "0") ? "0" : ">";
         freeReplyObject(r);
         for (int i = 0; i < n; i++) {
@@ -714,14 +822,15 @@ static void on_signal(int sig) {
     (void)sig;
     stopping = 1;
 }
-
 static void usage(void) {
     fprintf(stderr,
             "usage: valkey-router --id NAME [--socket PATH | --host H --port P] [--user U] [--pass-file F]\n"
             "         [--upstream-host H --upstream-port P | --upstream-socket PATH]\n"
             "         [--upstream-user U] [--upstream-pass-file F]\n"
             "         [--prefix P] [--max-hops N] [--dedup-ttl MS] [--block MS] [--lock-ttl MS]\n"
-            "Without an upstream the server is a root: messages for unknown addresses are dead-lettered.\n");
+            "         [--link-max-len N]\n"
+            "NAME is the server's locator (root, root/site, ...). Without an upstream the server is a\n"
+            "root: messages for addresses outside its subtree are dead-lettered and bounced.\n");
     exit(2);
 }
 
@@ -746,9 +855,10 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--dedup-ttl")) opt_dedup_ttl = atoll(v);
         else if (!strcmp(a, "--block")) opt_block_ms = atoi(v);
         else if (!strcmp(a, "--lock-ttl")) opt_lock_ttl = atoll(v);
+        else if (!strcmp(a, "--link-max-len")) opt_link_max = atoll(v);
         else usage();
     }
-    if (!opt_id || !*opt_id || strchr(opt_id, ',')) usage();
+    if (!opt_id || !*opt_id || strchr(opt_id, ',') || opt_id[0] == '/' || opt_id[strlen(opt_id) - 1] == '/') usage();
     signal(SIGTERM, on_signal);
     signal(SIGINT, on_signal);
     signal(SIGPIPE, SIG_IGN);
@@ -775,13 +885,20 @@ int main(int argc, char **argv) {
     free(lock);
     logmsg("started (%s)", up_ep.host || up_ep.sock ? "with upstream" : "root");
 
-    pthread_t tl, ti, tu;
+    pthread_t tl, ti, tu, td;
     pthread_create(&tl, NULL, lock_main, lc);
     pthread_create(&ti, NULL, inbox_main, NULL);
-    int has_up = up_ep.host || up_ep.sock;
-    if (has_up) pthread_create(&tu, NULL, uplink_main, NULL);
+    link_t up = {"uplink", &local_ep, &up_ep, key("outbox", NULL)};
+    link_t down = {"downlink", &up_ep, &local_ep, key("down:", opt_id)};
+    if (has_upstream()) {
+        pthread_create(&tu, NULL, link_main, &up);
+        pthread_create(&td, NULL, link_main, &down);
+    }
     pthread_join(ti, NULL);
-    if (has_up) pthread_join(tu, NULL);
+    if (has_upstream()) {
+        pthread_join(tu, NULL);
+        pthread_join(td, NULL);
+    }
     valkeyContext *rc = connect_ep(&local_ep, "local (unlock)");
     if (rc) {
         char *lk = key("router-lock", NULL);
