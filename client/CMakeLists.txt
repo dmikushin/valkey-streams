@@ -75,3 +75,13 @@ ExternalProject_Add(
 install(CODE "execute_process(COMMAND \"${CMAKE_COMMAND}\" --install \"${CMAKE_CURRENT_BINARY_DIR}/libvalkey\"
                                       --prefix \"\${CMAKE_INSTALL_PREFIX}\" COMMAND_ERROR_IS_FATAL ANY)"
         COMPONENT "libvalkey")
+
+# mailbox-probe: end-to-end check of the mailbox usage (idempotent send, groups,
+# redelivery, leases, wake queue, long-poll latency), linked like an embedder
+# against the installable libvalkey built above.
+find_package(Threads REQUIRED)
+add_executable(mailbox-probe "${CMAKE_CURRENT_SOURCE_DIR}/examples/mailbox-probe.c")
+add_dependencies(mailbox-probe libvalkey_embedded)
+target_include_directories(mailbox-probe PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/deps/libvalkey/include")
+target_link_libraries(mailbox-probe PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/libvalkey/libvalkey.a" Threads::Threads)
+set_target_properties(mailbox-probe PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
