@@ -1,4 +1,4 @@
-tags {"check-rdb external:skip logreqres:skip"} {
+tags {"check-rdb external:skip"} {
     test {Check old valid RDB} {
         catch {
             exec $::VALKEY_CHECK_RDB_BIN tests/assets/encodings.rdb
@@ -60,7 +60,7 @@ tags {"check-rdb external:skip logreqres:skip"} {
     }
 }
 
-tags {"check-rdb network external:skip logreqres:skip"} {
+tags {"check-rdb network external:skip"} {
     start_server {} {
         foreach mode {lz4 zstd} {
             test "valkey-check-rdb validates the contents of a [string toupper $mode]-compressed RDB" {
@@ -274,7 +274,7 @@ tags {"check-rdb network external:skip logreqres:skip"} {
     }
 }
 
-tags {"check-rdb network external:skip logreqres:skip"} {
+tags {"check-rdb network external:skip"} {
     start_server {overrides {save "" rdbchecksum no}} {
         test "valkey-check-rdb accepts compressed RDBs created with rdbchecksum no" {
             r flushall

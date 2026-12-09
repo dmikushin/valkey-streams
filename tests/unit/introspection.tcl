@@ -389,9 +389,9 @@ start_server {tags {"introspection"}} {
     # Test CLIENT LIST with NOT-FLAGS filter
     test {CLIENT LIST with NOT-FLAGS filter} {
         set c1 [valkey_client]
-        $c1 client no-evict on
-        set cl [r client list not-flags e not-flags N]
-        assert_match "*flags=e*" $cl
+        $c1 multi
+        set cl [r client list not-flags x not-flags N]
+        assert_match "*flags=x*" $cl
         assert_no_match "*flags=N*" $cl
         catch {$c1 close}
     }
@@ -546,7 +546,7 @@ start_server {tags {"introspection"}} {
         # Create a client and set its name
         set c1 [valkey_client]
         $c1 client setname "killme-not-flags"
-        $c1 client no-evict on
+        $c1 multi
 
         # Kill the client by not-flag
         r client kill not-flags N not-flags N
@@ -676,8 +676,8 @@ start_server {tags {"introspection"}} {
         }
         r xadd mylist 1-1 f a
         set input5 $input4
-        # The XREAD reply: the stream name and one entry, a map in RESP3.
-        set output5 [expr {$output4 + ($::force_resp3 ? 51 : 55)}]
+        # The XREAD reply: the stream name and one entry.
+        set output5 [expr {$output4 + 55}]
         set cmd5 [expr $cmd4 + 1]
         wait_for_condition 5 100 {
             [list $input5 $output5 $cmd5] eq [get_client_tot_in_out_cmds $rd_id]
@@ -776,8 +776,6 @@ start_server {tags {"introspection"}} {
     }
 
     test {CLIENT command unhappy path coverage} {
-        assert_error "ERR*syntax*" {r client no-evict wrongInput}
-
         assert_error "ERR*No such*" {r client kill 000.123.321.567:0000}
         assert_error "ERR*No such*" {r client kill 127.0.0.1:}
     }
@@ -925,8 +923,6 @@ start_server {tags {"introspection"}} {
             logfile
             dir
             socket-mark-id
-            req-res-logfile
-            client-default-resp
             forkless-infrastructure-enabled
         }
 
@@ -1042,23 +1038,23 @@ start_server {tags {"introspection"}} {
     }
 
     test {CONFIG SET rollback on set error} {
-        # This test passes an invalid percent value to maxmemory-clients which should cause an
+        # This test passes an out of range value to maxmemory-samples which should cause an
         # input verification failure during the "set" phase before trying to apply the
         # configuration. We want to make sure the correct failure happens and everything
         # is rolled back.
         # backup maxmemory config
         set mm_backup [lindex [r config get maxmemory] 1]
-        set mmc_backup [lindex [r config get maxmemory-clients] 1]
+        set mms_backup [lindex [r config get maxmemory-samples] 1]
         set qbl_backup [lindex [r config get client-query-buffer-limit] 1]
         # Set some value to maxmemory
         assert_equal [r config set maxmemory 10000002] "OK"
         # Set another value to maxmemory together with another invalid config
-        assert_error "ERR CONFIG SET failed (possibly related to argument 'maxmemory-clients') - percentage argument must be less or equal to 100" {
-            r config set maxmemory 10000001 maxmemory-clients 200% client-query-buffer-limit invalid
+        assert_error "ERR CONFIG SET failed (possibly related to argument 'maxmemory-samples') - argument must be between 1 and 64 inclusive" {
+            r config set maxmemory 10000001 maxmemory-samples 65 client-query-buffer-limit invalid
         }
         # Validate we rolled back to original values
         assert_equal [lindex [r config get maxmemory] 1] 10000002
-        assert_equal [lindex [r config get maxmemory-clients] 1] $mmc_backup
+        assert_equal [lindex [r config get maxmemory-samples] 1] $mms_backup
         assert_equal [lindex [r config get client-query-buffer-limit] 1] $qbl_backup
         # Make sure we revert back to the previous maxmemory
         assert_equal [r config set maxmemory $mm_backup] "OK"
@@ -1153,7 +1149,7 @@ start_server {tags {"introspection"}} {
         assert {[dict exists $res server-cpulist] && [dict exists $res server_cpulist]}
 
         # Verify pattern found multiple maxmemory* configs
-        assert {[dict exists $res maxmemory] && [dict exists $res maxmemory-samples] && [dict exists $res maxmemory-clients]}
+        assert {[dict exists $res maxmemory] && [dict exists $res maxmemory-samples] && [dict exists $res maxmemory-policy]}
 
         # Verify we also got the explicit config
         assert {[dict exists $res bind]}
@@ -1504,13 +1500,11 @@ test {CONFIG REWRITE handles alias config properly} {
 test {CONFIG REWRITE handles large unsigned memory config values} {
     start_server {tags {"introspection"}} {
         r config set maxmemory 9223372036854775808
-        r config set maxmemory-clients 100%
 
         r config rewrite
         restart_server 0 true false
 
         assert_equal [lindex [r config get maxmemory] 1] 9223372036854775808
-        assert_equal [lindex [r config get maxmemory-clients] 1] 100%
     }
 } {} {external:skip}
 

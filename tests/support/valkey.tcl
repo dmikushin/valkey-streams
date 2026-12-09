@@ -27,8 +27,6 @@
 
 package provide valkey 0.1
 
-source [file join [file dirname [info script]] "response_transformers.tcl"]
-
 namespace eval valkey {}
 set ::valkey::id 0
 array set ::valkey::fd {}
@@ -42,11 +40,6 @@ array set ::valkey::tls {}
 array set ::valkey::callback {}
 array set ::valkey::state {} ;# State in non-blocking reply reading
 array set ::valkey::statestack {} ;# Stack of states, for nested mbulks
-array set ::valkey::curr_argv {} ;# Remember the current argv, to be used in response_transformers.tcl
-array set ::valkey::testing_resp3 {} ;# Indicating if the current client is using RESP3 (only if the test is trying to test RESP3 specific behavior. It won't be on in case of force_resp3)
-
-set ::force_resp3 0
-set ::log_req_res 0
 
 proc valkey {{server 127.0.0.1} {port 6379} {defer 0} {tls 0} {tlsoptions {}} {readraw 0}} {
     if {$tls} {
@@ -68,8 +61,6 @@ proc valkey {{server 127.0.0.1} {port 6379} {defer 0} {tls 0} {tlsoptions {}} {r
     set ::valkey::deferred($id) $defer
     set ::valkey::readraw($id) $readraw
     set ::valkey::reconnect($id) 0
-    set ::valkey::curr_argv($id) 0
-    set ::valkey::testing_resp3($id) 0
     set ::valkey::tls($id) $tls
     ::valkey::valkey_reset_state $id
     interp alias {} ::valkey::valkeyHandle$id {} ::valkey::__dispatch__ $id
@@ -131,20 +122,6 @@ proc ::valkey::__dispatch__raw__ {id method argv} {
         set fd $::valkey::fd($id)
     }
 
-    # Transform HELLO 2 to HELLO 3 if force_resp3
-    # All set the connection var testing_resp3 in case of HELLO 3
-    if {[llength $argv] > 0 && [string compare -nocase $method "HELLO"] == 0} {
-        if {[lindex $argv 0] == 3} {
-            set ::valkey::testing_resp3($id) 1
-        } else {
-            set ::valkey::testing_resp3($id) 0
-            if {$::force_resp3} {
-                # If we are in force_resp3 we run HELLO 3 instead of HELLO 2
-                lset argv 0 3
-            }
-        }
-    }
-
     set blocking $::valkey::blocking($id)
     set deferred $::valkey::deferred($id)
     if {$blocking == 0} {
@@ -168,7 +145,6 @@ proc ::valkey::__dispatch__raw__ {id method argv} {
             return -code error "I/O error reading reply"
         }
 
-        set ::valkey::curr_argv($id) [concat $method $argv]
         if {!$deferred} {
             if {$blocking} {
                 ::valkey::valkey_read_reply $id $fd
@@ -223,8 +199,6 @@ proc ::valkey::__method__close {id fd} {
     catch {unset ::valkey::state($id)}
     catch {unset ::valkey::statestack($id)}
     catch {unset ::valkey::callback($id)}
-    catch {unset ::valkey::curr_argv($id)}
-    catch {unset ::valkey::testing_resp3($id)}
     catch {interp alias {} ::valkey::valkeyHandle$id {}}
 }
 
@@ -323,14 +297,7 @@ proc ::valkey::valkey_read_bool fd {
 
 proc ::valkey::valkey_read_double {id fd} {
     set v [valkey_read_line $fd]
-    # unlike many other DTs, there is a textual difference between double and a string with the same value,
-    # so we need to transform to double if we are testing RESP3 (i.e. some tests check that a
-    # double reply is "1.0" and not "1")
-    if {[should_transform_to_resp2 $id]} {
-        return $v
-    } else {
-        return [expr {double($v)}]
-    }
+    return [expr {double($v)}]
 }
 
 proc ::valkey::valkey_read_verbatim_str fd {
@@ -378,8 +345,7 @@ proc ::valkey::valkey_read_reply_logic {id fd} {
 }
 
 proc ::valkey::valkey_read_reply {id fd} {
-    set response [valkey_read_reply_logic $id $fd]
-    ::response_transformers::transform_response_if_needed $id $::valkey::curr_argv($id) $response
+    valkey_read_reply_logic $id $fd
 }
 
 proc ::valkey::valkey_reset_state id {
@@ -457,9 +423,4 @@ proc ::valkey::valkey_readable {fd id} {
             }
         }
     }
-}
-
-# when forcing resp3 some tests that rely on resp2 can fail, so we have to translate the resp3 response to resp2
-proc ::valkey::should_transform_to_resp2 {id} {
-    return [expr {$::force_resp3 && !$::valkey::testing_resp3($id)}]
 }

@@ -156,12 +156,6 @@ typedef struct serverObject dbEntry; // Explicitly a key/value pair
 #define CONFIG_ACTIVE_DEFRAG_DEFAULT 1
 #endif
 
-/* Bucket sizes for client eviction pools. Each bucket stores clients with
- * memory usage of up to twice the size of the bucket below it. */
-#define CLIENT_MEM_USAGE_BUCKET_MIN_LOG 15 /* Bucket sizes start at up to 32KB (2^15) */
-#define CLIENT_MEM_USAGE_BUCKET_MAX_LOG 33 /* Bucket for largest clients: sizes above 4GB (2^32) */
-#define CLIENT_MEM_USAGE_BUCKETS (1 + CLIENT_MEM_USAGE_BUCKET_MAX_LOG - CLIENT_MEM_USAGE_BUCKET_MIN_LOG)
-
 /* Children process will exit with this status code to signal that the
  * process terminated without an error: this is useful in order to kill
  * a saving child (RDB or AOF one), without triggering in the parent the
@@ -738,35 +732,6 @@ typedef struct user {
                                                       -2, ... and so forth. */
 #define CLIENT_ID_CACHED_RESPONSE (UINT64_MAX - 1) /* Client for cached response, see createCachedResponseClient. */
 
-typedef struct {
-    list *clients;
-    size_t mem_usage_sum;
-} clientMemUsageBucket;
-
-#ifdef LOG_REQ_RES
-/* Structure used to log client's requests and their
- * responses (see logreqres.c) */
-typedef struct {
-    /* General */
-    int argv_logged; /* 1 if the command was logged */
-    /* Vars for log buffer */
-    unsigned char *buf; /* Buffer holding the data (request and response) */
-    size_t used;
-    size_t capacity;
-    /* Vars for offsets within the client's reply */
-    struct {
-        /* General */
-        int saved; /* 1 if we already saved the offset (first time we call addReply*) */
-        /* Offset within the static reply buffer */
-        size_t bufpos;
-        /* Offset within the reply block list */
-        struct {
-            int index;
-            size_t used;
-        } last_node;
-    } offset;
-} clientReqResInfo;
-#endif
 
 typedef struct ClientFlags {
     uint64_t multi : 1;                    /* This client is in a MULTI context */
@@ -788,9 +753,7 @@ typedef struct ClientFlags {
     uint64_t protocol_error : 1;           /* Protocol error chatting with it. */
     uint64_t close_after_command : 1;      /* Close after executing commands and writing entire reply. */
     uint64_t deny_blocking : 1;            /* Indicate that the client should not be blocked. */
-    uint64_t no_evict : 1;                 /* This client is protected against client memory eviction. */
     uint64_t reexecuting_command : 1;      /* The client is re-executing the command. */
-    uint64_t processing_command : 1;       /* The client is inside processCommandAndResetClient(). */
     uint64_t authenticated : 1;            /* Indicate a client has successfully authenticated */
     uint64_t ever_authenticated : 1;       /* Indicate a client was ever successfully authenticated during it's lifetime */
     uint64_t fake : 1;                     /* This is a fake client without a real connection. */
@@ -872,11 +835,6 @@ typedef struct client {
     };
     uint16_t write_flags;                 /* Client Write flags - used to communicate the client write state. */
     uint8_t resp;                         /* RESP protocol version. Can be 2 or 3. */
-    /* In updateClientMemoryUsage() we track the memory usage of
-     * each client and add it to the sum of all the clients of a given type,
-     * however we need to remember what was the old contribution of each
-     * client, and in which category the client was, in order to remove it
-     * before adding it the new value. */
     /* Statistics and metrics */
     unsigned long long net_input_bytes;           /* Total network input bytes read from this client. */
     unsigned long long net_output_bytes;          /* Total network output bytes sent to this client. */
@@ -886,13 +844,10 @@ typedef struct client {
     int nwritten;                                 /* Number of bytes of the last write. */
     int nread;                                    /* Number of bytes of the last read. */
     int read_flags;                               /* Client Read flags - used to communicate the client read state. */
-    listNode *mem_usage_bucket_node;
-    clientMemUsageBucket *mem_usage_bucket;
-    /* In updateClientMemoryUsage() we track the memory usage of
-     * each client and add it to the sum of all the clients of a given type,
-     * however we need to remember what was the old contribution of each
-     * client, and in which category the client was, in order to remove it
-     * before adding it the new value. */
+    /* In updateClientMemoryUsage() we track the memory usage of each client
+     * and add it to the sum of all clients; we need to remember the old
+     * contribution of each client in order to remove it before adding the
+     * new value. */
     size_t last_memory_usage;
     /* Fields after this point are less frequently used */
     listNode *client_list_node;        /* list node in client list */
@@ -906,9 +861,6 @@ typedef struct client {
     sds peerid;                              /* Cached peer ID. */
     sds sockname;                            /* Cached connection target address. */
     time_t ctime;                            /* Client creation time. */
-#ifdef LOG_REQ_RES
-    clientReqResInfo reqres;
-#endif
 } client;
 
 /* ACL information */
@@ -1167,14 +1119,6 @@ struct valkeyServer {
     client *current_client;                /* The client that triggered the command execution (External or AOF). */
     client *executing_client;              /* The client executing the current command. */
 
-#ifdef LOG_REQ_RES
-    char *req_res_logfile; /* Path of log file for logging all requests and their replies. If NULL, no logging will be
-                              performed */
-    unsigned int client_default_resp;
-#endif
-
-    /* Stuff for client mem eviction */
-    clientMemUsageBucket *client_mem_usage_buckets;
 
     rax *clients_timeout_table; /* Radix tree for blocked clients timeouts. */
     int execution_nesting;      /* Execution nesting level.
@@ -1209,7 +1153,6 @@ struct valkeyServer {
     long long stat_expired_time_cap_reached_count;         /* Early expire cycle stops.*/
     long long stat_expire_cycle_time_used;                 /* Cumulative microseconds used. */
     long long stat_evictedkeys;                            /* Number of evicted keys (maxmemory) */
-    long long stat_evictedclients;                         /* Number of evicted clients */
     long long stat_total_eviction_exceeded_time;           /* Total time over the memory limit, unit us */
     monotime stat_last_eviction_exceeded_time;             /* Timestamp of current eviction start, unit us */
     long long stat_keyspace_hits;                          /* Number of successful lookups of keys */
@@ -1411,7 +1354,6 @@ struct valkeyServer {
     anetSubnet *priority_subnets_array;         /* Compiled priority subnets array */
     int priority_subnets_count;                 /* Count of compiled priority subnets */
     unsigned long long maxmemory;               /* Max number of memory bytes to use */
-    ssize_t maxmemory_clients;                  /* Memory limit for total client buffers */
     int maxmemory_policy;                       /* Policy for key eviction */
     int maxmemory_samples;                      /* Precision of random sampling */
     int maxmemory_eviction_tenacity;            /* Aggressiveness of eviction processing */
@@ -1587,38 +1529,6 @@ typedef struct {
     } fk;
 } keySpec;
 
-#ifdef LOG_REQ_RES
-
-/* Must be synced with generate-command-code.py */
-typedef enum {
-    JSON_TYPE_STRING,
-    JSON_TYPE_INTEGER,
-    JSON_TYPE_BOOLEAN,
-    JSON_TYPE_OBJECT,
-    JSON_TYPE_ARRAY,
-} jsonType;
-
-typedef struct jsonObjectElement {
-    jsonType type;
-    const char *key;
-    union {
-        const char *string;
-        long long integer;
-        int boolean;
-        struct jsonObject *object;
-        struct {
-            struct jsonObject **objects;
-            int length;
-        } array;
-    } value;
-} jsonObjectElement;
-
-typedef struct jsonObject {
-    struct jsonObjectElement *elements;
-    int length;
-} jsonObject;
-
-#endif
 
 typedef struct {
     const char *since;
@@ -1741,10 +1651,6 @@ struct serverCommand {
     struct serverCommand *subcommands;
     /* Array of arguments (may be NULL) */
     struct serverCommandArg *args;
-#ifdef LOG_REQ_RES
-    /* Reply schema */
-    struct jsonObject *reply_schema;
-#endif
 
     /* Runtime populated data */
     long long microseconds, calls, rejected_calls, failed_calls;
@@ -1932,7 +1838,6 @@ int freeClientsInAsyncFreeQueue(void);
 int closeClientOnOutputBufferLimitReached(client *c, int async);
 int getClientTypeByName(char *name);
 char *getClientTypeName(int client_class);
-void evictClients(void);
 int listenToPort(connListener *fds);
 void processEventsWhileBlocked(void);
 void whileBlockedCron(void);
@@ -1941,8 +1846,6 @@ void blockingOperationEnds(void);
 int handleClientsWithPendingWrites(void);
 void adjustThreadedIOIfNeeded(void);
 int clientHasPendingReplies(client *c);
-int updateClientMemUsageAndBucket(client *c);
-void removeClientFromMemUsageBucket(client *c, int allow_eviction);
 void unlinkClient(client *c);
 void removeFromServerClientList(client *c);
 int writeToClient(client *c);
@@ -1961,11 +1864,6 @@ int canParseCommand(client *c);
 void releaseReplyReferences(client *c);
 void resetLastWrittenBuf(client *c);
 
-/* logreqres.c - logging of requests and responses */
-void reqresReset(client *c, int free_buf);
-void reqresSaveClientReplyOffset(client *c);
-size_t reqresAppendRequest(client *c);
-size_t reqresAppendResponse(client *c);
 
 #ifdef __GNUC__
 void addReplyErrorFormatEx(client *c, int flags, const char *fmt, ...) __attribute__((format(printf, 3, 4)));
@@ -2284,7 +2182,6 @@ unsigned long long dbSize(serverDb *db);
 /* Numeric Flags */
 #define INTEGER_CONFIG 0              /* No flags means a simple integer configuration */
 #define MEMORY_CONFIG (1 << 0)        /* Indicates if this value can be loaded as a memory value */
-#define PERCENT_CONFIG (1 << 1)       /* Indicates if this value can be loaded as a percent (and stored as a negative int) */
 #define OCTAL_CONFIG (1 << 2)         /* This value uses octal representation */
 #define UNSIGNED_CONFIG (1 << 3)      /* This value uses unsigned representation */
 
@@ -2315,8 +2212,6 @@ void initConfigValues(void);
 sds getConfigDebugInfo(void);
 int allowProtectedAction(int config, client *c);
 void updateSharedObjectsWithCompat(void);
-void initServerClientMemUsageBuckets(void);
-void freeServerClientMemUsageBuckets(void);
 
 
 /* db.c -- Keyspace access API */
@@ -2527,7 +2422,6 @@ void clientIDCommand(client *c);
 void clientInfoCommand(client *c);
 void clientListCommand(client *c);
 void clientKillCommand(client *c);
-void clientNoEvictCommand(client *c);
 void clientSetNameCommand(client *c);
 void clientGetNameCommand(client *c);
 void helloCommand(client *c);

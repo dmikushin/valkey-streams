@@ -264,12 +264,7 @@ client *createClient(connection *conn) {
     selectDb(c, 0);
     uint64_t client_id = atomic_fetch_add_explicit(&server.next_client_id, 1, memory_order_relaxed);
     c->id = client_id;
-#ifdef LOG_REQ_RES
-    reqresReset(c, 0);
-    c->resp = server.client_default_resp;
-#else
     c->resp = 2;
-#endif
     c->conn = conn;
     c->name = NULL;
     c->lib_name = NULL;
@@ -312,8 +307,6 @@ client *createClient(connection *conn) {
     c->nwritten = 0;
     c->last_memory_usage = 0;
     listInitNode(&c->clients_pending_write_node, c);
-    c->mem_usage_bucket = NULL;
-    c->mem_usage_bucket_node = NULL;
     if (conn) linkClient(c);
     c->net_input_bytes = 0;
     c->net_output_bytes = 0;
@@ -604,10 +597,6 @@ static void _addBulkStrRefToToList(client *c, const void *payload, size_t len) {
 
 void _addReplyToBufferOrList(client *c, const char *s, size_t len) {
     if (c->flag.close_after_reply) return;
-
-    /* We call it here because this function may affect the reply
-     * buffer offset (see function comment) */
-    reqresSaveClientReplyOffset(c);
 
     size_t reply_len = _addReplyToBuffer(c, s, len);
     if (len > reply_len) {
@@ -924,10 +913,6 @@ void *addReplyDeferredLen(client *c) {
      * ready to be sent, since we are sure that before returning to the
      * event loop setDeferredAggregateLen() will be called. */
     if (prepareClientToWrite(c) != C_OK) return NULL;
-
-    /* We call it here because this function conceptually affects the reply
-     * buffer offset (see function comment) */
-    reqresSaveClientReplyOffset(c);
 
     trimReplyUnusedTailSpace(c);
     listAddNodeTail(c->reply, NULL); /* NULL is our placeholder. */
@@ -1673,11 +1658,7 @@ void unlinkClient(client *c) {
 /* Clear the client state to resemble a newly connected client. */
 void clearClientConnectionState(client *c) {
     selectDb(c, 0);
-#ifdef LOG_REQ_RES
-    c->resp = server.client_default_resp;
-#else
     c->resp = 2;
-#endif
 
     clientSetDefaultAuth(c);
     discardTransaction(c);
@@ -1689,8 +1670,6 @@ void clearClientConnectionState(client *c) {
 
     /* Note: lib_name and lib_ver are not reset since they still
      * represent the client library behind the connection. */
-
-    c->flag.no_evict = 0;
 }
 
 /* Free the client structure and all the data associated with it.
@@ -1738,9 +1717,6 @@ int freeClient(client *c) {
 
     freeClientArgv(c);
     discardCommandQueue(c);
-#ifdef LOG_REQ_RES
-    reqresReset(c, 1);
-#endif
 
     /* Remove the contribution that this client gave to our
      * incrementally computed memory usage. */
@@ -1755,12 +1731,6 @@ int freeClient(client *c) {
      * handlers, and remove references of the client from different
      * places where active clients may be referenced. */
     unlinkClient(c);
-
-    /* Remove client from memory usage buckets */
-    if (c->mem_usage_bucket) {
-        c->mem_usage_bucket->mem_usage_sum -= c->last_memory_usage;
-        listDelNode(c->mem_usage_bucket->clients, c->mem_usage_bucket_node);
-    }
 
     /* Release other dynamically allocated client structure fields,
      * and finally release the client structure itself. */
@@ -1854,8 +1824,6 @@ void beforeNextClient(client *c) {
         freeClient(c);
         return;
     }
-
-    updateClientMemUsageAndBucket(c);
 }
 
 /* Free the clients marked as CLOSE_ASAP, return the number of clients
@@ -2388,8 +2356,6 @@ int postWriteToClient(client *c) {
             return C_ERR;
         }
     }
-    /* Update client's memory usage after writing.*/
-    updateClientMemUsageAndBucket(c);
     return C_OK;
 }
 
@@ -2595,9 +2561,6 @@ void resetClient(client *c) {
 
     /* Make sure the duration has been recorded to some command. */
     serverAssert(c->duration == 0);
-#ifdef LOG_REQ_RES
-    reqresReset(c, 1);
-#endif
 
     /* Clear the borrowed-argv flag: the argv array was only borrowed for the
      * duration of a single VM_CallArgv dispatch; after execution it no longer
@@ -2989,7 +2952,6 @@ void commandProcessed(client *c) {
     if (c->flag.blocked) return;
 
     c->flag.pending_command = 0;
-    reqresAppendResponse(c);
     resetClient(c);
 }
 
@@ -3005,26 +2967,11 @@ int processCommandAndResetClient(client *c) {
     int deadclient = 0;
     client *old_client = server.current_client;
     server.current_client = c;
-    /* Commands of blocked clients served after this command can evict clients. Mark this
-     * client so evictClients() skips it while it is still up the call stack. A client is
-     * never processed again while it is already processing a command. */
-    serverAssert(!c->flag.processing_command);
-    c->flag.processing_command = 1;
     if (processCommand(c) == C_OK) {
         commandProcessed(c);
-        /* Update the client's memory to include output buffer growth following the
-         * processed command. */
-        if (c->conn) updateClientMemUsageAndBucket(c);
-        c->flag.processing_command = 0;
     }
 
-    if (server.current_client == NULL) {
-        deadclient = 1;
-    } else {
-        /* processCommand() may return C_ERR with the client only scheduled for an
-         * async close, so clear the flag while it is still allocated. */
-        c->flag.processing_command = 0;
-    }
+    if (server.current_client == NULL) deadclient = 1;
     /*
      * Restore the old client, this is needed because we may get into this
      * code from processEventsWhileBlocked, which will cause to set the
@@ -3478,7 +3425,6 @@ sds catClientInfoString(sds s, client *client, int hide_user_data) {
     if (client->flag.unblocked) *p++ = 'u';
     if (client->flag.close_asap) *p++ = 'A';
     if (client->flag.unix_socket) *p++ = 'U';
-    if (client->flag.no_evict) *p++ = 'e';
     if (connIsPriority(client->conn)) *p++ = 'H';
     if (p == flags) *p++ = 'N';
     *p++ = '\0';
@@ -4024,9 +3970,6 @@ static int clientMatchesFlagFilter(client *c, sds flag_filter) {
         case 'U': /* client is connected via a Unix domain socket */
             if (!c->flag.unix_socket) return 0;
             break;
-        case 'e': /* client is excluded from the client eviction mechanism */
-            if (!c->flag.no_evict) return 0;
-            break;
         case 'H': /* High priority connection */
             if (!connIsPriority(c->conn)) return 0;
             break;
@@ -4034,7 +3977,7 @@ static int clientMatchesFlagFilter(client *c, sds flag_filter) {
             if (c->flag.multi || c->flag.blocked ||
                 c->flag.dirty_cas || c->flag.close_after_reply ||
                 c->flag.unblocked || c->flag.close_asap ||
-                c->flag.unix_socket || c->flag.no_evict ||
+                c->flag.unix_socket ||
                 connIsPriority(c->conn)) {
                 return 0;
             }
@@ -4117,8 +4060,6 @@ void clientHelpCommand(client *c) {
         "      Return connections made from the specified ip.",
         "SETNAME <name>",
         "    Assign the name <name> to the current connection.",
-        "NO-EVICT (ON|OFF)",
-        "    Protect current client connection from eviction.",
         "SETINFO <option> <value>",
         "    Set client meta attr. Options are:",
         "    * LIB-NAME: the client lib name.",
@@ -4162,22 +4103,6 @@ void clientListCommand(client *c) {
     if (!response) response = getAllClientsInfoString(0);
     addReplyVerbatim(c, response, sdslen(response), "txt");
     sdsfree(response);
-}
-
-void clientNoEvictCommand(client *c) {
-    /* CLIENT NO-EVICT ON|OFF */
-    if (!strcasecmp(objectGetVal(c->argv[2]), "on")) {
-        c->flag.no_evict = 1;
-        removeClientFromMemUsageBucket(c, 0);
-        addReply(c, shared.ok);
-    } else if (!strcasecmp(objectGetVal(c->argv[2]), "off")) {
-        c->flag.no_evict = 0;
-        updateClientMemUsageAndBucket(c);
-        addReply(c, shared.ok);
-    } else {
-        addReplyErrorObject(c, shared.syntaxerr);
-        return;
-    }
 }
 
 void clientKillCommand(client *c) {
@@ -4701,79 +4626,6 @@ void processEventsWhileBlocked(void) {
     serverAssert(ProcessingEventsWhileBlocked >= 0);
 
     server.cmd_time_snapshot = prev_cmd_time_snapshot;
-}
-
-/* Returns the actual client eviction limit based on current configuration or
- * 0 if no limit. */
-size_t getClientEvictionLimit(void) {
-    size_t maxmemory_clients_actual = SIZE_MAX;
-
-    /* Handle percentage of maxmemory*/
-    if (server.maxmemory_clients < 0 && server.maxmemory > 0) {
-        unsigned long long maxmemory_clients_bytes =
-            (unsigned long long)((double)server.maxmemory * -(double)server.maxmemory_clients / 100);
-        if (maxmemory_clients_bytes <= SIZE_MAX) maxmemory_clients_actual = maxmemory_clients_bytes;
-    } else if (server.maxmemory_clients > 0)
-        maxmemory_clients_actual = server.maxmemory_clients;
-    else
-        return 0;
-
-    /* Don't allow a too small maxmemory-clients to avoid cases where we can't communicate
-     * at all with the server because of bad configuration */
-    if (maxmemory_clients_actual < 1024 * 128) maxmemory_clients_actual = 1024 * 128;
-
-    return maxmemory_clients_actual;
-}
-
-void evictClients(void) {
-    if (!server.client_mem_usage_buckets) return;
-    /* Start eviction from topmost bucket (largest clients) */
-    int curr_bucket = CLIENT_MEM_USAGE_BUCKETS - 1;
-    listIter bucket_iter;
-    listRewind(server.client_mem_usage_buckets[curr_bucket].clients, &bucket_iter);
-    size_t client_eviction_limit = getClientEvictionLimit();
-    if (client_eviction_limit == 0) return;
-
-    /* Variable to track memory of clients marked for close but not yet freed */
-    size_t pending_freed = 0;
-
-    while (server.stat_clients_memory > client_eviction_limit + pending_freed) {
-        listNode *ln = listNext(&bucket_iter);
-        if (ln) {
-            client *c = ln->value;
-            if (c->flag.close_asap) {
-                /* Already scheduled to close. Count memory as freed and skip. */
-                pending_freed += c->last_memory_usage;
-                continue;
-            }
-            if (c->flag.processing_command && c != server.current_client) {
-                /* This client is further up the call stack and its caller still uses it, so it can't be
-                 * freed here. Count its memory as pending so others are not evicted in its place. */
-                pending_freed += c->last_memory_usage;
-                continue;
-            }
-            sds ci = catClientInfoString(sdsempty(), c, server.hide_user_data_from_log);
-            serverLog(LL_NOTICE, "Evicting client: %s", ci);
-            sdsfree(ci);
-            server.stat_evictedclients++;
-
-            if (freeClient(c) == 0) {
-                /* Client was only scheduled for asynchronous free (e.g. protected
-                 * or has pending IO) - its memory won't drop from the stats above
-                 * until that completes. Count it as freed here so we don't keep
-                 * evicting further clients while waiting for it. */
-                pending_freed += c->last_memory_usage;
-                continue;
-            }
-        } else {
-            curr_bucket--;
-            if (curr_bucket < 0) {
-                serverLog(LL_WARNING, "Over client maxmemory after evicting all evictable clients");
-                break;
-            }
-            listRewind(server.client_mem_usage_buckets[curr_bucket].clients, &bucket_iter);
-        }
-    }
 }
 
 void testOnlyUpdateClientArgv(client *c, int new_argc, robj **new_argv) {

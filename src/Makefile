@@ -417,14 +417,6 @@ QUIET_INSTALL = @printf '    %b %b\n' $(LINKCOLOR)INSTALL$(ENDCOLOR) $(BINCOLOR)
 QUIET_AR = @printf '    %b %b\n' $(CCCOLOR)ARCHIVE$(ENDCOLOR) $(BINCOLOR)$@$(ENDCOLOR) 1>&2;
 endif
 
-ifneq (, $(findstring LOG_REQ_RES, $(SERVER_CFLAGS)))
-	COMMANDS_DEF_FILENAME=commands_with_reply_schema
-	GEN_COMMANDS_FLAGS=--with-reply-schema
-else
-	COMMANDS_DEF_FILENAME=commands
-	GEN_COMMANDS_FLAGS=
-endif
-
 ENGINE_NAME=valkey
 SERVER_NAME=$(ENGINE_NAME)-server$(PROG_SUFFIX)
 ENGINE_SERVER_OBJ = \
@@ -461,7 +453,6 @@ ENGINE_SERVER_OBJ = \
     lazyfree.o \
     listpack.o \
     localtime.o \
-    logreqres.o \
     lrulfu.o \
     lzf_c.o \
     lzf_d.o \
@@ -630,8 +621,8 @@ DEP = $(ENGINE_SERVER_OBJ:%.o=%.d) $(ENGINE_CLI_OBJ:%.o=%.d)
 # The following files are checked in and don't normally need to be rebuilt. They
 # are built only if python is available and their prereqs are modified.
 ifneq (,$(PYTHON))
-$(COMMANDS_DEF_FILENAME).def: commands/*.json ../utils/generate-command-code.py
-	$(QUIET_GEN)$(PYTHON) ../utils/generate-command-code.py $(GEN_COMMANDS_FLAGS)
+commands.def: commands/*.json ../utils/generate-command-code.py
+	$(QUIET_GEN)$(PYTHON) ../utils/generate-command-code.py
 
 fmtargs.h: ../utils/generate-fmtargs.py
 	$(QUITE_GEN)sed '/Everything below this line/,$$d' $@ > $@.tmp
@@ -639,7 +630,7 @@ fmtargs.h: ../utils/generate-fmtargs.py
 	$(QUITE_GEN)mv $@.tmp $@
 endif
 
-commands.c: $(COMMANDS_DEF_FILENAME).def
+commands.c: commands.def
 
 clean:
 	rm -rf $(SERVER_NAME) $(ENGINE_CLI_NAME) $(ENGINE_CHECK_RDB_NAME) $(ENGINE_CHECK_AOF_NAME) $(ENGINE_UNIT_GTESTS) $(ENGINE_LIB_NAME) *.o *.gcda *.gcno *.gcov valkey.info lcov-html Makefile.dep *.so

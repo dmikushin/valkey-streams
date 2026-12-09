@@ -224,9 +224,6 @@ start_server {tags {"protocol network"}} {
     r readraw 1
 
     set nullres {*-1}
-    if {$::force_resp3} {
-        set nullres {_}
-    }
 
     test "raw protocol response" {
         r xread streams nonexisting_key 0
@@ -382,10 +379,10 @@ start_server {tags {"protocol hello"}} {
         assert_equal [dict get $reply proto] 3
 
         set reply [r HELLO 2]
-        assert_equal [dict get $reply proto] [expr $::force_resp3 ? 3 : 2]
+        assert_equal [dict get $reply proto] 2
 
         set reply [r HELLO]
-        assert_equal [dict get $reply proto] [expr $::force_resp3 ? 3 : 2]
+        assert_equal [dict get $reply proto] 2
     }
 
     test {HELLO and availability-zone} {

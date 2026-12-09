@@ -75,8 +75,6 @@ set ::singledb 0
 set ::ignoreencoding 0
 set ::ignoredigest 0
 set ::large_memory 0
-set ::log_req_res 0
-set ::force_resp3 0
 set ::solo_tests_count 0
 set ::debug_defrag 0
 set ::completed_tests 0
@@ -792,10 +790,6 @@ for {set j 0} {$j < [llength $argv]} {incr j} {
         lappend ::global_overrides $arg
         lappend ::global_overrides $arg2
         incr j 2
-    } elseif {$opt eq {--log-req-res}} {
-        set ::log_req_res 1
-    } elseif {$opt eq {--force-resp3}} {
-        set ::force_resp3 1
     } elseif {$opt eq {--skipfile}} {
         incr j
         set fp [open $arg r]

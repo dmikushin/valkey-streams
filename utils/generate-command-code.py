@@ -2,7 +2,6 @@
 import glob
 import json
 import os
-import argparse
 
 ARG_TYPES = {
     "string": "ARG_TYPE_STRING",
@@ -281,76 +280,6 @@ class Argument(object):
             f.write("};\n\n")
 
 
-def to_c_name(str):
-    return str.replace(":", "").replace(".", "_").replace("$", "_")\
-        .replace("^", "_").replace("*", "_").replace("-", "_") \
-        .replace("\\", "_").replace("+", "_")
-
-
-class ReplySchema(object):
-    def __init__(self, name, desc):
-        self.name = to_c_name(name)
-        self.schema = {}
-        if desc.get("type") == "object":
-            if desc.get("properties") and desc.get("additionalProperties") is None:
-                print("%s: Any object that has properties should have the additionalProperties field" % self.name)
-                exit(1)
-        elif desc.get("type") == "array":
-            if desc.get("items") and isinstance(desc["items"], list) and any([desc.get(k) is None for k in ["minItems", "maxItems"]]):
-                print("%s: Any array that has items should have the minItems and maxItems fields" % self.name)
-                exit(1)
-        for k, v in desc.items():
-            if isinstance(v, dict):
-                self.schema[k] = ReplySchema("%s_%s" % (self.name, k), v)
-            elif isinstance(v, list):
-                self.schema[k] = []
-                for i, subdesc in enumerate(v):
-                    self.schema[k].append(ReplySchema("%s_%s_%i" % (self.name, k,i), subdesc))
-            else:
-                self.schema[k] = v
-    
-    def write(self, f):
-        def struct_code(name, k, v):
-            if isinstance(v, ReplySchema):
-                t = "JSON_TYPE_OBJECT"
-                vstr = ".value.object=&%s" % name
-            elif isinstance(v, list):
-                t = "JSON_TYPE_ARRAY"
-                vstr = ".value.array={.objects=%s,.length=%d}" % (name, len(v))
-            elif isinstance(v, bool):
-                t = "JSON_TYPE_BOOLEAN"
-                vstr = ".value.boolean=%d" % int(v)
-            elif isinstance(v, str):
-                t = "JSON_TYPE_STRING"
-                vstr = ".value.string=\"%s\"" % v
-            elif isinstance(v, int):
-                t = "JSON_TYPE_INTEGER"
-                vstr = ".value.integer=%d" % v
-            
-            return "%s,%s,%s" % (t, json.dumps(k), vstr)
-
-        for k, v in self.schema.items():
-            if isinstance(v, ReplySchema):
-                v.write(f)
-            elif isinstance(v, list):
-                for i, schema in enumerate(v):
-                    schema.write(f)
-                name = to_c_name("%s_%s" % (self.name, k))
-                f.write("/* %s array reply schema */\n" % name)
-                f.write("struct jsonObject *%s[] = {\n" % name)
-                for i, schema in enumerate(v):
-                    f.write("&%s,\n" % schema.name)
-                f.write("};\n\n")
-            
-        f.write("/* %s reply schema */\n" % self.name)
-        f.write("struct jsonObjectElement %s_elements[] = {\n" % self.name)
-        for k, v in self.schema.items():
-            name = to_c_name("%s_%s" % (self.name, k))
-            f.write("{%s},\n" % struct_code(name, k, v))
-        f.write("};\n\n")
-        f.write("struct jsonObject %s = {%s_elements,.length=%d};\n\n" % (self.name, self.name, len(self.schema)))
-
-
 class Command(object):
     def __init__(self, name, desc):
         self.name = name.upper()
@@ -362,178 +291,9 @@ class Command(object):
         for arg_desc in self.desc.get("arguments", []):
             self.args.append(Argument(self.fullname(), arg_desc))
         verify_no_dup_names(self.fullname(), self.args)
-        self.reply_schema = None
-        if "reply_schema" in self.desc:
-            self.reply_schema = ReplySchema(self.reply_schema_name(), self.desc["reply_schema"])
-
-    def fullname(self):
-        return ("%s %s" % (self.parent_name, self.name)).replace("-", "_")
-
-    def struct_name(self):
-        return "%s_Arg" % (self.fullname().replace(" ", "_"))
-
-    def subarg_table_name(self):
-        assert self.subargs
-        return "%s_Subargs" % (self.fullname().replace(" ", "_"))
-
-    def struct_code(self):
-        """
-        Output example:
-        MAKE_ARG("expiration",ARG_TYPE_ONEOF,-1,NULL,NULL,NULL,CMD_ARG_OPTIONAL,5,NULL),.subargs=GETEX_expiration_Subargs
-        """
-
-        def _flags_code():
-            s = ""
-            if self.desc.get("optional", False):
-                s += "CMD_ARG_OPTIONAL|"
-            if self.desc.get("multiple", False):
-                s += "CMD_ARG_MULTIPLE|"
-            if self.desc.get("multiple_token", False):
-                assert self.desc.get("multiple", False)  # Sanity
-                s += "CMD_ARG_MULTIPLE_TOKEN|"
-            return s[:-1] if s else "CMD_ARG_NONE"
-
-        s = "MAKE_ARG(\"%s\",%s,%d,%s,%s,%s,%s,%d,%s)" % (
-            self.name,
-            ARG_TYPES[self.type],
-            self.desc.get("key_spec_index", -1),
-            get_optional_desc_string(self.desc, "token", force_uppercase=True),
-            get_optional_desc_string(self.desc, "summary"),
-            get_optional_desc_string(self.desc, "since"),
-            _flags_code(),
-            len(self.subargs),
-            get_optional_desc_string(self.desc, "deprecated_since"),
-        )
-        if "display" in self.desc:
-            s += ",.display_text=\"%s\"" % self.desc["display"].lower()
-        if self.subargs:
-            s += ",.subargs=%s" % self.subarg_table_name()
-
-        return s
-
-    def write_internal_structs(self, f):
-        if self.subargs:
-            for subarg in self.subargs:
-                subarg.write_internal_structs(f)
-
-            f.write("/* %s argument table */\n" % self.fullname())
-            f.write("struct COMMAND_ARG %s[] = {\n" % self.subarg_table_name())
-            for subarg in self.subargs:
-                f.write("{%s},\n" % subarg.struct_code())
-            f.write("};\n\n")
-
-
-def to_c_name(str):
-    return str.replace(":", "").replace(".", "_").replace("$", "_")\
-        .replace("^", "_").replace("*", "_").replace("-", "_") \
-        .replace("\\", "_").replace("+", "_")
-
-
-class ReplySchema(object):
-    def __init__(self, name, desc):
-        self.name = to_c_name(name)
-        self.schema = {}
-        if desc.get("type") == "object":
-            if desc.get("properties") and desc.get("additionalProperties") is None:
-                print("%s: Any object that has properties should have the additionalProperties field" % self.name)
-                exit(1)
-        elif desc.get("type") == "array":
-            if desc.get("items") and isinstance(desc["items"], list) and any([desc.get(k) is None for k in ["minItems", "maxItems"]]):
-                print("%s: Any array that has items should have the minItems and maxItems fields" % self.name)
-                exit(1)
-        for k, v in desc.items():
-            if isinstance(v, dict):
-                self.schema[k] = ReplySchema("%s_%s" % (self.name, k), v)
-            elif isinstance(v, list):
-                self.schema[k] = []
-                for i, subdesc in enumerate(v):
-                    self.schema[k].append(ReplySchema("%s_%s_%i" % (self.name, k,i), subdesc))
-            else:
-                self.schema[k] = v
-    
-    def write(self, f):
-        def struct_code(name, k, v):
-            if isinstance(v, ReplySchema):
-                t = "JSON_TYPE_OBJECT"
-                vstr = ".value.object=&%s" % name
-            elif isinstance(v, list):
-                t = "JSON_TYPE_ARRAY"
-                vstr = ".value.array={.objects=%s,.length=%d}" % (name, len(v))
-            elif isinstance(v, bool):
-                t = "JSON_TYPE_BOOLEAN"
-                vstr = ".value.boolean=%d" % int(v)
-            elif isinstance(v, str):
-                t = "JSON_TYPE_STRING"
-                vstr = ".value.string=\"%s\"" % v
-            elif isinstance(v, int):
-                t = "JSON_TYPE_INTEGER"
-                vstr = ".value.integer=%d" % v
-            
-            return "%s,%s,%s" % (t, json.dumps(k), vstr)
-
-        for k, v in self.schema.items():
-            if isinstance(v, ReplySchema):
-                v.write(f)
-            elif isinstance(v, list):
-                for i, schema in enumerate(v):
-                    schema.write(f)
-                name = to_c_name("%s_%s" % (self.name, k))
-                f.write("/* %s array reply schema */\n" % name)
-                f.write("struct jsonObject *%s[] = {\n" % name)
-                for i, schema in enumerate(v):
-                    f.write("&%s,\n" % schema.name)
-                f.write("};\n\n")
-            
-        f.write("/* %s reply schema */\n" % self.name)
-        f.write("struct jsonObjectElement %s_elements[] = {\n" % self.name)
-        for k, v in self.schema.items():
-            name = to_c_name("%s_%s" % (self.name, k))
-            f.write("{%s},\n" % struct_code(name, k, v))
-        f.write("};\n\n")
-        f.write("struct jsonObject %s = {%s_elements,.length=%d};\n\n" % (self.name, self.name, len(self.schema)))
-
-
-class Command(object):
-    def __init__(self, name, desc):
-        self.name = name.upper()
-        self.desc = desc
-        self.group = self.desc["group"]
-        self.key_specs = self.desc.get("key_specs", [])
-        self.subcommands = []
-        self.args = []
-        for arg_desc in self.desc.get("arguments", []):
-            self.args.append(Argument(self.fullname(), arg_desc))
-        verify_no_dup_names(self.fullname(), self.args)
-        self.reply_schema = None
-        if "reply_schema" in self.desc:
-            self.reply_schema = ReplySchema(self.reply_schema_name(), self.desc["reply_schema"])
-
-    def infer_member_arg_index(self):
-        """Infer the first inner field/member argv position from argument metadata."""
-
-        def visit_args(arg_list, argv_index):
-            for arg in arg_list:
-                if arg.type in MEMBER_ARG_TYPES:
-                    return argv_index
-
-                if arg.type == "block":
-                    subargv_index = argv_index + (1 if arg.desc.get("token") else 0)
-                    target = visit_args(arg.subargs, subargv_index)
-                    if target:
-                        return target
-
-                width = argument_width(arg)
-                if width is None:
-                    return None
-                argv_index += width
-
-        return visit_args(self.args, 1)
 
     def fullname(self):
         return self.name.replace("-", "_").replace(":", "")
-
-    def return_types_table_name(self):
-        return "%s_ReturnInfo" % self.fullname().replace(" ", "_")
 
     def subcommand_table_name(self):
         assert self.subcommands
@@ -550,9 +310,6 @@ class Command(object):
 
     def key_specs_table_name(self):
         return "%s_Keyspecs" % (self.fullname().replace(" ", "_"))
-
-    def reply_schema_name(self):
-        return "%s_ReplySchema" % (self.fullname().replace(" ", "_"))
 
     def struct_name(self):
         return "%s_Command" % (self.fullname().replace(" ", "_"))
@@ -645,9 +402,6 @@ class Command(object):
         if self.args:
             s += ".args=%s," % self.arg_table_name()
 
-        if self.reply_schema and args.with_reply_schema:
-            s += ".reply_schema=&%s," % self.reply_schema_name()
-
         return s[:-1]
 
     def write_internal_structs(self, f):
@@ -708,9 +462,6 @@ class Command(object):
                 f.write("{%s},\n" % arg.struct_code())
             f.write("};\n\n")
 
-        if self.reply_schema and args.with_reply_schema:
-            self.reply_schema.write(f)
-
 
 class Subcommand(Command):
     def __init__(self, name, desc):
@@ -734,10 +485,6 @@ def create_command(name, desc):
 
 # Figure out where the sources are
 srcdir = os.path.abspath(os.path.dirname(os.path.abspath(__file__)) + "/../src")
-
-parser = argparse.ArgumentParser()
-parser.add_argument('--with-reply-schema', action='store_true')
-args = parser.parse_args()
 
 # Create all command objects
 print("Processing json files...")
@@ -780,9 +527,8 @@ if check_command_error_counter != 0:
     print("Error: There are errors in the commands check, please check the above logs.")
     exit(1)
 
-commands_filename = "commands_with_reply_schema" if args.with_reply_schema else "commands"
-print("Generating %s.def..." % commands_filename)
-with open("%s/%s.def" % (srcdir, commands_filename), "w") as f:
+print("Generating commands.def...")
+with open("%s/commands.def" % srcdir, "w") as f:
     f.write("/* Automatically generated by %s, do not edit. */\n\n" % os.path.basename(__file__))
     f.write(
 """

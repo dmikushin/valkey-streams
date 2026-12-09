@@ -5,16 +5,8 @@ start_server {tags {"maxmemory external:skip"}} {
     # Disable copy avoidance because it affects memory usage
     r config set min-string-size-avoid-copy-reply 0
 
-    proc init_test {client_eviction} {
+    proc init_test {} {
         r flushdb sync
-
-        set prev_maxmemory_clients [r config get maxmemory-clients]
-        if $client_eviction {
-            r config set maxmemory-clients 3mb
-            r client no-evict on
-        } else {
-            r config set maxmemory-clients 0
-        }
 
         r config resetstat
         # fill 5mb using 50 keys of 100kb
@@ -24,100 +16,84 @@ start_server {tags {"maxmemory external:skip"}} {
         assert_equal [r dbsize] 50
     }
     
-    # Return true if the eviction occurred (client or key) based on argument
-    proc check_eviction_test {client_eviction} {
+    # Return true if keys were evicted
+    proc check_eviction_test {} {
         set evicted_keys [s evicted_keys]
-        set evicted_clients [s evicted_clients]
         set dbsize [r dbsize]
-        
-        if $client_eviction {
-            return [expr $evicted_clients > 0 && $evicted_keys == 0 && $dbsize == 50]
-        } else {
-            return [expr $evicted_clients == 0 && $evicted_keys > 0 && $dbsize < 50]
-        }
+        return [expr $evicted_keys > 0 && $dbsize < 50]
     }
 
     # Assert the eviction test passed (and prints some debug info on verbose)
-    proc verify_eviction_test {client_eviction} {
+    proc verify_eviction_test {} {
         set evicted_keys [s evicted_keys]
-        set evicted_clients [s evicted_clients]
         set dbsize [r dbsize]
         
         if $::verbose {
             puts "evicted keys: $evicted_keys"
-            puts "evicted clients: $evicted_clients"
             puts "dbsize: $dbsize"
         }
 
-        assert [check_eviction_test $client_eviction]
+        assert [check_eviction_test]
     }
 
-    foreach {client_eviction} {false true} {
-        set clients {}
-        test "eviction due to output buffers of many GET clients, client eviction: $client_eviction" {
-            init_test $client_eviction
+    set clients {}
+    test "eviction due to output buffers of many GET clients" {
+        init_test
 
-            for {set j 0} {$j < 20} {incr j} {
-                set rr [valkey_deferring_client]
-                lappend clients $rr
-            }
-            
-            # Generate client output buffers via GET until we can observe some effect on 
-            # keys / client eviction, or we time out.
-            set t [clock seconds]
-            while {![check_eviction_test $client_eviction] && [expr [clock seconds] - $t] < 20} {
-                foreach rr $clients {
-                    if {[catch {
-                        $rr get 1
-                        $rr flush
-                    } err]} {
-                        lremove clients $rr
-                    }
-                }
-            }
-
-            verify_eviction_test $client_eviction
+        for {set j 0} {$j < 20} {incr j} {
+            set rr [valkey_deferring_client]
+            lappend clients $rr
         }
-        foreach rr $clients {
-            $rr close
-        }
-
-        set clients {}
-        test "eviction due to input buffer of a dead client, client eviction: $client_eviction" {
-            init_test $client_eviction
-            
-            for {set j 0} {$j < 30} {incr j} {
-                set rr [valkey_deferring_client]
-                lappend clients $rr
-            }
-
+        
+        # Generate client output buffers via GET until we can observe some effect on
+        # keys, or we time out.
+        set t [clock seconds]
+        while {![check_eviction_test] && [expr [clock seconds] - $t] < 20} {
             foreach rr $clients {
                 if {[catch {
-                    $rr write "*250\r\n"
-                    for {set j 0} {$j < 249} {incr j} {
-                        $rr write "\$1000\r\n"
-                        $rr write [string repeat x 1000]
-                        $rr write "\r\n"
-                        $rr flush
-                    }
-                    after 100; # give the server some time to process the input buffer
-                }]} {
+                    $rr get 1
+                    $rr flush
+                } err]} {
                     lremove clients $rr
                 }
             }
-
-            verify_eviction_test $client_eviction
-        }
-        foreach rr $clients {
-            $rr close
         }
 
-        set clients {}
-        foreach rr $clients {
-            $rr close
-        }
+        verify_eviction_test
+    }
+    foreach rr $clients {
+        $rr close
     }
 
+    set clients {}
+    test "eviction due to input buffer of a dead client" {
+        init_test
+        
+        for {set j 0} {$j < 30} {incr j} {
+            set rr [valkey_deferring_client]
+            lappend clients $rr
+        }
+
+        foreach rr $clients {
+            if {[catch {
+                $rr write "*250\r\n"
+                for {set j 0} {$j < 249} {incr j} {
+                    $rr write "\$1000\r\n"
+                    $rr write [string repeat x 1000]
+                    $rr write "\r\n"
+                    $rr flush
+                }
+                after 100; # give the server some time to process the input buffer
+            }]} {
+                lremove clients $rr
+            }
+        }
+
+        verify_eviction_test
+    }
+    foreach rr $clients {
+        $rr close
+    }
 }
 
 start_server {tags {"maxmemory external:skip"}} {

@@ -229,7 +229,6 @@ typedef enum numericType {
     NUMERIC_TYPE_LONG_LONG,
     NUMERIC_TYPE_ULONG_LONG,
     NUMERIC_TYPE_SIZE_T,
-    NUMERIC_TYPE_SSIZE_T,
     NUMERIC_TYPE_OFF_T,
     NUMERIC_TYPE_TIME_T,
 } numericType;
@@ -243,7 +242,6 @@ typedef struct numericConfigData {
         long long *ll;
         unsigned long long *ull;
         size_t *st;
-        ssize_t *sst;
         off_t *ot;
         time_t *tt;
     } config; /* The pointer to the numeric config this value is stored in */
@@ -1233,17 +1231,6 @@ void rewriteConfigBytesOption(struct rewriteConfigState *state,
     rewriteConfigRewriteLine(state, option, line, force);
 }
 
-/* Rewrite a simple "option-name n%" configuration option. */
-void rewriteConfigPercentOption(struct rewriteConfigState *state,
-                                const char *option,
-                                long long value,
-                                long long defvalue) {
-    int force = value != defvalue;
-    sds line = sdscatprintf(sdsempty(), "%s %lld%%", option, value);
-
-    rewriteConfigRewriteLine(state, option, line, force);
-}
-
 /* Rewrite a yes/no option. */
 void rewriteConfigYesNoOption(struct rewriteConfigState *state, const char *option, int value, int defvalue) {
     int force = value != defvalue;
@@ -1924,8 +1911,6 @@ int setNumericType(standardConfig *config, long long val) {
         *(config->data.numeric.config.ull) = (unsigned long long)val;
     } else if (config->data.numeric.numeric_type == NUMERIC_TYPE_SIZE_T) {
         *(config->data.numeric.config.st) = (size_t)val;
-    } else if (config->data.numeric.numeric_type == NUMERIC_TYPE_SSIZE_T) {
-        *(config->data.numeric.config.sst) = (ssize_t)val;
     } else if (config->data.numeric.numeric_type == NUMERIC_TYPE_OFF_T) {
         *(config->data.numeric.config.ot) = (off_t)val;
     } else if (config->data.numeric.numeric_type == NUMERIC_TYPE_TIME_T) {
@@ -1951,8 +1936,6 @@ int setNumericType(standardConfig *config, long long val) {
         val = *(config->data.numeric.config.ull);                              \
     } else if (config->data.numeric.numeric_type == NUMERIC_TYPE_SIZE_T) {     \
         val = *(config->data.numeric.config.st);                               \
-    } else if (config->data.numeric.numeric_type == NUMERIC_TYPE_SSIZE_T) {    \
-        val = *(config->data.numeric.config.sst);                              \
     } else if (config->data.numeric.numeric_type == NUMERIC_TYPE_OFF_T) {      \
         val = *(config->data.numeric.config.ot);                               \
     } else if (config->data.numeric.numeric_type == NUMERIC_TYPE_TIME_T) {     \
@@ -1985,17 +1968,8 @@ static int numericBoundaryCheck(standardConfig *config, long long ll, const char
             return 0;
         }
     } else {
-        /* Boundary check for percentages */
-        if (config->data.numeric.flags & PERCENT_CONFIG && ll < 0) {
-            if (ll < config->data.numeric.lower_bound) {
-                snprintf(loadbuf, LOADBUF_SIZE, "percentage argument must be less or equal to %lld",
-                         -config->data.numeric.lower_bound);
-                *err = loadbuf;
-                return 0;
-            }
-        }
         /* Boundary check for signed types */
-        else if (ll > config->data.numeric.upper_bound || ll < config->data.numeric.lower_bound) {
+        if (ll > config->data.numeric.upper_bound || ll < config->data.numeric.lower_bound) {
             snprintf(loadbuf, LOADBUF_SIZE, "argument must be between %lld and %lld inclusive",
                      config->data.numeric.lower_bound, config->data.numeric.upper_bound);
             *err = loadbuf;
@@ -2011,14 +1985,6 @@ static int numericParseString(standardConfig *config, sds value, const char **er
         int memerr;
         *res = memtoull(value, &memerr);
         if (!memerr) return 1;
-    }
-
-    /* Attempt to parse as percent */
-    if (config->data.numeric.flags & PERCENT_CONFIG && sdslen(value) > 1 && value[sdslen(value) - 1] == '%' &&
-        string2ll(value, sdslen(value) - 1, res) && *res >= 0) {
-        /* We store percentage as negative value */
-        *res = -*res;
-        return 1;
     }
 
     /* Attempt to parse as an octal number */
@@ -2043,9 +2009,7 @@ static int numericParseString(standardConfig *config, sds value, const char **er
     if (!config->data.numeric.flags && string2ll(value, sdslen(value), res)) return 1;
 
     /* Select appropriate error string */
-    if (config->data.numeric.flags & MEMORY_CONFIG && config->data.numeric.flags & PERCENT_CONFIG)
-        *err = "argument must be a memory or percent value";
-    else if (config->data.numeric.flags & MEMORY_CONFIG)
+    if (config->data.numeric.flags & MEMORY_CONFIG)
         *err = "argument must be a memory value";
     else if (config->data.numeric.flags & OCTAL_CONFIG)
         *err = "argument couldn't be parsed as an octal number";
@@ -2080,11 +2044,7 @@ static sds numericConfigGet(standardConfig *config) {
     long long value = 0;
     GET_NUMERIC_TYPE(value)
 
-    if (config->data.numeric.flags & PERCENT_CONFIG && value < 0) {
-        int len = ll2string(buf, sizeof(buf), -value);
-        buf[len] = '%';
-        buf[len + 1] = '\0';
-    } else if (config->data.numeric.flags & MEMORY_CONFIG) {
+    if (config->data.numeric.flags & MEMORY_CONFIG) {
         ull2string(buf, sizeof(buf), value);
     } else if (config->data.numeric.flags & OCTAL_CONFIG) {
         snprintf(buf, sizeof(buf), "%llo", value);
@@ -2101,9 +2061,7 @@ static void numericConfigRewrite(standardConfig *config, const char *name, struc
 
     GET_NUMERIC_TYPE(value)
 
-    if (config->data.numeric.flags & PERCENT_CONFIG && value < 0) {
-        rewriteConfigPercentOption(state, name, -value, config->data.numeric.default_value);
-    } else if (config->data.numeric.flags & MEMORY_CONFIG) {
+    if (config->data.numeric.flags & MEMORY_CONFIG) {
         rewriteConfigBytesOption(state, name, value, config->data.numeric.default_value);
     } else if (config->data.numeric.flags & OCTAL_CONFIG) {
         rewriteConfigOctalOption(state, name, value, config->data.numeric.default_value);
@@ -2181,14 +2139,6 @@ static void numericConfigRewrite(standardConfig *config, const char *name, struc
         .numeric_type = NUMERIC_TYPE_SIZE_T,                                                                       \
   .config.st = &(config_addr)                                                                                      \
     }                                                                                                              \
-    }
-
-#define createSSizeTConfig(name, alias, flags, lower, upper, config_addr, default, num_conf_flags, is_valid, apply) \
-    embedCommonNumericalConfig(name, alias, flags, lower, upper, config_addr, default, num_conf_flags, is_valid,    \
-                               apply)                                                                               \
-        .numeric_type = NUMERIC_TYPE_SSIZE_T,                                                                       \
-  .config.sst = &(config_addr)                                                                                      \
-    }                                                                                                               \
     }
 
 #define createTimeTConfig(name, alias, flags, lower, upper, config_addr, default, num_conf_flags, is_valid, apply) \
@@ -2758,34 +2708,6 @@ int allowProtectedAction(int config, client *c) {
 }
 
 
-static int applyClientMaxMemoryUsage(const char **err) {
-    UNUSED(err);
-    listIter li;
-    listNode *ln;
-
-    /* server.client_mem_usage_buckets is an indication that the previous config
-     * was non-zero, in which case we can exit and no apply is needed. */
-    if (server.maxmemory_clients != 0 && server.client_mem_usage_buckets) return 1;
-    if (server.maxmemory_clients != 0) initServerClientMemUsageBuckets();
-
-    /* When client eviction is enabled update memory buckets for all clients.
-     * When disabled, clear that data structure. */
-    listRewind(server.clients, &li);
-    while ((ln = listNext(&li)) != NULL) {
-        client *c = listNodeValue(ln);
-        if (server.maxmemory_clients == 0) {
-            /* Remove client from memory usage bucket. */
-            removeClientFromMemUsageBucket(c, 0);
-        } else {
-            /* Update each client(s) memory usage and add to appropriate bucket. */
-            updateClientMemUsageAndBucket(c);
-        }
-    }
-
-    if (server.maxmemory_clients == 0) freeServerClientMemUsageBuckets();
-    return 1;
-}
-
 #define HASH_SEED_MAX_LEN 256
 static int isValidDbHashSeed(sds val, const char **err) {
     if (sdslen(val) > HASH_SEED_MAX_LEN) {
@@ -2847,9 +2769,6 @@ standardConfig static_configs[] = {
     createStringConfig("logfile", NULL, IMMUTABLE_CONFIG, ALLOW_EMPTY_STRING, server.logfile, "", NULL, NULL),
     createStringConfig("priority-subnets", NULL, MODIFIABLE_CONFIG, EMPTY_STRING_IS_NULL, server.priority_subnets, NULL, isValidPrioritySubnets, updatePrioritySubnetsConfig),
 
-#ifdef LOG_REQ_RES
-    createStringConfig("req-res-logfile", NULL, IMMUTABLE_CONFIG | HIDDEN_CONFIG, EMPTY_STRING_IS_NULL, server.req_res_logfile, NULL, NULL, NULL),
-#endif
     createStringConfig("locale-collate", NULL, MODIFIABLE_CONFIG, ALLOW_EMPTY_STRING, server.locale_collate, "", NULL, updateLocaleCollate),
     createStringConfig("debug-context", NULL, MODIFIABLE_CONFIG | DEBUG_CONFIG | HIDDEN_CONFIG, ALLOW_EMPTY_STRING, server.debug_context, "", NULL, NULL),
 
@@ -2910,9 +2829,6 @@ standardConfig static_configs[] = {
     createUIntConfig("max-new-connections-per-cycle", NULL, MODIFIABLE_CONFIG, 1, 1000, server.max_new_conns_per_cycle, 10, INTEGER_CONFIG, NULL, NULL),
     createUIntConfig("max-new-tls-connections-per-cycle", NULL, MODIFIABLE_CONFIG, 1, 1000, server.max_new_tls_conns_per_cycle, 1, INTEGER_CONFIG, NULL, NULL),
 
-#ifdef LOG_REQ_RES
-    createUIntConfig("client-default-resp", NULL, IMMUTABLE_CONFIG | HIDDEN_CONFIG, 2, 3, server.client_default_resp, 2, INTEGER_CONFIG, NULL, NULL),
-#endif
 
     /* Unsigned Long configs */
     createULongConfig("active-defrag-max-scan-fields", NULL, MODIFIABLE_CONFIG, 1, LONG_MAX, server.active_defrag_max_scan_fields, 1000, INTEGER_CONFIG, NULL, NULL), /* Default: keys with more than 1000 fields will be processed separately */
@@ -2929,7 +2845,6 @@ standardConfig static_configs[] = {
     createSizeTConfig("active-defrag-ignore-bytes", NULL, MODIFIABLE_CONFIG, 1, LLONG_MAX, server.active_defrag_ignore_bytes, 100 << 20, MEMORY_CONFIG, NULL, NULL), /* Default: don't defrag if frag overhead is below 100mb */
     createSizeTConfig("stream-node-max-bytes", NULL, MODIFIABLE_CONFIG, 0, LONG_MAX, server.stream_node_max_bytes, 4096, MEMORY_CONFIG, NULL, NULL),
     createSizeTConfig("client-query-buffer-limit", NULL, DEBUG_CONFIG | MODIFIABLE_CONFIG, 1024 * 1024, LONG_MAX, server.client_max_querybuf_len, 1024 * 1024 * 1024, MEMORY_CONFIG, NULL, NULL), /* Default: 1GB max query buffer. */
-    createSSizeTConfig("maxmemory-clients", NULL, MODIFIABLE_CONFIG, -100, SSIZE_MAX, server.maxmemory_clients, 0, MEMORY_CONFIG | PERCENT_CONFIG, NULL, applyClientMaxMemoryUsage),
 
     /* Other configs */
     createOffTConfig("auto-aof-rewrite-min-size", NULL, MODIFIABLE_CONFIG, 0, LLONG_MAX, server.aof_rewrite_min_size, 64 * 1024 * 1024, MEMORY_CONFIG, NULL, NULL),

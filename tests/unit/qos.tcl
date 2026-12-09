@@ -69,8 +69,6 @@ start_server {tags {"qos"}} {
         set ::valkey::deferred($id) $defer
         set ::valkey::readraw($id) 0
         set ::valkey::reconnect($id) 0
-        set ::valkey::curr_argv($id) 0
-        set ::valkey::testing_resp3($id) 0
         set ::valkey::tls($id) $::tls
         ::valkey::valkey_reset_state $id
         interp alias {} ::valkey::valkeyHandle$id {} ::valkey::__dispatch__ $id

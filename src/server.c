@@ -895,35 +895,12 @@ int clientsCronTrackExpensiveClients(client *c, int time_idx) {
     return 0; /* This function never terminates the client. */
 }
 
-/* All normal clients are placed in one of the "mem usage buckets" according
- * to how much memory they currently use. We use this function to find the
- * appropriate bucket based on a given memory usage value. The algorithm simply
- * does a log2(mem) to ge the bucket. This means, for examples, that if a
- * client's memory usage doubles it's moved up to the next bucket, if it's
- * halved we move it down a bucket.
- * For more details see CLIENT_MEM_USAGE_BUCKETS documentation in server.h. */
-static inline clientMemUsageBucket *getMemUsageBucket(size_t mem) {
-    int size_in_bits = 8 * (int)sizeof(mem);
-    int clz = mem > 0 ? __builtin_clzl(mem) : size_in_bits;
-    int bucket_idx = size_in_bits - clz;
-    if (bucket_idx > CLIENT_MEM_USAGE_BUCKET_MAX_LOG)
-        bucket_idx = CLIENT_MEM_USAGE_BUCKET_MAX_LOG;
-    else if (bucket_idx < CLIENT_MEM_USAGE_BUCKET_MIN_LOG)
-        bucket_idx = CLIENT_MEM_USAGE_BUCKET_MIN_LOG;
-    bucket_idx -= CLIENT_MEM_USAGE_BUCKET_MIN_LOG;
-    return &server.client_mem_usage_buckets[bucket_idx];
-}
-
 /*
  * This method updates the client memory usage and update the
  * server stats for client type.
  *
  * This method is called from the clientsCron to have updated
  * stats to accurately provide information around clients memory usage.
- *
- * It is also used in updateClientMemUsageAndBucket to have latest
- * client memory usage information to place it into appropriate client memory
- * usage bucket.
  */
 void updateClientMemoryUsage(client *c) {
     serverAssert(c->conn);
@@ -936,68 +913,6 @@ void updateClientMemoryUsage(client *c) {
     c->last_memory_usage = mem;
 }
 
-int clientEvictionAllowed(client *c) {
-    if (server.maxmemory_clients == 0 || c->flag.no_evict || c->flag.fake) {
-        return 0;
-    }
-    serverAssert(c->conn);
-    return 1;
-}
-
-
-/* This function is used to cleanup the client's previously tracked memory usage.
- * This is called during incremental client memory usage tracking as well as
- * used to reset when client to bucket allocation is not required when
- * client eviction is disabled.  */
-void removeClientFromMemUsageBucket(client *c, int allow_eviction) {
-    if (c->mem_usage_bucket) {
-        c->mem_usage_bucket->mem_usage_sum -= c->last_memory_usage;
-        /* If this client can't be evicted then remove it from the mem usage
-         * buckets */
-        if (!allow_eviction) {
-            listDelNode(c->mem_usage_bucket->clients, c->mem_usage_bucket_node);
-            c->mem_usage_bucket = NULL;
-            c->mem_usage_bucket_node = NULL;
-        }
-    }
-}
-
-/* This is called only if explicit clients when something changed their buffers,
- * so we can track clients' memory and enforce clients' maxmemory in real time.
- *
- * This also adds the client to the correct memory usage bucket. Each bucket contains
- * all clients with roughly the same amount of memory. This way we group
- * together clients consuming about the same amount of memory and can quickly
- * free them in case we reach maxmemory-clients (client eviction).
- *
- * Note: This function filters clients of type no-evict regardless
- * of whether the eviction is enabled or not, so the memory usage we get from these
- * types of clients via the INFO command may be out of date.
- *
- * returns 1 if client eviction for this client is allowed, 0 otherwise.
- */
-int updateClientMemUsageAndBucket(client *c) {
-    int allow_eviction = clientEvictionAllowed(c);
-    removeClientFromMemUsageBucket(c, allow_eviction);
-
-    if (!allow_eviction) {
-        return 0;
-    }
-
-    /* Update client memory usage. */
-    updateClientMemoryUsage(c);
-
-    /* Update the client in the mem usage buckets */
-    clientMemUsageBucket *bucket = getMemUsageBucket(c->last_memory_usage);
-    bucket->mem_usage_sum += c->last_memory_usage;
-    if (bucket != c->mem_usage_bucket) {
-        if (c->mem_usage_bucket) listDelNode(c->mem_usage_bucket->clients, c->mem_usage_bucket_node);
-        c->mem_usage_bucket = bucket;
-        listAddNodeTail(bucket->clients, c);
-        c->mem_usage_bucket_node = listLast(bucket->clients);
-    }
-    return 1;
-}
 
 /* Return the max samples in the memory usage of clients tracked by
  * the function clientsCronTrackExpensiveClients(). */
@@ -1091,9 +1006,8 @@ static void clientsCron(int clients_this_cycle) {
          * in turn would make the INFO command too slow. So we perform this
          * computation incrementally and track the (not instantaneous but updated
          * to the second) total memory used by clients using clientsCron() in
-         * a more incremental way (depending on server.hz).
-         * If client eviction is enabled, update the bucket as well. */
-        if (!updateClientMemUsageAndBucket(c)) updateClientMemoryUsage(c);
+         * a more incremental way (depending on server.hz). */
+        updateClientMemoryUsage(c);
 
         if (closeClientOnOutputBufferLimitReached(c, 0)) continue;
     }
@@ -1653,9 +1567,6 @@ void beforeSleep(struct aeEventLoop *eventLoop) {
     /* Close clients that need to be closed asynchronous */
     freeClientsInAsyncFreeQueue();
 
-    /* Disconnect some clients if they are consuming too much memory. */
-    evictClients();
-
     /* Record cron time in beforeSleep. */
     monotime current_time = getMonotonicUs();
     monotime duration_after_write = current_time - cron_start_time_after_write;
@@ -1848,22 +1759,6 @@ void createSharedObjects(void) {
      * actually used for their value but as a special object meaning
      * respectively the minimum possible string and the maximum possible
      * string in string comparisons for the ZRANGEBYLEX command. */
-}
-
-void initServerClientMemUsageBuckets(void) {
-    if (server.client_mem_usage_buckets) return;
-    server.client_mem_usage_buckets = zmalloc(sizeof(clientMemUsageBucket) * CLIENT_MEM_USAGE_BUCKETS);
-    for (int j = 0; j < CLIENT_MEM_USAGE_BUCKETS; j++) {
-        server.client_mem_usage_buckets[j].mem_usage_sum = 0;
-        server.client_mem_usage_buckets[j].clients = listCreate();
-    }
-}
-
-void freeServerClientMemUsageBuckets(void) {
-    if (!server.client_mem_usage_buckets) return;
-    for (int j = 0; j < CLIENT_MEM_USAGE_BUCKETS; j++) listRelease(server.client_mem_usage_buckets[j].clients);
-    zfree(server.client_mem_usage_buckets);
-    server.client_mem_usage_buckets = NULL;
 }
 
 void initServerConfig(void) {
@@ -2257,7 +2152,6 @@ void resetServerStats(void) {
     server.stat_expired_time_cap_reached_count = 0;
     server.stat_expire_cycle_time_used = 0;
     server.stat_evictedkeys = 0;
-    server.stat_evictedclients = 0;
     server.stat_total_eviction_exceeded_time = 0;
     server.stat_last_eviction_exceeded_time = 0;
     server.stat_keyspace_misses = 0;
@@ -2387,7 +2281,6 @@ void initServer(void) {
     server.thp_enabled = 0;
     server.reply_buffer_peak_reset_time = REPLY_BUFFER_DEFAULT_PEAK_RESET_TIME;
     server.reply_buffer_resizing_enabled = 1;
-    server.client_mem_usage_buckets = NULL;
     server.debug_client_enforce_reply_list = 0;
 
     /* Make sure the locale is set on startup based on the config file. */
@@ -2513,8 +2406,6 @@ void initServer(void) {
     ACLUpdateDefaultUserPassword(server.requirepass);
 
     applyWatchdogPeriod();
-
-    if (server.maxmemory_clients != 0) initServerClientMemUsageBuckets();
 
     /* Initialize priority subnets if configured */
     if (updatePrioritySubnets(server.priority_subnets) != C_OK) {
@@ -3387,9 +3278,6 @@ void prepareCommandQueue(client *c) {
  * other operations can be performed by the caller. Otherwise
  * if C_ERR is returned the client was destroyed (i.e. after QUIT). */
 int processCommand(client *c) {
-    /* evictClients() below relies on this flag to skip clients that are still
-     * executing further up the stack. Callers must go through processCommandAndResetClient(). */
-    debugServerAssert(c->flag.processing_command);
     serverAssert(!c->flag.blocked && !c->flag.unblocked);
 
     /* EXEC calls call() directly so there should be no way in_exec is 1. */
@@ -3398,8 +3286,6 @@ int processCommand(client *c) {
     /* in case we are starting to ProcessCommand and we already have a command we assume
      * this is a reprocessing of this command, so we do not want to perform some of the actions again. */
     int client_reprocessing_command = c->cmd ? 1 : 0;
-
-    if (!client_reprocessing_command) reqresAppendRequest(c);
 
     /* Now lookup the command and check ASAP about trivial error conditions
      * such as wrong arity, bad command name and so forth.
@@ -3484,14 +3370,6 @@ int processCommand(client *c) {
         return C_OK;
     }
 
-    /* Disconnect some clients if total clients memory is too high. We do this
-     * before key eviction, after the last command was executed and consumed
-     * some client output buffer memory. */
-    evictClients();
-    if (server.current_client == NULL) {
-        /* If we evicted ourself then abort processing the command */
-        return C_ERR;
-    }
 
     /* Handle the maxmemory directive. */
     if (server.maxmemory) {
@@ -3904,32 +3782,6 @@ void addReplyCommandArgList(client *c, struct serverCommandArg *args, int num_ar
     }
 }
 
-#ifdef LOG_REQ_RES
-
-void addReplyJson(client *c, struct jsonObject *rs) {
-    addReplyMapLen(c, rs->length);
-
-    for (int i = 0; i < rs->length; i++) {
-        struct jsonObjectElement *curr = &rs->elements[i];
-        addReplyBulkCString(c, curr->key);
-        switch (curr->type) {
-        case (JSON_TYPE_BOOLEAN): addReplyBool(c, curr->value.boolean); break;
-        case (JSON_TYPE_INTEGER): addReplyLongLong(c, curr->value.integer); break;
-        case (JSON_TYPE_STRING): addReplyBulkCString(c, curr->value.string); break;
-        case (JSON_TYPE_OBJECT): addReplyJson(c, curr->value.object); break;
-        case (JSON_TYPE_ARRAY):
-            addReplyArrayLen(c, curr->value.array.length);
-            for (int k = 0; k < curr->value.array.length; k++) {
-                struct jsonObject *object = curr->value.array.objects[k];
-                addReplyJson(c, object);
-            }
-            break;
-        default: serverPanic("Invalid JSON type %d", curr->type);
-        }
-    }
-}
-
-#endif
 
 void addReplyCommandHistory(client *c, struct serverCommand *cmd) {
     addReplySetLen(c, cmd->num_history);
@@ -4140,9 +3992,6 @@ void addReplyCommandDocs(client *c, struct serverCommand *cmd) {
     if (cmd->deprecated_since) maplen++;
     if (cmd->replaced_by) maplen++;
     if (cmd->history) maplen++;
-#ifdef LOG_REQ_RES
-    if (cmd->reply_schema) maplen++;
-#endif
     if (cmd->args) maplen++;
     if (cmd->subcommands_ht) maplen++;
     addReplyMapLen(c, maplen);
@@ -4180,12 +4029,6 @@ void addReplyCommandDocs(client *c, struct serverCommand *cmd) {
         addReplyBulkCString(c, "history");
         addReplyCommandHistory(c, cmd);
     }
-#ifdef LOG_REQ_RES
-    if (cmd->reply_schema) {
-        addReplyBulkCString(c, "reply_schema");
-        addReplyJson(c, cmd->reply_schema);
-    }
-#endif
     if (cmd->args) {
         addReplyBulkCString(c, "arguments");
         addReplyCommandArgList(c, cmd->args, cmd->num_args);
@@ -4989,7 +4832,6 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                 "expired_time_cap_reached_count:%lld\r\n", server.stat_expired_time_cap_reached_count,
                 "expire_cycle_cpu_milliseconds:%lld\r\n", server.stat_expire_cycle_time_used / 1000,
                 "evicted_keys:%lld\r\n", server.stat_evictedkeys,
-                "evicted_clients:%lld\r\n", server.stat_evictedclients,
                 "total_eviction_exceeded_time:%lld\r\n", (server.stat_total_eviction_exceeded_time + current_eviction_exceeded_time) / 1000,
                 "current_eviction_exceeded_time:%lld\r\n", current_eviction_exceeded_time / 1000,
                 "keyspace_hits:%lld\r\n", server.stat_keyspace_hits,

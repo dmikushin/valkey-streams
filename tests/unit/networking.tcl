@@ -95,14 +95,7 @@ start_server {config "minimal.conf" tags {"external:skip"}} {
 
         # Make sure bind parameter is as expected and server handles binding
         # accordingly.
-        # (it seems that valkeycli_exec behaves differently in RESP3, possibly
-        # because CONFIG GET returns a dict instead of a list so valkey-cli emits
-        # it in a single line)
-        if {$::force_resp3} {
-            assert_equal {{bind }} [valkeycli_exec 0 config get bind]
-        } else {
-            assert_equal {bind {}} [valkeycli_exec 0 config get bind]
-        }
+        assert_equal {bind {}} [valkeycli_exec 0 config get bind]
         catch {reconnect 0} err
         assert_match {*connection refused*} $err
 
