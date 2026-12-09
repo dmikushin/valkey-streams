@@ -44,7 +44,7 @@ running the suite needs both binaries, while building the server does not.
 
 # Building Valkey
 
-Valkey is built with CMake (3.24 or newer) and a C11 compiler. It is
+Valkey is built with CMake (3.24 or newer; 3.25 for the presets) and a C11 compiler. It is
 developed and tested on Linux. From the repository root, this builds both the
 server and the client:
 
@@ -56,6 +56,22 @@ The binaries are placed in `build/bin`: `valkey-server`, `valkey-cli`, and the
 build type is `Release` (`-O3` with link time optimization, assertions, frame
 pointers and debug info kept); pass `-DCMAKE_BUILD_TYPE=Debug` for an
 unoptimized build.
+
+`CMakePresets.json` names the usual configurations; each builds into its own
+directory (`build`, `build-static`, `build-debug`, `build-asan`):
+
+    % cmake --preset release && cmake --build --preset release
+    % cmake --preset debug   && cmake --build --preset debug
+    % cmake --preset asan    && cmake --build --preset asan     # AddressSanitizer
+    % cmake --preset static  && cmake --build --preset static && cpack --preset static
+
+`static` is the release build for deployment: fully static against musl
+(`BUILD_STATIC=ON` with the toolchain file `common/cmake/toolchains/musl.cmake`,
+which uses `musl-gcc` when it is installed, otherwise the native compiler of a
+musl system), packaged as `build-static/valkey-streams_<version>_<arch>.deb`.
+On a host without musl, run the same preset in an Alpine container:
+
+    % docker run --rm -v "$PWD:/src" -w /src alpine:3.21 sh -c 'apk add build-base cmake linux-headers perl python3 git && cmake --preset static && cmake --build --preset static && cpack --preset static'
 
 `-DBUILD_CLIENT=OFF` builds only the server and `-DBUILD_SERVER=OFF` only the
 client. Each of `server/` and `client/` can also be configured on its own, and
@@ -76,9 +92,7 @@ Build options, passed as `-D<option>=<value>` when configuring:
   Default: both
 - `BUILD_STATIC=ON|OFF` link every program with no dynamic loader and no
   shared libraries, so it runs on any Linux, including ones with an old glibc.
-  Meant for musl: `CC=musl-gcc cmake -B build-static -DBUILD_STATIC=ON`, or
-  without musl on the host, `server/utils/build-static.sh` builds the
-  committed tree in an Alpine container. Turns off libsystemd; cannot be
+  Meant for musl: use the `static` preset. Turns off libsystemd; cannot be
   combined with `BUILD_TLS`. Default: `OFF`
 - `BUILD_UNIT_GTESTS=yes|no` also build the `valkey-unit-gtests` executable;
   needs GoogleTest and GoogleMock installed. Default: `no`
@@ -86,7 +100,7 @@ Build options, passed as `-D<option>=<value>` when configuring:
   libsystemd is found
 - `USE_LIBBACKTRACE=yes|no` enhanced stack traces with file names and line
   numbers for all functions (including static ones). Default: `no`
-- `CMAKE_INSTALL_PREFIX=/installation/path` install prefix. Default: `/usr/local`
+- `CMAKE_INSTALL_PREFIX=/installation/path` install prefix. Default: `/opt/valkey-streams`
 
 CMake caches the options of a build directory in its `CMakeCache.txt`. To
 change them, either reconfigure with new `-D` values or delete the build
