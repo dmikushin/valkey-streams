@@ -797,7 +797,7 @@ static void *inbox_main(void *arg) {
                 }
             if (rc == -2) {
                 logmsg("router-lock no longer ours; exiting so that only one router runs");
-                exit(3);
+                _exit(3); /* at once: the other threads must not route another entry */
             }
             if (rc == -1) {
                 valkeyFree(c);
@@ -818,7 +818,8 @@ static void *lock_main(void *arg) {
     valkeyContext *c = arg;
     char *lock = key("router-lock", NULL);
     while (!stopping) {
-        sleep_ms(opt_lock_ttl / 3);
+        for (long long waited = 0; waited < opt_lock_ttl / 3 && !stopping; waited += 100) sleep_ms(100);
+        if (stopping) break;
         valkeyReply *r = valkeyCommand(c, "SET %s %s PX %lld IFEQ %s", lock, lock_token, opt_lock_ttl, lock_token);
         if (!r) {
             valkeyFree(c);
@@ -852,9 +853,10 @@ static void *lock_main(void *arg) {
         }
         if (lost) {
             logmsg("lost router-lock; exiting so that only one router runs");
-            exit(3);
+            _exit(3); /* at once: the other threads must not route another entry */
         }
     }
+    if (c) valkeyFree(c);
     free(lock);
     return NULL;
 }
@@ -1138,10 +1140,15 @@ int main(int argc, char **argv) {
             return 1;
         }
         int got = r->type == VALKEY_REPLY_STATUS;
+        if (r->type == VALKEY_REPLY_ERROR) logmsg("taking router-lock: %s", r->str); /* e.g. LOADING */
+        else if (!got && waited == 0) logmsg("another router holds router-lock; waiting");
         freeReplyObject(r);
         if (got) break;
-        if (waited == 0) logmsg("another router holds router-lock; waiting");
-        if (stopping) return 0;
+        if (stopping) {
+            free(lock);
+            valkeyFree(lc);
+            return 0;
+        }
         sleep_ms(500);
     }
     free(lock);
@@ -1162,6 +1169,10 @@ int main(int argc, char **argv) {
         pthread_join(tu, NULL);
         pthread_join(td, NULL);
     }
+    pthread_join(ts, NULL);
+    pthread_join(tl, NULL);
+    free(up.src_stream);
+    free(down.src_stream);
     valkeyContext *rc = connect_ep(&local_ep, "local (unlock)");
     if (rc) {
         char *lk = key("router-lock", NULL);

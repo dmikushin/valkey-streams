@@ -393,7 +393,8 @@ start_server [list overrides $aof_overrides] {
     r -1 set child:r/d 1
     r -1 set sub:r/bob 1
     r set sub:r/d/alice 1
-    r config set maxmemory 100mb
+    # 1 % of 10 MB is reached by any server, whatever its allocator
+    r config set maxmemory 10mb
     set ru [router_start -1 {} $::sweep_args]
     set rd [router_start 0 -1 $::sweep_args]
 
