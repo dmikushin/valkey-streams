@@ -1,0 +1,41 @@
+# systemd unit for valkey-streams, adapted from
+# server/utils/systemd-valkey_server.service.
+#
+# Type=simple, not notify: the static (musl) build has no libsystemd, so the
+# server cannot report readiness with sd_notify(); it runs in the foreground
+# (daemonize no) and systemd tracks the process.
+#
+# Installed by server/deploy/install.sh; the configuration is
+# /etc/valkey-streams/valkey-streams.conf, the password is in
+# /etc/valkey-streams/auth.conf (readable by root and the service only).
+
+[Unit]
+Description=valkey-streams agent mailbox server
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+ExecStart=/opt/valkey-streams/bin/valkey-server /etc/valkey-streams/valkey-streams.conf
+Type=simple
+User=valkey-streams
+Group=valkey-streams
+# /run/valkey-streams for the unix socket, /var/lib/valkey-streams for the AOF
+RuntimeDirectory=valkey-streams
+RuntimeDirectoryMode=0750
+StateDirectory=valkey-streams
+StateDirectoryMode=0750
+WorkingDirectory=/var/lib/valkey-streams
+LimitNOFILE=10032
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+UMask=0077
+# SHUTDOWN on SIGTERM fsyncs the AOF; a large AOF rewrite may take a while
+TimeoutStartSec=60
+TimeoutStopSec=60
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

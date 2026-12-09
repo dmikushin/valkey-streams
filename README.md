@@ -233,6 +233,22 @@ system reboots.
 You'll be able to stop and start Valkey using the script named
 `/etc/init.d/valkey_<portnumber>`, for instance `/etc/init.d/valkey_6379`.
 
+## Deploying the mailbox server as a systemd service
+
+`server/deploy/` installs the static server as `valkey-streams.service` next
+to anything else running on the host: its own user, paths, port and socket.
+
+    % server/utils/build-static.sh /tmp/vs-static
+    % mkdir -p pkg/bin && cp server/deploy/* pkg/ && cp /tmp/vs-static/bin/valkey-{server,cli} pkg/bin/
+    % scp -r pkg host: && ssh host 'cd pkg && sudo ./install.sh'
+
+It installs `/opt/valkey-streams/bin`, `/etc/valkey-streams/` (configuration
+and a generated `requirepass` in `auth.conf`), keeps data in
+`/var/lib/valkey-streams` and listens on `127.0.0.1:6390` and
+`/run/valkey-streams/valkey.sock`, with `appendonly yes`, `appendfsync always`
+and `maxmemory-policy noeviction`. It refuses to start on a port another
+process holds, and keeps the password across upgrades.
+
 # Code contributions
 
 Please see the [CONTRIBUTING.md][2]. For security bugs and vulnerabilities, please see [SECURITY.md][3].
