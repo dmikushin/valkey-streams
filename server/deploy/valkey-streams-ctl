@@ -1,0 +1,56 @@
+#!/bin/sh
+# Helper for the valkey-streams systemd units, run as the service user.
+#
+#   valkey-streams-ctl ready   wait until the server answers PING and has
+#                              finished loading its AOF (ExecStartPost of
+#                              valkey-streams.service: `systemctl start`
+#                              returns only once the server serves requests)
+#   valkey-streams-ctl aofrw   start BGREWRITEAOF and wait for its result
+#                              (valkey-streams-aofrw.service, from the timer)
+#
+# The password is read from auth.conf and passed to valkey-cli through
+# VALKEYCLI_AUTH, so it never appears on a command line visible in ps.
+
+set -eu
+bin=/opt/valkey-streams/bin
+sock=/run/valkey-streams/valkey.sock
+VALKEYCLI_AUTH=$(awk '$1 == "requirepass" {print $2}' /etc/valkey-streams/auth.conf)
+export VALKEYCLI_AUTH
+
+cli() {
+    "$bin/valkey-cli" -s "$sock" "$@"
+}
+
+# Value of one INFO field, empty if the server does not answer.
+info_field() {
+    cli INFO persistence 2>/dev/null | tr -d '\r' | awk -F: -v f="$1" '$1 == f {print $2}'
+}
+
+case "${1:-}" in
+ready)
+    # Bounded by the unit's TimeoutStartSec.
+    while :; do
+        if [ "$(cli PING 2>/dev/null)" = PONG ] && [ "$(info_field loading)" = 0 ]; then
+            exit 0
+        fi
+        sleep 0.1
+    done
+    ;;
+aofrw)
+    before=$(info_field aof_rewrites)
+    reply=$(cli BGREWRITEAOF)
+    echo "BGREWRITEAOF: $reply"
+    while [ "$(info_field aof_rewrite_in_progress)" != 0 ] ||
+        [ "$(info_field aof_rewrite_scheduled)" != 0 ] ||
+        [ "$(info_field aof_rewrites)" = "$before" ]; do
+        sleep 1
+    done
+    status=$(info_field aof_last_bgrewrite_status)
+    echo "aof_rewrites: $before -> $(info_field aof_rewrites), aof_last_bgrewrite_status: $status"
+    [ "$status" = ok ]
+    ;;
+*)
+    echo "usage: $0 ready|aofrw" >&2
+    exit 2
+    ;;
+esac

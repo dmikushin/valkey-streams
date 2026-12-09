@@ -1,17 +1,20 @@
 #!/bin/sh
 # Install or upgrade valkey-streams as a systemd service. Run as root on the
-# target, from a directory holding valkey-streams.conf, valkey-streams.service
-# and a bin/ with the static valkey-server and valkey-cli
-# (server/utils/build-static.sh output):
+# target, from a directory holding the files of server/deploy and a bin/ with
+# the static valkey-server and valkey-cli (server/utils/build-static.sh output):
 #
 #   sudo ./install.sh
 #
 # Layout:
-#   /opt/valkey-streams/bin/        valkey-server (+ check-aof/check-rdb links), valkey-cli
+#   /opt/valkey-streams/bin/        valkey-server (+ check-aof/check-rdb links), valkey-cli,
+#                                   valkey-streams-ctl (readiness check, AOF rewrite)
 #   /etc/valkey-streams/            valkey-streams.conf, auth.conf (requirepass)
 #   /var/lib/valkey-streams/        data: the AOF directory
 #   /run/valkey-streams/valkey.sock unix socket; TCP 127.0.0.1:6390
-#   valkey-streams.service          runs as the valkey-streams system user
+#   valkey-streams.service          runs as the valkey-streams system user;
+#                                   start returns once the server answers
+#   valkey-streams-aofrw.timer      daily explicit AOF rewrite
+#                                   (valkey-streams-aofrw.service)
 #
 # The password is generated once and kept across upgrades; read it with
 #   sudo cat /etc/valkey-streams/auth.conf
@@ -35,10 +38,15 @@ getent passwd valkey-streams >/dev/null ||
     useradd --system --user-group --no-create-home --home-dir /var/lib/valkey-streams \
         --shell /usr/sbin/nologin valkey-streams
 
+# Replace programs by rename, so a running copy keeps its file.
+install_prog() {
+    install -m 0755 "$1" "/opt/valkey-streams/bin/$2.new"
+    mv -f "/opt/valkey-streams/bin/$2.new" "/opt/valkey-streams/bin/$2"
+}
 install -d -m 0755 /opt/valkey-streams /opt/valkey-streams/bin
-install -m 0755 "$here/bin/valkey-server" /opt/valkey-streams/bin/valkey-server.new
-mv -f /opt/valkey-streams/bin/valkey-server.new /opt/valkey-streams/bin/valkey-server
-install -m 0755 "$here/bin/valkey-cli" /opt/valkey-streams/bin/valkey-cli
+install_prog "$here/bin/valkey-server" valkey-server
+install_prog "$here/bin/valkey-cli" valkey-cli
+install_prog "$here/valkey-streams-ctl" valkey-streams-ctl
 ln -sf valkey-server /opt/valkey-streams/bin/valkey-check-aof
 ln -sf valkey-server /opt/valkey-streams/bin/valkey-check-rdb
 
@@ -52,9 +60,12 @@ if [ ! -f /etc/valkey-streams/auth.conf ]; then
     chmod 0640 /etc/valkey-streams/auth.conf
 fi
 
-install -m 0644 "$here/valkey-streams.service" "/etc/systemd/system/$unit"
+for f in valkey-streams.service valkey-streams-aofrw.service valkey-streams-aofrw.timer; do
+    install -m 0644 "$here/$f" "/etc/systemd/system/$f"
+done
 systemctl daemon-reload
-systemctl enable "$unit"
+systemctl enable "$unit" valkey-streams-aofrw.timer
+# Returns once ExecStartPost has seen the server answer.
 systemctl restart "$unit"
-sleep 1
-systemctl is-active "$unit"
+systemctl restart valkey-streams-aofrw.timer
+systemctl is-active "$unit" valkey-streams-aofrw.timer

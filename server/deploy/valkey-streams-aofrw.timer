@@ -1,0 +1,12 @@
+# Daily AOF rewrite of valkey-streams at a low-traffic hour.
+
+[Unit]
+Description=Daily valkey-streams AOF rewrite
+
+[Timer]
+OnCalendar=*-*-* 03:30:00
+RandomizedDelaySec=30min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

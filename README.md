@@ -249,6 +249,14 @@ and a generated `requirepass` in `auth.conf`), keeps data in
 and `maxmemory-policy noeviction`. It refuses to start on a port another
 process holds, and keeps the password across upgrades.
 
+The unit caps the memory of the server and its AOF-rewrite child together
+(`MemoryMax=640M`, `OOMPolicy=stop`, then `Restart=on-failure`), and
+`systemctl start` returns only once the server answers PING and has loaded its
+AOF (`valkey-streams-ctl ready` as `ExecStartPost`; the static build has no
+libsystemd for `Type=notify`). Automatic AOF rewrite is off; the AOF is
+rewritten daily by `valkey-streams-aofrw.timer`, or by hand with
+`systemctl start valkey-streams-aofrw.service`.
+
 # Code contributions
 
 Please see the [CONTRIBUTING.md][2]. For security bugs and vulnerabilities, please see [SECURITY.md][3].

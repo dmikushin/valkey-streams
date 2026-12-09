@@ -3,7 +3,9 @@
 #
 # Type=simple, not notify: the static (musl) build has no libsystemd, so the
 # server cannot report readiness with sd_notify(); it runs in the foreground
-# (daemonize no) and systemd tracks the process.
+# (daemonize no) and systemd tracks the process. Readiness comes from
+# ExecStartPost instead: `systemctl start` returns once the server answers
+# PING and has finished loading its AOF.
 #
 # Installed by server/deploy/install.sh; the configuration is
 # /etc/valkey-streams/valkey-streams.conf, the password is in
@@ -16,6 +18,7 @@ After=network-online.target
 
 [Service]
 ExecStart=/opt/valkey-streams/bin/valkey-server /etc/valkey-streams/valkey-streams.conf
+ExecStartPost=/opt/valkey-streams/bin/valkey-streams-ctl ready
 Type=simple
 User=valkey-streams
 Group=valkey-streams
@@ -31,6 +34,15 @@ PrivateTmp=yes
 ProtectSystem=strict
 ProtectHome=yes
 UMask=0077
+# Memory cap of the whole unit (server and its AOF-rewrite child share the
+# cgroup): maxmemory 256 MiB of data, up to as much again in copy-on-write
+# pages while the rewrite child runs, and allocator fragmentation, client and
+# AOF buffers on top. MemoryMax= also applies on the legacy (v1) cgroup
+# hierarchy, where systemd writes it to memory.limit_in_bytes. If the kernel
+# OOM-kills a process of the unit, systemd stops the unit and Restart= brings
+# it back from the AOF.
+MemoryMax=640M
+OOMPolicy=stop
 # SHUTDOWN on SIGTERM fsyncs the AOF; a large AOF rewrite may take a while
 TimeoutStartSec=60
 TimeoutStopSec=60

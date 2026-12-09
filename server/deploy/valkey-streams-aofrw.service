@@ -1,0 +1,18 @@
+# Explicit AOF rewrite of valkey-streams (automatic rewrite is off in
+# valkey-streams.conf). Started by valkey-streams-aofrw.timer; can also be run
+# by hand: systemctl start valkey-streams-aofrw.service
+
+[Unit]
+Description=valkey-streams AOF rewrite
+Requisite=valkey-streams.service
+After=valkey-streams.service
+
+[Service]
+Type=oneshot
+User=valkey-streams
+Group=valkey-streams
+ExecStart=/opt/valkey-streams/bin/valkey-streams-ctl aofrw
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
