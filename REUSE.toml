@@ -90,3 +90,9 @@ precedence = "aggregate"
 SPDX-FileCopyrightText = "2013, Google Inc."
 SPDX-License-Identifier = "Apache-2.0"
 SPDX-FileComment = "Development/testing dependency only. Not present in compiled binaries."
+
+[[annotations]]
+path = "third_party/monocypher/**"
+precedence = "aggregate"
+SPDX-FileCopyrightText = ["2017-2023, Loup Vaillant", "2017-2019, Michael Savage", "2017-2023, Fabio Scotoni"]
+SPDX-License-Identifier = "BSD-2-Clause OR CC0-1.0"

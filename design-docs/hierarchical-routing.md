@@ -37,6 +37,9 @@ acknowledged.
 | `dedup:<digest>` | string | idempotency key of a send by a client of this server, PX 1 hour |
 | `fwd:<digest>` | string | idempotency key of a forwarded copy accepted into this server's `inbox`, PX 1 hour (`--dedup-ttl`) |
 | `router-lock` | string | lease held by the single router of this server |
+| `agent-key:<addr>` | string | the Ed25519 public key bound to `<addr>`, 64 lowercase hex digits (section 12) |
+| `lease-nonce:<nonce>` | string | an unused lease challenge for the address it holds, PX 60000 (section 12) |
+| `lease-gen:<addr>`, `agent-meta:<addr>` | string | lease generation and agent identity (section 11) |
 
 All names take an optional common prefix. A message is a stream entry with the
 fields `mid` (message id, unique per sender), `to` and `from` (locators),
@@ -399,7 +402,8 @@ travel as information.
 
 - `Directory`: the lease (`lease:<a>` = token, SET NX PX), a monotonic
   generation (`lease-gen:<a>`), the registration (`sub:<a>`) and the
-  identity (`agent-meta:<a>`); a live holder is a conflict with its
+  identity (`agent-meta:<a>`), all written by the node's router on a proven
+  agent-key lease (section 12); a live holder is a conflict with its
   machine/pid/incarnation; `list` = registered (reachable) and leased (online).
 - `Mail::post`: through `Sender`, fenced on the sender's lease token in the
   send's own transaction (`Fenced` if lost). The idempotency record
@@ -426,18 +430,108 @@ The one relation between agents (owner decision 2026-12-10, dario step C;
 gateway be21f34) is the commissioner: the agent that manages another's
 lifetime, its spawner, recorded by address on the registration
 (`agent-meta:<a>`, 7th line; empty or absent for an agent started by hand).
-`Directory::claim` refuses an empty or over-long commissioner,
+The router refuses an empty or over-long (128 bytes) commissioner,
 self-commission, a commissioner that has never registered on this node, and
 one whose chain leads back to the claiming agent (a cycle); the chain read
 is watched. A chain that leaves the node is not judged further.
 
-Open (owner decision 2026-12-10, review of step C): authority is still
-address possession - whoever leases an address after its agent released it
-acts as that agent - and any lease may name a commissioner that never
-spawned it. A per-agent secret key with proof of possession at lease time,
-and a child's registration bound by its spawner's proof, will close both;
-the protocol is being designed for the gateway and dario-session, and this
-server will implement the same.
+Agent keys (dario step C2, the protocol the gateway implements too). Every
+agent has an Ed25519 key pair; the server stores only public keys, bound per
+address in `agent-key:<a>`. Leases are the router's: every write of `lease:`,
+`lease-gen:`, `sub:`, `agent-meta:`, `agent-key:` and `lease-nonce:` is made
+by `valkey-router` (`lease_request()`), and clients only ask. A client puts
+`kind lease_challenge`, `lease_claim`, `lease_renew` or `lease_release`
+(`to` = `from` = the address, `lease_req` = its request id) into its node's
+`inbox`; these are node-local - the address must be a leaf of this node and
+the entry must not have come over a link (else it is dead-lettered, never
+bounced). The router handles each in one MULTI that WATCHes `router-lock`
+and every key it read, and answers `kind lease_reply` (`lease_status`
+ok/conflict/refused, `lease_code` 200/409/400/403/422 as the gateway's HTTP
+status, `lease_reason`) into `ctl:<a>`, never a mailbox:
+- challenge: a nonce of 32 random bytes (hex), `lease-nonce:<nonce>` =
+  the address, PX 60000. Single-use: every claim that presents it deletes
+  it in its MULTI. The key was read under WATCH, so that DEL is the
+  protocol's GETDEL (this server has no GETDEL, commit ac4e482).
+- claim: `lease_key` (public key, hex), `lease_nonce`, `lease_proof`, an
+  optional `lease_endorsement`, the identity (`lease_session`,
+  `lease_incarnation`, `lease_machine`, `lease_pid`, `lease_cwd`,
+  `lease_name`, optional `lease_commissioner`), `lease_ttl` and
+  `lease_retention` (ms). The proof is the Ed25519 signature by the claimed
+  key over the UTF-8 bytes of
+  `dario-agent-lease-v1\n{nonce}\n{address}\n{session_id}\n{incarnation}\n{commissioner or empty}\n{key}`;
+  the endorsement is the commissioner's signature over
+  `dario-agent-commission-v1\n{commissioner}\n{address}\n{key}`. In both,
+  `{address}` and `{commissioner}` are bare agent ids, as at the gateway: on
+  valkey an address is `<node locator>/<agent id>`, and the router strips
+  its own locator and the `/` (`bare_id()`); both are leaves of the node.
+  Signatures are 64 bytes, keys 32, all as lowercase hex. Verification is
+  Monocypher's `crypto_ed25519_check` (standard Ed25519 with SHA-512,
+  `third_party/monocypher`); a key of OpenSSL (python3-cryptography) was
+  checked to lease through the router.
+- renew / release: `lease_token` only (and `lease_ttl`, `lease_retention`
+  for a renewal): the token is the lease capability. The router issues it
+  (32 random bytes, hex) with a granted claim.
+Rules, in the order the router applies them (`lease_claim_decide()`):
+- a live lease is a conflict, answered with the holder's machine, pid and
+  incarnation;
+- the nonce must be one this router issued for this address, unused and
+  younger than 60 s (403);
+- an address with a bound key is leased only with that key (403); an
+  unbound address - new, or registered before keys - binds the key of its
+  first proven lease (trust on first use of the agent's own key; a
+  commissioner's key is never bound this way);
+- the proof must verify against the claimed key (403);
+- a commissioner must be a registered agent of this node (422), not the
+  agent itself (422), and not close a cycle up its chain (422);
+- naming a commissioner needs its endorsement (403), unless the address
+  already has a bound key and its registered commissioner is the requested
+  one (a restart of a spawned agent). The endorsement must verify against
+  the commissioner's bound key (403); a commissioner without a bound key is
+  refused (422).
+A registration without a bound key has no commissioner wherever authority
+or wakes read one (fail closed): the router's `meta_commissioner()` (control
+decisions and the commissioner chain at lease time), and in the client
+`Mail::wakes`, `Mail::post` (the informational `from_commissioner`) and
+`Directory::list`.
+
+Client: `vstreams::agent_mail::Directory(connection, node, lease_ttl,
+retention, prefix, timeout)`; `claim(identity, public_key_hex, signer,
+endorsement_hex)` with `Signer = std::function<std::string(std::string_view
+bytes)>` returning the 64-byte signature (the secret key stays with the
+agent; the library has no crypto); `lease_proof_bytes` and
+`commission_bytes` build the signed strings; refusals throw
+`agent_mail::LeaseRefused` with the status. `vstreams::Presence` and
+`register_address`, which wrote `lease:` and `sub:` directly, are removed:
+one lease path.
+
+ACL: the router is the only writer when agents connect as a user with
+read-only access to those keys, e.g.
+
+    ACL SETUSER agent on >PASSWORD resetkeys ~mbox:* ~dedup:* ~inbox ~wake \
+        ~wake-outcome %R~ctl:* %R~radio-on:* %R~radio-mine:* %R~lease:* \
+        %R~lease-gen:* %R~sub:* %R~agent-meta:* %R~agent-key:* \
+        %R~lease-nonce:* +@all -@dangerous -@admin
+
+(with `--prefix`, every pattern takes the prefix). `vstreams-selftest` runs
+a client as this user: SET of `lease:`, `sub:`, `agent-meta:`, `agent-key:`
+and `lease-gen:` gives NOPERM, and the same client leases, receives, renews
+and releases through the router. The router and operator tooling connect as
+a user with write access.
+
+Trust model, what this closes and what it does not: authority now follows
+the key, not address possession - after an agent released its address,
+nobody else can lease it, and a lease names a commissioner only with that
+commissioner's endorsement. Against agents that use the protocol under the
+ACL above. Not against a client with write access to the store, nor
+against a hostile agent client of the same node: the lease token is
+readable (`lease:` and `ctl:` are readable to agents, which read `lease:` to
+fence their own sends), so such a client can renew, release and post under
+another agent's lease; mailboxes stay writable by every agent of the node,
+as before. The router's own state (`router-lock`) and its connection are
+trusted. The test helpers that write these keys directly (`router.tcl`
+`register_agent`; `mailbox-probe`, on its own `probe:` prefix, to measure the
+server's lease commands; `router.tcl` `mailbox_send` only reads them) act as
+the operator and are not a lease path.
 
 Controls (kind `control`, with `control_type` and `control_id` taken from the
 payload by the transport) always go through the router - clients never

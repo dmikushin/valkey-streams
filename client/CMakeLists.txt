@@ -67,12 +67,27 @@ target_include_directories(mailbox-probe PRIVATE "${VALKEY_THIRD_PARTY_DIR}/libv
 target_link_libraries(mailbox-probe PRIVATE ${VALKEY_CLIENT_PROGRAM_LIBS} ${VALKEY_CLIENT_LDFLAGS})
 set_target_properties(mailbox-probe PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${VALKEY_BINARY_DIR}/bin")
 
+# Monocypher (third_party/monocypher): Ed25519 verification of agent-key
+# leases in valkey-router; also signs in the C++ tests and examples. Not part
+# of the server or of libvstreams.
+add_library(monocypher STATIC "${VALKEY_THIRD_PARTY_DIR}/monocypher/monocypher.c"
+                              "${VALKEY_THIRD_PARTY_DIR}/monocypher/monocypher-ed25519.c")
+target_include_directories(monocypher PUBLIC "${VALKEY_THIRD_PARTY_DIR}/monocypher")
+# GCC's -Warray-bounds reports reads past 32-byte arrays in the inlined
+# SHA-512 update of ed25519 signing (monocypher-ed25519.c:84, :224); the
+# loops are bounded by message_size, which GCC does not track through the
+# inlining. Unmodified upstream code: silence that one warning here.
+target_compile_options(monocypher PRIVATE -Wno-array-bounds)
+if (BUILD_SANITIZER)
+    target_compile_options(monocypher PRIVATE ${VALKEY_SANITIZER_CFLAGS})
+endif ()
+
 # valkey-router: the routing process of a mailbox server (design-docs/hierarchical-routing.md),
 # a client of its own server and of its upstream.
 add_executable(valkey-router "${CMAKE_CURRENT_SOURCE_DIR}/router/valkey-router.c"
                              "${CMAKE_CURRENT_SOURCE_DIR}/src/serverassert.c")
 target_include_directories(valkey-router PRIVATE "${VALKEY_THIRD_PARTY_DIR}/libvalkey/include")
-target_link_libraries(valkey-router PRIVATE ${VALKEY_CLIENT_PROGRAM_LIBS} ${VALKEY_CLIENT_LDFLAGS})
+target_link_libraries(valkey-router PRIVATE monocypher ${VALKEY_CLIENT_PROGRAM_LIBS} ${VALKEY_CLIENT_LDFLAGS})
 set_target_properties(valkey-router PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${VALKEY_BINARY_DIR}/bin")
 if (BUILD_SANITIZER)
     foreach (t valkey-router mailbox-probe)

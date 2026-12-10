@@ -5,8 +5,9 @@
 // includes the recipient, so one mid can still go to several recipients.
 //
 // This server's locator is "example"; "example/alice" and "example/bob" are
-// its leaves. A message for an address elsewhere goes to the router through
-// the inbox stream (no router runs here, so it just waits there).
+// its leaves, registered by leasing them once through the router (only the
+// router writes registrations). A message for an address elsewhere goes to
+// the router through the inbox stream.
 #include "example.hpp"
 
 using namespace std::chrono_literals;
@@ -14,9 +15,11 @@ using namespace std::chrono_literals;
 int main(int argc, char **argv) {
     return example::run([&] {
         vstreams::Connection c(example::options(argc, argv));
-        c.call("DEL", "mbox:example/alice", "mbox:example/bob", "inbox", "wake");
-        vstreams::register_address(c, "example/alice", "agent-alice", 1h);
-        vstreams::register_address(c, "example/bob", "agent-bob", 1h);
+        c.call("DEL", "mbox:example/alice", "mbox:example/bob", "wake");
+        // Registered for an hour, and nobody holds them afterwards.
+        vstreams::agent_mail::Directory dir(c, "example", 10s, 1h);
+        for (const char *agent : {"example/alice", "example/bob"})
+            example::check(dir.release(example::lease(dir, agent, agent)), "released");
 
         vstreams::Sender sender(c, "example", "example/carol");
         const std::string msg1 = example::unique("msg-1"), msg2 = example::unique("msg-2");
@@ -38,8 +41,8 @@ int main(int argc, char **argv) {
         std::cout << "wake queue: " << c.call("XLEN", "wake").integer() << " entries\n";
 
         // Not a leaf of this server: handed to the router.
-        sender.send("elsewhere/dave", msg2, "far away");
-        example::check(c.call("XLEN", "inbox").integer() == 1, "remote mail goes to the router's inbox");
+        example::check(sender.send("elsewhere/dave", msg2, "far away").stream == "inbox",
+                       "remote mail goes to the router's inbox");
         std::cout << "a message for elsewhere/dave waits in the router's inbox\n";
 
         // The same mid to the same recipient with another content is refused.
@@ -52,6 +55,6 @@ int main(int argc, char **argv) {
         }
         example::check(refused, "a reused mid with another content is refused");
 
-        c.call("DEL", "mbox:example/alice", "mbox:example/bob", "inbox", "wake", "sub:example/alice", "sub:example/bob");
+        c.call("DEL", "mbox:example/alice", "mbox:example/bob", "wake");
     });
 }

@@ -4,6 +4,8 @@
 // (never registered: it exists because somebody listens). Exit status 0 when every check holds.
 #include <vstreams/vstreams.hpp>
 
+#include "agent-key.hpp"
+
 #include <chrono>
 #include <cstring>
 #include <iostream>
@@ -31,7 +33,15 @@ int main(int argc, char **argv) {
         c.call("SELECT", 0);
         r.call("SELECT", 0);
         const std::string run = std::to_string(std::chrono::system_clock::now().time_since_epoch().count());
-        vstreams::register_address(c, "r/d/cpp", "cpp-agent", 1h);
+        // Registered by a lease through the router of r/d, then released.
+        vstreams::agent_mail::Directory dir(c, "r/d", 10s, 1h);
+        const auto key = agent_key::Key::generate();
+        vstreams::agent_mail::Identity me;
+        me.address = "r/d/cpp";
+        me.name = "cpp-agent";
+        auto claim = dir.claim(me, key.public_hex(), key.signer());
+        check(claim.lease.has_value(), "r/d/cpp is leased through its router");
+        if (claim.lease) dir.release(*claim.lease);
         vstreams::Radio radio(c, "r/d/cpp");
 
         auto s = radio.subscribe("r/e/cpp-channel");

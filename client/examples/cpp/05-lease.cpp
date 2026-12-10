@@ -12,7 +12,9 @@ using namespace std::chrono_literals;
 int main(int argc, char **argv) {
     return example::run([&] {
         vstreams::Connection c(example::options(argc, argv));
-        const std::string key = "lease:example/alice";
+        // Any exclusive role can be leased; an agent's address is leased only
+        // through its node's router (agent_mail::Directory, example 08).
+        const std::string key = "lock:example/report-writer";
         c.call("DEL", key);
 
         {

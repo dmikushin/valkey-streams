@@ -2,6 +2,7 @@
 
 #include "vstreams/mailbox.hpp"
 
+#include <cstdio>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -9,20 +10,6 @@
 
 namespace vstreams::agent_mail {
 namespace {
-
-std::string encode(const Identity &identity) {
-  for (const std::string *field :
-       {&identity.session_id, &identity.incarnation, &identity.machine,
-        &identity.cwd, &identity.name})
-    if (field->find('\0') != std::string::npos ||
-        field->find('\n') != std::string::npos)
-      throw std::invalid_argument(
-          "agent-mail identity fields must not contain NUL or newline");
-  return identity.session_id + "\n" + identity.incarnation + "\n" +
-         identity.machine + "\n" + std::to_string(identity.pid) + "\n" +
-         identity.cwd + "\n" + identity.name + "\n" +
-         identity.commissioner.value_or("");
-}
 
 Identity decode(std::string address, const std::string &encoded) {
   Identity identity;
@@ -58,129 +45,223 @@ Identity decode(std::string address, const std::string &encoded) {
   return identity;
 }
 
-} // namespace
 
-Directory::Directory(Connection &connection,
-                     std::chrono::milliseconds lease_ttl,
-                     std::chrono::milliseconds retention, std::string prefix)
-    : connection_(&connection), lease_ttl_(lease_ttl), retention_(retention),
-      prefix_(std::move(prefix)) {
-  if (lease_ttl_.count() <= 0 || retention_.count() <= 0)
-    throw std::invalid_argument(
-        "agent-mail lease and retention must be positive");
+// The registration of `address` as authority and wakes may read it: a
+// registration without a bound key (agent-key:) has no commissioner - its
+// commissioner was never endorsed (fail closed, design "Commissioner").
+std::optional<Identity> registration(Connection &c, const std::string &prefix, const std::string &address) {
+  Pipeline p = c.pipeline();
+  p.add("GET", prefix + "agent-meta:" + address);
+  p.add("EXISTS", prefix + "agent-key:" + address);
+  std::vector<Reply> r = p.run();
+  for (const Reply &x : r)
+    if (x.is_error())
+      throw ReplyError(x.str());
+  std::optional<std::string> encoded = r[0].as_optional_string();
+  if (!encoded)
+    return std::nullopt;
+  Identity identity = decode(address, *encoded);
+  if (r[1].integer() != 1)
+    identity.commissioner.reset();
+  return identity;
 }
 
-std::string Directory::key(std::string_view kind,
-                           std::string_view address) const {
+std::string random_hex16() {
+  unsigned char b[16];
+  FILE *f = std::fopen("/dev/urandom", "rb");
+  if (!f || std::fread(b, 1, sizeof(b), f) != sizeof(b)) {
+    if (f)
+      std::fclose(f);
+    throw Error("cannot read /dev/urandom");
+  }
+  std::fclose(f);
+  return to_hex(std::string_view(reinterpret_cast<const char *>(b), sizeof(b)));
+}
+
+// The agent id of a leaf of `node`: the address without "<node>/".
+std::string_view bare_id(std::string_view node, std::string_view address, const char *what) {
+  if (!valid_locator(address) || address.size() <= node.size() + 1 ||
+      address.compare(0, node.size(), node) != 0 || address[node.size()] != '/' ||
+      address.find('/', node.size() + 1) != std::string_view::npos)
+    throw std::invalid_argument(std::string(what) + " \"" + std::string(address) + "\" is not an agent of node " +
+                                std::string(node));
+  return address.substr(node.size() + 1);
+}
+
+std::uint64_t to_u64(const std::string &s, const char *what) {
+  try {
+    std::size_t used = 0;
+    std::uint64_t v = std::stoull(s, &used);
+    if (used == s.size())
+      return v;
+  } catch (const std::exception &) {
+  }
+  throw ReplyError(std::string("malformed ") + what + " in a lease answer: \"" + s + "\"");
+}
+
+} // namespace
+
+std::string to_hex(std::string_view bytes) {
+  static const char digits[] = "0123456789abcdef";
+  std::string out;
+  out.reserve(bytes.size() * 2);
+  for (unsigned char ch : bytes) {
+    out.push_back(digits[ch >> 4]);
+    out.push_back(digits[ch & 15]);
+  }
+  return out;
+}
+
+std::string lease_proof_bytes(std::string_view node, std::string_view nonce, const Identity &identity,
+                              std::string_view public_key_hex) {
+  std::string out = "dario-agent-lease-v1\n";
+  out.append(nonce).append("\n");
+  out.append(bare_id(node, identity.address, "address")).append("\n");
+  out.append(identity.session_id).append("\n");
+  out.append(identity.incarnation).append("\n");
+  if (identity.commissioner)
+    out.append(bare_id(node, *identity.commissioner, "commissioner"));
+  out.append("\n").append(public_key_hex);
+  return out;
+}
+
+std::string commission_bytes(std::string_view node, std::string_view commissioner, std::string_view address,
+                             std::string_view public_key_hex) {
+  std::string out = "dario-agent-commission-v1\n";
+  out.append(bare_id(node, commissioner, "commissioner")).append("\n");
+  out.append(bare_id(node, address, "address")).append("\n");
+  out.append(public_key_hex);
+  return out;
+}
+
+Directory::Directory(Connection &connection, std::string node, std::chrono::milliseconds lease_ttl,
+                     std::chrono::milliseconds retention, std::string prefix, std::chrono::milliseconds timeout)
+    : connection_(&connection), node_(std::move(node)), lease_ttl_(lease_ttl), retention_(retention),
+      timeout_(timeout), prefix_(std::move(prefix)) {
+  if (!valid_locator(node_))
+    throw std::invalid_argument("agent-mail node \"" + node_ + "\" is not a valid locator");
+  if (lease_ttl_.count() <= 0 || retention_.count() <= 0 || timeout_.count() <= 0)
+    throw std::invalid_argument("agent-mail lease, retention and timeout must be positive");
+}
+
+std::string Directory::key(std::string_view kind, std::string_view address) const {
   return prefix_ + std::string(kind) + std::string(address);
 }
 
-Claim Directory::claim(const Identity &identity, std::string token) {
-  if (!valid_locator(identity.address))
-    throw std::invalid_argument("invalid agent-mail address");
-  if (token.empty())
-    throw std::invalid_argument("empty agent-mail lease token");
-  if (identity.commissioner) {
-    if (identity.commissioner->empty() || identity.commissioner->size() > 128 ||
-        !valid_locator(*identity.commissioner))
-      throw std::invalid_argument(
-          "commissioner must be a nonempty agent address of at most 128 bytes");
-    if (*identity.commissioner == identity.address)
-      throw std::invalid_argument("an agent cannot commission itself");
-  }
-  const std::string lease = key("lease:", identity.address);
-  const std::string registration = key("sub:", identity.address);
-  const std::string metadata = key("agent-meta:", identity.address);
-  const std::string generation = key("lease-gen:", identity.address);
-  bool held = false;
-  std::uint64_t next_generation = 1;
-  std::optional<std::vector<Reply>> replies =
-      connection_->transaction({lease, generation}, [&](Tx &tx) {
-        held = !tx.call("GET", lease).is_nil();
-        if (held)
-          return false;
-        // The commissioner must be an agent this node knows, and naming it
-        // must not close a cycle: up its chain we must not meet ourselves.
-        // Every registration read is watched.
-        if (identity.commissioner) {
-          std::string up = *identity.commissioner;
-          for (std::size_t depth = 0;; depth++) {
-            const std::string up_meta = key("agent-meta:", up);
-            tx.call("WATCH", up_meta);
-            std::optional<std::string> encoded =
-                tx.call("GET", up_meta).as_optional_string();
-            if (!encoded) {
-              if (depth == 0)
-                throw std::invalid_argument("commissioner " + *identity.commissioner +
-                                            " has never registered on this node");
-              break; // further up the chain: not ours to judge
-            }
-            const Identity above = decode(up, *encoded);
-            if (!above.commissioner)
-              break;
-            if (*above.commissioner == identity.address || depth > 1000)
-              throw std::invalid_argument("commissioner " + *identity.commissioner + " of " +
-                                          identity.address + " would close a commissioner cycle");
-            up = *above.commissioner;
-          }
-        }
-        if (std::optional<std::string> previous =
-                tx.call("GET", generation).as_optional_string()) {
-          try {
-            std::size_t used = 0;
-            next_generation = std::stoull(*previous, &used) + 1;
-            if (used != previous->size())
-              throw std::invalid_argument("trailing");
-          } catch (const std::exception &) {
-            throw ReplyError("malformed agent-mail lease generation for " +
-                             identity.address);
-          }
-        }
-        tx.queue("SET", generation, next_generation);
-        tx.queue("SET", lease, token, "NX", "PX", lease_ttl_.count());
-        tx.queue("SET", registration, identity.address, "PX",
-                 retention_.count());
-        tx.queue("SET", metadata, encode(identity), "PX", retention_.count());
-        return true;
-      });
-  if (held) {
-    Claim claim;
-    std::optional<std::string> encoded =
-        connection_->call("GET", metadata).as_optional_string();
-    if (encoded) {
-      Identity owner = decode(identity.address, *encoded);
-      claim.holder = Holder{owner.machine, owner.incarnation, owner.pid};
+// One request to the router (design "Commissioner"): an entry of kind
+// `kind` in the node's inbox, answered by kind lease_reply in ctl:<address>.
+Message Directory::request(std::string_view kind, const std::string &address, const Fields &fields) {
+  const std::string ctl = key("ctl:", address), req = random_hex16();
+  // The answer comes after the last entry already there.
+  Reply last = connection_->call("XREVRANGE", ctl, "+", "-", "COUNT", 1);
+  std::string from_id = last.size() ? last[0][0].str() : "0-0";
+  Args a("XADD", key("inbox", ""), "*", "kind", kind, "mid", "lease-req:" + req, "to", address, "from", address,
+         "lease_req", req);
+  for (const auto &f : fields)
+    a.add(f.first).add(f.second);
+  connection_->call(a);
+  const auto deadline = std::chrono::steady_clock::now() + timeout_;
+  for (;;) {
+    auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
+    if (left.count() <= 0)
+      throw Error("agent-mail " + std::string(kind) + " of " + address + ": no answer from the router within " +
+                  std::to_string(timeout_.count()) + " ms");
+    Reply r = connection_->call("XREAD", "COUNT", 100, "BLOCK", left.count(), "STREAMS", ctl, from_id);
+    if (r.is_nil() || r.size() == 0)
+      continue;
+    for (auto &m : parse_entries(r[0][1])) {
+      from_id = m.id;
+      if (m.get("kind") == "lease_reply" && m.get("lease_req") == req)
+        return m;
     }
-    return claim;
   }
-  if (!replies || replies->size() != 4 || (*replies)[0].is_error() ||
-      (*replies)[1].is_error() || (*replies)[1].is_nil() ||
-      (*replies)[2].is_error() || (*replies)[3].is_error())
-    throw ReplyError("agent-mail lease transaction did not commit");
+}
+
+namespace {
+
+[[noreturn]] void refused(const Message &m, const std::string &what) {
+  int status = 0;
+  try {
+    status = std::stoi(m.get("lease_code"));
+  } catch (const std::exception &) {
+  }
+  throw LeaseRefused(status, what + " refused: " + m.get("lease_reason"));
+}
+
+} // namespace
+
+Claim Directory::claim(const Identity &identity, std::string_view public_key_hex, const Signer &sign,
+                       const std::optional<std::string> &endorsement_hex) {
+  bare_id(node_, identity.address, "address");
+  if (identity.commissioner) {
+    if (identity.commissioner->empty() || identity.commissioner->size() > 128)
+      throw std::invalid_argument("commissioner must be a nonempty agent address of at most 128 bytes");
+    bare_id(node_, *identity.commissioner, "commissioner");
+  }
+  for (const std::string *field :
+       {&identity.session_id, &identity.incarnation, &identity.machine, &identity.cwd, &identity.name})
+    if (field->find('\0') != std::string::npos || field->find('\n') != std::string::npos)
+      throw std::invalid_argument("agent-mail identity fields must not contain NUL or newline");
+  const Message challenge = request("lease_challenge", identity.address, {});
+  if (challenge.get("lease_status") != "ok")
+    refused(challenge, "lease challenge for " + identity.address);
+  const std::string nonce = challenge.get("lease_nonce");
+  const std::string signature = sign(lease_proof_bytes(node_, nonce, identity, public_key_hex));
+  if (signature.size() != 64)
+    throw std::invalid_argument("an Ed25519 signature has 64 bytes");
+  Fields f{{"lease_key", std::string(public_key_hex)},
+           {"lease_nonce", nonce},
+           {"lease_proof", to_hex(signature)},
+           {"lease_session", identity.session_id},
+           {"lease_incarnation", identity.incarnation},
+           {"lease_machine", identity.machine},
+           {"lease_pid", std::to_string(identity.pid)},
+           {"lease_cwd", identity.cwd},
+           {"lease_name", identity.name},
+           {"lease_ttl", std::to_string(lease_ttl_.count())},
+           {"lease_retention", std::to_string(retention_.count())}};
+  if (identity.commissioner)
+    f.push_back({"lease_commissioner", *identity.commissioner});
+  if (endorsement_hex)
+    f.push_back({"lease_endorsement", *endorsement_hex});
+  const Message m = request("lease_claim", identity.address, f);
+  const std::string &status = m.get("lease_status");
   Claim claim;
-  claim.lease =
-      Lease{identity.address, std::move(token), next_generation, lease_ttl_};
+  if (status == "ok") {
+    claim.lease = Lease{identity.address, m.get("lease_token"), to_u64(m.get("lease_generation"), "generation"),
+                        lease_ttl_};
+  } else if (status == "conflict") {
+    std::int64_t pid = 0;
+    try {
+      pid = std::stoll(m.get("lease_pid"));
+    } catch (const std::exception &) {
+    }
+    claim.holder = Holder{m.get("lease_machine"), m.get("lease_incarnation"), pid};
+  } else {
+    refused(m, "lease of " + identity.address);
+  }
   return claim;
 }
 
 bool Directory::renew(const Lease &lease) {
-  const std::string lease_key = key("lease:", lease.address);
-  bool ours = false;
-  connection_->transaction({lease_key}, [&](Tx &tx) {
-    ours = tx.call("GET", lease_key).as_optional_string() == lease.token;
-    if (!ours)
-      return false;
-    tx.queue("SET", lease_key, lease.token, "PX", lease.ttl.count());
-    tx.queue("PEXPIRE", key("sub:", lease.address), retention_.count());
-    tx.queue("PEXPIRE", key("agent-meta:", lease.address), retention_.count());
+  const Message m = request("lease_renew", lease.address,
+                            {{"lease_token", lease.token},
+                             {"lease_ttl", std::to_string(lease.ttl.count())},
+                             {"lease_retention", std::to_string(retention_.count())}});
+  if (m.get("lease_status") == "ok")
     return true;
-  });
-  return ours;
+  if (m.get("lease_code") == "403")
+    return false; // not held with this token (taken over or expired)
+  refused(m, "renewal of " + lease.address);
 }
 
 bool Directory::release(const Lease &lease) {
-  return connection_->call("DELIFEQ", key("lease:", lease.address), lease.token)
-             .integer() != 0;
+  const Message m = request("lease_release", lease.address, {{"lease_token", lease.token}});
+  if (m.get("lease_status") == "ok")
+    return true;
+  if (m.get("lease_code") == "403")
+    return false;
+  refused(m, "release of " + lease.address);
 }
 
 std::vector<Listing> Directory::list() {
@@ -188,21 +269,15 @@ std::vector<Listing> Directory::list() {
   const std::string registration_prefix = key("sub:", "");
   std::string cursor = "0";
   do {
-    Reply page = connection_->call("SCAN", cursor, "MATCH",
-                                   registration_prefix + "*", "COUNT", 100);
+    Reply page = connection_->call("SCAN", cursor, "MATCH", registration_prefix + "*", "COUNT", 100);
     cursor = page[0].str();
     for (Reply item : page[1]) {
-      const std::string registration = item.str();
-      const std::string address =
-          registration.substr(registration_prefix.size());
-      std::optional<std::string> encoded =
-          connection_->call("GET", key("agent-meta:", address))
-              .as_optional_string();
-      if (!encoded)
+      const std::string address = item.str().substr(registration_prefix.size());
+      std::optional<Identity> identity = registration(*connection_, prefix_, address);
+      if (!identity)
         continue;
       listings.push_back(
-          {decode(address, *encoded),
-           connection_->call("EXISTS", key("lease:", address)).integer() == 1});
+          {std::move(*identity), connection_->call("EXISTS", key("lease:", address)).integer() == 1});
     }
   } while (cursor != "0");
   return listings;
@@ -243,8 +318,8 @@ Accepted Mail::post(const Lease &sender, const Envelope &e) {
     throw std::invalid_argument("agent-mail kind is text or control");
   // Sender identity travels as information only; nothing depends on it.
   Identity who;
-  if (auto meta = connection_->call("GET", key("agent-meta:", sender.address)).as_optional_string())
-    who = decode(sender.address, *meta);
+  if (auto registered = registration(*connection_, prefix_, sender.address))
+    who = std::move(*registered);
   Fields extra{{"summary", e.summary}, {"sent_at", e.sent_at}, {"from_machine", who.machine},
                {"from_session", who.session_id}, {"from_incarnation", who.incarnation},
                {"from_name", who.name}, {"from_pid", std::to_string(who.pid)}};
@@ -413,12 +488,13 @@ std::vector<WakeRequest> Mail::wakes(std::string_view machine, std::chrono::mill
       if (drop)
         break;
       chain.push_back(address);
-      auto meta = connection_->call("GET", key("agent-meta:", address)).as_optional_string();
-      if (!meta) { // a commissioner this node does not know wakes nobody
+      // A registration without a bound key has no commissioner.
+      auto registered = registration(*connection_, prefix_, address);
+      if (!registered) { // a commissioner this node does not know wakes nobody
         drop = true;
         break;
       }
-      who = decode(address, *meta);
+      who = std::move(*registered);
       if (!who.commissioner)
         break;
       address = *who.commissioner;

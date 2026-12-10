@@ -11,11 +11,9 @@
 //             server goes to the router through the local inbox.
 //   Mailbox - reads a mailbox (or the wake queue) through a consumer group,
 //             acknowledges, and takes over what a crashed consumer left.
-//   Presence - what an agent holds while it serves an address: the lease of
-//             the address and its registration (sub:<address>), renewed
-//             together in one transaction.
-//   register_address - registration alone (sub:<address>, with a TTL): mail
-//             for an unregistered address is refused and bounced.
+// An address is registered (sub:<address>) and leased (lease:<address>) only
+// by its node's router, on a proven agent-key lease: see
+// vstreams::agent_mail::Directory.
 //
 // All of them keep a reference to their Connection, which must outlive them.
 //
@@ -169,45 +167,6 @@ class Mailbox {
 
     Connection *conn_;
     std::string key_, group_, consumer_;
-};
-
-// Makes `address` (a leaf of this server) known to its server for `ttl`:
-// mail for an unregistered address is refused and bounced. An agent that
-// serves the address renews it together with its lease: see Presence.
-void register_address(Connection &c, std::string_view address, std::string_view agent_id, std::chrono::milliseconds ttl,
-                      std::string_view prefix = "");
-
-// An agent's hold on its address: the lease lease:<address> (exclusive, with
-// a short TTL, so a dead agent's address frees itself) and the registration
-// sub:<address> (with the long retention TTL), renewed in one transaction as
-// the design requires - never a live lease with an expired registration.
-class Presence {
-  public:
-    // Takes the lease and registers; nothing if another agent holds it.
-    static std::optional<Presence> claim(Connection &c, std::string address, std::string agent_id,
-                                         std::chrono::milliseconds lease_ttl, std::chrono::milliseconds registration_ttl,
-                                         std::string_view prefix = "");
-
-    // Extends both. False if the lease is no longer ours (then neither was
-    // touched, and held() is false).
-    bool renew();
-    // Gives the lease up (the registration stays until its TTL). Also done
-    // by the destructor.
-    void release() { lease_.release(); }
-    bool held() const { return lease_.held(); }
-    const std::string &address() const { return address_; }
-
-  private:
-    Presence(Connection &c, Lease lease, std::string address, std::string agent_id, std::chrono::milliseconds reg_ttl,
-             std::string sub_key)
-        : conn_(&c), lease_(std::move(lease)), address_(std::move(address)), agent_id_(std::move(agent_id)),
-          reg_ttl_(reg_ttl), sub_key_(std::move(sub_key)) {}
-
-    Connection *conn_;
-    Lease lease_;
-    std::string address_, agent_id_;
-    std::chrono::milliseconds reg_ttl_;
-    std::string sub_key_;
 };
 
 // The stream entries of a reply to XRANGE / XREADGROUP / XAUTOCLAIM.

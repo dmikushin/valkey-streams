@@ -295,39 +295,4 @@ long long Mailbox::pending() const {
     return r[0].integer();
 }
 
-// ---- registration and presence ----
-
-std::optional<Presence> Presence::claim(Connection &c, std::string address, std::string agent_id,
-                                        std::chrono::milliseconds lease_ttl, std::chrono::milliseconds registration_ttl,
-                                        std::string_view prefix) {
-    require_locator(address, "address");
-    auto lease = Lease::acquire(c, join_key(prefix, "lease:", address), agent_id, lease_ttl);
-    if (!lease) return std::nullopt;
-    register_address(c, address, agent_id, registration_ttl, prefix);
-    return Presence(c, std::move(*lease), std::move(address), std::move(agent_id), registration_ttl,
-                    join_key(prefix, "sub:", address));
-}
-
-bool Presence::renew() {
-    if (!lease_.held()) return false;
-    bool ours = false;
-    conn_->transaction({lease_.key()}, [&](Tx &tx) {
-        ours = tx.call("GET", lease_.key()).as_optional_string() == lease_.token();
-        if (!ours) return false;
-        tx.queue("SET", lease_.key(), lease_.token(), "PX", lease_.ttl().count());
-        tx.queue("SET", sub_key_, agent_id_, "PX", reg_ttl_.count());
-        return true;
-    });
-    if (!ours) lease_.forget();
-    return ours;
-}
-
-// ---- registration ----
-
-void register_address(Connection &c, std::string_view address, std::string_view agent_id, std::chrono::milliseconds ttl,
-                      std::string_view prefix) {
-    require_locator(address, "address");
-    c.call("SET", join_key(prefix, "sub:", address), agent_id, "PX", ttl.count());
-}
-
 } // namespace vstreams

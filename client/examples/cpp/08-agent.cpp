@@ -4,7 +4,8 @@
 //   user       - sends requests to example/echo and waits for the answers
 //   supervisor - watches the wake queue and starts the echo agent when mail
 //                arrives for it while nobody holds its lease
-//   echo agent - holds its Presence at example/echo (the lease and the
+//   echo agent - leases example/echo through the node's router with its
+//                agent key (agent_mail::Directory: the lease and the
 //                registration, renewed together as it works), answers every
 //                request, and acknowledges it only after the answer is sent
 // Nothing is running for example/echo when the user sends: the mail waits
@@ -19,16 +20,17 @@ using namespace std::chrono_literals;
 
 static void echo_agent(const vstreams::Options &opts, int requests) {
     vstreams::Connection c(opts);
-    // Lease 5 s (a dead agent frees the address quickly), registration 1 h.
-    auto presence = vstreams::Presence::claim(c, "example/echo", "echo-agent-1", 5s, 1h);
-    example::check(presence.has_value(), "the agent gets the address");
+    // Lease 10 s (a dead agent frees the address soon; each renewal is a round
+    // trip through the router), registration 1 h.
+    vstreams::agent_mail::Directory dir(c, "example", 10s, 1h);
+    const auto lease = example::lease(dir, "example/echo", "echo-agent-1");
     vstreams::Sender reply(c, "example", "example/echo", "echo-agent-1");
     auto box = vstreams::Mailbox::of(c, "example/echo", "agent", "a1");
     box.join();
     int answered = 0;
     while (answered < requests) {
         // Renew well within the TTL: wait at most 1 s for mail per round.
-        example::check(presence->renew(), "the agent still holds its address");
+        example::check(dir.renew(lease), "the agent still holds its address");
         for (const auto &m : box.receive(10, 1s)) {
             reply.send(m.from(), "re:" + m.mid(), "echo: " + m.body());
             box.ack(m); // after the answer is stored: a crash in between means a redelivery, not a loss
@@ -36,7 +38,7 @@ static void echo_agent(const vstreams::Options &opts, int requests) {
         }
     }
     example::check(c.call("EXISTS", "lease:example/echo").integer() == 1, "the lease is held until the end");
-    presence->release();
+    example::check(dir.release(lease), "the agent gives the address up");
     example::check(c.call("EXISTS", "lease:example/echo").integer() == 0, "released");
     std::cout << "[echo] answered " << answered << " requests, released the address\n";
 }
@@ -45,9 +47,12 @@ int main(int argc, char **argv) {
     return example::run([&] {
         const auto opts = example::options(argc, argv);
         vstreams::Connection user(opts), supervisor_conn(opts);
-        user.call("DEL", "mbox:example/echo", "mbox:example/user", "wake", "lease:example/echo");
-        vstreams::register_address(user, "example/echo", "echo-agent", 1h);
-        vstreams::register_address(user, "example/user", "the-user", 1h);
+        user.call("DEL", "mbox:example/echo", "mbox:example/user", "wake");
+        // Both addresses registered (leased once through the router); the
+        // user holds its own, nobody holds example/echo.
+        vstreams::agent_mail::Directory dir(user, "example", 60s, 1h);
+        example::check(dir.release(example::lease(dir, "example/echo", "echo-agent-1")), "echo registered");
+        const auto user_lease = example::lease(dir, "example/user", "the-user");
 
         auto wakes = vstreams::Mailbox::wake_queue(supervisor_conn, "supervisor", "s1");
         wakes.join("$");
@@ -106,6 +111,7 @@ int main(int argc, char **argv) {
         agent.join();
         if (agent_error) std::rethrow_exception(agent_error);
 
-        user.call("DEL", "mbox:example/echo", "mbox:example/user", "wake", "sub:example/echo", "sub:example/user");
+        dir.release(user_lease);
+        user.call("DEL", "mbox:example/echo", "mbox:example/user", "wake");
     });
 }

@@ -32,9 +32,6 @@ class Lease {
     const std::string &key() const { return key_; }
     const std::string &token() const { return token_; }
     std::chrono::milliseconds ttl() const { return ttl_; }
-    // Marks the lease as no longer ours without touching the server (someone
-    // else holds it now; releasing would be a no-op anyway).
-    void forget() { held_ = false; }
 
     Lease(Lease &&other) noexcept;
     Lease &operator=(Lease &&other) noexcept;

@@ -2,7 +2,7 @@
 
 A small C++17 library on libvalkey (`include/vstreams/vstreams.hpp`, built as
 the static library `vstreams` with `BUILD_CLIENT_CXX=ON`, the default except
-in the static preset). Three headers:
+in the static preset). The headers:
 
 - `connection.hpp` - `Connection` (one per thread), `call()` / `command()`
   with arguments as strings, string views or numbers, `Reply` (shared,
@@ -19,16 +19,20 @@ in the static preset). Three headers:
   then removes its dedup key so the retry goes through), `Mailbox` (`join`,
   `receive` with long poll, `ack`, `unacknowledged` - entries deleted
   meanwhile come back as `gone`, to acknowledge - `reclaim` after a crash,
-  the wake queue), `Presence` (what an agent holds while it serves an
-  address: the lease and the registration, renewed in one transaction) and
-  `register_address`.
+  the wake queue).
+- `agent_mail.hpp` - the dario transport: `Directory` (agent-key leases,
+  every write made by the node's router: `claim` with the agent's public key
+  and a signer, `renew` / `release` by the router's token, `list`), `Mail`
+  (post, receive, ack, wakes); design-docs/hierarchical-routing.md sections
+  11 and 12. The library has no crypto: the tests and examples sign with
+  Monocypher (`tests/agent-key.hpp`).
 
 - `radio.hpp` - `Radio`: subscribe to another address and get copies of
   its incoming text mail (`subscribe`, `unsubscribe`, `subscriptions`); needs
   the router on every node involved (design-docs/hierarchical-routing.md,
   section 10).
 
-Lease, Mailbox, Sender, Presence and Radio keep a reference to their `Connection`,
+Lease, Mailbox, Sender, Radio, Directory and Mail keep a reference to their `Connection`,
 which must outlive them.
 
 The examples in `client/examples/cpp` go from simple to complete; each one
@@ -44,12 +48,13 @@ checks what it shows and exits non-zero otherwise
 | 05-lease | exclusive ownership: refusal, renewal, expiry, release by scope |
 | 06-idempotent-send | retried sends stored once, per-recipient keys, wake queue, routed mail |
 | 07-redelivery | a consumer dies before acking: it resumes after a restart (a deleted entry comes back as gone), or another consumer reclaims |
-| 08-agent | an agent started on demand from the wake queue, answering requests while it holds its Presence |
+| 08-agent | an agent started on demand from the wake queue, answering requests while it holds its lease (through the router) |
 
 `client/cpp/tests/vstreams-selftest.cpp` checks the edge cases the examples
 do not show (a send that is not stored, protocol fields in `extra`, a failed
 AUTH, `reclaim` through the whole pending list, deleted pending entries,
-`receive(0)`, `Presence` losing its lease).
+`receive(0)`) and the agent-key leases (run with a router by
+`cpp-examples.tcl`, which also runs the router of the examples 06 and 08).
 
 Run one against a server: `build/bin/vstreams-example-01-hello -p 6379`
 (`-h host`, `-s unix-socket`, `-a password`, `--user name`).

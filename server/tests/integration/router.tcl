@@ -133,11 +133,15 @@ proc entries_with {level stream field value} {
     return $out
 }
 
-# A registration as Directory writes it: session, incarnation, machine, pid,
-# cwd, name, commissioner.
+# A registration as the router writes it on a proven lease: session,
+# incarnation, machine, pid, cwd, name, commissioner, and the bound key (a
+# registration without one has no commissioner). These tests are about
+# routing and authority, not about leasing (vstreams-selftest proves the
+# leases): the operator writes the state directly.
 proc register_agent {level address commissioner} {
     r $level set sub:$address $address
     r $level set agent-meta:$address "s-$address\ni\nhost\n1\n/w\n$address\n$commissioner"
+    r $level set agent-key:$address [string repeat 0 64]
 }
 
 # A control as Mail::post sends it: always into the sender's node inbox.

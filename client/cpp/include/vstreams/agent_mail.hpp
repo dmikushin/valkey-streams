@@ -2,9 +2,11 @@
 #pragma once
 
 #include "vstreams/connection.hpp"
+#include "vstreams/mailbox.hpp"
 
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -39,21 +41,69 @@ struct Claim {
   std::optional<Holder> holder;
 };
 
+// Signs `bytes` with the agent's Ed25519 secret key and returns the 64-byte
+// signature (raw bytes, not hex). The secret key never reaches the server.
+using Signer = std::function<std::string(std::string_view bytes)>;
+
+// A lease request the node refused for good. `status` is the gateway's HTTP
+// status for the same refusal: 403 (wrong key, bad proof or endorsement,
+// missing endorsement, used or expired nonce, a token that does not hold the
+// lease), 422 (commissioner unregistered, without a bound key, self, or a
+// cycle), 400 (a malformed request).
+class LeaseRefused : public Rejected {
+public:
+  LeaseRefused(int status, const std::string &what) : Rejected(what), status_(status) {}
+  int status() const { return status_; }
+
+private:
+  int status_;
+};
+
+// The bytes an agent signs to prove its key at lease time, and the bytes a
+// commissioner signs to endorse a child's key (design-docs/hierarchical-
+// routing.md, "Commissioner"). Agents are named there by their bare id: the
+// address without "<node>/". `address` and `commissioner` must be leaves of
+// `node`; keys are 64 lowercase hex digits.
+std::string lease_proof_bytes(std::string_view node, std::string_view nonce, const Identity &identity,
+                              std::string_view public_key_hex);
+std::string commission_bytes(std::string_view node, std::string_view commissioner, std::string_view address,
+                             std::string_view public_key_hex);
+// Lowercase hex of raw bytes (signatures and keys travel as hex).
+std::string to_hex(std::string_view bytes);
+
+// Leases of the agents of node `node`. Every write is the node's router's:
+// each operation is a request into the node's inbox, answered in
+// ctl:<address> within `timeout` (Error otherwise; the request may still be
+// handled, and a claim that was granted then simply expires).
 class Directory {
 public:
-  Directory(Connection &connection, std::chrono::milliseconds lease_ttl,
-            std::chrono::milliseconds retention, std::string prefix = "");
+  Directory(Connection &connection, std::string node, std::chrono::milliseconds lease_ttl,
+            std::chrono::milliseconds retention, std::string prefix = "",
+            std::chrono::milliseconds timeout = std::chrono::seconds(10));
 
-  Claim claim(const Identity &identity, std::string token);
+  // Leases identity.address (a leaf of the node) with the Ed25519 key
+  // `public_key_hex`, proving it with `sign` over a nonce from the router.
+  // The first proven lease of an address binds its key; from then on only
+  // that key leases it. Naming a commissioner needs its `endorsement_hex`
+  // (its signature over commission_bytes), unless the address keeps the
+  // commissioner it already has under its bound key. A live holder is a
+  // conflict (Claim::holder); a refusal throws LeaseRefused. The token in
+  // the Lease is the router's: renew and release need only it.
+  Claim claim(const Identity &identity, std::string_view public_key_hex, const Signer &sign,
+              const std::optional<std::string> &endorsement_hex = std::nullopt);
   bool renew(const Lease &lease);
   bool release(const Lease &lease);
+  // Registered (reachable) and leased (online) agents. A registration
+  // without a bound key lists no commissioner (it was never endorsed).
   std::vector<Listing> list();
 
 private:
   Connection *connection_;
-  std::chrono::milliseconds lease_ttl_, retention_;
+  std::string node_;
+  std::chrono::milliseconds lease_ttl_, retention_, timeout_;
   std::string prefix_;
   std::string key(std::string_view kind, std::string_view address) const;
+  Message request(std::string_view kind, const std::string &address, const Fields &fields);
 };
 
 // A message as the agent-mail transport sends it. `kind` is "text" or

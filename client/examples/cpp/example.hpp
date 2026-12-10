@@ -5,6 +5,8 @@
 
 #include <vstreams/vstreams.hpp>
 
+#include "agent-key.hpp"
+
 #include <chrono>
 #include <cstdlib>
 #include <iostream>
@@ -37,6 +39,23 @@ inline std::string unique(const std::string &name) {
 
 inline void check(bool ok, const std::string &what) {
     if (!ok) throw std::runtime_error("check failed: " + what);
+}
+
+// Leases `address` (a leaf of the node `dir` serves) through the node's
+// router, proving the agent key of `address` (the same on every run, so a
+// rerun can take the address its first run bound to that key).
+inline vstreams::agent_mail::Lease lease(vstreams::agent_mail::Directory &dir, const std::string &address,
+                                         const std::string &name) {
+    const auto key = agent_key::Key::from_name(address);
+    vstreams::agent_mail::Identity id;
+    id.address = address;
+    id.name = name;
+    id.session_id = unique("session");
+    id.incarnation = "1";
+    id.machine = "example-host";
+    auto claim = dir.claim(id, key.public_hex(), key.signer());
+    check(claim.lease.has_value(), address + " is leased");
+    return *claim.lease;
 }
 
 // Runs an example's body, reporting any exception; exit status 0 on success.
