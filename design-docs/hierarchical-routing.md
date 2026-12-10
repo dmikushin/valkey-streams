@@ -26,7 +26,7 @@ acknowledged.
 | key | type | meaning |
 |---|---|---|
 | `sub:<addr>` | string | `<addr>` (a leaf of this server) is registered here |
-| `lease:<addr>` | string | the live owner of `<addr>`, SET NX PX / IFEQ / DELIFEQ |
+| `lease:<addr>` | string | the live lease of `<addr>`: H(token) (section 12), written by the router |
 | `mbox:<addr>` | stream | the mailbox of a local leaf, one consumer group per reader |
 | `wake` | stream | local addresses that got mail while unleased |
 | `inbox` | stream | messages this server has to route: sent by its clients to non-local addresses, forwarded by its upstream or children, bounces; consumed by the router (group `router`) |
@@ -39,6 +39,7 @@ acknowledged.
 | `router-lock` | string | lease held by the single router of this server |
 | `agent-key:<addr>` | string | the Ed25519 public key bound to `<addr>`, 64 lowercase hex digits (section 12) |
 | `lease-nonce:<nonce>` | string | an unused lease challenge for the address it holds, PX 60000 (section 12) |
+| `lease-req` | stream | lease requests of this node's clients, consumed by the router (group `router`); agents may write it, not read it (section 12) |
 | `lease-gen:<addr>`, `agent-meta:<addr>` | string | lease generation and agent identity (section 11) |
 
 All names take an optional common prefix. A message is a stream entry with the
@@ -442,17 +443,20 @@ address in `agent-key:<a>`. Leases are the router's: every write of `lease:`,
 by `valkey-router` (`lease_request()`), and clients only ask. A client puts
 `kind lease_challenge`, `lease_claim`, `lease_renew` or `lease_release`
 (`to` = `from` = the address, `lease_req` = its request id) into its node's
-`inbox`; these are node-local - the address must be a leaf of this node and
-the entry must not have come over a link (else it is dead-lettered, never
-bounced). The router handles each in one MULTI that WATCHes `router-lock`
-and every key it read, and answers `kind lease_reply` (`lease_status`
+stream `lease-req`, which agents can write but not read, because renewals
+carry the lease token. The router reads it in its own thread
+(`lease_main()`, group `router`); the requests are node-local - the address
+must be a leaf of this node (else dead-lettered, never bounced), and a lease
+request put into the `inbox` is dead-lettered (one path). The router
+handles each in one MULTI that WATCHes `router-lock` (the same fencing as
+routing) and every key it read, and answers `kind lease_reply` (`lease_status`
 ok/conflict/refused, `lease_code` 200/409/400/403/422 as the gateway's HTTP
 status, `lease_reason`) into `ctl:<a>`, never a mailbox:
 - challenge: a nonce of 32 random bytes (hex), `lease-nonce:<nonce>` =
   the address, PX 60000. Single-use: every claim that presents it deletes
   it in its MULTI. The key was read under WATCH, so that DEL is the
   protocol's GETDEL (this server has no GETDEL, commit ac4e482).
-- claim: `lease_key` (public key, hex), `lease_nonce`, `lease_proof`, an
+- claim: `lease_token_hash`, `lease_key` (public key, hex), `lease_nonce`, `lease_proof`, an
   optional `lease_endorsement`, the identity (`lease_session`,
   `lease_incarnation`, `lease_machine`, `lease_pid`, `lease_cwd`,
   `lease_name`, optional `lease_commissioner`), `lease_ttl` and
@@ -468,9 +472,17 @@ status, `lease_reason`) into `ctl:<a>`, never a mailbox:
   Monocypher's `crypto_ed25519_check` (standard Ed25519 with SHA-512,
   `third_party/monocypher`); a key of OpenSSL (python3-cryptography) was
   checked to lease through the router.
-- renew / release: `lease_token` only (and `lease_ttl`, `lease_retention`
-  for a renewal): the token is the lease capability. The router issues it
-  (32 random bytes, hex) with a granted claim.
+- the lease token T is the lease capability, and it never exists on the
+  server. The client makes it (32 random bytes, hex) and sends only
+  H(T) = the first 32 bytes of SHA-512 over the UTF-8 bytes of
+  `dario-lease-token-v1\n{T}`, as 64 lowercase hex digits (Monocypher's
+  `crypto_sha512` in both, `lease_token_hash()` in the router and
+  `agent_mail::lease_token_hash` in the client). `lease:<a>` holds H(T); the
+  answer to a claim carries no token.
+- renew / release: `lease_token` = T (and `lease_ttl`, `lease_retention` for
+  a renewal); the router grants them if H(T) equals `lease:<a>`. Fences
+  (`Mail::post` through `Sender::require`, `receive`, `ack`) compare
+  `lease:<a>` with H(T).
 Rules, in the order the router applies them (`lease_claim_decide()`):
 - a live lease is a conflict, answered with the holder's machine, pid and
   incarnation;
@@ -498,9 +510,10 @@ Client: `vstreams::agent_mail::Directory(connection, node, lease_ttl,
 retention, prefix, timeout)`; `claim(identity, public_key_hex, signer,
 endorsement_hex)` with `Signer = std::function<std::string(std::string_view
 bytes)>` returning the 64-byte signature (the secret key stays with the
-agent; the library has no crypto); `lease_proof_bytes` and
+agent; the library uses Monocypher only for SHA-512); `lease_proof_bytes` and
 `commission_bytes` build the signed strings; refusals throw
-`agent_mail::LeaseRefused` with the status. `vstreams::Presence` and
+`agent_mail::LeaseRefused` with the status; `Lease::token` is the client's
+own T, `lease_token_hash(T)` what the store holds. `vstreams::Presence` and
 `register_address`, which wrote `lease:` and `sub:` directly, are removed:
 one lease path.
 
@@ -508,27 +521,34 @@ ACL: the router is the only writer when agents connect as a user with
 read-only access to those keys, e.g.
 
     ACL SETUSER agent on >PASSWORD resetkeys ~mbox:* ~dedup:* ~inbox ~wake \
-        ~wake-outcome %R~ctl:* %R~radio-on:* %R~radio-mine:* %R~lease:* \
-        %R~lease-gen:* %R~sub:* %R~agent-meta:* %R~agent-key:* \
+        ~wake-outcome %W~lease-req %R~ctl:* %R~radio-on:* %R~radio-mine:* \
+        %R~lease:* %R~lease-gen:* %R~sub:* %R~agent-meta:* %R~agent-key:* \
         %R~lease-nonce:* +@all -@dangerous -@admin
 
-(with `--prefix`, every pattern takes the prefix). `vstreams-selftest` runs
-a client as this user: SET of `lease:`, `sub:`, `agent-meta:`, `agent-key:`
-and `lease-gen:` gives NOPERM, and the same client leases, receives, renews
-and releases through the router. The router and operator tooling connect as
-a user with write access.
+(with `--prefix`, every pattern takes the prefix). XADD needs only write
+access (its key spec is UPDATE, not ACCESS); XRANGE, XREAD and XREADGROUP
+need read. `vstreams-selftest` runs clients as this user: SET of `lease:`,
+`sub:`, `agent-meta:`, `agent-key:` and `lease-gen:` gives NOPERM, so do
+XRANGE, XREAD and XREADGROUP of `lease-req`; the client leases, receives,
+renews and releases through the router; a second client with the same
+rights reads `lease:<a>` and every entry of `ctl:<a>`, finds no token there,
+and none of those values renews or releases the lease. The router and
+operator tooling connect as a user with write access.
 
-Trust model, what this closes and what it does not: authority now follows
-the key, not address possession - after an agent released its address,
-nobody else can lease it, and a lease names a commissioner only with that
-commissioner's endorsement. Against agents that use the protocol under the
-ACL above. Not against a client with write access to the store, nor
-against a hostile agent client of the same node: the lease token is
-readable (`lease:` and `ctl:` are readable to agents, which read `lease:` to
-fence their own sends), so such a client can renew, release and post under
-another agent's lease; mailboxes stay writable by every agent of the node,
-as before. The router's own state (`router-lock`) and its connection are
-trusted. The test helpers that write these keys directly (`router.tcl`
+Trust model, what this closes and what it does not: authority follows the
+key, not address possession - after an agent released its address, nobody
+else can lease it, and a lease names a commissioner only with that
+commissioner's endorsement - and a lease is held by whoever knows its
+token, which only its holder does: the store has H(T), answers carry none,
+and the requests that carry T are in a stream agents cannot read. So under
+the ACL above another agent of the node cannot renew, release, receive,
+acknowledge or post under a lease it does not hold. Not covered: a client
+with read access to `lease-req` or write access to the store (the router's
+and the operator's users); a token stolen from the agent's own process;
+and mailboxes stay writable by every agent of the node, as before (a
+hostile agent can put an entry into another's mailbox, though not as a
+fenced post of that agent). The router's own state (`router-lock`) and its
+connection are trusted. The test helpers that write these keys directly (`router.tcl`
 `register_agent`; `mailbox-probe`, on its own `probe:` prefix, to measure the
 server's lease commands; `router.tcl` `mailbox_send` only reads them) act as
 the operator and are not a lease path.

@@ -36,8 +36,9 @@ Third-party code shared by the server and the client builds.
   licence BSD-2-Clause or CC0-1.0 (`LICENCE.md`). Compiled into valkey-router;
   the programs that make keys and sign (vstreams-selftest,
   vstreams-radio-test and the C++ examples, through
-  `client/cpp/tests/agent-key.hpp`) link it too; the server and libvstreams
-  do not. GCC's `-Warray-bounds` is off for it (a false positive in the
+  `client/cpp/tests/agent-key.hpp`) link it too, and libvstreams uses its
+  SHA-512 for the lease token hash (`agent_mail::lease_token_hash`); the
+  server does not. GCC's `-Warray-bounds` is off for it (a false positive in the
   inlined SHA-512 of signing, see `client/CMakeLists.txt`). Update by replacing the four files from a newer release and noting its
   version and checksum here.
 

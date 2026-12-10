@@ -2,6 +2,8 @@
 
 #include "vstreams/mailbox.hpp"
 
+#include <monocypher-ed25519.h>
+
 #include <cstdio>
 #include <set>
 #include <sstream>
@@ -66,16 +68,18 @@ std::optional<Identity> registration(Connection &c, const std::string &prefix, c
   return identity;
 }
 
-std::string random_hex16() {
-  unsigned char b[16];
+std::string random_hex(std::size_t n) {
+  unsigned char b[32];
+  if (n > sizeof(b))
+    throw std::invalid_argument("random_hex: at most 32 bytes");
   FILE *f = std::fopen("/dev/urandom", "rb");
-  if (!f || std::fread(b, 1, sizeof(b), f) != sizeof(b)) {
+  if (!f || std::fread(b, 1, n, f) != n) {
     if (f)
       std::fclose(f);
     throw Error("cannot read /dev/urandom");
   }
   std::fclose(f);
-  return to_hex(std::string_view(reinterpret_cast<const char *>(b), sizeof(b)));
+  return to_hex(std::string_view(reinterpret_cast<const char *>(b), n));
 }
 
 // The agent id of a leaf of `node`: the address without "<node>/".
@@ -100,6 +104,15 @@ std::uint64_t to_u64(const std::string &s, const char *what) {
 }
 
 } // namespace
+
+std::string lease_token_hash(std::string_view token) {
+  static constexpr std::string_view domain = "dario-lease-token-v1\n";
+  std::string in(domain);
+  in.append(token);
+  std::uint8_t h[64];
+  crypto_sha512(h, reinterpret_cast<const std::uint8_t *>(in.data()), in.size());
+  return to_hex(std::string_view(reinterpret_cast<const char *>(h), 32));
+}
 
 std::string to_hex(std::string_view bytes) {
   static const char digits[] = "0123456789abcdef";
@@ -151,11 +164,13 @@ std::string Directory::key(std::string_view kind, std::string_view address) cons
 // One request to the router (design "Commissioner"): an entry of kind
 // `kind` in the node's inbox, answered by kind lease_reply in ctl:<address>.
 Message Directory::request(std::string_view kind, const std::string &address, const Fields &fields) {
-  const std::string ctl = key("ctl:", address), req = random_hex16();
+  const std::string ctl = key("ctl:", address), req = random_hex(16);
   // The answer comes after the last entry already there.
   Reply last = connection_->call("XREVRANGE", ctl, "+", "-", "COUNT", 1);
   std::string from_id = last.size() ? last[0][0].str() : "0-0";
-  Args a("XADD", key("inbox", ""), "*", "kind", kind, "mid", "lease-req:" + req, "to", address, "from", address,
+  // lease-req: agents may write it but not read it (renewals carry the
+  // token), design "Commissioner".
+  Args a("XADD", key("lease-req", ""), "*", "kind", kind, "mid", "lease-req:" + req, "to", address, "from", address,
          "lease_req", req);
   for (const auto &f : fields)
     a.add(f.first).add(f.second);
@@ -209,7 +224,10 @@ Claim Directory::claim(const Identity &identity, std::string_view public_key_hex
   const std::string signature = sign(lease_proof_bytes(node_, nonce, identity, public_key_hex));
   if (signature.size() != 64)
     throw std::invalid_argument("an Ed25519 signature has 64 bytes");
-  Fields f{{"lease_key", std::string(public_key_hex)},
+  // The lease token is ours alone: the router stores only its hash.
+  std::string token = random_hex(32);
+  Fields f{{"lease_token_hash", lease_token_hash(token)},
+           {"lease_key", std::string(public_key_hex)},
            {"lease_nonce", nonce},
            {"lease_proof", to_hex(signature)},
            {"lease_session", identity.session_id},
@@ -228,7 +246,7 @@ Claim Directory::claim(const Identity &identity, std::string_view public_key_hex
   const std::string &status = m.get("lease_status");
   Claim claim;
   if (status == "ok") {
-    claim.lease = Lease{identity.address, m.get("lease_token"), to_u64(m.get("lease_generation"), "generation"),
+    claim.lease = Lease{identity.address, std::move(token), to_u64(m.get("lease_generation"), "generation"),
                         lease_ttl_};
   } else if (status == "conflict") {
     std::int64_t pid = 0;
@@ -309,7 +327,7 @@ std::uint64_t Mail::seq_of(const std::string &stream_id) {
 }
 
 void Mail::fence(const Lease &lease) {
-  if (connection_->call("GET", key("lease:", lease.address)).as_optional_string() != lease.token)
+  if (connection_->call("GET", key("lease:", lease.address)).as_optional_string() != lease_token_hash(lease.token))
     throw Fenced("the lease of " + lease.address + " was taken over or has expired");
 }
 
@@ -332,7 +350,7 @@ Accepted Mail::post(const Lease &sender, const Envelope &e) {
     extra.push_back({"control_id", e.control_id});
   }
   vstreams::Sender out(*connection_, node_, sender.address, "", prefix_);
-  out.require(key("lease:", sender.address), sender.token);
+  out.require(key("lease:", sender.address), lease_token_hash(sender.token));
   const Sender::Receipt r = out.send(e.to, e.msg_id, e.payload, extra, e.kind);
   // A control is accepted only by the commissioned agent's node: wait for
   // its verdict (also for a duplicate: the first post may have timed out).
@@ -430,12 +448,13 @@ std::vector<Record> Mail::receive(const Lease &lease, std::chrono::milliseconds 
 
 void Mail::ack(const Lease &lease, const std::vector<std::string> &msg_ids) {
   const std::string lease_key = key("lease:", lease.address), mbox = key("mbox:", lease.address);
+  const std::string hash = lease_token_hash(lease.token);
   bool ours = true;
   // Only the lease is watched: XACK of an id acknowledged meanwhile is
   // harmless, and the reads below are read-only (a history XREADGROUP would
   // count as a modification of the mailbox and abort the EXEC every time).
   connection_->transaction({lease_key}, [&](Tx &tx) {
-    ours = tx.call("GET", lease_key).as_optional_string() == lease.token;
+    ours = tx.call("GET", lease_key).as_optional_string() == hash;
     if (!ours)
       return false;
     Reply pending = connection_->command("XPENDING", mbox, "agent", "-", "+", 1000000);

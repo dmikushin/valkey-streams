@@ -24,8 +24,9 @@ in the static preset). The headers:
   every write made by the node's router: `claim` with the agent's public key
   and a signer, `renew` / `release` by the router's token, `list`), `Mail`
   (post, receive, ack, wakes); design-docs/hierarchical-routing.md sections
-  11 and 12. The library has no crypto: the tests and examples sign with
-  Monocypher (`tests/agent-key.hpp`).
+  11 and 12. The library never signs (the agent's signer does) and uses
+  Monocypher only for the SHA-512 of the lease token hash; the tests and
+  examples sign with Monocypher (`tests/agent-key.hpp`).
 
 - `radio.hpp` - `Radio`: subscribe to another address and get copies of
   its incoming text mail (`subscribe`, `unsubscribe`, `subscriptions`); needs

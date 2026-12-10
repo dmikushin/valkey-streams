@@ -28,7 +28,7 @@ start_server {tags {"cpp-examples external:skip"} overrides {appendonly yes appe
     }
 
     # Gone before the router of "self" starts: a router shutting down still
-    # reads the inbox, and would dead-letter the self-test's lease requests.
+    # reads lease-req, and would dead-letter the self-test's lease requests.
     catch {exec kill $example_router}
     wait_for_condition 100 50 {
         [catch {exec ps -o stat= -p $example_router} st] || [string match Z* $st]

@@ -153,7 +153,10 @@ int main(int argc, char **argv) {
         am::Identity identity{"self/d", "session-d", "inc-d", "host-d", "/work/d", "D", 42, std::nullopt};
         auto first = directory.claim(identity, kd.public_hex(), kd.signer());
         check(first.lease && first.lease->generation == 1 && first.lease->token.size() == 64,
-              "first claim leases with generation 1 and a router-issued token");
+              "first claim leases with generation 1 and the client's own token");
+        check(first.lease && c.call("GET", "lease:self/d").str() == am::lease_token_hash(first.lease->token) &&
+                  c.call("GET", "lease:self/d").str() != first.lease->token,
+              "the store holds the token's hash, not the token");
         check(c.call("GET", "agent-key:self/d").str() == kd.public_hex(), "first proven claim binds the key");
         auto conflict = directory.claim(identity, kd.public_hex(), kd.signer());
         check(!conflict.lease && conflict.holder && conflict.holder->machine == "host-d" && conflict.holder->pid == 42 &&
@@ -195,7 +198,7 @@ int main(int argc, char **argv) {
                 const std::string req = "raw-" + run + "-" + std::to_string(std::rand());
                 vstreams::Reply last = c.call("XREVRANGE", "ctl:self/d", "+", "-", "COUNT", 1);
                 std::string from = last.size() ? last[0][0].str() : "0-0";
-                vstreams::Args a("XADD", "inbox", "*", "kind", kind, "mid", "lease-req:" + req, "to", "self/d", "from",
+                vstreams::Args a("XADD", "lease-req", "*", "kind", kind, "mid", "lease-req:" + req, "to", "self/d", "from",
                                  "self/d", "lease_req", req);
                 for (const auto &p : f) a.add(p.first).add(p.second);
                 c.call(a);
@@ -210,7 +213,8 @@ int main(int argc, char **argv) {
                 throw std::runtime_error("no lease answer");
             };
             auto claim_fields = [&](const std::string &nonce) {
-                return vstreams::Fields{{"lease_key", kd.public_hex()},
+                return vstreams::Fields{{"lease_token_hash", am::lease_token_hash("raw-token-" + run)},
+                                        {"lease_key", kd.public_hex()},
                                         {"lease_nonce", nonce},
                                         {"lease_proof", am::to_hex(kd.sign(am::lease_proof_bytes("self", nonce, identity,
                                                                                                     kd.public_hex())))},
@@ -229,7 +233,9 @@ int main(int argc, char **argv) {
             auto ok = raw("lease_claim", claim_fields(n1));
             check(ok.get("lease_status") == "ok" && c.call("EXISTS", "lease-nonce:" + n1).integer() == 0,
                   "a raw claim with the nonce is accepted and consumes it");
-            raw("lease_release", {{"lease_token", ok.get("lease_token")}});
+            check(ok.get("lease_token").empty() && !ok.find("lease_token"), "the claim's answer carries no token");
+            check(raw("lease_release", {{"lease_token", "raw-token-" + run}}).get("lease_status") == "ok",
+                  "the raw lease is released by its token");
             auto replay = raw("lease_claim", claim_fields(n1));
             check(replay.get("lease_status") == "refused" && replay.get("lease_code") == "403",
                   "a replayed nonce is refused");
@@ -239,6 +245,17 @@ int main(int argc, char **argv) {
             auto expired = raw("lease_claim", claim_fields(n2));
             check(expired.get("lease_status") == "refused" && expired.get("lease_code") == "403",
                   "an expired nonce is refused");
+            // one path: a lease request in the inbox is dead-lettered, not handled
+            c.call("XADD", "inbox", "*", "kind", "lease_challenge", "mid", "inbox-lease-" + run, "to", "self/d",
+                   "from", "self/d", "lease_req", "inbox-" + run);
+            bool dead = false;
+            for (int i = 0; i < 100 && !dead; i++) {
+                for (vstreams::Reply entry : c.call("XRANGE", "dead", "-", "+"))
+                    for (std::size_t k = 0; k + 1 < entry[1].size(); k += 2)
+                        dead = dead || (entry[1][k].str() == "mid" && entry[1][k + 1].str() == "inbox-lease-" + run);
+                if (!dead) std::this_thread::sleep_for(100ms);
+            }
+            check(dead, "a lease request in the inbox is dead-lettered, not handled");
         }
 
         // ---- agent mail: post / receive / ack under a lease, wakes ----
@@ -425,7 +442,7 @@ int main(int argc, char **argv) {
         // ---- the router is the only writer: an agent's ACL user ----
         // (design "Commissioner", "ACL"): read-only on the lease keys.
         c.call("ACL", "SETUSER", "agent-selftest", "reset", "on", ">agent-pw", "~mbox:*", "~dedup:*", "~inbox", "~wake",
-               "~wake-outcome", "%R~ctl:*", "%R~radio-on:*", "%R~radio-mine:*", "%R~lease:*", "%R~lease-gen:*",
+               "~wake-outcome", "%W~lease-req", "%R~ctl:*", "%R~radio-on:*", "%R~radio-mine:*", "%R~lease:*", "%R~lease-gen:*",
                "%R~sub:*", "%R~agent-meta:*", "%R~agent-key:*", "%R~lease-nonce:*", "+@all", "-@dangerous",
                "-@admin");
         {
@@ -445,7 +462,37 @@ int main(int argc, char **argv) {
             const Key ka = Key::generate();
             auto la = agent_dir.claim({"self/acl", "sa", "ia", "host-a", "/wa", "A", 7, std::nullopt}, ka.public_hex(),
                                       ka.signer()).lease;
-            check(la && c.call("GET", "lease:self/acl").str() == la->token, "but it leases through the router");
+            check(la && c.call("GET", "lease:self/acl").str() == am::lease_token_hash(la->token),
+                  "but it leases through the router");
+            int unreadable = 0;
+            for (vstreams::Args a : {vstreams::Args("XRANGE", "lease-req", "-", "+"),
+                                     vstreams::Args("XREAD", "STREAMS", "lease-req", "0"),
+                                     vstreams::Args("XREADGROUP", "GROUP", "router", "peer", "STREAMS", "lease-req", ">")}) {
+                vstreams::Reply r = ac.command(a);
+                if (r.is_error() && r.str().find("NOPERM") != std::string::npos) unreadable++;
+            }
+            check(unreadable == 3, "the agent user can write lease-req but not XRANGE, XREAD or XREADGROUP it");
+            // A peer of the node with the same rights: every value it can read
+            // under lease:self/acl and ctl:self/acl, tried as the token.
+            {
+                vstreams::Connection peer_c(as_agent);
+                am::Directory peer(peer_c, "self", 30s, 60s);
+                std::vector<std::string> seen{peer_c.call("GET", "lease:self/acl").str()};
+                bool token_seen = seen[0] == la->token;
+                for (vstreams::Reply entry : peer_c.call("XRANGE", "ctl:self/acl", "-", "+"))
+                    for (vstreams::Reply v : entry[1]) {
+                        seen.push_back(v.str());
+                        token_seen = token_seen || v.str().find(la->token) != std::string::npos;
+                    }
+                check(!token_seen && seen.size() > 1, "no token can be read from lease:* or ctl:*");
+                bool took = false;
+                for (const auto &guess : seen) {
+                    am::Lease stolen{"self/acl", guess, 0, 30s};
+                    took = took || peer.renew(stolen) || peer.release(stolen);
+                }
+                check(!took && c.call("GET", "lease:self/acl").str() == am::lease_token_hash(la->token),
+                      "another agent of the node can neither renew nor release a lease it does not hold");
+            }
             am::Mail agent_mail(ac, "self");
             check(la && agent_mail.receive(*la, 0ms).empty() && agent_dir.renew(*la) && agent_dir.release(*la),
                   "and receives, renews and releases under that lease");

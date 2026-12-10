@@ -68,8 +68,8 @@ target_link_libraries(mailbox-probe PRIVATE ${VALKEY_CLIENT_PROGRAM_LIBS} ${VALK
 set_target_properties(mailbox-probe PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${VALKEY_BINARY_DIR}/bin")
 
 # Monocypher (third_party/monocypher): Ed25519 verification of agent-key
-# leases in valkey-router; also signs in the C++ tests and examples. Not part
-# of the server or of libvstreams.
+# leases in valkey-router, SHA-512 of the lease token hash in the router and
+# libvstreams, signing in the C++ tests and examples. Not part of the server.
 add_library(monocypher STATIC "${VALKEY_THIRD_PARTY_DIR}/monocypher/monocypher.c"
                               "${VALKEY_THIRD_PARTY_DIR}/monocypher/monocypher-ed25519.c")
 target_include_directories(monocypher PUBLIC "${VALKEY_THIRD_PARTY_DIR}/monocypher")

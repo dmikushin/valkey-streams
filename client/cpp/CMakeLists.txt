@@ -21,6 +21,8 @@ target_include_directories(vstreams PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include"
 # the link line, needs common's sds too; a static archive is not searched
 # again, so programs also link the common objects themselves: VSTREAMS_LIBS.
 target_link_libraries(vstreams PUBLIC valkey::valkey valkey_common_client)
+# Monocypher's SHA-512 for the lease token hash (agent_mail::lease_token_hash).
+target_link_libraries(vstreams PRIVATE monocypher)
 set(VSTREAMS_LIBS vstreams valkey::valkey valkey_common_client)
 
 set(VSTREAMS_EXAMPLES 01-hello 02-stream 03-consumer-group 04-long-poll 05-lease 06-idempotent-send 07-redelivery 08-agent)

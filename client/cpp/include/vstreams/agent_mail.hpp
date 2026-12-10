@@ -70,9 +70,14 @@ std::string commission_bytes(std::string_view node, std::string_view commissione
                              std::string_view public_key_hex);
 // Lowercase hex of raw bytes (signatures and keys travel as hex).
 std::string to_hex(std::string_view bytes);
+// H(T), what the store holds for the lease token T (lease:<address>): the
+// first 32 bytes of SHA-512 over "dario-lease-token-v1\n" + T, as 64
+// lowercase hex digits. T itself never reaches the store (design
+// "Commissioner"); fences compare lease:<address> with H(T).
+std::string lease_token_hash(std::string_view token);
 
 // Leases of the agents of node `node`. Every write is the node's router's:
-// each operation is a request into the node's inbox, answered in
+// each operation is a request into the node's stream lease-req, answered in
 // ctl:<address> within `timeout` (Error otherwise; the request may still be
 // handled, and a claim that was granted then simply expires).
 class Directory {
@@ -88,7 +93,9 @@ public:
   // (its signature over commission_bytes), unless the address keeps the
   // commissioner it already has under its bound key. A live holder is a
   // conflict (Claim::holder); a refusal throws LeaseRefused. The token in
-  // the Lease is the router's: renew and release need only it.
+  // the Lease (32 random bytes, hex) is made here and known only to this
+  // client: the router gets and stores its hash. Renew and release need
+  // only the token; they travel in lease-req, which other agents cannot read.
   Claim claim(const Identity &identity, std::string_view public_key_hex, const Signer &sign,
               const std::optional<std::string> &endorsement_hex = std::nullopt);
   bool renew(const Lease &lease);
