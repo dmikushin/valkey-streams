@@ -28,8 +28,14 @@ start_server {tags {"cpp-examples external:skip"} overrides {appendonly yes appe
         if {![file executable $bin]} {
             skip "$bin not built (BUILD_CLIENT_CXX=OFF)"
         }
-        if {[catch {exec $bin -h [srv 0 host] -p [srv 0 port] 2>@1} out]} {
-            fail "vstreams-selftest failed:\n$out"
+        # agent-mail controls are decided by the router of the node "self"
+        r select 0
+        set log [tmpfile router-self.log]
+        set router [exec [file join $::VALKEY_BIN_DIR valkey-router] --id self --host [srv 0 host] --port [srv 0 port] --block 100 2>> $log &]
+        set failed [catch {exec $bin -h [srv 0 host] -p [srv 0 port] 2>@1} out]
+        catch {exec kill $router}
+        if {$failed} {
+            fail "vstreams-selftest failed:\n$out\nrouter log:\n[exec cat $log]"
         }
         assert_match "*done" [string trim $out]
     }

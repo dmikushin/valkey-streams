@@ -373,13 +373,19 @@ static int entry_kind(const entry_t *e);
 static int is_copy(const entry_t *e);
 static int radio_request_answerable(const entry_t *e);
 static void queue_radio_reply(valkeyContext *c, const entry_t *e, const char **pairs, int npairs);
-enum { K_TEXT, K_CONTROL, K_BOUNCE, K_RADIO_SUBSCRIBE, K_RADIO_UNSUBSCRIBE, K_RADIO_REPLY };
+enum { K_TEXT, K_CONTROL, K_BOUNCE, K_RADIO_SUBSCRIBE, K_RADIO_UNSUBSCRIBE, K_RADIO_REPLY, K_CONTROL_VERDICT };
+static int queue_control_verdict(valkeyContext *c, const entry_t *e, const char *status, const char *reason);
 
 static int queue_bounce(valkeyContext *c, const entry_t *e, const char *reason) {
     /* A radio copy or reply only ends in dead; a radio request that cannot
      * be handled is answered with an error reply to its subscriber. */
     const int kind = entry_kind(e);
-    if (kind == K_RADIO_REPLY || is_copy(e)) return 0;
+    if (kind == K_RADIO_REPLY || kind == K_CONTROL_VERDICT || is_copy(e)) return 0;
+    /* A control refused before its commissioned agent's node decided on it is
+     * answered to its sender's control stream, where its post waits. */
+    if (kind == K_CONTROL && entry_get(e, "control_type") && !entry_get(e, "control_decided")) {
+        return queue_control_verdict(c, e, "refused", reason);
+    }
     if (kind == K_RADIO_SUBSCRIBE || kind == K_RADIO_UNSUBSCRIBE) {
         if (!radio_request_answerable(e)) return 0;
         int ti = entry_find(e, "to");
@@ -604,6 +610,7 @@ static int entry_kind(const entry_t *e) {
     if (!strcmp(k, "radio_subscribe")) return K_RADIO_SUBSCRIBE;
     if (!strcmp(k, "radio_unsubscribe")) return K_RADIO_UNSUBSCRIBE;
     if (!strcmp(k, "radio_reply")) return K_RADIO_REPLY;
+    if (!strcmp(k, "control_verdict")) return K_CONTROL_VERDICT;
     return K_CONTROL;
 }
 
@@ -919,6 +926,216 @@ static char *mirror_update(valkeyReply *r, const entry_t *e, size_t *len) {
     return enc;
 }
 
+
+/* ---- commissioner: control authority (design-docs/hierarchical-routing.md) ----
+ * The one relation between agents is the commissioner: the agent that manages
+ * another's lifetime, recorded on its registration (agent-meta:<address>, the
+ * 7th line). Requests and reports go up to the commissioner, decisions and
+ * orders come down from it; nobody else may send either. Decided on the
+ * commissioned agent's node: for an up control its sender's node (first hop),
+ * for a down control its recipient's node. Requests are correlated with their
+ * responses there (ctl-corr:<digest>), as the gateway does. */
+
+static int control_is_up(const char *type) {
+    static const char *up[] = {"permission_request", "plan_approval_request", "idle_notification", "shutdown_approved",
+                               "shutdown_rejected"};
+    for (size_t i = 0; i < sizeof(up) / sizeof(up[0]); i++)
+        if (!strcmp(type, up[i])) return 1;
+    return 0;
+}
+
+/* The request a control is or answers, NULL if it is not correlated. */
+static const char *control_request_type(const char *type) {
+    if (!strcmp(type, "permission_response")) return "permission_request";
+    if (!strcmp(type, "plan_approval_response")) return "plan_approval_request";
+    if (!strcmp(type, "shutdown_approved") || !strcmp(type, "shutdown_rejected")) return "shutdown_request";
+    if (!strcmp(type, "permission_request") || !strcmp(type, "plan_approval_request") ||
+        !strcmp(type, "shutdown_request"))
+        return type;
+    return NULL;
+}
+
+struct control_decision {
+    int decided;          /* this node decided, and accepted */
+    const char *refused;  /* a static reason, or points into why[] */
+    char why[512];
+    char *corr_key, *corr_value;
+    size_t corr_len;
+    int corr_new;
+};
+
+static void control_decision_free(struct control_decision *d) {
+    free(d->corr_key);
+    free(d->corr_value);
+    d->corr_key = d->corr_value = NULL;
+}
+
+/* The commissioner of `address` from agent-meta (GET reply `r`): 1 and *out
+ * (malloc'd, NULL for none) if the address is registered, 0 if not. */
+static int meta_commissioner(valkeyReply *r, char **out) {
+    *out = NULL;
+    if (!r || r->type != VALKEY_REPLY_STRING) return 0;
+    const char *p = r->str, *end = r->str + r->len;
+    for (int line = 0; line < 6; line++) {
+        const char *nl = memchr(p, '\n', (size_t)(end - p));
+        if (!nl) return 1; /* registered before commissioners: none */
+        p = nl + 1;
+    }
+    if (p < end) *out = memdup0(p, (size_t)(end - p));
+    return 1;
+}
+
+/* Decides on a control at this node. Returns -1 on a lost connection; else
+ * fills `d`: decided (accepted here), refused (with a reason), or neither
+ * (not this node's decision: route on). WATCHes what it read, so the routing
+ * MULTI aborts if it changes. */
+static int control_decide(valkeyContext *c, const entry_t *e, int cls, struct control_decision *d) {
+    const char *type = entry_text(e, "control_type"), *cid = entry_text(e, "control_id");
+    const char *from = entry_text(e, "from"), *to = entry_text(e, "to"), *mid = entry_text(e, "mid");
+    if (entry_get(e, "control_decided")) return 0;
+    if (!type || !*type || !from || !to || !mid) {
+        d->refused = "a control needs control_type, from, to and mid";
+        return 0;
+    }
+    const int up = control_is_up(type);
+    if (up && entry_get(e, "path")) return 0; /* decided on the sender's node already: forged otherwise */
+    if (!up && cls != R_LOCAL) return 0;      /* decided on the recipient's node */
+    if (up) {
+        char *fchild = NULL;
+        int fcls = classify(from, &fchild);
+        free(fchild);
+        if (fcls != R_LOCAL) {
+            d->refused = "a control starts on its sender's node";
+            return 0;
+        }
+    }
+    const char *commissioned = up ? from : to;
+    const char *request_type = control_request_type(type);
+    char *meta = key("agent-meta:", commissioned);
+    char *corr = NULL;
+    if (request_type) {
+        if (!cid || !*cid) {
+            free(meta);
+            d->refused = "a correlated control needs control_id";
+            return 0;
+        }
+        /* key: digest of commissioned NUL request type NUL id */
+        static const uint8_t k1[16] = {'v', 's', '-', 'c', 'o', 'n', 't', 'r', 'o', 'l', '-', 'k', 'e', 'y', '-', '1'};
+        size_t a = strlen(commissioned), b = strlen(request_type), n = strlen(cid);
+        uint8_t *in = xcheck(malloc(a + b + n + 2));
+        memcpy(in, commissioned, a);
+        in[a] = 0;
+        memcpy(in + a + 1, request_type, b);
+        in[a + 1 + b] = 0;
+        memcpy(in + a + b + 2, cid, n);
+        uint64_t h1 = siphash(in, a + b + n + 2, k1);
+        static const uint8_t k2[16] = {'v', 's', '-', 'c', 'o', 'n', 't', 'r', 'o', 'l', '-', 'k', 'e', 'y', '-', '2'};
+        uint64_t h2 = siphash(in, a + b + n + 2, k2);
+        free(in);
+        char hex[40];
+        snprintf(hex, sizeof(hex), "%016llx%016llx", (unsigned long long)h1, (unsigned long long)h2);
+        corr = key("ctl-corr:", hex);
+    }
+    valkeyAppendCommand(c, "WATCH %s %s", meta, corr ? corr : meta);
+    valkeyAppendCommand(c, "GET %s", meta);
+    valkeyAppendCommand(c, "GET %s", corr ? corr : meta);
+    valkeyReply *w = NULL, *m = NULL, *k = NULL;
+    if (valkeyGetReply(c, (void **)&w) != VALKEY_OK || valkeyGetReply(c, (void **)&m) != VALKEY_OK ||
+        valkeyGetReply(c, (void **)&k) != VALKEY_OK) {
+        if (w) freeReplyObject(w);
+        if (m) freeReplyObject(m);
+        free(meta);
+        free(corr);
+        return -1;
+    }
+    char *owner = NULL;
+    int registered = meta_commissioner(m, &owner);
+    if (!registered) {
+        snprintf(d->why, sizeof(d->why), "%s has never registered", commissioned);
+        d->refused = d->why;
+    } else if (up && (!owner || strcmp(owner, to))) {
+        if (!owner)
+            snprintf(d->why, sizeof(d->why), "%s goes to the agent that manages the sender's lifetime; %s has none", type, from);
+        else
+            snprintf(d->why, sizeof(d->why), "%s goes to the agent that manages the sender's lifetime, %s, not %s", type,
+                     owner, to);
+        d->refused = d->why;
+    } else if (!up && (!owner || strcmp(owner, from))) {
+        if (!owner)
+            snprintf(d->why, sizeof(d->why),
+                     "%s may come only from the agent that manages the recipient's lifetime; %s has none (an agent "
+                     "started by hand is stopped by its human owner)",
+                     type, to);
+        else
+            snprintf(d->why, sizeof(d->why),
+                     "%s may come only from the agent that manages the recipient's lifetime, %s, not %s", type, owner, from);
+        d->refused = d->why;
+    } else if (request_type) {
+        records_t r;
+        const int existing = k->type == VALKEY_REPLY_STRING && records_decode(k->str, k->len, 4, &r);
+        if (!strcmp(type, request_type)) {
+            if (existing) {
+                d->refused = "correlation_conflict: request correlation already has an accepted request or response";
+                records_free(&r);
+            } else {
+                records_t n = {0, 4, NULL};
+                rec_add(&n);
+                rec_set(&n, 0, 0, from);
+                rec_set(&n, 0, 1, to);
+                rec_set(&n, 0, 2, mid);
+                rec_set(&n, 0, 3, "");
+                d->corr_value = records_encode(&n, &d->corr_len);
+                records_free(&n);
+                d->corr_new = 1;
+            }
+        } else if (!existing) {
+            d->refused = "control response has no retained correlated request";
+        } else {
+            if (strcmp(rec_get(&r, 0, 0), to) || strcmp(rec_get(&r, 0, 1), from))
+                d->refused = "control response must reverse the request's addresses";
+            else if (*rec_get(&r, 0, 3))
+                d->refused = "correlation_conflict: request correlation already has an accepted response";
+            else {
+                rec_set(&r, 0, 3, mid);
+                d->corr_value = records_encode(&r, &d->corr_len);
+            }
+            records_free(&r);
+        }
+    }
+    if (!d->refused) {
+        d->decided = 1;
+        if (d->corr_value) {
+            d->corr_key = corr;
+            corr = NULL;
+        }
+    }
+    free(owner);
+    freeReplyObject(w);
+    freeReplyObject(m);
+    freeReplyObject(k);
+    free(meta);
+    free(corr);
+    return 0;
+}
+
+/* Queue (inside a MULTI) the verdict on a control for its sender: accepted or
+ * refused, routed like any message to the sender's control stream, where its
+ * post waits for it. */
+static int queue_control_verdict(valkeyContext *c, const entry_t *e, const char *status, const char *reason) {
+    const char *from = entry_text(e, "from"), *mid = entry_text(e, "mid");
+    if (!from || !mid || !locator_valid(from)) return 0;
+    char *inbox = key("inbox", NULL);
+    size_t n = strlen(mid) + 9;
+    char *vmid = xcheck(malloc(n));
+    snprintf(vmid, n, "verdict:%s", mid);
+    valkeyAppendCommand(c, "XADD %s * kind control_verdict mid %s to %s from %s control_mid %s control_status %s "
+                           "control_reason %s",
+                        inbox, vmid, from, opt_id, mid, status, reason);
+    free(vmid);
+    free(inbox);
+    return 1;
+}
+
 /* ---- links: copy an entry into another server's inbox ---- */
 
 /* Forward one entry into `dst_inbox` on `dst`, under the per-recipient
@@ -1162,10 +1379,13 @@ static int route_entry(valkeyContext *c, const entry_t *e) {
     char *rsubs = key("radio-subs:", to ? to : ""), *rmine = key("radio-mine:", to ? to : ""), *ctl = key("ctl:", to ? to : "");
     /* A radio reply is delivered to the subscriber's control stream, never to
      * its mailbox. */
-    const char *link = cls == R_UP ? outbox : cls == R_DOWN ? down : kind == K_RADIO_REPLY ? ctl : mbox;
+    const char *link = cls == R_UP ? outbox : cls == R_DOWN ? down : kind == K_RADIO_REPLY || kind == K_CONTROL_VERDICT ? ctl : mbox;
     records_t subs = {0, RS_NFIELD, NULL};
     char *mirror = NULL;
     size_t mirror_len = 0;
+    /* before the first goto out: out frees it */
+    struct control_decision cd;
+    memset(&cd, 0, sizeof(cd));
     int rc = -1;
     /* Fencing: router-lock is watched and must still hold our token at EXEC,
      * so a router whose lease lapsed (stalled, then replaced) cannot route an
@@ -1222,7 +1442,15 @@ static int route_entry(valkeyContext *c, const entry_t *e) {
      * listens to it (a channel); a radio reply always (it is the answer to
      * the subscriber's own request). */
     const int copies = cls == R_LOCAL && !reason && is_copyable(e) ? subs.nrec : 0;
-    if (!reason && cls == R_LOCAL && !local && !copies && kind != K_RADIO_REPLY) reason = "unknown";
+    if (!reason && cls == R_LOCAL && !local && !copies && kind != K_RADIO_REPLY && kind != K_CONTROL_VERDICT)
+        reason = "unknown";
+    /* Control authority (design-docs/hierarchical-routing.md, "Commissioner"),
+     * decided on the commissioned agent's node. */
+    if (!reason && kind == K_CONTROL) {
+        int r = control_decide(c, e, cls, &cd);
+        if (r < 0) goto out;
+        if (cd.refused) reason = cd.refused;
+    }
     if (!reason && cls == R_DOWN && !child_known) reason = "noroute";
     if (!reason && !link_ok) reason = "wrongtype";
     /* A full link (an unreachable child or upstream) must not take this server
@@ -1237,21 +1465,26 @@ static int route_entry(valkeyContext *c, const entry_t *e) {
         const char *extra[] = {"reason", reason, "at", opt_id};
         build_xadd(&xa, target, e, extra, 4);
     } else if (cls == R_LOCAL) {
-        build_xadd(&xa, target, e, NULL, 0);
+        if (cd.decided) {
+            const char *extra[] = {"control_decided", "1"};
+            build_xadd(&xa, target, e, extra, 2);
+        } else {
+            build_xadd(&xa, target, e, NULL, 0);
+        }
     } else {
         /* Into a link stream: record this router in the path. */
         size_t plen = (path ? strlen(path) : 0) + strlen(opt_id) + 2;
         newpath = xcheck(malloc(plen));
         snprintf(newpath, plen, "%s%s%s", path && *path ? path : "", path && *path ? "," : "", opt_id);
         snprintf(hopsbuf, sizeof(hopsbuf), "%d", (hops ? atoi(hops) : 0) + 1);
-        const char *extra[] = {"path", newpath, "hops", hopsbuf};
-        build_xadd(&xa, target, e, extra, 4);
+        const char *extra[] = {"path", newpath, "hops", hopsbuf, "control_decided", "1"};
+        build_xadd(&xa, target, e, extra, cd.decided ? 6 : 4);
     }
     int queued = 0;
     valkeyAppendCommand(c, "MULTI");
     valkeyAppendCommandArgv(c, xa.argc, xa.argv, xa.len);
     queued++;
-    int with_wake = !reason && cls == R_LOCAL && local && !leased && kind != K_RADIO_REPLY;
+    int with_wake = !reason && cls == R_LOCAL && local && !leased && kind != K_RADIO_REPLY && kind != K_CONTROL_VERDICT;
     if (with_wake) {
         valkeyAppendCommand(c, "XADD %s * addr %s reason_mid %s", wake, to, mid);
         queued++;
@@ -1259,6 +1492,16 @@ static int route_entry(valkeyContext *c, const entry_t *e) {
     if (!reason && mirror) {
         valkeyAppendCommand(c, "SET %s %b", rmine, mirror, mirror_len);
         queued++;
+    }
+    /* An accepted control: its correlation record and the sender's verdict,
+     * in the same MULTI as its routing. */
+    if (!reason && cd.decided) {
+        if (cd.corr_key) {
+            valkeyAppendCommand(c, cd.corr_new ? "SET %s %b PX %lld" : "SET %s %b KEEPTTL", cd.corr_key, cd.corr_value,
+                                cd.corr_len, opt_retention);
+            queued++;
+        }
+        queued += queue_control_verdict(c, e, "accepted", "");
     }
     /* The live fan-out: one copy per active subscription, in the same MULTI
      * as the delivery. */
@@ -1318,6 +1561,7 @@ static int route_entry(valkeyContext *c, const entry_t *e) {
     if (reason && !aborted && !failed) logmsg("dead-lettered %s (mid %s): %s", e->id, mid ? mid : "-", reason);
     rc = aborted || failed ? 0 : 1;
 out:
+    control_decision_free(&cd);
     records_free(&subs);
     free(mirror);
     free(rsubs);

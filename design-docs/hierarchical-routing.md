@@ -420,6 +420,46 @@ travel as information.
   machine and not leased, once per address per batch; `wake_ack` writes
   `wake-outcome` (7-day retention) and acknowledges in one transaction.
 
+## 12. Commissioner: control authority and wake routing
+
+The one relation between agents (owner decision 2026-12-10, dario step C;
+gateway be21f34) is the commissioner: the agent that manages another's
+lifetime, its spawner, recorded by address on the registration
+(`agent-meta:<a>`, 7th line; empty or absent for an agent started by hand).
+`Directory::claim` refuses an empty or over-long commissioner and
+self-commission.
+
+Controls (kind `control`, with `control_type` and `control_id` taken from the
+payload by the transport) always go through the router - clients never
+deliver one to a mailbox - and are decided on the commissioned agent's node:
+- up controls (`permission_request`, `plan_approval_request`,
+  `idle_notification`, `shutdown_approved`, `shutdown_rejected`) on their
+  sender's node, at the first hop: the sender must be a local leaf whose
+  commissioner is `to`;
+- every other control on its recipient's node: the recipient's commissioner
+  must be the sender; an agent with none (started by hand) refuses controls.
+Requests and responses are correlated there as the gateway does, by
+`ctl-corr:<digest(commissioned, request type, id)>` (7 days): a request whose
+key exists is a `correlation_conflict`; a response needs a retained request
+with reversed addresses and no response yet. Unlike the gateway, the
+correlation does not compare sessions: authority depends on agent addresses
+only. The decision, the correlation record and the routing are one MULTI;
+the decided control carries `control_decided`. The sender's post waits for
+the verdict (`kind control_verdict`, routed to `ctl:<sender>`, never to a
+mailbox): accepted, or refused with the reason (`vstreams::Rejected`); a
+control refused before a decision is answered that way, never bounced, and a
+decided control that later fails on the way is bounced as usual. Controls
+are never radio copies (`kind` is not text). Trust model as for the radio: a
+client of a server could write a decided control directly; authority holds
+against agents using the protocol, not against a hostile client of a node.
+
+Wakes: mail to a stopped agent with a commissioner wakes the first agent up
+its commissioner chain that has none (`Mail::wakes`, resolved on the node at
+read time from the registrations, so a changed chain is followed as it is
+now); a chain through an address the node does not know, or a cycle, wakes
+nobody; a live root is not woken. `wake_ack` of a wake that is not pending
+for the machine is `Rejected`, as the gateway answers 404.
+
 ## Decisions (review panel)
 
 - A1: hierarchical locators route; the opaque agent id travels in `to_id` /

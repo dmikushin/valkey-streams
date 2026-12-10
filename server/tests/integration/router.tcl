@@ -133,6 +133,33 @@ proc entries_with {level stream field value} {
     return $out
 }
 
+# A registration as Directory writes it: session, incarnation, machine, pid,
+# cwd, name, commissioner.
+proc register_agent {level address commissioner} {
+    r $level set sub:$address $address
+    r $level set agent-meta:$address "s-$address\ni\nhost\n1\n/w\n$address\n$commissioner"
+}
+
+# A control as Mail::post sends it: always into the sender's node inbox.
+proc control_send {level mid to from type cid} {
+    r $level xadd inbox * kind control mid $mid to $to from $from body "{}" control_type $type control_id $cid
+}
+
+proc verdict {level sender mid} {
+    foreach entry [r $level xrange ctl:$sender - +] {
+        set f [lindex $entry 1]
+        if {[dict exists $f control_mid] && [dict get $f control_mid] eq $mid} { return $f }
+    }
+    return {}
+}
+
+proc wait_verdict {level sender mid} {
+    wait_for_condition 100 100 {[verdict $level $sender $mid] ne {}} else {
+        fail "no verdict on $mid for $sender: [router_state]"
+    }
+    return [verdict $level $sender $mid]
+}
+
 set aof_overrides {appendonly yes appendfsync always}
 
 start_server [list tags {"router external:skip"} overrides $aof_overrides] {
@@ -720,8 +747,9 @@ start_server [list overrides $aof_overrides] {
     test {Radio: controls, bounces and copies are never copied} {
         set q [radio 0 subscribe r/d/quin r/d/sam]
         set qid [dict get $q radio_sub]
-        # a control to carol: delivered, not copied to sam
-        r -1 xadd inbox * kind control mid k1 to r/e/carol from r/bob body stop
+        # a control to carol from her commissioner: delivered, not copied to sam
+        register_agent -1 r/e/carol r/bob
+        control_send -1 k1 r/e/carol r/bob shutdown_request stop-k1
         # a bounce to carol (her message to a nobody)
         mailbox_send -1 b1 r/e/nobody r/e/carol x
         # text to carol: copied to sam; that copy is not copied on to quin
@@ -764,7 +792,8 @@ start_server [list overrides $aof_overrides] {
     test {Radio: subscribing copies the target's unacknowledged text backlog, once} {
         foreach m {k1 k2 k3 k4} { mailbox_send -2 $m r/e/tia r/bob "backlog $m" }
         wait_delivered -1 mbox:r/e/tia {k1 k2 k3 k4} "tia's backlog"
-        r -1 xadd inbox * kind control mid kc to r/e/tia from r/bob body c
+        register_agent -1 r/e/tia r/bob
+        control_send -1 kc r/e/tia r/bob shutdown_request stop-kc
         wait_delivered -1 mbox:r/e/tia kc "tia's control"
         # tia's reader has read two and acknowledged one
         r -1 xgroup create mbox:r/e/tia agent 0
@@ -969,4 +998,93 @@ start_server [list tags {"router radio external:skip"} overrides $aof_overrides]
         }
     }
     router_stop $rt
+}
+
+# ---- Commissioner: control authority (design-docs/hierarchical-routing.md) ----
+# Tree: r (level -1) holds the commissioner r/boss; r/d (level 0) holds its
+# agent r/d/kid, a peer r/d/peer commissioned by r/boss too, and r/d/solo
+# started by hand.
+
+start_server [list tags {"router commissioner external:skip"} overrides $aof_overrides] {
+start_server [list overrides $aof_overrides] {
+    set ::router_ids {0 r/d -1 r}
+    foreach level {0 -1} { r $level select 0 }
+    r -1 set child:r/d 1
+    register_agent -1 r/boss ""
+    register_agent 0 r/d/kid r/boss
+    register_agent 0 r/d/peer r/boss
+    register_agent 0 r/d/solo ""
+    set routers [list [router_start -1] [router_start 0 -1]]
+
+    test {Commissioner: a down control from the commissioner is decided on the recipient's node and accepted} {
+        control_send -1 c1 r/d/kid r/boss shutdown_request stop-1
+        set v [wait_verdict -1 r/boss c1]
+        assert_equal accepted [dict get $v control_status]
+        assert_equal r/d [dict get $v from]
+        wait_delivered 0 mbox:r/d/kid c1 "the control"
+        assert_equal shutdown_request [field_of 0 mbox:r/d/kid c1 control_type]
+        # the verdict went to the control stream, never to the mailbox
+        assert_equal 0 [r -1 exists mbox:r/boss]
+    }
+
+    test {Commissioner: the agent answers its commissioner (up, correlated)} {
+        control_send 0 a1 r/boss r/d/kid shutdown_approved stop-1
+        assert_equal accepted [dict get [wait_verdict 0 r/d/kid a1] control_status]
+        wait_delivered -1 mbox:r/boss a1 "the answer"
+        # a second answer to the same request is refused
+        control_send 0 a2 r/boss r/d/kid shutdown_rejected stop-1
+        set v [wait_verdict 0 r/d/kid a2]
+        assert_equal refused [dict get $v control_status]
+        assert_match "*correlation_conflict*" [dict get $v control_reason]
+    }
+
+    test {Commissioner: a peer is not the commissioner} {
+        control_send 0 p1 r/d/kid r/d/peer shutdown_request stop-p
+        set v [wait_verdict 0 r/d/peer p1]
+        assert_equal refused [dict get $v control_status]
+        assert_match "*only from the agent that manages the recipient's lifetime, r/boss, not r/d/peer*" [dict get $v control_reason]
+        assert_equal 0 [count_mids 0 mbox:r/d/kid p1]
+        # refused controls are answered in the control stream, not bounced
+        assert_equal 0 [count_field 0 mbox:r/d/peer p1 orig_mid]
+    }
+
+    test {Commissioner: an agent started by hand refuses controls} {
+        control_send -1 h1 r/d/solo r/boss shutdown_request stop-h
+        set v [wait_verdict -1 r/boss h1]
+        assert_equal refused [dict get $v control_status]
+        assert_match "*r/d/solo has none*" [dict get $v control_reason]
+    }
+
+    test {Commissioner: up requests go to the commissioner only} {
+        control_send 0 u1 r/d/peer r/d/kid plan_approval_request plan-1
+        set v [wait_verdict 0 r/d/kid u1]
+        assert_equal refused [dict get $v control_status]
+        assert_match "*lifetime, r/boss, not r/d/peer*" [dict get $v control_reason]
+        control_send 0 u2 r/boss r/d/kid plan_approval_request plan-2
+        assert_equal accepted [dict get [wait_verdict 0 r/d/kid u2] control_status]
+        wait_delivered -1 mbox:r/boss u2 "the request"
+        # and its response comes down, correlated
+        control_send -1 u3 r/d/kid r/boss plan_approval_response plan-2
+        assert_equal accepted [dict get [wait_verdict -1 r/boss u3] control_status]
+        wait_delivered 0 mbox:r/d/kid u3 "the response"
+    }
+
+    test {Commissioner: a response without a retained request is refused} {
+        control_send -1 n1 r/d/kid r/boss permission_response nothing
+        set v [wait_verdict -1 r/boss n1]
+        assert_equal refused [dict get $v control_status]
+        assert_match "*no retained correlated request*" [dict get $v control_reason]
+    }
+
+    test {Commissioner: controls are never radio copies} {
+        set id [dict get [radio 0 subscribe r/d/peer r/d/kid] radio_sub]
+        control_send -1 k1 r/d/kid r/boss shutdown_request stop-k
+        assert_equal accepted [dict get [wait_verdict -1 r/boss k1] control_status]
+        wait_delivered 0 mbox:r/d/kid k1 "the control"
+        after 500
+        assert_equal 0 [count_mids 0 mbox:r/d/peer radio:$id:k1]
+    }
+
+    foreach rt $routers { router_stop $rt }
+}
 }

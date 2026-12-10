@@ -15,6 +15,11 @@ namespace vstreams::agent_mail {
 struct Identity {
   std::string address, session_id, incarnation, machine, cwd, name;
   std::int64_t pid = 0;
+  // The address of the agent that manages this agent's lifetime (its
+  // spawner); none for an agent started by hand. It is the only authority
+  // for controls and the route of wakes (design-docs/hierarchical-
+  // routing.md, "Commissioner").
+  std::optional<std::string> commissioner;
 };
 struct Holder {
   std::string machine, incarnation;
@@ -56,6 +61,9 @@ private:
 // transport's JSON), `summary` and `sent_at` travel unchanged.
 struct Envelope {
   std::string msg_id, to, kind, payload, summary, sent_at;
+  // For a control: its type (shutdown_request, permission_request, ...) and
+  // the id it is correlated by (requestId / request_id), from the payload.
+  std::string control_type, control_id;
 };
 
 // Where a radio copy came from.
@@ -105,11 +113,16 @@ struct WakeRequest {
 // connection reaches.
 class Mail {
 public:
-  Mail(Connection &connection, std::string node, std::string prefix = "");
+  Mail(Connection &connection, std::string node, std::string prefix = "",
+       std::chrono::milliseconds control_timeout = std::chrono::seconds(10));
 
   // Idempotent on (to, msg_id) with the content: the same message again is
   // `duplicate` with the first answer; another content under the same id is
-  // Rejected.
+  // Rejected. A control is accepted only by the commissioned agent's node,
+  // which checks the commissioner and the request/response correlation:
+  // post waits up to `control_timeout` for that verdict (Rejected with the
+  // node's reason; Error if no verdict came in time - the control may still
+  // be accepted, and posting it again is safe).
   Accepted post(const Lease &sender, const Envelope &envelope);
   // The lease's unacknowledged messages, oldest first: those already
   // delivered and not acknowledged (e.g. before a crash or by a previous
@@ -121,13 +134,16 @@ public:
 
   // Wakes for agents registered on `machine`, through that machine's own
   // consumer group on this node's wake stream (created at the first call,
-  // from then on). Wakes for other machines' agents, for agents that hold
-  // their lease again, and repeated wakes of one address in a batch are
-  // acknowledged and dropped.
+  // from then on). Mail for an agent with a commissioner wakes the first
+  // agent up its commissioner chain that has none - the one a waker can
+  // start; a chain through an address this node does not know, or a cycle,
+  // wakes nobody. Wakes whose target runs on another machine, holds its
+  // lease, or was already named in the batch are acknowledged and dropped.
   std::vector<WakeRequest> wakes(std::string_view machine,
                                  std::chrono::milliseconds wait);
   // Records the outcome in the 7-day wake-outcome stream and acknowledges
-  // the wake, in one transaction.
+  // the wake, in one transaction. Rejected for a wake id this machine was
+  // not given (or acknowledged already).
   void wake_ack(std::string_view machine, std::string_view wake_id,
                 bool started, std::string_view detail);
 
@@ -137,8 +153,10 @@ public:
 private:
   Connection *connection_;
   std::string node_, prefix_;
+  std::chrono::milliseconds control_timeout_;
   std::string key(std::string_view kind, std::string_view address) const;
   void fence(const Lease &lease);
+  void await_verdict(const std::string &sender, const std::string &msg_id, const std::string &since_id);
 };
 
 } // namespace vstreams::agent_mail

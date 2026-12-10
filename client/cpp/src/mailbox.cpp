@@ -164,7 +164,9 @@ Sender::Receipt Sender::send(std::string_view to, std::string_view mid, std::str
         // goes to the router, which delivers, forwards or bounces it. So does
         // mail for a leaf somebody listens to (radio): the router makes the
         // copies, in the same step as the delivery.
-        const bool here = is_local(to) && tx.call("EXISTS", sub).integer() == 1 &&
+        // A control always goes through the router, which decides on its
+        // authority (the commissioner).
+        const bool here = kind != "control" && is_local(to) && tx.call("EXISTS", sub).integer() == 1 &&
                           tx.call("EXISTS", radio_on).integer() == 0;
         const bool leased = here && tx.call("EXISTS", lease).integer() == 1;
         receipt.stream = here ? join_key(prefix_, "mbox:", to) : join_key(prefix_, "inbox");

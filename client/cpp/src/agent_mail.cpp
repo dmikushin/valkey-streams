@@ -20,21 +20,32 @@ std::string encode(const Identity &identity) {
           "agent-mail identity fields must not contain NUL or newline");
   return identity.session_id + "\n" + identity.incarnation + "\n" +
          identity.machine + "\n" + std::to_string(identity.pid) + "\n" +
-         identity.cwd + "\n" + identity.name;
+         identity.cwd + "\n" + identity.name + "\n" +
+         identity.commissioner.value_or("");
 }
 
 Identity decode(std::string address, const std::string &encoded) {
   Identity identity;
   identity.address = std::move(address);
   std::istringstream input(encoded);
-  std::string pid, extra;
-  if (!std::getline(input, identity.session_id) ||
-      !std::getline(input, identity.incarnation) ||
-      !std::getline(input, identity.machine) || !std::getline(input, pid) ||
-      !std::getline(input, identity.cwd) ||
-      !std::getline(input, identity.name) || std::getline(input, extra))
+  // Six lines, or seven since commissioners: the seventh names the
+  // commissioner (empty: none). A registration written before has six.
+  std::vector<std::string> lines;
+  for (std::string line; std::getline(input, line);)
+    lines.push_back(line);
+  if (!encoded.empty() && encoded.back() == '\n')
+    lines.push_back("");
+  if (lines.size() != 6 && lines.size() != 7)
     throw ReplyError("malformed agent-mail registration for " +
                      identity.address);
+  identity.session_id = lines[0];
+  identity.incarnation = lines[1];
+  identity.machine = lines[2];
+  const std::string &pid = lines[3];
+  identity.cwd = lines[4];
+  identity.name = lines[5];
+  if (lines.size() == 7 && !lines[6].empty())
+    identity.commissioner = lines[6];
   try {
     std::size_t used = 0;
     identity.pid = std::stoll(pid, &used);
@@ -69,6 +80,14 @@ Claim Directory::claim(const Identity &identity, std::string token) {
     throw std::invalid_argument("invalid agent-mail address");
   if (token.empty())
     throw std::invalid_argument("empty agent-mail lease token");
+  if (identity.commissioner) {
+    if (identity.commissioner->empty() || identity.commissioner->size() > 128 ||
+        !valid_locator(*identity.commissioner))
+      throw std::invalid_argument(
+          "commissioner must be a nonempty agent address of at most 128 bytes");
+    if (*identity.commissioner == identity.address)
+      throw std::invalid_argument("an agent cannot commission itself");
+  }
   const std::string lease = key("lease:", identity.address);
   const std::string registration = key("sub:", identity.address);
   const std::string metadata = key("agent-meta:", identity.address);
@@ -166,8 +185,10 @@ std::vector<Listing> Directory::list() {
 
 // ---- Mail ----
 
-Mail::Mail(Connection &connection, std::string node, std::string prefix)
-    : connection_(&connection), node_(std::move(node)), prefix_(std::move(prefix)) {
+Mail::Mail(Connection &connection, std::string node, std::string prefix,
+           std::chrono::milliseconds control_timeout)
+    : connection_(&connection), node_(std::move(node)), prefix_(std::move(prefix)),
+      control_timeout_(control_timeout) {
   if (!valid_locator(node_))
     throw std::invalid_argument("agent-mail node \"" + node_ + "\" is not a valid locator");
 }
@@ -202,15 +223,55 @@ Accepted Mail::post(const Lease &sender, const Envelope &e) {
   Fields extra{{"summary", e.summary}, {"sent_at", e.sent_at}, {"from_machine", who.machine},
                {"from_session", who.session_id}, {"from_incarnation", who.incarnation},
                {"from_name", who.name}, {"from_pid", std::to_string(who.pid)}};
+  if (who.commissioner)
+    extra.push_back({"from_commissioner", *who.commissioner});
+  if (e.kind == "control") {
+    if (e.control_type.empty())
+      throw std::invalid_argument("an agent-mail control needs its control_type");
+    extra.push_back({"control_type", e.control_type});
+    extra.push_back({"control_id", e.control_id});
+  }
   vstreams::Sender out(*connection_, node_, sender.address, "", prefix_);
   out.require(key("lease:", sender.address), sender.token);
   const Sender::Receipt r = out.send(e.to, e.msg_id, e.payload, extra, e.kind);
+  // A control is accepted only by the commissioned agent's node: wait for
+  // its verdict (also for a duplicate: the first post may have timed out).
+  if (e.kind == "control")
+    await_verdict(sender.address, e.msg_id, r.id);
   Accepted a;
   a.seq = seq_of(r.id);
   a.live = r.live;
   a.routed = r.stream == key("inbox", "");
   a.duplicate = r.result == Sender::Result::Duplicate;
   return a;
+}
+
+void Mail::await_verdict(const std::string &sender, const std::string &msg_id, const std::string &since_id) {
+  // The verdict is written after the control was accepted into this node's
+  // inbox (entry `since_id`): read the control stream from that time on.
+  const std::string ctl = key("ctl:", sender);
+  std::string from_id = std::to_string(std::stoull(since_id.substr(0, since_id.find('-'))) - 1) + "-0";
+  const auto deadline = std::chrono::steady_clock::now() + control_timeout_;
+  for (;;) {
+    auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
+    Args a("XREAD", "COUNT", 100);
+    if (left.count() > 0)
+      a.add("BLOCK").add(left.count());
+    a.add("STREAMS").add(ctl).add(from_id);
+    Reply r = connection_->call(a);
+    if (!r.is_nil() && r.size() != 0)
+      for (const auto &m : parse_entries(r[0][1])) {
+        from_id = m.id;
+        if (m.get("kind") != "control_verdict" || m.get("control_mid") != msg_id)
+          continue;
+        if (m.get("control_status") == "accepted")
+          return;
+        throw Rejected("control " + msg_id + " refused: " + m.get("control_reason"));
+      }
+    if (left.count() <= 0)
+      throw Error("control " + msg_id + ": no verdict from the commissioned agent's node within " +
+                  std::to_string(control_timeout_.count()) + " ms");
+  }
 }
 
 namespace {
@@ -221,12 +282,15 @@ Record record_of(const Message &m) {
   r.seq = Mail::seq_of(m.id);
   r.from = m.from();
   const std::string &kind = m.get("kind");
-  r.envelope = {m.mid(), m.to(), kind.empty() ? "text" : kind, m.body(), m.get("summary"), m.get("sent_at")};
+  r.envelope = {m.mid(),        m.to(),           kind.empty() ? "text" : kind, m.body(), m.get("summary"),
+                m.get("sent_at"), m.get("control_type"), m.get("control_id")};
   r.sender.address = m.from();
   r.sender.machine = m.get("from_machine");
   r.sender.session_id = m.get("from_session");
   r.sender.incarnation = m.get("from_incarnation");
   r.sender.name = m.get("from_name");
+  if (!m.get("from_commissioner").empty())
+    r.sender.commissioner = m.get("from_commissioner");
   try {
     r.sender.pid = m.get("from_pid").empty() ? 0 : std::stoll(m.get("from_pid"));
   } catch (const std::exception &) {
@@ -313,15 +377,28 @@ std::vector<WakeRequest> Mail::wakes(std::string_view machine, std::chrono::mill
   std::vector<WakeRequest> out;
   std::vector<std::string> seen;
   for (const auto &w : got) {
-    const std::string &address = w.get("addr");
+    // The target: up the commissioner chain to the first agent that has none.
+    std::string address = w.get("addr");
     bool drop = w.gone || address.empty();
-    std::optional<std::string> meta;
-    if (!drop)
-      meta = connection_->call("GET", key("agent-meta:", address)).as_optional_string();
     Identity who;
-    if (meta)
+    std::vector<std::string> chain;
+    while (!drop) {
+      for (const auto &a : chain)
+        drop = drop || a == address; // a cycle wakes nobody
+      if (drop)
+        break;
+      chain.push_back(address);
+      auto meta = connection_->call("GET", key("agent-meta:", address)).as_optional_string();
+      if (!meta) { // a commissioner this node does not know wakes nobody
+        drop = true;
+        break;
+      }
       who = decode(address, *meta);
-    drop = drop || !meta || who.machine != machine ||
+      if (!who.commissioner)
+        break;
+      address = *who.commissioner;
+    }
+    drop = drop || who.machine != machine ||
            connection_->call("EXISTS", key("lease:", address)).integer() == 1;
     for (const auto &a : seen)
       drop = drop || a == address;
@@ -336,6 +413,11 @@ std::vector<WakeRequest> Mail::wakes(std::string_view machine, std::chrono::mill
 }
 
 void Mail::wake_ack(std::string_view machine, std::string_view wake_id, bool started, std::string_view detail) {
+  // Only a wake this machine was given and has not acknowledged.
+  Reply pending = connection_->command("XPENDING", key("wake", ""), "machine:" + std::string(machine), wake_id,
+                                       wake_id, 1);
+  if (!pending.is_array() || pending.size() == 0)
+    throw Rejected("wake " + std::string(wake_id) + " is not pending for machine " + std::string(machine));
   Pipeline p = connection_->pipeline();
   p.add("MULTI");
   p.add("XADD", key("wake-outcome", ""), "*", "wake", wake_id, "machine", machine, "outcome",
