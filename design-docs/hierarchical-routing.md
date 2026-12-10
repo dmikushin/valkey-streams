@@ -426,8 +426,18 @@ The one relation between agents (owner decision 2026-12-10, dario step C;
 gateway be21f34) is the commissioner: the agent that manages another's
 lifetime, its spawner, recorded by address on the registration
 (`agent-meta:<a>`, 7th line; empty or absent for an agent started by hand).
-`Directory::claim` refuses an empty or over-long commissioner and
-self-commission.
+`Directory::claim` refuses an empty or over-long commissioner,
+self-commission, a commissioner that has never registered on this node, and
+one whose chain leads back to the claiming agent (a cycle); the chain read
+is watched. A chain that leaves the node is not judged further.
+
+Open (owner decision 2026-12-10, review of step C): authority is still
+address possession - whoever leases an address after its agent released it
+acts as that agent - and any lease may name a commissioner that never
+spawned it. A per-agent secret key with proof of possession at lease time,
+and a child's registration bound by its spawner's proof, will close both;
+the protocol is being designed for the gateway and dario-session, and this
+server will implement the same.
 
 Controls (kind `control`, with `control_type` and `control_id` taken from the
 payload by the transport) always go through the router - clients never

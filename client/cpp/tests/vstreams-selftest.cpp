@@ -288,6 +288,22 @@ int main(int argc, char **argv) {
             self_commission = true;
         }
         check(self_commission, "an agent cannot commission itself");
+        bool unregistered = false, cycle = false;
+        try {
+            directory.claim({"self/u1", "s", "i", "host-m", "/w", "U", 1, std::string("self/nobody")}, "t-u1");
+        } catch (const std::invalid_argument &) {
+            unregistered = true;
+        }
+        check(unregistered, "an unregistered commissioner is refused");
+        // r0 is commissioned by nobody, c1 (registration rewritten above) by
+        // elsewhere/x: restore c1 <- r0, then r0 may not name g2 (g2 <- c1 <- r0)
+        c.call("SET", "agent-meta:self/c1", "sc1\nic1\nhost-m\n21\n/wc1\nC1\nself/r0");
+        try {
+            directory.claim({"self/r0", "sr0", "ir0", "host-m", "/wr0", "R0", 20, std::string("self/g2")}, "t-r0c");
+        } catch (const std::invalid_argument &) {
+            cycle = true;
+        }
+        check(cycle, "a commissioner that would close a cycle is refused");
         bool unknown_wake = false;
         try {
             mail.wake_ack("host-m", w.at(0).wake_id, true, "again");

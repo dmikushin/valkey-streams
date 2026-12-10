@@ -99,6 +99,31 @@ Claim Directory::claim(const Identity &identity, std::string token) {
         held = !tx.call("GET", lease).is_nil();
         if (held)
           return false;
+        // The commissioner must be an agent this node knows, and naming it
+        // must not close a cycle: up its chain we must not meet ourselves.
+        // Every registration read is watched.
+        if (identity.commissioner) {
+          std::string up = *identity.commissioner;
+          for (std::size_t depth = 0;; depth++) {
+            const std::string up_meta = key("agent-meta:", up);
+            tx.call("WATCH", up_meta);
+            std::optional<std::string> encoded =
+                tx.call("GET", up_meta).as_optional_string();
+            if (!encoded) {
+              if (depth == 0)
+                throw std::invalid_argument("commissioner " + *identity.commissioner +
+                                            " has never registered on this node");
+              break; // further up the chain: not ours to judge
+            }
+            const Identity above = decode(up, *encoded);
+            if (!above.commissioner)
+              break;
+            if (*above.commissioner == identity.address || depth > 1000)
+              throw std::invalid_argument("commissioner " + *identity.commissioner + " of " +
+                                          identity.address + " would close a commissioner cycle");
+            up = *above.commissioner;
+          }
+        }
         if (std::optional<std::string> previous =
                 tx.call("GET", generation).as_optional_string()) {
           try {
