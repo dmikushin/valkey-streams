@@ -62,7 +62,7 @@ For server `S` and address `to`:
   exists, else `noroute`.
 - anything else: up, into `outbox`; a root has no up and answers `noroute`.
 - not a well-formed locator (empty segment, leading or trailing `/`, a
-  comma): `invalid`.
+  comma, a control character): `invalid`.
 
 Reserved characters. In a locator (a server id or an address):
 - `/` separates segments; no segment is empty (no leading, trailing or
@@ -73,6 +73,9 @@ Reserved characters. In a locator (a server id or an address):
 - NUL separates `<to>` from `<mid>` in the input of the idempotency digest,
   and the router handles addresses as C strings; an address with a NUL byte
   would be cut short there and could reach another address.
+- control characters (below 0x20, and 0x7f) are refused: the signed lease
+  texts (section 12) join fields with `\n`, and an address with one would
+  make them ambiguous (review of C2, 2026-12-10).
 A message whose `to` breaks these rules is dead-lettered with reason
 `invalid` and bounced; the router refuses to start with such an `--id`; the
 clients (`vstreams`, `mailbox-probe`) refuse it before sending. A `mid` must

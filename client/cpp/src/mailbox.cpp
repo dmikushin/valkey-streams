@@ -46,6 +46,8 @@ std::string join_key(std::string_view prefix, std::string_view kind, std::string
 } // namespace
 
 bool valid_locator(std::string_view s) {
+    for (unsigned char ch : s)
+        if (ch < 0x20 || ch == 0x7f) return false; // control characters, NUL included
     return !s.empty() && s.front() != '/' && s.back() != '/' && s.find("//") == std::string_view::npos &&
            s.find(',') == std::string_view::npos && s.find('\0') == std::string_view::npos;
 }

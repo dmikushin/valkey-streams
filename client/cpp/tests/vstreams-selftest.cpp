@@ -245,6 +245,19 @@ int main(int argc, char **argv) {
             auto expired = raw("lease_claim", claim_fields(n2));
             check(expired.get("lease_status") == "refused" && expired.get("lease_code") == "403",
                   "an expired nonce is refused");
+            // a small-order key (here all zero, with an all-zero proof, which
+            // crypto_ed25519_check accepts for every message) is never bound
+            {
+                const std::string n3 = raw("lease_challenge", {}).get("lease_nonce");
+                auto f = claim_fields(n3);
+                for (auto &p : f) {
+                    if (p.first == "lease_key") p.second = std::string(64, '0');
+                    if (p.first == "lease_proof") p.second = std::string(128, '0');
+                }
+                auto zero = raw("lease_claim", f);
+                check(zero.get("lease_status") == "refused" && zero.get("lease_code") == "400",
+                      "a small-order (all-zero) key is refused");
+            }
             // one path: a lease request in the inbox is dead-lettered, not handled
             c.call("XADD", "inbox", "*", "kind", "lease_challenge", "mid", "inbox-lease-" + run, "to", "self/d",
                    "from", "self/d", "lease_req", "inbox-" + run);
@@ -258,6 +271,18 @@ int main(int argc, char **argv) {
             check(dead, "a lease request in the inbox is dead-lettered, not handled");
         }
 
+        // control characters in a locator: the signed texts are joined with
+        // newlines, so "self/a\nb" is no address
+        check(!vstreams::valid_locator("self/a\nb") && !vstreams::valid_locator("self/a\x7f") &&
+                  !vstreams::valid_locator(std::string("self/a\0b", 8)) && vstreams::valid_locator("self/a:b"),
+              "control characters are refused in locators");
+        bool newline_refused = false;
+        try {
+            directory.claim({"self/a\nb", "s", "i", "h", "/", "N", 1, std::nullopt}, kd.public_hex(), kd.signer());
+        } catch (const std::invalid_argument &) {
+            newline_refused = true;
+        }
+        check(newline_refused, "a claim for an address with a newline is refused");
         // ---- agent mail: post / receive / ack under a lease, wakes ----
         c.call("DEL", "lease:self/m1", "sub:self/m1", "agent-meta:self/m1", "lease-gen:self/m1", "lease:self/m2",
                "sub:self/m2", "agent-meta:self/m2", "lease-gen:self/m2", "mbox:self/m1", "mbox:self/m2", "wake",

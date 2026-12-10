@@ -18,9 +18,10 @@
 // All of them keep a reference to their Connection, which must outlive them.
 //
 // Addresses and server locators are segments separated by '/': no segment is
-// empty (no leading, trailing or double '/'), and ',' and the NUL byte are
-// reserved (',' separates router ids in a message's path; NUL separates the
-// recipient from the mid in the idempotency key). ':' is an ordinary
+// empty (no leading, trailing or double '/'), ',' is reserved (it separates
+// router ids in a message's path), and so is every control character
+// (below 0x20 and 0x7f: NUL separates the recipient from the mid in the
+// idempotency key, and the signed lease texts are joined with newlines). ':' is an ordinary
 // character. Every function here that takes an address or a locator throws
 // std::invalid_argument for one that breaks these rules, before anything is
 // sent; a message id (mid) must be non-empty and free of NUL.

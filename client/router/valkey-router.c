@@ -25,6 +25,8 @@
 
 #include "monocypher-ed25519.h"
 
+#include "ed25519-small-order.h"
+
 typedef struct {
     const char *host;
     int port;
@@ -215,10 +217,14 @@ static const char *entry_text(const entry_t *e, const char *field) {
 }
 
 /* Locators (server ids and addresses, design: "Addressing"): non-empty
- * segments separated by '/', and no ',' (it separates the router ids in
- * path). A NUL byte is ruled out by the callers (entry_text, C strings). */
+ * segments separated by '/', no ',' (it separates the router ids in path)
+ * and no control character (below 0x20, and 0x7f): the signed lease texts
+ * join fields with '\n', so an address with one would make them ambiguous.
+ * A NUL byte is ruled out by the callers (entry_text, C strings). */
 static int locator_valid(const char *s) {
     size_t n = strlen(s);
+    for (size_t i = 0; i < n; i++)
+        if ((unsigned char)s[i] < 0x20 || s[i] == 0x7f) return 0;
     return n > 0 && !strchr(s, ',') && s[0] != '/' && s[n - 1] != '/' && !strstr(s, "//");
 }
 
@@ -1521,7 +1527,11 @@ static int lease_request(valkeyContext *c, const char *stream, const entry_t *e)
             (void)strtoll(pid, &end, 10);
         }
         if (!pid || !*pid || *end || errno) lease_refuse(&a, "400", "lease_pid must be an integer");
-        if (!is_hex(pub, 32)) lease_refuse(&a, "400", "lease_key must be 64 lowercase hex digits");
+        uint8_t pk[32];
+        if (!hex_decode(pub, pk, 32))
+            lease_refuse(&a, "400", "lease_key must be 64 lowercase hex digits");
+        else if (ge25519_has_small_order(pk))
+            lease_refuse(&a, "400", "lease_key is a point of small order: it would verify forged proofs");
         if (!is_hex(entry_text(e, "lease_token_hash"), 32))
             lease_refuse(&a, "400", "lease_token_hash must be 64 lowercase hex digits");
         if (!is_hex(nonce, 32)) lease_refuse(&a, "400", "lease_nonce must be 64 lowercase hex digits");

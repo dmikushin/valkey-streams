@@ -185,6 +185,8 @@ static size_t dedup_key(char *out, size_t cap, const char *addr, const char *mid
  * segments separated by '/', no ','. A C string cannot hold the reserved NUL. */
 static int locator_valid(const char *s) {
     size_t n = strlen(s);
+    for (size_t i = 0; i < n; i++)
+        if ((unsigned char)s[i] < 0x20 || s[i] == 0x7f) return 0;
     return n > 0 && !strchr(s, ',') && s[0] != '/' && s[n - 1] != '/' && !strstr(s, "//");
 }
 
