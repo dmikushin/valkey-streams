@@ -65,7 +65,7 @@ add_executable(mailbox-probe "${CMAKE_CURRENT_SOURCE_DIR}/tools/mailbox-probe.c"
                              "${CMAKE_CURRENT_SOURCE_DIR}/src/serverassert.c")
 target_include_directories(mailbox-probe PRIVATE "${VALKEY_THIRD_PARTY_DIR}/libvalkey/include")
 target_link_libraries(mailbox-probe PRIVATE ${VALKEY_CLIENT_PROGRAM_LIBS} ${VALKEY_CLIENT_LDFLAGS})
-set_target_properties(mailbox-probe PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+set_target_properties(mailbox-probe PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${VALKEY_BINARY_DIR}/bin")
 
 # valkey-router: the routing process of a mailbox server (design-docs/hierarchical-routing.md),
 # a client of its own server and of its upstream.
@@ -73,7 +73,7 @@ add_executable(valkey-router "${CMAKE_CURRENT_SOURCE_DIR}/router/valkey-router.c
                              "${CMAKE_CURRENT_SOURCE_DIR}/src/serverassert.c")
 target_include_directories(valkey-router PRIVATE "${VALKEY_THIRD_PARTY_DIR}/libvalkey/include")
 target_link_libraries(valkey-router PRIVATE ${VALKEY_CLIENT_PROGRAM_LIBS} ${VALKEY_CLIENT_LDFLAGS})
-set_target_properties(valkey-router PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+set_target_properties(valkey-router PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${VALKEY_BINARY_DIR}/bin")
 if (BUILD_SANITIZER)
     foreach (t valkey-router mailbox-probe)
         target_compile_options(${t} PRIVATE ${VALKEY_SANITIZER_CFLAGS})

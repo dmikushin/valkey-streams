@@ -120,7 +120,7 @@ if (USE_JEMALLOC)
     set(JEMALLOC_CXX OFF CACHE BOOL "" FORCE)
     set(JEMALLOC_STATIC ON CACHE BOOL "" FORCE)
     set(JEMALLOC_SHARED OFF CACHE BOOL "" FORCE)
-    add_subdirectory("${VALKEY_THIRD_PARTY_DIR}/jemalloc" "${CMAKE_BINARY_DIR}/jemalloc" EXCLUDE_FROM_ALL)
+    add_subdirectory("${VALKEY_THIRD_PARTY_DIR}/jemalloc" "${VALKEY_BINARY_DIR}/jemalloc" EXCLUDE_FROM_ALL)
     # The generated jemalloc/jemalloc.h, for every server and common source
     include_directories($<TARGET_PROPERTY:jemalloc,INTERFACE_INCLUDE_DIRECTORIES>)
     # allocator_defrag.h enables active defragmentation only for the jemalloc the

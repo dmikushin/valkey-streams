@@ -4,8 +4,10 @@
 
 # Everything installs under its own prefix, next to anything else on the host
 # (the systemd units in server/deploy name the programs by this path). Set
-# before GNUInstallDirs computes the full install paths from it.
-if (CMAKE_INSTALL_PREFIX_INITIALIZED_TO_DEFAULT)
+# before GNUInstallDirs computes the full install paths from it. Only when
+# valkey-streams is the project being built: a project that embeds it with
+# add_subdirectory (e.g. dario, for its client library) keeps its own prefix.
+if (PROJECT_IS_TOP_LEVEL AND CMAKE_INSTALL_PREFIX_INITIALIZED_TO_DEFAULT)
     set(CMAKE_INSTALL_PREFIX
         "/opt/valkey-streams"
         CACHE PATH "Install prefix" FORCE)
@@ -29,9 +31,13 @@ set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS ON)
 
-set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib")
-set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
-set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib")
+# The build directory of valkey-streams: the top of the build tree when it is
+# built on its own, its own subdirectory when another project embeds it, so
+# that bin/, lib/ and the generated files stay inside it.
+set(VALKEY_BINARY_DIR "${PROJECT_BINARY_DIR}")
+set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${VALKEY_BINARY_DIR}/lib")
+set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${VALKEY_BINARY_DIR}/bin")
+set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY "${VALKEY_BINARY_DIR}/lib")
 
 # Generate compile_commands.json file for IDEs code completion support
 set(CMAKE_EXPORT_COMPILE_COMMANDS 1)
@@ -113,8 +119,9 @@ macro (valkey_build_and_install_bin target sources ld_flags libs)
     valkey_install_bin(${target})
 endmacro ()
 
-# Release is the default build type: -O3 with link time optimization
-if (NOT CMAKE_BUILD_TYPE)
+# Release is the default build type: -O3 with link time optimization. An
+# embedding project's build type is its own business.
+if (PROJECT_IS_TOP_LEVEL AND NOT CMAKE_BUILD_TYPE)
     set(CMAKE_BUILD_TYPE
         "Release"
         CACHE STRING "Build type" FORCE)

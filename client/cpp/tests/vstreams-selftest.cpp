@@ -236,6 +236,24 @@ int main(int argc, char **argv) {
         c.call("DEL", "lease:self/m1", "sub:self/m1", "agent-meta:self/m1", "lease-gen:self/m1", "lease:self/m2",
                "sub:self/m2", "agent-meta:self/m2", "lease-gen:self/m2", "mbox:self/m1", "mbox:self/m2", "wake",
                "wake-outcome");
+        // A command timeout ends a reply that does not come: the blocked read
+        // below would wait 3 s, the connection gives up after 300 ms.
+        {
+            vstreams::Options timed = o;
+            timed.command_timeout = std::chrono::milliseconds(300);
+            vstreams::Connection t(timed);
+            const auto started = std::chrono::steady_clock::now();
+            bool timed_out = false;
+            try {
+                t.call("XREAD", "BLOCK", 3000, "STREAMS", "self:never", "$");
+            } catch (const vstreams::ReplyError &) {
+            } catch (const vstreams::Error &) {
+                timed_out = true;
+            }
+            const auto took = std::chrono::steady_clock::now() - started;
+            check(timed_out && took < std::chrono::seconds(2), "command_timeout ends a reply that does not come");
+        }
+
         c.call("DEL", "sub:self/a", "mbox:self/a", "mbox:self/r", "lease:self/p", "sub:self/p",
                "lease:self/d", "sub:self/d", "agent-meta:self/d", "lease-gen:self/d");
     } catch (const std::exception &e) {

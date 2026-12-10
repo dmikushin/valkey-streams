@@ -2,18 +2,17 @@
 # submodule) for the client programs (valkey-cli, valkey-router,
 # mailbox-probe), added once with add_subdirectory, and linenoise.
 
-# Set libvalkey options. We need to disable the defaults set in the OPTION(..) we do this by setting them in the CACHE
-set(BUILD_SHARED_LIBS
-    OFF
-    CACHE BOOL "Build shared libraries")
-set(DISABLE_TESTS
-    ON
-    CACHE BOOL "If tests should be compiled or not")
+# libvalkey's options, as normal variables that its option() calls honour
+# (policy CMP0077, which libvalkey's cmake_minimum_required(3.7) leaves unset:
+# hence the default). Normal variables stay in this directory; cache entries
+# would land in, and clearing them would remove, the cache of a project that
+# embeds valkey-streams.
+set(CMAKE_POLICY_DEFAULT_CMP0077 NEW)
+set(BUILD_SHARED_LIBS OFF)
+set(DISABLE_TESTS ON)
 if (USE_TLS)
     message(STATUS "Building valkey_tls")
-    set(ENABLE_TLS
-        ON
-        CACHE BOOL "If TLS support should be compiled or not")
+    set(ENABLE_TLS ON)
 endif ()
 # The client programs link Valkey's common code (common/src), which has its own
 # sds; libvalkey is therefore built against that sds (SDS_INCLUDE_DIR), as
@@ -37,8 +36,7 @@ endif ()
 add_subdirectory("${VALKEY_THIRD_PARTY_DIR}/linenoise" "${CMAKE_CURRENT_BINARY_DIR}/linenoise")
 
 unset(CMAKE_POLICY_VERSION_MINIMUM)
-
-# Clear any cached variables passed to libvalkey from the cache
-unset(BUILD_SHARED_LIBS CACHE)
-unset(DISABLE_TESTS CACHE)
-unset(ENABLE_TLS CACHE)
+unset(CMAKE_POLICY_DEFAULT_CMP0077)
+unset(BUILD_SHARED_LIBS)
+unset(DISABLE_TESTS)
+unset(ENABLE_TLS)

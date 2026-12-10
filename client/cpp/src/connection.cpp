@@ -76,8 +76,17 @@ Connection::Connection(const Options &o) {
     struct timeval tv;
     tv.tv_sec = static_cast<long>(o.connect_timeout.count() / 1000);
     tv.tv_usec = static_cast<long>((o.connect_timeout.count() % 1000) * 1000);
-    ctx_ = o.unix_socket.empty() ? valkeyConnectWithTimeout(o.host.c_str(), o.port, tv)
-                                 : valkeyConnectUnixWithTimeout(o.unix_socket.c_str(), tv);
+    struct timeval command;
+    command.tv_sec = static_cast<long>(o.command_timeout.count() / 1000);
+    command.tv_usec = static_cast<long>((o.command_timeout.count() % 1000) * 1000);
+    valkeyOptions options = {};
+    if (o.unix_socket.empty())
+        VALKEY_OPTIONS_SET_TCP(&options, o.host.c_str(), o.port);
+    else
+        VALKEY_OPTIONS_SET_UNIX(&options, o.unix_socket.c_str());
+    options.connect_timeout = &tv;
+    if (o.command_timeout.count() > 0) options.command_timeout = &command;
+    ctx_ = valkeyConnectWithOptions(&options);
     if (!ctx_) throw Error("cannot allocate a connection");
     if (ctx_->err) {
         std::string msg = std::string("connect: ") + ctx_->errstr;

@@ -56,7 +56,7 @@ target_include_directories(valkeylib-gtest PRIVATE ${CMAKE_CURRENT_LIST_DIR}/.. 
                                                      ${VALKEY_SERVER_GENERATED_DIR})
 
 # Generate wrapper files from wrappers.h
-set(GENERATED_WRAPPERS_DIR ${CMAKE_BINARY_DIR}/gtest_generated)
+set(GENERATED_WRAPPERS_DIR ${VALKEY_BINARY_DIR}/gtest_generated)
 file(MAKE_DIRECTORY ${GENERATED_WRAPPERS_DIR})
 add_custom_command(
     OUTPUT ${GENERATED_WRAPPERS_DIR}/generated_wrappers.cpp ${GENERATED_WRAPPERS_DIR}/generated_wrappers.hpp

@@ -60,6 +60,11 @@ struct Options {
     std::string user;     // ACL user; empty: AUTH <password> as the default user
     std::string password; // empty: no AUTH
     std::chrono::milliseconds connect_timeout{5000};
+    // Longest wait for one reply; 0: no limit. A reply that does not come in
+    // time (server stopped, network gone) throws Error and the Connection is
+    // unusable, like any broken connection. It must exceed the BLOCK time of
+    // every blocking read made on the connection.
+    std::chrono::milliseconds command_timeout{0};
 };
 
 // A reply, or an element of one. Cheap to copy: all copies share the reply
