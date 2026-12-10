@@ -110,6 +110,10 @@ Connection::Connection(const Options &o) {
     }
 }
 
+bool Connection::broken() const {
+    return !ctx_ || ctx_->err != 0;
+}
+
 Connection::~Connection() {
     if (ctx_) valkeyFree(ctx_);
 }

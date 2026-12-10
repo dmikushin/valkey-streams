@@ -63,14 +63,24 @@ struct Provenance {
   std::string subscription_id, source_msg_id, original_to;
 };
 
+// A message of ours that a node could not deliver (design-docs/hierarchical-
+// routing.md, "Bounces"): the router answers it with a bounce into the
+// sender's mailbox, a record of kind "bounce" from the refusing node, with no
+// payload of its own.
+struct Bounce {
+  std::string original_msg_id, original_to, reason;
+};
+
 // One received message. `seq` orders the messages of one address (from the
 // mailbox entry id); the sender's identity fields are informational only.
+// `envelope.kind` is "text", "control" or "bounce" (then `bounce` is set).
 struct Record {
   Envelope envelope;
   std::uint64_t seq = 0;
   std::string stream_id, from;
   Identity sender; // from_* fields of the entry
   std::optional<Provenance> radio;
+  std::optional<Bounce> bounce;
 };
 
 // The answer to a post. `seq` is the id of the entry the post made on this

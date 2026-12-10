@@ -234,6 +234,8 @@ Record record_of(const Message &m) {
   }
   if (m.find("radio_sub"))
     r.radio = Provenance{m.get("radio_sub"), m.get("radio_src"), m.get("radio_to")};
+  if (kind == "bounce")
+    r.bounce = Bounce{m.get("orig_mid"), m.get("orig_to"), m.get("reason")};
   return r;
 }
 

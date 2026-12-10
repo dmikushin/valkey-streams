@@ -202,6 +202,15 @@ int main(int argc, char **argv) {
         check(mail.receive(*m2, 0ms).size() == 1, "an unacknowledged message is received again");
         mail.ack(*m2, {hello.msg_id});
         check(mail.receive(*m2, 0ms).empty(), "nothing after the ack");
+        // a bounce the router put into the mailbox is received as such
+        c.call("XADD", "mbox:self/m2", "*", "kind", "bounce", "mid", "bounce:self/x,mb-" + run, "to", "self/m2",
+               "from", "self", "reason", "unknown", "orig_mid", "mb-" + run, "orig_to", "self/x", "orig_body", "{}");
+        auto bounced = mail.receive(*m2, 0ms);
+        check(bounced.size() == 1 && bounced[0].envelope.kind == "bounce" && bounced[0].bounce &&
+                  bounced[0].bounce->original_msg_id == "mb-" + run && bounced[0].bounce->original_to == "self/x" &&
+                  bounced[0].bounce->reason == "unknown" && bounced[0].from == "self",
+              "a bounce is received with the message it answers and the reason");
+        mail.ack(*m2, {"bounce:self/x,mb-" + run});
         // a control message and its kind
         mail.post(*m1, {"mc-" + run, "self/m2", "control", R"({"type":"x"})", "", "t1"});
         auto ctl = mail.receive(*m2, 0ms);
@@ -252,6 +261,18 @@ int main(int argc, char **argv) {
             }
             const auto took = std::chrono::steady_clock::now() - started;
             check(timed_out && took < std::chrono::seconds(2), "command_timeout ends a reply that does not come");
+            check(t.broken(), "a connection whose reply timed out is broken");
+        }
+        {
+            vstreams::Connection sound(o);
+            bool shape = false;
+            try {
+                sound.call("PING").integer(); // a status reply read as an integer
+            } catch (const vstreams::ReplyError &) {
+            } catch (const vstreams::Error &) {
+                shape = true;
+            }
+            check(shape && !sound.broken(), "an answer of an unexpected shape leaves the connection sound");
         }
 
         c.call("DEL", "sub:self/a", "mbox:self/a", "mbox:self/r", "lease:self/p", "sub:self/p",

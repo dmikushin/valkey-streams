@@ -204,6 +204,12 @@ class Connection {
         return transaction(std::vector<std::string>(keys.begin(), keys.end()), body);
     }
 
+    // Whether the connection itself failed (I/O error, closed, or a reply
+    // that did not come within command_timeout) and must be replaced. An
+    // Error thrown while the connection is still sound came from the reply
+    // (an answer of a shape the caller did not expect).
+    bool broken() const;
+
     // The underlying libvalkey context, for anything not covered here.
     valkeyContext *raw() { return ctx_; }
 
