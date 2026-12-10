@@ -91,6 +91,13 @@ int main(int argc, char **argv) {
             refused = true;
         }
         check(refused, "extra may not carry a protocol field");
+        bool radio_field = false;
+        try {
+            s.send("self/a", "m3-" + run, "x", {{"radio_to", "someone-else"}});
+        } catch (const std::invalid_argument &) {
+            radio_field = true;
+        }
+        check(radio_field, "extra may not carry a radio_* field");
 
         // A failed AUTH must not leak the connection.
         c.call("ACL", "SETUSER", "selftest-user", "on", ">right", "+@all", "~*");

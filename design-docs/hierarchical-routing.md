@@ -289,6 +289,106 @@ the forward; with the forward killed, 50 messages were accepted locally,
 waited in `outbox`, and all 50 arrived once within seconds after the forward
 was restarted.
 
+## 10. Radio
+
+An agent can listen to another address: every text message delivered to the
+target is copied into the subscriber's own mailbox (the gateway's /api/agents
+subscriptions, "radio"). Subscriptions are keyed by (subscriber address,
+target address) only; whoever holds the subscriber's lease reads the copies.
+This is a deliberate difference from the gateway, whose subscriptions and
+deferred deliveries are bound to a subscriber session: agent mail is
+addressed by agent id alone (owner decision, 2026-12-10), so there is no
+session field, no held/deferred copies and no `deferred` counter.
+
+Keys:
+
+| key | node | meaning |
+|---|---|---|
+| `radio-subs:<target>` | target's | the target's subscriptions, netstring records (id, subscriber, created ms, active, inactive_at ms, upto stream id) |
+| `radio-on:<target>` | target's | exists while at least one of them is active |
+| `ctl:<subscriber>` | subscriber's | answers to the subscriber's requests (never its mailbox); retention 7 days |
+| `radio-mine:<subscriber>` | subscriber's | the subscriber's subscriptions as the answers reported them, plus copies expired unacknowledged |
+
+Fan-out, one path: the router, when it delivers a copyable entry (kind absent
+or `text`, not itself a copy) to `mbox:<target>`, queues one copy per active
+subscription into the local `inbox` in the same MULTI; the copies are then
+routed like any message. The routing step WATCHes `radio-subs:<target>`, so a
+subscription change racing a delivery aborts it and the delivery is redone:
+each delivery is copied to exactly the subscriptions active at that moment.
+Clients deliver a registered local leaf straight to its mailbox only while
+`radio-on:<target>` does not exist (read under their WATCH); otherwise they
+hand the message to the router.
+
+A copy: mid `radio:<subscription id>:<source mid>` (its own per-recipient id,
+deterministic, so link retries stay deduplicated), `to` = subscriber, the
+source's other fields unchanged (`from` stays the original sender: replying to
+a copy is the subscriber writing as itself), and the provenance `radio_sub`,
+`radio_src` (source mid), `radio_to` (original recipient), `radio_expires`
+(source time + retention). Never copied: controls (any other `kind`),
+bounces, copies (no chains), radio management entries. Copies and radio
+answers are never bounced; they only end in `dead`.
+
+Management is routed. A client puts `kind radio_subscribe` /
+`radio_unsubscribe` (`to` = target, `from` = subscriber, `radio_req`) into its
+node's `inbox`; it travels the existing links (custody, `fwd:` dedup, link
+caps; the restricted link ACL is unchanged). The router of the target's node
+handles it in one WATCH (`radio-subs:<target>`, `mbox:<target>`) / MULTI:
+- subscribe: a new subscription, or the reactivation of an inactive one
+  (same id), snapshots the target's backlog - its copyable entries within the
+  retention that the agent-mail reader group `agent` has not acknowledged
+  (pending in it, or after its last-delivered id; all of them if the group
+  does not exist), and on reactivation only those after `upto`, the last
+  entry when it was deactivated, which were copied already. XADD, XACK and
+  XREADGROUP signal `mbox:<target>`, so a send, read or acknowledgement during
+  the snapshot aborts the EXEC: the snapshot is atomic with the subscription.
+  An active subscription is left as it is (`created` 0, no backlog);
+- unsubscribe: marks it inactive (`removed` 1), records `upto`; copies already
+  made stay independently pending and still arrive;
+- the answer, `kind radio_reply` (`radio_status` ok/error, `radio_sub`,
+  `radio_created`, `radio_backlog`, `radio_removed`, ...), is routed back
+  before the backlog copies; on the subscriber's node the router delivers it
+  to `ctl:<subscriber>` and updates `radio-mine:<subscriber>`.
+A request the router cannot route (noroute, invalid, linkfull, ...) is
+answered with an error answer instead of a bounce; subscribing to oneself is
+refused. A target address that was never registered on its node is a
+channel: subscribing to it is allowed, and text to it is then accepted and
+copied instead of bounced as `unknown`.
+
+Expiry and retirement (the sweep): copies past `radio_expires` are removed
+from the subscriber's mailbox, and those the group `agent` had not
+acknowledged are counted in `radio-mine` (`expired`); inactive subscriptions
+are retired after `--radio-tombstone` (default 30 days) on both nodes. Active
+subscriptions do not expire.
+
+Client: `vstreams::Radio` (`client/cpp/include/vstreams/radio.hpp`):
+`subscribe`, `unsubscribe`, `subscriptions` (id, target, created, active,
+`pending` = copies in the mailbox `agent` has not acknowledged, `expired`).
+
+The `radio_*` fields are reserved: the router writes them on copies only,
+drops any a source carries when it copies it, and `Sender` refuses them in
+`extra`. A message that carries `radio_sub` is a copy and is not copied
+again; clients of a server are trusted not to forge one (any client that can
+write the inbox could also write the mailbox directly).
+
+A request starts on the subscriber's own node: the subscriber must be a
+registered leaf of it (the gateway requires a lease for every radio
+operation), otherwise the answer is an error.
+
+Further differences from the gateway: times are milliseconds (the gateway's
+are seconds); a copy's expiry is its source's stream time plus the retention
+(the gateway: the source's acceptance time); what is text is decided by the
+`kind` field (absent or `text`) rather than a JSON payload; `subscriptions`
+is computed by the client from `radio-mine` and the subscriber's mailbox,
+not by a server. A wrong-typed `radio-subs:<target>` stops deliveries to
+the target (kept pending and logged) instead of silently dropping the
+fan-out.
+
+Not done: counting copies that expire on a link of another node (only the
+subscriber's node counts); a reactivation snapshot copies sources after
+`upto` even when they were acknowledged and the group re-created; the
+snapshot, `subscriptions()` and the copy expiry read whole mailboxes (O(N)
+in the mailbox), not measured at production volume.
+
 ## Decisions (review panel)
 
 - A1: hierarchical locators route; the opaque agent id travels in `to_id` /

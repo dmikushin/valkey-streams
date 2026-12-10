@@ -86,7 +86,7 @@ class Sender {
     // send with the same mid stores it at most once within an hour). Extra
     // fields travel with the message, e.g. {"to_id", <recipient's agent id>};
     // the protocol's own fields (mid, to, from, body, from_id, kind, path,
-    // hops) are not allowed there. Duplicate means this mid was already sent
+    // hops, and every radio_* field) are not allowed there. Duplicate means this mid was already sent
     // to this recipient and nothing was stored. Throws ReplyError if the
     // server could not store the message (then nothing was stored and the
     // send may be retried with the same mid).

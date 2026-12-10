@@ -6,6 +6,7 @@ add_library(vstreams STATIC
     "${CMAKE_CURRENT_SOURCE_DIR}/src/connection.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/lease.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/mailbox.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/radio.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/agent_mail.cpp"
     # the assertion handler of the common code, which valkey-cli has in its own sources
     "${CMAKE_CURRENT_SOURCE_DIR}/../src/serverassert.c")
@@ -47,4 +48,14 @@ set_target_properties(vstreams-selftest PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${C
 if (BUILD_SANITIZER)
     target_compile_options(vstreams-selftest PRIVATE ${VALKEY_SANITIZER_CFLAGS})
     target_link_options(vstreams-selftest PRIVATE ${VALKEY_SANITIZER_LDFLAGS})
+endif ()
+
+# The radio interface against a routed tree (run by server/tests/integration/router.tcl)
+add_executable(vstreams-radio-test "${CMAKE_CURRENT_SOURCE_DIR}/tests/vstreams-radio-test.cpp")
+target_compile_options(vstreams-radio-test PRIVATE -Wall -Wextra -Wpedantic)
+target_link_libraries(vstreams-radio-test PRIVATE ${VSTREAMS_LIBS} ${VALKEY_CLIENT_LDFLAGS})
+set_target_properties(vstreams-radio-test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+if (BUILD_SANITIZER)
+    target_compile_options(vstreams-radio-test PRIVATE ${VALKEY_SANITIZER_CFLAGS})
+    target_link_options(vstreams-radio-test PRIVATE ${VALKEY_SANITIZER_LDFLAGS})
 endif ()

@@ -39,12 +39,14 @@ proc mailbox_send {level mid to from body} {
     set id [dict get $::router_ids $level]
     set leaf [expr {[string match "$id/*" $to] && [string first / [string range $to [string length $id/] end]] < 0}]
     while 1 {
-        r $level watch dedup:$to:$mid sub:$to lease:$to
+        r $level watch dedup:$to:$mid sub:$to lease:$to radio-on:$to
         if {[r $level get dedup:$to:$mid] ne {}} {
             r $level unwatch
             return dup
         }
-        set local [expr {$leaf && [r $level exists sub:$to]}]
+        # A leaf somebody listens to (radio) goes through the router, which
+        # makes the copies.
+        set local [expr {$leaf && [r $level exists sub:$to] && ![r $level exists radio-on:$to]}]
         set leased [r $level exists lease:$to]
         r $level multi
         r $level set dedup:$to:$mid 1 nx px 3600000
@@ -83,7 +85,7 @@ proc field_of {level stream mid field} {
 # Stream lengths on all servers, for failure messages.
 proc router_state {} {
     set out {}
-    foreach level {0 -1 -2} {
+    foreach level [dict keys $::router_ids] {
         foreach stream {inbox outbox dead} {
             lappend out "[dict get $::router_ids $level]:$stream=[r $level xlen $stream]"
         }
@@ -97,6 +99,38 @@ proc wait_delivered {level stream mids what} {
     } else {
         fail "$what: [count_mids $level $stream $mids]/[llength $mids] delivered; [router_state]"
     }
+}
+
+# A radio request as the client sends it: into the subscriber's node's inbox;
+# waits for the answer in ctl:<from> and returns its fields as a dict.
+proc radio {level op from to} {
+    set req [format %08x%08x [expr {int(rand()*0xffffffff)}] [expr {int(rand()*0xffffffff)}]]
+    r $level xadd inbox * kind radio_$op mid radio-req:$req to $to from $from radio_req $req
+    set reply {}
+    wait_for_condition 100 100 {
+        [set reply [radio_reply $level $from $req]] ne {}
+    } else {
+        fail "no radio answer to $op $from -> $to: [router_state]"
+    }
+    return $reply
+}
+
+proc radio_reply {level from req} {
+    foreach entry [r $level xrange ctl:$from - +] {
+        set f [lindex $entry 1]
+        if {[dict exists $f radio_req] && [dict get $f radio_req] eq $req} { return $f }
+    }
+    return {}
+}
+
+# Entries of a stream whose `field` equals `value`.
+proc entries_with {level stream field value} {
+    set out {}
+    foreach entry [r $level xrange $stream - +] {
+        set f [lindex $entry 1]
+        if {[dict exists $f $field] && [dict get $f $field] eq $value} { lappend out $f }
+    }
+    return $out
 }
 
 set aof_overrides {appendonly yes appendfsync always}
@@ -530,6 +564,16 @@ start_server [list overrides $aof_overrides] {
         $c close
     }
 
+    test {ACL link user: the radio works over the restricted link} {
+        # subscription on the parent, made from the child; copies come down
+        set a [radio 0 subscribe r/d/alice r/bob]
+        assert_equal ok [dict get $a radio_status]
+        set id [dict get $a radio_sub]
+        mailbox_send -1 al1 r/bob r/bob "to bob"
+        wait_delivered 0 mbox:r/d/alice radio:$id:al1 "copy over the restricted link"
+        assert_no_match "*NOPERM*" [exec cat [lindex $rd 1]]
+    }
+
     router_stop $rd
     router_stop $ru
 }
@@ -618,4 +662,311 @@ start_server [list overrides $aof_overrides] {
 }
 }
 }
+}
+
+# ---- Radio (design-docs/hierarchical-routing.md, "Radio") ----
+# Tree: r (level -2, subscriber r/bob), r/e (-1, r/e/carol, r/e/tia),
+# r/d (0, r/d/alice, r/d/sam, r/d/quin).
+
+set radio_args {--sweep-interval 200}
+
+start_server [list tags {"router radio external:skip"} overrides $aof_overrides] {
+start_server [list overrides $aof_overrides] {
+start_server [list overrides $aof_overrides] {
+    set ::router_ids {0 r/d -1 r/e -2 r}
+    foreach level {0 -1 -2} { r $level select 0 }
+    r -2 set child:r/d 1
+    r -2 set child:r/e 1
+    r -2 set sub:r/bob 1
+    foreach a {r/e/carol r/e/tia} { r -1 set sub:$a 1 }
+    foreach a {r/d/alice r/d/sam r/d/quin} { r set sub:$a 1 }
+    set routers [list [router_start -2 {} $radio_args] [router_start -1 -2 $radio_args] [router_start 0 -2 $radio_args]]
+
+    test {Radio: a subscriber on the same node gets a copy with its own mid and provenance} {
+        set a [radio 0 subscribe r/d/sam r/d/alice]
+        assert_equal ok [dict get $a radio_status]
+        assert_equal 1 [dict get $a radio_created]
+        assert_equal 0 [dict get $a radio_backlog]
+        set id [dict get $a radio_sub]
+        # the answer went to the control stream, never to the mailbox
+        assert_equal 0 [r exists mbox:r/d/sam]
+        mailbox_send -2 t1 r/d/alice r/bob hello
+        wait_delivered 0 mbox:r/d/alice t1 "t1 original"
+        wait_delivered 0 mbox:r/d/sam radio:$id:t1 "t1 copy"
+        set c [lindex [entries_with 0 mbox:r/d/sam mid radio:$id:t1] 0]
+        assert_equal r/d/sam [dict get $c to]
+        assert_equal r/bob [dict get $c from]
+        assert_equal hello [dict get $c body]
+        assert_equal $id [dict get $c radio_sub]
+        assert_equal t1 [dict get $c radio_src]
+        assert_equal r/d/alice [dict get $c radio_to]
+        assert_equal 1 [count_mids 0 mbox:r/d/alice t1]
+    }
+
+    test {Radio: across nodes the subscription lives on the target's node} {
+        set a [radio 0 subscribe r/d/sam r/e/carol]
+        set id [dict get $a radio_sub]
+        assert_match "*$id*r/d/sam*" [r -1 get radio-subs:r/e/carol]
+        assert_equal 1 [r -1 exists radio-on:r/e/carol]
+        assert_equal 0 [r exists radio-subs:r/e/carol]
+        mailbox_send 0 x1 r/e/carol r/d/alice "across"
+        wait_delivered -1 mbox:r/e/carol x1 "x1 original"
+        wait_delivered 0 mbox:r/d/sam radio:$id:x1 "x1 copy across nodes"
+        assert_equal r/e/carol [dict get [lindex [entries_with 0 mbox:r/d/sam mid radio:$id:x1] 0] radio_to]
+        # the mirror on the subscriber's node
+        assert_match "*$id*r/e/carol*" [r get radio-mine:r/d/sam]
+    }
+
+    test {Radio: controls, bounces and copies are never copied} {
+        set q [radio 0 subscribe r/d/quin r/d/sam]
+        set qid [dict get $q radio_sub]
+        # a control to carol: delivered, not copied to sam
+        r -1 xadd inbox * kind control mid k1 to r/e/carol from r/bob body stop
+        # a bounce to carol (her message to a nobody)
+        mailbox_send -1 b1 r/e/nobody r/e/carol x
+        # text to carol: copied to sam; that copy is not copied on to quin
+        mailbox_send -2 x2 r/e/carol r/bob x
+        set sid [dict get [radio 0 subscribe r/d/sam r/e/carol] radio_sub]
+        wait_delivered 0 mbox:r/d/sam radio:$sid:x2 "x2 copy"
+        wait_for_condition 50 100 {
+            [count_field -1 mbox:r/e/carol b1 orig_mid] == 1 && [count_mids -1 mbox:r/e/carol k1] == 1
+        } else {
+            fail "control or bounce not delivered to carol"
+        }
+        after 500
+        assert_equal 0 [count_field 0 mbox:r/d/sam k1 radio_src]
+        assert_equal 0 [llength [entries_with 0 mbox:r/d/sam kind bounce]]
+        assert_equal 0 [llength [entries_with 0 mbox:r/d/quin radio_to r/d/sam]]
+        # but text addressed to sam itself is copied to quin
+        mailbox_send -2 s1 r/d/sam r/bob x
+        wait_delivered 0 mbox:r/d/quin radio:$qid:s1 "s1 copy to quin"
+    }
+
+    test {Radio: replying to a copy answers as the subscriber, not as the recipient} {
+        set sid [dict get [radio 0 subscribe r/d/sam r/e/carol] radio_sub]
+        set c [lindex [entries_with 0 mbox:r/d/sam mid radio:$sid:x1] 0]
+        set before [r -1 xlen mbox:r/e/carol]
+        mailbox_send 0 re1 [dict get $c from] r/d/sam "reply"
+        wait_delivered 0 mbox:r/d/alice re1 "reply to the original sender"
+        assert_equal r/d/sam [field_of 0 mbox:r/d/alice re1 from]
+        after 300
+        assert_equal $before [r -1 xlen mbox:r/e/carol]
+    }
+
+    test {Radio: subscribe again is idempotent} {
+        set a [radio 0 subscribe r/d/sam r/e/carol]
+        set b [radio 0 subscribe r/d/sam r/e/carol]
+        assert_equal 0 [dict get $b radio_created]
+        assert_equal 0 [dict get $b radio_backlog]
+        assert_equal [dict get $a radio_sub] [dict get $b radio_sub]
+    }
+
+    test {Radio: subscribing copies the target's unacknowledged text backlog, once} {
+        foreach m {k1 k2 k3 k4} { mailbox_send -2 $m r/e/tia r/bob "backlog $m" }
+        wait_delivered -1 mbox:r/e/tia {k1 k2 k3 k4} "tia's backlog"
+        r -1 xadd inbox * kind control mid kc to r/e/tia from r/bob body c
+        wait_delivered -1 mbox:r/e/tia kc "tia's control"
+        # tia's reader has read two and acknowledged one
+        r -1 xgroup create mbox:r/e/tia agent 0
+        set read [r -1 xreadgroup group agent c count 2 streams mbox:r/e/tia >]
+        r -1 xack mbox:r/e/tia agent [lindex [lindex [lindex [lindex $read 0] 1] 0] 0]
+        set a [radio 0 subscribe r/d/sam r/e/tia]
+        # k2 (read, not acknowledged), k3 and k4 (unread); not k1, not the control
+        assert_equal 3 [dict get $a radio_backlog]
+        set id [dict get $a radio_sub]
+        wait_delivered 0 mbox:r/d/sam [list radio:$id:k2 radio:$id:k3 radio:$id:k4] "backlog copies"
+        after 300
+        assert_equal 0 [count_mids 0 mbox:r/d/sam radio:$id:k1]
+        assert_equal 0 [llength [entries_with 0 mbox:r/d/sam radio_src kc]]
+        # a second subscribe does not copy again
+        assert_equal 0 [dict get [radio 0 subscribe r/d/sam r/e/tia] radio_backlog]
+        after 300
+        assert_equal 1 [count_mids 0 mbox:r/d/sam radio:$id:k3]
+    }
+
+    test {Radio: messages racing the subscription are copied exactly once} {
+        set rd [valkey_deferring_client -1]
+        $rd select 0
+        $rd read
+        # 200 messages into the router's inbox of r/e while the subscription
+        # is being created there
+        for {set i 0} {$i < 200} {incr i} {
+            $rd xadd inbox * mid race$i to r/e/carol from r/bob body x
+        }
+        set id [dict get [radio 0 subscribe r/d/alice r/e/carol] radio_sub]
+        for {set i 0} {$i < 200} {incr i} { $rd read }
+        $rd close
+        set mids {}
+        for {set i 0} {$i < 200} {incr i} { lappend mids radio:$id:race$i }
+        # carol has no reader: every one of them is unacknowledged, so each is
+        # copied - by the backlog or live, never both
+        wait_delivered 0 mbox:r/d/alice $mids "race copies"
+        after 500
+        set seen [dict create]
+        foreach entry [r xrange mbox:r/d/alice - +] {
+            dict incr seen [dict get [lindex $entry 1] mid]
+        }
+        foreach m $mids { assert_equal 1 [dict get $seen $m] }
+    }
+
+    test {Radio: unsubscribe stops new copies only} {
+        set id [dict get [radio 0 subscribe r/d/sam r/e/carol] radio_sub]
+        # copies made before the unsubscription that have not arrived yet:
+        # r/d's router (which takes copies down from r) is stopped
+        router_stop [lindex $routers 2]
+        foreach m {u1 u2} { mailbox_send -2 $m r/e/carol r/bob x }
+        wait_for_condition 50 100 {
+            [count_mids -2 down:r/d [list radio:$id:u1 radio:$id:u2]] == 2
+        } else {
+            fail "copies not queued for r/d"
+        }
+        # the unsubscription, as it arrives on carol's node (from r/d it would
+        # need the stopped router)
+        r -1 xadd inbox * kind radio_unsubscribe mid radio-req:un1 to r/e/carol from r/d/sam radio_req un1 path r/d,r hops 2
+        # sam's record: ..., 7:r/d/sam, <created>, 1:0 (inactive), ...
+        wait_for_condition 50 100 {
+            [string match "*7:r/d/sam,13:?????????????,1:0,*" [r -1 get radio-subs:r/e/carol]]
+        } else {
+            fail "unsubscription not handled: [r -1 get radio-subs:r/e/carol]"
+        }
+        mailbox_send -2 u3 r/e/carol r/bob x
+        wait_delivered -1 mbox:r/e/carol {u1 u2 u3} "carol's mail"
+        lset routers 2 [router_start 0 -2 $radio_args]
+        wait_delivered 0 mbox:r/d/sam [list radio:$id:u1 radio:$id:u2] "copies accepted before the unsubscription"
+        after 500
+        assert_equal 0 [count_mids 0 mbox:r/d/sam radio:$id:u3]
+        # the answer reached sam's node; a second unsubscribe removes nothing
+        wait_for_condition 50 100 {[radio_reply 0 r/d/sam un1] ne {}} else { fail "no answer to the unsubscription" }
+        assert_equal 1 [dict get [radio_reply 0 r/d/sam un1] radio_removed]
+        set b [radio 0 unsubscribe r/d/sam r/e/carol]
+        assert_equal 0 [dict get $b radio_removed]
+        assert_equal $id [dict get $b radio_sub]
+        assert_match "*$id*r/e/carol*" [r get radio-mine:r/d/sam]
+    }
+
+    test {Radio: resubscribing reactivates the same subscription without copying again} {
+        set a [radio 0 subscribe r/d/sam r/e/carol]
+        assert_equal 1 [dict get $a radio_created]
+        set id [dict get $a radio_sub]
+        # carol's earlier mail (u1, u2 copied before; u3 sent while inactive)
+        # is unacknowledged: only what came after the deactivation is new
+        assert_equal 1 [dict get $a radio_backlog]
+        wait_delivered 0 mbox:r/d/sam radio:$id:u3 "u3 by the reactivation"
+        after 300
+        assert_equal 1 [count_mids 0 mbox:r/d/sam radio:$id:u1]
+    }
+
+    test {Radio: a target on an unknown node is refused with an error answer, not a bounce} {
+        set req nr1
+        r xadd inbox * kind radio_subscribe mid radio-req:$req to r/zz/x from r/d/sam radio_req $req
+        wait_for_condition 50 100 {[radio_reply 0 r/d/sam $req] ne {}} else { fail "no error answer" }
+        set a [radio_reply 0 r/d/sam $req]
+        assert_equal error [dict get $a radio_status]
+        assert_equal noroute [dict get $a radio_error]
+        assert_equal 0 [llength [entries_with 0 mbox:r/d/sam kind bounce]]
+        # and subscribing to oneself is refused by the target's node
+        r xadd inbox * kind radio_subscribe mid radio-req:self1 to r/d/sam from r/d/sam radio_req self1
+        wait_for_condition 50 100 {[radio_reply 0 r/d/sam self1] ne {}} else { fail "no answer" }
+        assert_equal error [dict get [radio_reply 0 r/d/sam self1] radio_status]
+        # an unregistered subscriber is refused on its own node
+        r xadd inbox * kind radio_subscribe mid radio-req:gh1 to r/e/carol from r/d/ghost radio_req gh1
+        wait_for_condition 50 100 {[radio_reply 0 r/d/ghost gh1] ne {}} else { fail "no answer to the ghost" }
+        assert_equal "unregistered subscriber" [dict get [radio_reply 0 r/d/ghost gh1] radio_error]
+        assert_no_match "*r/d/ghost*" [r -1 get radio-subs:r/e/carol]
+    }
+
+    test {Radio: radio_* fields in a source never reach a copy, and do not stop the fan-out} {
+        set id [dict get [radio 0 subscribe r/d/quin r/e/tia] radio_sub]
+        r -2 xadd inbox * mid sp1 to r/e/tia from r/bob body x radio_to FAKE radio_src FAKE radio_expires 1
+        wait_delivered 0 mbox:r/d/quin radio:$id:sp1 "copy of the spoofing message"
+        foreach entry [r xrange mbox:r/d/quin - +] {
+            set f [lindex $entry 1]
+            if {[dict get $f mid] ne "radio:$id:sp1"} continue
+            # one of each, the router's
+            assert_equal 1 [llength [lsearch -all -exact $f radio_to]]
+            assert_equal 1 [llength [lsearch -all -exact $f radio_src]]
+            assert_equal 1 [llength [lsearch -all -exact $f radio_expires]]
+            assert_equal r/e/tia [dict get $f radio_to]
+            assert_equal sp1 [dict get $f radio_src]
+        }
+    }
+
+    test {Radio: two subscribers of one target each get their own copy} {
+        set a [dict get [radio 0 subscribe r/d/alice r/e/tia] radio_sub]
+        set b [dict get [radio 0 subscribe r/d/sam r/e/tia] radio_sub]
+        assert {$a ne $b}
+        mailbox_send -2 two1 r/e/tia r/bob x
+        wait_delivered 0 mbox:r/d/alice radio:$a:two1 "alice's copy"
+        wait_delivered 0 mbox:r/d/sam radio:$b:two1 "sam's copy"
+        assert_equal 1 [count_mids 0 mbox:r/d/alice radio:$a:two1]
+        assert_equal 1 [count_mids 0 mbox:r/d/sam radio:$b:two1]
+    }
+
+    test {Radio: a never-registered address with a subscriber is a channel} {
+        set id [dict get [radio 0 subscribe r/d/sam r/e/chan] radio_sub]
+        mailbox_send -2 ch1 r/e/chan r/bob "on the channel"
+        wait_delivered 0 mbox:r/d/sam radio:$id:ch1 "channel copy"
+        assert_equal 0 [count_mids -1 dead ch1]
+        assert_equal 1 [count_mids -1 mbox:r/e/chan ch1]
+    }
+
+    test {Radio: the C++ interface subscribes, lists and unsubscribes} {
+        set bin [file join $::VALKEY_BIN_DIR vstreams-radio-test]
+        if {![file executable $bin]} { skip "$bin not built (BUILD_CLIENT_CXX=OFF)" }
+        if {[catch {exec $bin -h [srv 0 host] -p [srv 0 port] -h2 [srv -2 host] -p2 [srv -2 port] 2>@1} out]} {
+            fail "vstreams-radio-test failed:\n$out"
+        }
+        assert_match "*done" [string trim $out]
+    }
+
+    foreach rt $routers { router_stop $rt }
+}
+}
+}
+
+start_server [list tags {"router radio external:skip"} overrides $aof_overrides] {
+    set ::router_ids {0 r}
+    r select 0
+    foreach a {r/s r/t} { r set sub:$a 1 }
+    # copies live 6 s here: long enough to be delivered on a loaded machine
+    set rt [router_start 0 {} {--sweep-interval 200 --retention 6000 --expire-margin 0 --radio-tombstone 1000}]
+
+    test {Radio: a copy that expires unacknowledged is removed and counted} {
+        set id [dict get [radio 0 subscribe r/s r/t] radio_sub]
+        r xgroup create mbox:r/s agent 0 MKSTREAM
+        mailbox_send 0 e1 r/t r/s x
+        mailbox_send 0 e2 r/t r/s x
+        wait_delivered 0 mbox:r/s [list radio:$id:e1 radio:$id:e2] "copies"
+        # the reader acknowledges one of the two
+        set read [r xreadgroup group agent c count 1 streams mbox:r/s >]
+        r xack mbox:r/s agent [lindex [lindex [lindex [lindex $read 0] 1] 0] 0]
+        wait_for_condition 150 100 {
+            [r xlen mbox:r/s] == 0
+        } else {
+            fail "copies not expired"
+        }
+        # the mirror (id, to, created, active, inactive_at, expired) counts
+        # the one that expired unacknowledged
+        assert_match "*,1:1,0:,1:1," [r get radio-mine:r/s]
+    }
+
+    test {Radio: an inactive subscription is retired after the tombstone period} {
+        set id [dict get [radio 0 subscribe r/s r/u] radio_sub]
+        set keep [dict get [radio 0 subscribe r/t r/u] radio_sub]
+        radio 0 unsubscribe r/s r/u
+        assert_match "*$id*" [r get radio-subs:r/u]
+        wait_for_condition 50 100 {
+            ![string match "*$id*" [r get radio-subs:r/u]] && ![string match "*$id*" [r get radio-mine:r/s]]
+        } else {
+            fail "inactive subscription not retired"
+        }
+        # the active one stays, and keeps the target's radio-on flag
+        assert_match "*$keep*" [r get radio-subs:r/u]
+        assert_equal 1 [r exists radio-on:r/u]
+        radio 0 unsubscribe r/t r/u
+        wait_for_condition 50 100 {![r exists radio-subs:r/u] && ![r exists radio-on:r/u]} else {
+            fail "the last subscription not retired"
+        }
+    }
+    router_stop $rt
 }

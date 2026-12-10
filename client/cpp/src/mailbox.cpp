@@ -104,18 +104,23 @@ Sender::Result Sender::send(std::string_view to, std::string_view mid, std::stri
         throw std::invalid_argument("Sender::send: a mid must be non-empty and free of NUL");
     for (const auto &[k, v] : extra)
         for (const char *reserved : {"mid", "to", "from", "body", "from_id", "kind", "path", "hops"})
-            if (k == reserved) throw std::invalid_argument("Sender::send: \"" + k + "\" is a protocol field");
+            if (k == reserved || k.rfind("radio_", 0) == 0)
+                throw std::invalid_argument("Sender::send: \"" + k + "\" is a protocol field");
     const std::string dedup = dedup_key(prefix_, to, mid);
     const std::string sub = join_key(prefix_, "sub:", to), lease = join_key(prefix_, "lease:", to);
+    const std::string radio_on = join_key(prefix_, "radio-on:", to);
     bool duplicate = false;
-    auto results = conn_.transaction({dedup, sub, lease}, [&](Tx &tx) {
+    auto results = conn_.transaction({dedup, sub, lease, radio_on}, [&](Tx &tx) {
         if (!tx.call("GET", dedup).is_nil()) {
             duplicate = true;
             return false;
         }
         // A registered leaf of this server is delivered here; anything else
-        // goes to the router, which delivers, forwards or bounces it.
-        const bool here = is_local(to) && tx.call("EXISTS", sub).integer() == 1;
+        // goes to the router, which delivers, forwards or bounces it. So does
+        // mail for a leaf somebody listens to (radio): the router makes the
+        // copies, in the same step as the delivery.
+        const bool here = is_local(to) && tx.call("EXISTS", sub).integer() == 1 &&
+                          tx.call("EXISTS", radio_on).integer() == 0;
         const bool leased = here && tx.call("EXISTS", lease).integer() == 1;
         Args xadd("XADD", here ? join_key(prefix_, "mbox:", to) : join_key(prefix_, "inbox"), "*", "mid", mid, "to", to,
                   "from", from_, "body", body);

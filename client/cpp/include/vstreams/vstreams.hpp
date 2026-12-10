@@ -5,3 +5,4 @@
 #include "vstreams/connection.hpp"
 #include "vstreams/lease.hpp"
 #include "vstreams/mailbox.hpp"
+#include "vstreams/radio.hpp"

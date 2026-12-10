@@ -11,6 +11,7 @@
  *             unleased mailboxes, retention and removal of orphaned mailboxes
  */
 #include <errno.h>
+#include <limits.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -46,6 +47,7 @@ static long long opt_retention = 7LL * 24 * 3600 * 1000; /* history kept in mbox
 static long long opt_expire_margin = 3600 * 1000;    /* link entries expire at retention minus this */
 static long long opt_alert_age = 3600 * 1000;        /* alert when the oldest link entry is older */
 static int opt_mem_alert_pct = 80;                   /* alert when used_memory reaches this % of maxmemory */
+static long long opt_radio_tombstone = 30LL * 24 * 3600 * 1000; /* inactive subscriptions are kept this long */
 static char lock_token[128];
 static volatile sig_atomic_t stopping = 0;
 
@@ -218,11 +220,11 @@ static int locator_valid(const char *s) {
     return n > 0 && !strchr(s, ',') && s[0] != '/' && s[n - 1] != '/' && !strstr(s, "//");
 }
 
-/* Copy the entries of an XREADGROUP reply for one stream; returns count. */
-static int parse_entries(valkeyReply *r, entry_t **out) {
+/* Copy a list of stream entries (the reply of XRANGE, or the entries part of
+ * an XREADGROUP reply); returns count. */
+static int parse_entry_list(valkeyReply *entries, entry_t **out) {
     *out = NULL;
-    if (!r || r->type != VALKEY_REPLY_ARRAY || r->elements == 0) return 0;
-    valkeyReply *entries = r->element[0]->element[1];
+    if (!entries || entries->type != VALKEY_REPLY_ARRAY) return 0;
     int n = 0;
     *out = xcheck(calloc(entries->elements ? entries->elements : 1, sizeof(entry_t)));
     for (size_t i = 0; i < entries->elements; i++) {
@@ -243,6 +245,13 @@ static int parse_entries(valkeyReply *r, entry_t **out) {
         }
     }
     return n;
+}
+
+/* Copy the entries of an XREADGROUP reply for one stream; returns count. */
+static int parse_entries(valkeyReply *r, entry_t **out) {
+    *out = NULL;
+    if (!r || r->type != VALKEY_REPLY_ARRAY || r->elements == 0) return 0;
+    return parse_entry_list(r->element[0]->element[1], out);
 }
 
 /* Build "XADD <stream> * f v ... [extra pairs]" with field overrides. */
@@ -360,7 +369,26 @@ static int is_bounce(const entry_t *e) {
  * a new message to its sender, routed like any other. A bounce is never
  * bounced, and a message without a valid sender locator has nobody to bounce
  * to. Returns the number of commands queued (0 or 1). */
+static int entry_kind(const entry_t *e);
+static int is_copy(const entry_t *e);
+static int radio_request_answerable(const entry_t *e);
+static void queue_radio_reply(valkeyContext *c, const entry_t *e, const char **pairs, int npairs);
+enum { K_TEXT, K_CONTROL, K_BOUNCE, K_RADIO_SUBSCRIBE, K_RADIO_UNSUBSCRIBE, K_RADIO_REPLY };
+
 static int queue_bounce(valkeyContext *c, const entry_t *e, const char *reason) {
+    /* A radio copy or reply only ends in dead; a radio request that cannot
+     * be handled is answered with an error reply to its subscriber. */
+    const int kind = entry_kind(e);
+    if (kind == K_RADIO_REPLY || is_copy(e)) return 0;
+    if (kind == K_RADIO_SUBSCRIBE || kind == K_RADIO_UNSUBSCRIBE) {
+        if (!radio_request_answerable(e)) return 0;
+        int ti = entry_find(e, "to");
+        char *target = ti >= 0 ? memdup0(e->f[ti + 1], e->l[ti + 1]) : memdup0("", 0);
+        const char *pairs[] = {"radio_to", target, "radio_status", "error", "radio_error", reason};
+        queue_radio_reply(c, e, pairs, 6);
+        free(target);
+        return 1;
+    }
     const char *from = entry_text(e, "from"), *mid = entry_text(e, "mid");
     int ti = entry_find(e, "to");
     if (is_bounce(e) || !from || !mid || ti < 0 || !locator_valid(from)) return 0;
@@ -449,6 +477,446 @@ static int dead_letter_copy(valkeyContext *c, const entry_t *e, const char *reas
     if (r) freeReplyObject(r);
     if (ok) logmsg("dead-lettered a copy of %s: %s", e->id, reason);
     return ok;
+}
+
+/* ---- radio: copies of an agent's incoming text mail to its subscribers ----
+ * (design-docs/hierarchical-routing.md, "Radio") */
+
+/* Netstring records: every field as "<len>:<bytes>,", records of a fixed
+ * number of fields one after the other. Addresses may contain any byte but
+ * '/'-rules, so a separator-free encoding keeps the values intact. */
+typedef struct {
+    int nrec, nfield;
+    char **v; /* nrec * nfield strings */
+} records_t;
+
+static void records_free(records_t *r) {
+    for (int i = 0; i < r->nrec * r->nfield; i++) free(r->v[i]);
+    free(r->v);
+    r->v = NULL;
+    r->nrec = 0;
+}
+
+static const char *rec_get(const records_t *r, int rec, int field) {
+    return r->v[rec * r->nfield + field];
+}
+
+static void rec_set(records_t *r, int rec, int field, const char *value) {
+    free(r->v[rec * r->nfield + field]);
+    r->v[rec * r->nfield + field] = memdup0(value, strlen(value));
+}
+
+static int rec_add(records_t *r) {
+    r->v = xcheck(realloc(r->v, (size_t)(r->nrec + 1) * r->nfield * sizeof(char *)));
+    for (int f = 0; f < r->nfield; f++) r->v[r->nrec * r->nfield + f] = memdup0("", 0);
+    return r->nrec++;
+}
+
+static void rec_remove(records_t *r, int rec) {
+    for (int f = 0; f < r->nfield; f++) free(r->v[rec * r->nfield + f]);
+    memmove(&r->v[rec * r->nfield], &r->v[(rec + 1) * r->nfield],
+            (size_t)(r->nrec - rec - 1) * r->nfield * sizeof(char *));
+    r->nrec--;
+}
+
+/* 0 if `buf` is not a whole number of well-formed records. */
+static int records_decode(const char *buf, size_t len, int nfield, records_t *out) {
+    out->nrec = 0;
+    out->nfield = nfield;
+    out->v = NULL;
+    size_t pos = 0;
+    int nvals = 0;
+    while (pos < len) {
+        size_t n = 0, start = pos;
+        while (pos < len && buf[pos] >= '0' && buf[pos] <= '9' && n <= len) n = n * 10 + (size_t)(buf[pos++] - '0');
+        if (pos == start || n > len || pos >= len || buf[pos] != ':' || len - pos - 1 < n + 1 || buf[pos + 1 + n] != ',') {
+            records_free(out);
+            return 0;
+        }
+        out->v = xcheck(realloc(out->v, (size_t)(nvals + 1) * sizeof(char *)));
+        out->v[nvals++] = memdup0(buf + pos + 1, n);
+        pos += n + 2;
+    }
+    if (nvals % nfield) {
+        out->nrec = 0;
+        for (int i = 0; i < nvals; i++) free(out->v[i]);
+        free(out->v);
+        out->v = NULL;
+        return 0;
+    }
+    out->nrec = nvals / nfield;
+    return 1;
+}
+
+static char *records_encode(const records_t *r, size_t *len) {
+    size_t cap = 16;
+    for (int i = 0; i < r->nrec * r->nfield; i++) cap += strlen(r->v[i]) + 24;
+    char *out = xcheck(malloc(cap)), *p = out;
+    for (int i = 0; i < r->nrec * r->nfield; i++) p += sprintf(p, "%zu:%s,", strlen(r->v[i]), r->v[i]);
+    *len = (size_t)(p - out);
+    return out;
+}
+
+/* radio-subs:<target> on the target's node: the subscriptions of <target>. */
+enum { RS_ID, RS_SUBSCRIBER, RS_CREATED, RS_ACTIVE, RS_INACTIVE_AT, RS_UPTO, RS_NFIELD };
+/* radio-mine:<subscriber> on the subscriber's node: the subscriber's own
+ * subscriptions as the replies reported them, and the copies that expired. */
+enum { RM_ID, RM_TO, RM_CREATED, RM_ACTIVE, RM_INACTIVE_AT, RM_EXPIRED, RM_NFIELD };
+
+static long long now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+/* Milliseconds part of a stream entry id. */
+static long long id_ms(const char *id) {
+    return atoll(id);
+}
+
+/* Compares stream ids "<ms>-<seq>". */
+static int id_cmp(const char *a, const char *b) {
+    unsigned long long am = strtoull(a, NULL, 10), bm = strtoull(b, NULL, 10);
+    if (am != bm) return am < bm ? -1 : 1;
+    const char *ad = strchr(a, '-'), *bd = strchr(b, '-');
+    unsigned long long as = ad ? strtoull(ad + 1, NULL, 10) : 0, bs = bd ? strtoull(bd + 1, NULL, 10) : 0;
+    return as < bs ? -1 : as > bs;
+}
+
+static void random_hex(char *out, size_t bytes) {
+    unsigned char b[32];
+    FILE *f = fopen("/dev/urandom", "rb");
+    if (!f || fread(b, 1, bytes, f) != bytes) {
+        fputs("valkey-router: cannot read /dev/urandom\n", stderr);
+        abort();
+    }
+    fclose(f);
+    for (size_t i = 0; i < bytes; i++) sprintf(out + 2 * i, "%02x", b[i]);
+}
+
+/* What an entry is, by its `kind` field: no kind (or "text") is user text,
+ * and "control" a control message; the router's own kinds are bounces and
+ * the radio's management entries. Any other kind is not text. */
+static int entry_kind(const entry_t *e) {
+    const char *k = entry_get(e, "kind");
+    if (!k || !strcmp(k, "text")) return K_TEXT;
+    if (!strcmp(k, "bounce")) return K_BOUNCE;
+    if (!strcmp(k, "radio_subscribe")) return K_RADIO_SUBSCRIBE;
+    if (!strcmp(k, "radio_unsubscribe")) return K_RADIO_UNSUBSCRIBE;
+    if (!strcmp(k, "radio_reply")) return K_RADIO_REPLY;
+    return K_CONTROL;
+}
+
+static int is_copy(const entry_t *e) {
+    return entry_find(e, "radio_sub") >= 0;
+}
+
+/* Copied to subscribers: user text that is not itself a copy. */
+static int is_copyable(const entry_t *e) {
+    return entry_kind(e) == K_TEXT && !is_copy(e) && entry_text(e, "mid");
+}
+
+/* Queue (inside a MULTI) the copy of source entry `e` (stream id `src_id`)
+ * for subscription `subid` of `subscriber`, into the local inbox: it is then
+ * routed like any message. Its mid radio:<subid>:<source mid> is its own
+ * per-recipient id; radio_* fields carry the provenance; the copy expires
+ * with its source (radio_expires). */
+static void queue_copy(valkeyContext *c, const entry_t *e, const char *src_id, const char *subid,
+                       const char *subscriber, const char *target) {
+    char *inbox = key("inbox", NULL);
+    const char *srcmid = entry_text(e, "mid");
+    size_t n = strlen(subid) + strlen(srcmid) + 8;
+    char *mid = xcheck(malloc(n));
+    snprintf(mid, n, "radio:%s:%s", subid, srcmid);
+    char expires[32];
+    snprintf(expires, sizeof(expires), "%lld", id_ms(src_id) + opt_retention);
+    argv_t a = {0};
+    av_push(&a, "XADD");
+    av_push(&a, inbox);
+    av_push(&a, "*");
+    for (int i = 0; i + 1 < e->nf; i += 2) {
+        const char *f = e->f[i];
+        /* the copy's own mid, to and route; radio_* are the router's fields
+         * (a source is not a copy, so any it carries are not provenance) */
+        if (!strcmp(f, "mid") || !strcmp(f, "to") || !strcmp(f, "path") || !strcmp(f, "hops") ||
+            !strncmp(f, "radio_", 6))
+            continue;
+        av_pushn(&a, e->f[i], e->l[i]);
+        av_pushn(&a, e->f[i + 1], e->l[i + 1]);
+    }
+    const char *pairs[] = {"mid", mid, "to", subscriber, "radio_sub", subid, "radio_src", srcmid,
+                           "radio_to", target, "radio_expires", expires};
+    for (size_t k = 0; k < sizeof(pairs) / sizeof(pairs[0]); k++) av_push(&a, pairs[k]);
+    valkeyAppendCommandArgv(c, a.argc, a.argv, a.len);
+    av_free(&a);
+    free(mid);
+    free(inbox);
+}
+
+/* Queue (inside a MULTI) the reply to a radio request `e`, routed back to its
+ * sender like any message. `pairs` are the result fields. */
+static void queue_radio_reply(valkeyContext *c, const entry_t *e, const char **pairs, int npairs) {
+    const char *from = entry_text(e, "from"), *req = entry_text(e, "radio_req");
+    char *inbox = key("inbox", NULL);
+    size_t n = strlen(req) + 11;
+    char *mid = xcheck(malloc(n));
+    snprintf(mid, n, "radio-rep:%s", req);
+    argv_t a = {0};
+    av_push(&a, "XADD");
+    av_push(&a, inbox);
+    av_push(&a, "*");
+    const char *head[] = {"kind", "radio_reply", "mid", mid, "to", from, "from", opt_id, "radio_req", req,
+                          "radio_op", entry_kind(e) == K_RADIO_SUBSCRIBE ? "subscribe" : "unsubscribe"};
+    for (size_t k = 0; k < sizeof(head) / sizeof(head[0]); k++) av_push(&a, head[k]);
+    for (int k = 0; k < npairs; k++) av_push(&a, pairs[k]);
+    valkeyAppendCommandArgv(c, a.argc, a.argv, a.len);
+    av_free(&a);
+    free(mid);
+    free(inbox);
+}
+
+/* A radio request that cannot reach its target's node is answered with an
+ * error reply instead of a bounce. Can it be answered at all? */
+static int radio_request_answerable(const entry_t *e) {
+    const char *from = entry_text(e, "from"), *req = entry_text(e, "radio_req");
+    return from && req && locator_valid(from) && *req;
+}
+
+/* Handles a radio request on the node that delivers to its target, the
+ * subscriptions' authoritative node, in one WATCH/MULTI: installs,
+ * reactivates or deactivates the subscription, snapshots the target's
+ * unacknowledged text into copies (subscribe), queues the reply, and
+ * acknowledges the request. XADD, XACK and XREADGROUP all signal mbox:<target>,
+ * so a send, read or acknowledgement racing the snapshot aborts the EXEC and
+ * the request is handled again: the snapshot is atomic with the subscription.
+ * Returns like route_entry. */
+static int radio_request(valkeyContext *c, const entry_t *e) {
+    const int subscribe = entry_kind(e) == K_RADIO_SUBSCRIBE;
+    const char *target = entry_text(e, "to"), *subscriber = entry_text(e, "from");
+    char *inbox = key("inbox", NULL), *lock = key("router-lock", NULL);
+    char *subs = key("radio-subs:", target), *on = key("radio-on:", target), *mbox = key("mbox:", target);
+    records_t recs = {0, RS_NFIELD, NULL};
+    entry_t *srcs = NULL;
+    int nsrc = 0, rc = -1;
+    const char *why = NULL;
+    if (!subscriber || !locator_valid(subscriber))
+        why = "invalid subscriber";
+    else if (!strcmp(subscriber, target))
+        why = "an agent cannot subscribe to itself";
+
+    valkeyAppendCommand(c, "WATCH %s %s %s", subs, mbox, lock);
+    valkeyAppendCommand(c, "GET %s", lock);
+    valkeyAppendCommand(c, "GET %s", subs);
+    valkeyAppendCommand(c, "XINFO GROUPS %s", mbox);
+    valkeyAppendCommand(c, "XPENDING %s agent - + %lld", mbox, LLONG_MAX);
+    valkeyAppendCommand(c, "XRANGE %s - +", mbox);
+    valkeyAppendCommand(c, "XREVRANGE %s + - COUNT 1", mbox);
+    enum { NQ = 7 };
+    valkeyReply *q[NQ] = {0};
+    for (int i = 0; i < NQ; i++)
+        if (valkeyGetReply(c, (void **)&q[i]) != VALKEY_OK) {
+            for (int j = 0; j < NQ; j++)
+                if (q[j]) freeReplyObject(q[j]);
+            goto out;
+        }
+    int fenced = q[1]->type == VALKEY_REPLY_STRING && strcmp(q[1]->str, lock_token) != 0;
+    int unlocked = q[1]->type != VALKEY_REPLY_STRING;
+    int corrupt = q[2]->type == VALKEY_REPLY_STRING && !records_decode(q[2]->str, q[2]->len, RS_NFIELD, &recs);
+    if (fenced || unlocked || corrupt || q[2]->type == VALKEY_REPLY_ERROR) {
+        if (corrupt) logmsg("%s is not a radio record list: keeping %s pending", subs, e->id);
+        for (int j = 0; j < NQ; j++) freeReplyObject(q[j]);
+        freeReplyObject(valkeyCommand(c, "UNWATCH"));
+        sleep_ms(unlocked ? 100 : 1000);
+        rc = fenced ? -2 : 0;
+        goto out;
+    }
+    /* What the agent-mail reader group `agent` has not acknowledged: its
+     * pending entries and everything after its last-delivered id; all of the
+     * mailbox if there is no such group. */
+    char *last_delivered = NULL;
+    if (q[3]->type == VALKEY_REPLY_ARRAY)
+        for (size_t g = 0; g < q[3]->elements; g++) {
+            valkeyReply *grp = q[3]->element[g];
+            int is_agent = 0;
+            const char *ld = NULL;
+            for (size_t j = 0; j + 1 < grp->elements; j += 2) {
+                if (!strcmp(grp->element[j]->str, "name") && !strcmp(grp->element[j + 1]->str, "agent")) is_agent = 1;
+                if (!strcmp(grp->element[j]->str, "last-delivered-id")) ld = grp->element[j + 1]->str;
+            }
+            if (is_agent && ld) last_delivered = memdup0(ld, strlen(ld));
+        }
+    const char *last_id = q[6]->type == VALKEY_REPLY_ARRAY && q[6]->elements ? q[6]->element[0]->element[0]->str : "0-0";
+
+    int found = -1;
+    if (!why)
+        for (int i = 0; i < recs.nrec; i++)
+            if (!strcmp(rec_get(&recs, i, RS_SUBSCRIBER), subscriber)) found = i;
+    int created = 0, removed = 0, backlog = 0, changed = 0;
+    char nowbuf[32];
+    snprintf(nowbuf, sizeof(nowbuf), "%lld", now_ms());
+    const char *upto = "0-0";
+    if (!why && subscribe) {
+        if (found < 0) {
+            char id[33];
+            random_hex(id, 16);
+            found = rec_add(&recs);
+            rec_set(&recs, found, RS_ID, id);
+            rec_set(&recs, found, RS_SUBSCRIBER, subscriber);
+            rec_set(&recs, found, RS_CREATED, nowbuf);
+            created = changed = 1;
+        } else if (strcmp(rec_get(&recs, found, RS_ACTIVE), "1")) {
+            upto = rec_get(&recs, found, RS_UPTO); /* copied before it was deactivated */
+            created = changed = 1;
+        }
+        if (created) {
+            rec_set(&recs, found, RS_ACTIVE, "1");
+            rec_set(&recs, found, RS_INACTIVE_AT, "");
+            nsrc = parse_entry_list(q[5], &srcs);
+        }
+    } else if (!why && found >= 0 && !strcmp(rec_get(&recs, found, RS_ACTIVE), "1")) {
+        rec_set(&recs, found, RS_ACTIVE, "0");
+        rec_set(&recs, found, RS_INACTIVE_AT, nowbuf);
+        rec_set(&recs, found, RS_UPTO, last_id); /* all copies up to here are made */
+        removed = changed = 1;
+    }
+    int any_active = 0;
+    for (int i = 0; i < recs.nrec; i++)
+        if (!strcmp(rec_get(&recs, i, RS_ACTIVE), "1")) any_active = 1;
+
+    /* The backlog to copy: unacknowledged by `agent`, copyable, within the
+     * retention, and newer than what an earlier activation already copied. */
+    const long long cutoff = now_ms() - opt_retention;
+    int *take = nsrc ? xcheck(calloc((size_t)nsrc, sizeof(int))) : NULL;
+    for (int i = 0; i < nsrc; i++) {
+        entry_t *s = &srcs[i];
+        int unacked = !last_delivered || id_cmp(s->id, last_delivered) > 0;
+        if (!unacked && q[4]->type == VALKEY_REPLY_ARRAY)
+            for (size_t p = 0; p < q[4]->elements && !unacked; p++)
+                if (!strcmp(q[4]->element[p]->element[0]->str, s->id)) unacked = 1;
+        take[i] = unacked && is_copyable(s) && id_ms(s->id) > cutoff && id_cmp(s->id, upto) > 0;
+        backlog += take[i];
+    }
+    for (int j = 0; j < NQ; j++) freeReplyObject(q[j]);
+    free(last_delivered);
+
+    int queued = 0;
+    valkeyAppendCommand(c, "MULTI");
+    if (changed) {
+        size_t len;
+        char *enc = records_encode(&recs, &len);
+        valkeyAppendCommand(c, "SET %s %b", subs, enc, len);
+        free(enc);
+        if (any_active)
+            valkeyAppendCommand(c, "SET %s 1", on);
+        else
+            valkeyAppendCommand(c, "DEL %s", on);
+        queued += 2;
+    }
+    if (why) {
+        const char *pairs[] = {"radio_to", target, "radio_status", "error", "radio_error", why};
+        queue_radio_reply(c, e, pairs, 6);
+    } else {
+        char backlogbuf[16];
+        snprintf(backlogbuf, sizeof(backlogbuf), "%d", backlog);
+        const char *id = found >= 0 ? rec_get(&recs, found, RS_ID) : "";
+        const char *pairs[] = {"radio_to", target, "radio_status", "ok", "radio_sub", id,
+                               "radio_created_at", found >= 0 ? rec_get(&recs, found, RS_CREATED) : "",
+                               "radio_active", found >= 0 ? rec_get(&recs, found, RS_ACTIVE) : "0",
+                               "radio_inactive_at", found >= 0 ? rec_get(&recs, found, RS_INACTIVE_AT) : "",
+                               "radio_created", created ? "1" : "0", "radio_backlog", backlogbuf,
+                               "radio_removed", removed ? "1" : "0"};
+        queue_radio_reply(c, e, pairs, 18);
+    }
+    queued++;
+    /* The backlog copies after the answer: they are routed in this order, so
+     * the subscriber has its answer before a large backlog has arrived. */
+    for (int i = 0; i < nsrc; i++)
+        if (take[i]) {
+            queue_copy(c, &srcs[i], srcs[i].id, rec_get(&recs, found, RS_ID), subscriber, target);
+            queued++;
+        }
+    valkeyAppendCommand(c, "XACK %s router %s", inbox, e->id);
+    valkeyAppendCommand(c, "XDEL %s %s", inbox, e->id);
+    valkeyAppendCommand(c, "EXEC");
+    queued += 2;
+    free(take);
+    int io = 0, aborted = 0, failed = 0;
+    for (int i = 0; i < queued + 2; i++) {
+        valkeyReply *x = NULL;
+        if (valkeyGetReply(c, (void **)&x) != VALKEY_OK) {
+            io = 1;
+            break;
+        }
+        if (i == queued + 1) {
+            aborted = x->type == VALKEY_REPLY_NIL;
+            failed = x->type == VALKEY_REPLY_ERROR;
+            if (failed) logmsg("radio request %s failed: %s", e->id, x->str);
+            if (x->type == VALKEY_REPLY_ARRAY)
+                for (size_t k = 0; k < x->elements; k++)
+                    if (x->element[k]->type == VALKEY_REPLY_ERROR)
+                        logmsg("radio request %s: command %zu failed: %s", e->id, k, x->element[k]->str);
+        }
+        freeReplyObject(x);
+    }
+    if (io) goto out;
+    if (failed) sleep_ms(1000);
+    if (!aborted && !failed)
+        logmsg("radio %s %s -> %s: %s%s", subscribe ? "subscribe" : "unsubscribe", subscriber ? subscriber : "-", target,
+               why ? why : created ? "created" : removed ? "removed" : "unchanged", "");
+    rc = aborted || failed ? 0 : 1;
+out:
+    for (int i = 0; i < nsrc; i++) entry_free(&srcs[i]);
+    free(srcs);
+    records_free(&recs);
+    free(inbox);
+    free(lock);
+    free(subs);
+    free(on);
+    free(mbox);
+    return rc;
+}
+
+/* The subscriptions of a target, for the live fan-out: the active records of
+ * radio-subs:<target> (GET reply `r`). */
+static int active_subscriptions(valkeyReply *r, records_t *out) {
+    out->nrec = 0;
+    out->nfield = RS_NFIELD;
+    out->v = NULL;
+    if (!r || r->type == VALKEY_REPLY_NIL) return 1;
+    if (r->type != VALKEY_REPLY_STRING || !records_decode(r->str, r->len, RS_NFIELD, out)) return 0;
+    for (int i = out->nrec - 1; i >= 0; i--)
+        if (strcmp(rec_get(out, i, RS_ACTIVE), "1")) rec_remove(out, i);
+    return 1;
+}
+
+/* The mirror radio-mine:<subscriber> after reply `e` (GET reply `r`); NULL if
+ * the reply is not a successful one. */
+static char *mirror_update(valkeyReply *r, const entry_t *e, size_t *len) {
+    const char *status = entry_get(e, "radio_status"), *id = entry_get(e, "radio_sub");
+    if (!status || strcmp(status, "ok") || !id || !*id) return NULL;
+    records_t m;
+    if (!(r && r->type == VALKEY_REPLY_STRING && records_decode(r->str, r->len, RM_NFIELD, &m))) {
+        m.nrec = 0;
+        m.nfield = RM_NFIELD;
+        m.v = NULL;
+    }
+    int found = -1;
+    for (int i = 0; i < m.nrec; i++)
+        if (!strcmp(rec_get(&m, i, RM_ID), id)) found = i;
+    if (found < 0) {
+        found = rec_add(&m);
+        rec_set(&m, found, RM_ID, id);
+        rec_set(&m, found, RM_EXPIRED, "0");
+    }
+    const char *to = entry_get(e, "radio_to"), *created = entry_get(e, "radio_created_at"),
+               *active = entry_get(e, "radio_active"), *inactive = entry_get(e, "radio_inactive_at");
+    rec_set(&m, found, RM_TO, to ? to : "");
+    rec_set(&m, found, RM_CREATED, created ? created : "");
+    rec_set(&m, found, RM_ACTIVE, active ? active : "0");
+    rec_set(&m, found, RM_INACTIVE_AT, inactive ? inactive : "");
+    char *enc = records_encode(&m, len);
+    records_free(&m);
+    return enc;
 }
 
 /* ---- links: copy an entry into another server's inbox ---- */
@@ -657,18 +1125,56 @@ static int route_entry(valkeyContext *c, const entry_t *e) {
         reason = "invalid";
     else if (cls == R_UP && !has_upstream())
         reason = "noroute";
+    const int kind = entry_kind(e);
+    /* A radio request starts on its subscriber's own node (no path yet): the
+     * subscriber must be a registered leaf of it, as the gateway requires a
+     * lease for every radio operation. */
+    if (!reason && (kind == K_RADIO_SUBSCRIBE || kind == K_RADIO_UNSUBSCRIBE) && !path) {
+        const char *from = entry_text(e, "from");
+        char *fchild = NULL;
+        if (!from || classify(from, &fchild) != R_LOCAL) {
+            reason = "subscriber not on this node";
+        } else {
+            char *fsub = key("sub:", from);
+            valkeyReply *x = valkeyCommand(c, "EXISTS %s", fsub);
+            free(fsub);
+            if (!x) {
+                free(fchild);
+                free(child);
+                return -1;
+            }
+            if (x->type != VALKEY_REPLY_INTEGER || x->integer != 1) reason = "unregistered subscriber";
+            freeReplyObject(x);
+        }
+        free(fchild);
+    }
+    /* A radio request for a leaf of this server: this is the node of its
+     * target's subscriptions. */
+    if (!reason && cls == R_LOCAL && (kind == K_RADIO_SUBSCRIBE || kind == K_RADIO_UNSUBSCRIBE)) {
+        if (radio_request_answerable(e)) return radio_request(c, e); /* no child for a leaf */
+        reason = "malformed";
+    }
 
     char *inbox = key("inbox", NULL), *dead = key("dead", NULL), *outbox = key("outbox", NULL);
     char *lock = key("router-lock", NULL), *wake = key("wake", NULL);
     char *sub = key("sub:", to ? to : ""), *lease = key("lease:", to ? to : ""), *mbox = key("mbox:", to ? to : "");
     char *childk = key("child:", child ? child : ""), *down = key("down:", child ? child : "");
-    const char *link = cls == R_UP ? outbox : cls == R_DOWN ? down : mbox;
+    char *rsubs = key("radio-subs:", to ? to : ""), *rmine = key("radio-mine:", to ? to : ""), *ctl = key("ctl:", to ? to : "");
+    /* A radio reply is delivered to the subscriber's control stream, never to
+     * its mailbox. */
+    const char *link = cls == R_UP ? outbox : cls == R_DOWN ? down : kind == K_RADIO_REPLY ? ctl : mbox;
+    records_t subs = {0, RS_NFIELD, NULL};
+    char *mirror = NULL;
+    size_t mirror_len = 0;
     int rc = -1;
     /* Fencing: router-lock is watched and must still hold our token at EXEC,
      * so a router whose lease lapsed (stalled, then replaced) cannot route an
      * entry its successor routes too. Our own renewals abort the EXEC now and
      * then; the entry is simply retried. */
-    valkeyAppendCommand(c, "WATCH %s %s %s %s", sub, lease, lock, childk);
+    /* radio-subs is watched so that a subscription change racing this
+     * delivery aborts it: every delivery is copied to exactly the
+     * subscriptions active when it is made. radio-mine likewise for replies. */
+    valkeyAppendCommand(c, "WATCH %s %s %s %s %s %s", sub, lease, lock, childk, rsubs, rmine);
     valkeyAppendCommand(c, "EXISTS %s", sub);
     valkeyAppendCommand(c, "EXISTS %s", lease);
     valkeyAppendCommand(c, "GET %s", lock);
@@ -676,7 +1182,9 @@ static int route_entry(valkeyContext *c, const entry_t *e) {
     valkeyAppendCommand(c, "TYPE %s", link);
     valkeyAppendCommand(c, "TYPE %s", dead);
     valkeyAppendCommand(c, "XLEN %s", link);
-    enum { NQ = 8 };
+    valkeyAppendCommand(c, "GET %s", rsubs);
+    valkeyAppendCommand(c, "GET %s", rmine);
+    enum { NQ = 10 };
     valkeyReply *q[NQ] = {0};
     for (int i = 0; i < NQ; i++)
         if (valkeyGetReply(c, (void **)&q[i]) != VALKEY_OK) {
@@ -695,7 +1203,12 @@ static int route_entry(valkeyContext *c, const entry_t *e) {
     int unlocked = q[3]->type != VALKEY_REPLY_STRING;
     int link_ok = is_stream_or_none(q[5]), dead_ok = is_stream_or_none(q[6]);
     int full = q[7]->type == VALKEY_REPLY_INTEGER && q[7]->integer >= opt_link_max;
-    if (!sane) logmsg("unexpected EXISTS reply while routing %s", e->id);
+    if (cls == R_LOCAL && !active_subscriptions(q[8], &subs)) {
+        logmsg("%s is not a radio record list: keeping %s pending", rsubs, e->id);
+        sane = 0;
+    }
+    if (cls == R_LOCAL && kind == K_RADIO_REPLY) mirror = mirror_update(q[9], e, &mirror_len);
+    if (!sane) logmsg("unexpected reply while routing %s", e->id);
     for (int j = 0; j < NQ; j++) freeReplyObject(q[j]);
     if (!sane || fenced || unlocked || !dead_ok) {
         freeReplyObject(valkeyCommand(c, "UNWATCH"));
@@ -705,7 +1218,11 @@ static int route_entry(valkeyContext *c, const entry_t *e) {
         rc = fenced ? -2 : 0;
         goto out;
     }
-    if (!reason && cls == R_LOCAL && !local) reason = "unknown";
+    /* A leaf takes mail when it is registered; text also when somebody
+     * listens to it (a channel); a radio reply always (it is the answer to
+     * the subscriber's own request). */
+    const int copies = cls == R_LOCAL && !reason && is_copyable(e) ? subs.nrec : 0;
+    if (!reason && cls == R_LOCAL && !local && !copies && kind != K_RADIO_REPLY) reason = "unknown";
     if (!reason && cls == R_DOWN && !child_known) reason = "noroute";
     if (!reason && !link_ok) reason = "wrongtype";
     /* A full link (an unreachable child or upstream) must not take this server
@@ -734,10 +1251,24 @@ static int route_entry(valkeyContext *c, const entry_t *e) {
     valkeyAppendCommand(c, "MULTI");
     valkeyAppendCommandArgv(c, xa.argc, xa.argv, xa.len);
     queued++;
-    int with_wake = !reason && cls == R_LOCAL && !leased;
+    int with_wake = !reason && cls == R_LOCAL && local && !leased && kind != K_RADIO_REPLY;
     if (with_wake) {
         valkeyAppendCommand(c, "XADD %s * addr %s", wake, to);
         queued++;
+    }
+    if (!reason && mirror) {
+        valkeyAppendCommand(c, "SET %s %b", rmine, mirror, mirror_len);
+        queued++;
+    }
+    /* The live fan-out: one copy per active subscription, in the same MULTI
+     * as the delivery. */
+    if (!reason && copies) {
+        char src_id[32];
+        snprintf(src_id, sizeof(src_id), "%lld-0", now_ms());
+        for (int k = 0; k < subs.nrec; k++) {
+            queue_copy(c, e, src_id, rec_get(&subs, k, RS_ID), rec_get(&subs, k, RS_SUBSCRIBER), to);
+            queued++;
+        }
     }
     if (reason && strcmp(reason, "malformed")) queued += queue_bounce(c, e, reason);
     valkeyAppendCommand(c, "XACK %s router %s", inbox, e->id);
@@ -787,6 +1318,11 @@ static int route_entry(valkeyContext *c, const entry_t *e) {
     if (reason && !aborted && !failed) logmsg("dead-lettered %s (mid %s): %s", e->id, mid ? mid : "-", reason);
     rc = aborted || failed ? 0 : 1;
 out:
+    records_free(&subs);
+    free(mirror);
+    free(rsubs);
+    free(rmine);
+    free(ctl);
     free(child);
     free(sub);
     free(lease);
@@ -907,17 +1443,6 @@ static void *lock_main(void *arg) {
 }
 
 /* ---- sweep: expiry, alerts, wake sweep, retention, garbage collection ---- */
-
-static long long now_ms(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_REALTIME, &ts);
-    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
-}
-
-/* Milliseconds part of a stream entry id. */
-static long long id_ms(const char *id) {
-    return atoll(id);
-}
 
 /* Calls fn(c, key, arg) for every key matching pattern (SCAN). 0 on I/O error. */
 static int scan_keys(valkeyContext *c, const char *pattern, void (*fn)(valkeyContext *, const char *, void *), void *arg) {
@@ -1041,10 +1566,13 @@ static void sweep_sub(valkeyContext *c, const char *subkey, void *arg) {
 /* Retention: mailboxes keep --retention of history (MINID trim); a mailbox
  * whose address is no longer registered (sub: expired, see the design) is
  * deleted once retention has emptied it. */
+static void sweep_radio_copies(valkeyContext *c, const char *mbox);
+
 static void sweep_mbox(valkeyContext *c, const char *mbox, void *arg) {
     long long cutoff = *(long long *)arg;
     const char *addr = mbox + strlen(P) + 5;
     char *sub = key("sub:", addr);
+    sweep_radio_copies(c, mbox);
     valkeyReply *t = valkeyCommand(c, "XTRIM %s MINID %lld-0", mbox, cutoff);
     if (t) freeReplyObject(t);
     valkeyReply *s = valkeyCommand(c, "EXISTS %s", sub);
@@ -1057,6 +1585,169 @@ static void sweep_mbox(valkeyContext *c, const char *mbox, void *arg) {
     if (s) freeReplyObject(s);
     if (n) freeReplyObject(n);
     free(sub);
+}
+
+/* Radio copies expire with their source (radio_expires), which can be earlier
+ * than the retention of the subscriber's mailbox (a backlog copy is made
+ * after its source). Removes them; the ones the agent-mail reader group had
+ * not acknowledged are counted as expired in the subscriber's mirror. */
+static void sweep_radio_copies(valkeyContext *c, const char *mbox) {
+    const char *addr = mbox + strlen(P) + 5;
+    char *mine = key("radio-mine:", addr);
+    const long long now = now_ms();
+    for (int attempt = 0; attempt < 5; attempt++) {
+        valkeyAppendCommand(c, "WATCH %s %s", mbox, mine);
+        valkeyAppendCommand(c, "XRANGE %s - +", mbox);
+        valkeyAppendCommand(c, "XINFO GROUPS %s", mbox);
+        valkeyAppendCommand(c, "XPENDING %s agent - + %lld", mbox, LLONG_MAX);
+        valkeyAppendCommand(c, "GET %s", mine);
+        valkeyReply *q[5] = {0};
+        int io = 0;
+        for (int i = 0; i < 5 && !io; i++)
+            if (valkeyGetReply(c, (void **)&q[i]) != VALKEY_OK) io = 1;
+        if (io) {
+            for (int i = 0; i < 5; i++)
+                if (q[i]) freeReplyObject(q[i]);
+            break;
+        }
+        entry_t *es = NULL;
+        int n = parse_entry_list(q[1], &es);
+        const char *last_delivered = NULL;
+        if (q[2]->type == VALKEY_REPLY_ARRAY)
+            for (size_t g = 0; g < q[2]->elements; g++) {
+                valkeyReply *grp = q[2]->element[g];
+                int is_agent = 0;
+                const char *ld = NULL;
+                for (size_t j = 0; j + 1 < grp->elements; j += 2) {
+                    if (!strcmp(grp->element[j]->str, "name") && !strcmp(grp->element[j + 1]->str, "agent")) is_agent = 1;
+                    if (!strcmp(grp->element[j]->str, "last-delivered-id")) ld = grp->element[j + 1]->str;
+                }
+                if (is_agent) last_delivered = ld;
+            }
+        records_t m = {0, RM_NFIELD, NULL};
+        int have_mirror = q[4]->type == VALKEY_REPLY_STRING && records_decode(q[4]->str, q[4]->len, RM_NFIELD, &m);
+        argv_t del = {0}, ack = {0};
+        av_push(&del, "XDEL");
+        av_push(&del, mbox);
+        av_push(&ack, "XACK");
+        av_push(&ack, mbox);
+        av_push(&ack, "agent");
+        int expired = 0;
+        for (int i = 0; i < n; i++) {
+            const char *exp = entry_get(&es[i], "radio_expires"), *sub = entry_get(&es[i], "radio_sub");
+            if (es[i].nf < 0 || !exp || !sub || atoll(exp) > now) continue;
+            av_push(&del, es[i].id);
+            int unacked = !last_delivered || id_cmp(es[i].id, last_delivered) > 0;
+            if (!unacked && q[3]->type == VALKEY_REPLY_ARRAY)
+                for (size_t p = 0; p < q[3]->elements && !unacked; p++)
+                    if (!strcmp(q[3]->element[p]->element[0]->str, es[i].id)) {
+                        unacked = 1;
+                        av_push(&ack, es[i].id);
+                    }
+            if (unacked && have_mirror)
+                for (int r = 0; r < m.nrec; r++)
+                    if (!strcmp(rec_get(&m, r, RM_ID), sub)) {
+                        char buf[32];
+                        snprintf(buf, sizeof(buf), "%lld", atoll(rec_get(&m, r, RM_EXPIRED)) + 1);
+                        rec_set(&m, r, RM_EXPIRED, buf);
+                    }
+            expired += unacked;
+        }
+        int aborted = 0;
+        if (del.argc > 2) {
+            int queued = 1;
+            valkeyAppendCommand(c, "MULTI");
+            valkeyAppendCommandArgv(c, del.argc, del.argv, NULL);
+            if (ack.argc > 3) {
+                valkeyAppendCommandArgv(c, ack.argc, ack.argv, NULL);
+                queued++;
+            }
+            if (have_mirror) {
+                size_t len;
+                char *enc = records_encode(&m, &len);
+                valkeyAppendCommand(c, "SET %s %b", mine, enc, len);
+                free(enc);
+                queued++;
+            }
+            valkeyAppendCommand(c, "EXEC");
+            for (int i = 0; i < queued + 2; i++) {
+                valkeyReply *x = NULL;
+                if (valkeyGetReply(c, (void **)&x) != VALKEY_OK) break;
+                if (i == queued + 1) aborted = x->type == VALKEY_REPLY_NIL;
+                freeReplyObject(x);
+            }
+            if (!aborted) logmsg("expired %d radio copies in %s (%d unacknowledged)", del.argc - 2, mbox, expired);
+        } else {
+            freeReplyObject(valkeyCommand(c, "UNWATCH"));
+        }
+        av_free(&del);
+        av_free(&ack);
+        records_free(&m);
+        for (int i = 0; i < n; i++) entry_free(&es[i]);
+        free(es);
+        for (int i = 0; i < 5; i++) freeReplyObject(q[i]);
+        if (!aborted) break;
+    }
+    free(mine);
+}
+
+/* Retires inactive subscriptions older than the tombstone period, on the
+ * target's node (radio-subs:*) and in the subscriber's mirror (radio-mine:*). */
+static void sweep_radio_records(valkeyContext *c, const char *k, void *arg) {
+    const int is_subs = *(const int *)arg;
+    const int nfield = is_subs ? RS_NFIELD : RM_NFIELD, f_active = is_subs ? RS_ACTIVE : RM_ACTIVE,
+              f_inactive = is_subs ? RS_INACTIVE_AT : RM_INACTIVE_AT;
+    const long long cutoff = now_ms() - opt_radio_tombstone;
+    char *on = is_subs ? key("radio-on:", k + strlen(P) + strlen("radio-subs:")) : NULL;
+    valkeyAppendCommand(c, "WATCH %s", k);
+    valkeyAppendCommand(c, "GET %s", k);
+    valkeyReply *w = NULL, *g = NULL;
+    if (valkeyGetReply(c, (void **)&w) != VALKEY_OK || valkeyGetReply(c, (void **)&g) != VALKEY_OK) {
+        if (w) freeReplyObject(w);
+        free(on);
+        return;
+    }
+    records_t r;
+    int retired = 0, any_active = 0;
+    if (g->type == VALKEY_REPLY_STRING && records_decode(g->str, g->len, nfield, &r)) {
+        for (int i = r.nrec - 1; i >= 0; i--) {
+            if (!strcmp(rec_get(&r, i, f_active), "1"))
+                any_active = 1;
+            else if (atoll(rec_get(&r, i, f_inactive)) <= cutoff) {
+                rec_remove(&r, i);
+                retired++;
+            }
+        }
+        if (retired) {
+            size_t len;
+            char *enc = records_encode(&r, &len);
+            valkeyAppendCommand(c, "MULTI");
+            if (r.nrec)
+                valkeyAppendCommand(c, "SET %s %b", k, enc, len);
+            else
+                valkeyAppendCommand(c, "DEL %s", k);
+            if (on) valkeyAppendCommand(c, any_active ? "SET %s 1" : "DEL %s", on);
+            valkeyAppendCommand(c, "EXEC");
+            for (int i = 0; i < (on ? 4 : 3); i++) {
+                valkeyReply *x = NULL;
+                if (valkeyGetReply(c, (void **)&x) != VALKEY_OK) break;
+                freeReplyObject(x);
+            }
+            free(enc);
+            logmsg("retired %d inactive radio subscription(s) in %s", retired, k);
+        }
+        records_free(&r);
+    }
+    if (!retired) freeReplyObject(valkeyCommand(c, "UNWATCH"));
+    freeReplyObject(w);
+    freeReplyObject(g);
+    free(on);
+}
+
+/* Retention of a stream that is not a mailbox (ctl:*). */
+static void sweep_trim(valkeyContext *c, const char *k, void *arg) {
+    valkeyReply *t = valkeyCommand(c, "XTRIM %s MINID %lld-0", k, *(long long *)arg);
+    if (t) freeReplyObject(t);
 }
 
 static void sweep_memory(valkeyContext *c) {
@@ -1080,6 +1771,8 @@ static void *sweep_main(void *arg) {
     valkeyContext *c = NULL;
     char *lock = key("router-lock", NULL), *outbox = key("outbox", NULL), *dead = key("dead", NULL), *wake = key("wake", NULL);
     char *down_pat = key("down:*", NULL), *sub_pat = key("sub:*", NULL), *mbox_pat = key("mbox:*", NULL);
+    char *ctl_pat = key("ctl:*", NULL), *rsubs_pat = key("radio-subs:*", NULL), *rmine_pat = key("radio-mine:*", NULL);
+    const int is_subs = 1, is_mine = 0;
     while (!stopping) {
         for (long waited = 0; waited < opt_sweep_ms && !stopping; waited += 100) sleep_ms(100);
         if (stopping) break;
@@ -1104,6 +1797,9 @@ static void *sweep_main(void *arg) {
         valkeyReply *t2 = valkeyCommand(c, "XTRIM %s MINID %lld-0", wake, cutoff);
         if (t1) freeReplyObject(t1);
         if (t2) freeReplyObject(t2);
+        ok &= scan_keys(c, ctl_pat, sweep_trim, &cutoff);
+        ok &= scan_keys(c, rsubs_pat, sweep_radio_records, (void *)&is_subs);
+        ok &= scan_keys(c, rmine_pat, sweep_radio_records, (void *)&is_mine);
         sweep_memory(c);
         if (woken) logmsg("sweep woke %d unleased mailbox(es)", woken);
         if (!ok || c->err) {
@@ -1119,6 +1815,9 @@ static void *sweep_main(void *arg) {
     free(down_pat);
     free(sub_pat);
     free(mbox_pat);
+    free(ctl_pat);
+    free(rsubs_pat);
+    free(rmine_pat);
     return NULL;
 }
 
@@ -1133,7 +1832,7 @@ static void usage(void) {
             "         [--upstream-user U] [--upstream-pass-file F]\n"
             "         [--prefix P] [--max-hops N] [--dedup-ttl MS] [--block MS] [--lock-ttl MS]\n"
             "         [--link-max-len N] [--sweep-interval MS] [--retention MS] [--expire-margin MS]\n"
-            "         [--alert-age MS] [--mem-alert-pct N]\n"
+            "         [--alert-age MS] [--mem-alert-pct N] [--radio-tombstone MS]\n"
             "NAME is the server's locator (root, root/site, ...). Without an upstream the server is a\n"
             "root: messages for addresses outside its subtree are dead-lettered and bounced.\n");
     exit(2);
@@ -1166,6 +1865,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--expire-margin")) opt_expire_margin = atoll(v);
         else if (!strcmp(a, "--alert-age")) opt_alert_age = atoll(v);
         else if (!strcmp(a, "--mem-alert-pct")) opt_mem_alert_pct = atoi(v);
+        else if (!strcmp(a, "--radio-tombstone")) opt_radio_tombstone = atoll(v);
         else usage();
     }
     if (!opt_id || !locator_valid(opt_id)) usage();

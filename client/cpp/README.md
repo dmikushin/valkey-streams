@@ -23,7 +23,12 @@ in the static preset). Three headers:
   address: the lease and the registration, renewed in one transaction) and
   `register_address`.
 
-Lease, Mailbox, Sender and Presence keep a reference to their `Connection`,
+- `radio.hpp` - `Radio`: subscribe to another address and get copies of
+  its incoming text mail (`subscribe`, `unsubscribe`, `subscriptions`); needs
+  the router on every node involved (design-docs/hierarchical-routing.md,
+  section 10).
+
+Lease, Mailbox, Sender, Presence and Radio keep a reference to their `Connection`,
 which must outlive them.
 
 The examples in `client/examples/cpp` go from simple to complete; each one

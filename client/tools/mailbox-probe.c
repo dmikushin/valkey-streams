@@ -189,24 +189,32 @@ static int locator_valid(const char *s) {
 }
 
 static int mail_send(valkeyContext *c, const char *addr, const char *mid, int64_t *sent_at, int *woke) {
-    char mbox[256], dedup[256], lease[256], wake[256];
+    char mbox[256], dedup[256], lease[256], wake[256], radio_on[256], inbox[256];
     if (!locator_valid(addr)) die("not a valid address: '%s'", addr);
     if (!*mid) die("empty mid");
     snprintf(mbox, sizeof(mbox), "%smbox:%s", P, addr);
     size_t dlen = dedup_key(dedup, sizeof(dedup), addr, mid);
     snprintf(lease, sizeof(lease), "%slease:%s", P, addr);
     snprintf(wake, sizeof(wake), "%swake", P);
+    snprintf(radio_on, sizeof(radio_on), "%sradio-on:%s", P, addr);
+    snprintf(inbox, sizeof(inbox), "%sinbox", P);
     for (;;) {
-        append(c, "WATCH %b %s", dedup, dlen, lease);
+        append(c, "WATCH %b %s %s", dedup, dlen, lease, radio_on);
         append(c, "GET %b", dedup, dlen);
         append(c, "EXISTS %s", lease);
+        append(c, "EXISTS %s", radio_on);
         expect_ok(getreply(c), "WATCH");
         valkeyReply *g = getreply(c);
         valkeyReply *e = getreply(c);
+        valkeyReply *o = getreply(c);
         int dup = g->type != VALKEY_REPLY_NIL;
         int leased = e->integer == 1;
+        /* Somebody listens to addr (radio): the router delivers it and makes
+         * the copies (design-docs/hierarchical-routing.md, "Radio"). */
+        int via_router = o->integer == 1;
         freeReplyObject(g);
         freeReplyObject(e);
+        freeReplyObject(o);
         if (dup) {
             freeReplyObject(cmd(c, "UNWATCH"));
             return DUPLICATE;
@@ -216,10 +224,17 @@ static int mail_send(valkeyContext *c, const char *addr, const char *mid, int64_
         snprintf(ts, sizeof(ts), "%" PRId64, t);
         append(c, "MULTI");
         append(c, "SET %b 1 NX PX 3600000", dedup, dlen);
-        append(c, "XADD %s * mid %s from probe body hello-%s sent_us %s", mbox, mid, mid, ts);
-        if (!leased) append(c, "XADD %s * addr %s", wake, addr);
+        int queued = 2;
+        if (via_router) {
+            append(c, "XADD %s * mid %s to %s from probe body hello-%s sent_us %s", inbox, mid, addr, mid, ts);
+        } else {
+            append(c, "XADD %s * mid %s from probe body hello-%s sent_us %s", mbox, mid, mid, ts);
+            if (!leased) {
+                append(c, "XADD %s * addr %s", wake, addr);
+                queued++;
+            }
+        }
         append(c, "EXEC");
-        int queued = leased ? 2 : 3;
         expect_ok(getreply(c), "MULTI");
         for (int i = 0; i < queued; i++) expect_ok(getreply(c), "QUEUED");
         valkeyReply *x = getreply(c);
@@ -231,7 +246,7 @@ static int mail_send(valkeyContext *c, const char *addr, const char *mid, int64_
             continue;
         }
         if (sent_at) *sent_at = t;
-        if (woke) *woke = !leased;
+        if (woke) *woke = !leased && !via_router;
         return SENT;
     }
 }
