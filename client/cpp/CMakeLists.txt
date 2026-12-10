@@ -6,6 +6,7 @@ add_library(vstreams STATIC
     "${CMAKE_CURRENT_SOURCE_DIR}/src/connection.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/lease.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/mailbox.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/agent_mail.cpp"
     # the assertion handler of the common code, which valkey-cli has in its own sources
     "${CMAKE_CURRENT_SOURCE_DIR}/../src/serverassert.c")
 target_compile_features(vstreams PUBLIC cxx_std_17)

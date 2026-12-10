@@ -143,7 +143,28 @@ int main(int argc, char **argv) {
         check(c.call("PTTL", "sub:self/p").integer() <= 1000, "and the registration was not renewed by the loser");
         check(vstreams::Presence::claim(c, "self/p", "agent-q", 2s, 60s) == std::nullopt, "a held address cannot be claimed");
 
-        c.call("DEL", "sub:self/a", "mbox:self/a", "mbox:self/r", "lease:self/p", "sub:self/p");
+        c.call("DEL", "lease:self/d", "sub:self/d", "agent-meta:self/d", "lease-gen:self/d");
+        vstreams::agent_mail::Directory directory(c, 2s, 60s);
+        vstreams::agent_mail::Identity identity{"self/d", "session-d", "inc-d", "host-d", "/work/d", "D", 42};
+        auto first = directory.claim(identity, "token-d1");
+        check(first.lease && first.lease->generation == 1, "first directory claim has generation 1");
+        auto conflict = directory.claim(identity, "token-d2");
+        check(!conflict.lease && conflict.holder && conflict.holder->machine == "host-d" && conflict.holder->pid == 42,
+              "conflicting directory claim reports the holder");
+        auto listed = directory.list();
+        check(listed.size() == 1 && listed[0].identity.address == "self/d" && listed[0].online,
+              "directory lists a reachable online agent");
+        c.call("SET", "lease:self/d", "stolen", "PX", 10000);
+        check(!directory.renew(*first.lease) && !directory.release(*first.lease), "stolen directory lease is fenced");
+        c.call("DEL", "lease:self/d");
+        auto second = directory.claim(identity, "token-d2");
+        check(second.lease && second.lease->generation == 2, "takeover increments the lease generation");
+        check(directory.release(*second.lease), "directory release removes its own lease");
+        listed = directory.list();
+        check(listed.size() == 1 && !listed[0].online, "retained registration remains reachable but stopped");
+
+        c.call("DEL", "sub:self/a", "mbox:self/a", "mbox:self/r", "lease:self/p", "sub:self/p",
+               "lease:self/d", "sub:self/d", "agent-meta:self/d", "lease-gen:self/d");
     } catch (const std::exception &e) {
         std::cout << "FAIL  exception: " << e.what() << "\n";
         failures++;
