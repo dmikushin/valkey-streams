@@ -51,4 +51,84 @@ private:
   std::string key(std::string_view kind, std::string_view address) const;
 };
 
+// A message as the agent-mail transport sends it. `kind` is "text" or
+// "control" (the radio copies only text); `payload` is the opaque body (the
+// transport's JSON), `summary` and `sent_at` travel unchanged.
+struct Envelope {
+  std::string msg_id, to, kind, payload, summary, sent_at;
+};
+
+// Where a radio copy came from.
+struct Provenance {
+  std::string subscription_id, source_msg_id, original_to;
+};
+
+// One received message. `seq` orders the messages of one address (from the
+// mailbox entry id); the sender's identity fields are informational only.
+struct Record {
+  Envelope envelope;
+  std::uint64_t seq = 0;
+  std::string stream_id, from;
+  Identity sender; // from_* fields of the entry
+  std::optional<Provenance> radio;
+};
+
+// The answer to a post. `seq` is the id of the entry the post made on this
+// node: the recipient's mailbox when it lives here, otherwise the router's
+// inbox (the recipient's own sequence is assigned on its node). `live`: a
+// local recipient held its lease; `routed`: handed to the router.
+struct Accepted {
+  std::uint64_t seq = 0;
+  bool live = false, routed = false;
+  bool duplicate = false;
+};
+
+// A wake: mail arrived for an address nobody holds, and the agent registered
+// under it runs on the machine that asked.
+struct WakeRequest {
+  std::string wake_id, address, session_id, cwd, reason_msg_id;
+};
+
+// The mail of agents that hold a Directory lease. Every operation is fenced
+// on the lease: a lease that was taken over or expired gives Fenced, and
+// nothing was done. Addresses are locators on the node `node` this
+// connection reaches.
+class Mail {
+public:
+  Mail(Connection &connection, std::string node, std::string prefix = "");
+
+  // Idempotent on (to, msg_id) with the content: the same message again is
+  // `duplicate` with the first answer; another content under the same id is
+  // Rejected.
+  Accepted post(const Lease &sender, const Envelope &envelope);
+  // The lease's unacknowledged messages, oldest first: those already
+  // delivered and not acknowledged (e.g. before a crash or by a previous
+  // holder), else up to `wait` for new ones.
+  std::vector<Record> receive(const Lease &lease, std::chrono::milliseconds wait,
+                              std::size_t count = 100);
+  // Acknowledges delivered messages by msg_id; unknown ids are ignored.
+  void ack(const Lease &lease, const std::vector<std::string> &msg_ids);
+
+  // Wakes for agents registered on `machine`, through that machine's own
+  // consumer group on this node's wake stream (created at the first call,
+  // from then on). Wakes for other machines' agents, for agents that hold
+  // their lease again, and repeated wakes of one address in a batch are
+  // acknowledged and dropped.
+  std::vector<WakeRequest> wakes(std::string_view machine,
+                                 std::chrono::milliseconds wait);
+  // Records the outcome in the 7-day wake-outcome stream and acknowledges
+  // the wake, in one transaction.
+  void wake_ack(std::string_view machine, std::string_view wake_id,
+                bool started, std::string_view detail);
+
+  // A stream entry id as the transport's positive sequence number.
+  static std::uint64_t seq_of(const std::string &stream_id);
+
+private:
+  Connection *connection_;
+  std::string node_, prefix_;
+  std::string key(std::string_view kind, std::string_view address) const;
+  void fence(const Lease &lease);
+};
+
 } // namespace vstreams::agent_mail

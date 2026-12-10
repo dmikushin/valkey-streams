@@ -1253,7 +1253,7 @@ static int route_entry(valkeyContext *c, const entry_t *e) {
     queued++;
     int with_wake = !reason && cls == R_LOCAL && local && !leased && kind != K_RADIO_REPLY;
     if (with_wake) {
-        valkeyAppendCommand(c, "XADD %s * addr %s", wake, to);
+        valkeyAppendCommand(c, "XADD %s * addr %s reason_mid %s", wake, to, mid);
         queued++;
     }
     if (!reason && mirror) {
@@ -1771,6 +1771,7 @@ static void *sweep_main(void *arg) {
     valkeyContext *c = NULL;
     char *lock = key("router-lock", NULL), *outbox = key("outbox", NULL), *dead = key("dead", NULL), *wake = key("wake", NULL);
     char *down_pat = key("down:*", NULL), *sub_pat = key("sub:*", NULL), *mbox_pat = key("mbox:*", NULL);
+    char *wake_outcome = key("wake-outcome", NULL);
     char *ctl_pat = key("ctl:*", NULL), *rsubs_pat = key("radio-subs:*", NULL), *rmine_pat = key("radio-mine:*", NULL);
     const int is_subs = 1, is_mine = 0;
     while (!stopping) {
@@ -1795,6 +1796,7 @@ static void *sweep_main(void *arg) {
         ok &= scan_keys(c, mbox_pat, sweep_mbox, &cutoff);
         valkeyReply *t1 = valkeyCommand(c, "XTRIM %s MINID %lld-0", dead, cutoff);
         valkeyReply *t2 = valkeyCommand(c, "XTRIM %s MINID %lld-0", wake, cutoff);
+        ok &= scan_keys(c, wake_outcome, sweep_trim, &cutoff);
         if (t1) freeReplyObject(t1);
         if (t2) freeReplyObject(t2);
         ok &= scan_keys(c, ctl_pat, sweep_trim, &cutoff);
@@ -1816,6 +1818,7 @@ static void *sweep_main(void *arg) {
     free(sub_pat);
     free(mbox_pat);
     free(ctl_pat);
+    free(wake_outcome);
     free(rsubs_pat);
     free(rmine_pat);
     return NULL;

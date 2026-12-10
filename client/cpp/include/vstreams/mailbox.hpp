@@ -82,23 +82,46 @@ class Sender {
     // normally empty.
     Sender(Connection &c, std::string server, std::string from, std::string from_id = "", std::string prefix = "");
 
+    // What a send did: Sent, or Duplicate when this mid already went to this
+    // recipient with the same content within the hour (nothing stored
+    // again); the stream it was appended to (mbox:<to>, or the router's
+    // inbox for anything not delivered here) and its entry id; whether the
+    // recipient held its lease (a local recipient only).
+    struct Receipt {
+        Result result = Result::Sent;
+        std::string stream, id;
+        bool live = false;
+    };
+
     // Sends `body` to `to` as message `mid` (unique per sender: retrying a
-    // send with the same mid stores it at most once within an hour). Extra
-    // fields travel with the message, e.g. {"to_id", <recipient's agent id>};
-    // the protocol's own fields (mid, to, from, body, from_id, kind, path,
-    // hops, and every radio_* field) are not allowed there. Duplicate means this mid was already sent
-    // to this recipient and nothing was stored. Throws ReplyError if the
-    // server could not store the message (then nothing was stored and the
-    // send may be retried with the same mid).
-    Result send(std::string_view to, std::string_view mid, std::string_view body, const Fields &extra = {});
+    // send with the same mid and content stores it at most once within an
+    // hour; the same mid with another content is refused with Rejected).
+    // `kind` is empty or "text" for text and "control" for a control
+    // message, which the radio never copies. Extra fields travel with the
+    // message, e.g. {"to_id", <recipient's agent id>}; the protocol's own
+    // fields (mid, to, from, body, from_id, kind, path, hops, and every
+    // radio_* field) are not allowed there. Throws ReplyError if the server
+    // could not store the message (then nothing was stored and the send may
+    // be retried with the same mid).
+    Receipt send(std::string_view to, std::string_view mid, std::string_view body, const Fields &extra = {},
+                 std::string_view kind = {});
 
     // Whether `to` is delivered by this server itself (a leaf of it), rather
     // than through the router.
     bool is_local(std::string_view to) const;
 
+    // Every later send checks, in its own transaction, that `key` still holds
+    // `value` (e.g. the sender's lease its token), and throws Fenced without
+    // storing anything if it does not.
+    void require(std::string key, std::string value) {
+        fence_key_ = std::move(key);
+        fence_value_ = std::move(value);
+    }
+
   private:
     Connection &conn_;
     std::string server_, from_, from_id_, prefix_;
+    std::string fence_key_, fence_value_;
 };
 
 class Mailbox {

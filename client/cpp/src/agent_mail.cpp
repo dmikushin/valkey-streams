@@ -2,6 +2,7 @@
 
 #include "vstreams/mailbox.hpp"
 
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <utility>
@@ -161,6 +162,190 @@ std::vector<Listing> Directory::list() {
     }
   } while (cursor != "0");
   return listings;
+}
+
+// ---- Mail ----
+
+Mail::Mail(Connection &connection, std::string node, std::string prefix)
+    : connection_(&connection), node_(std::move(node)), prefix_(std::move(prefix)) {
+  if (!valid_locator(node_))
+    throw std::invalid_argument("agent-mail node \"" + node_ + "\" is not a valid locator");
+}
+
+std::string Mail::key(std::string_view kind, std::string_view address) const {
+  return prefix_ + std::string(kind) + std::string(address);
+}
+
+std::uint64_t Mail::seq_of(const std::string &stream_id) {
+  const auto dash = stream_id.find('-');
+  const std::uint64_t ms = std::stoull(stream_id.substr(0, dash));
+  const std::uint64_t n = dash == std::string::npos ? 0 : std::stoull(stream_id.substr(dash + 1));
+  // ms since the epoch fits in 42 bits for millennia; 16 bits of sequence
+  // within one millisecond are far more than one mailbox receives.
+  if (n >= 65536)
+    throw ReplyError("stream id " + stream_id + " has a sequence beyond 16 bits");
+  return ms * 65536 + n + 1;
+}
+
+void Mail::fence(const Lease &lease) {
+  if (connection_->call("GET", key("lease:", lease.address)).as_optional_string() != lease.token)
+    throw Fenced("the lease of " + lease.address + " was taken over or has expired");
+}
+
+Accepted Mail::post(const Lease &sender, const Envelope &e) {
+  if (e.kind != "text" && e.kind != "control")
+    throw std::invalid_argument("agent-mail kind is text or control");
+  // Sender identity travels as information only; nothing depends on it.
+  Identity who;
+  if (auto meta = connection_->call("GET", key("agent-meta:", sender.address)).as_optional_string())
+    who = decode(sender.address, *meta);
+  Fields extra{{"summary", e.summary}, {"sent_at", e.sent_at}, {"from_machine", who.machine},
+               {"from_session", who.session_id}, {"from_incarnation", who.incarnation},
+               {"from_name", who.name}, {"from_pid", std::to_string(who.pid)}};
+  vstreams::Sender out(*connection_, node_, sender.address, "", prefix_);
+  out.require(key("lease:", sender.address), sender.token);
+  const Sender::Receipt r = out.send(e.to, e.msg_id, e.payload, extra, e.kind);
+  Accepted a;
+  a.seq = seq_of(r.id);
+  a.live = r.live;
+  a.routed = r.stream == key("inbox", "");
+  a.duplicate = r.result == Sender::Result::Duplicate;
+  return a;
+}
+
+namespace {
+
+Record record_of(const Message &m) {
+  Record r;
+  r.stream_id = m.id;
+  r.seq = Mail::seq_of(m.id);
+  r.from = m.from();
+  const std::string &kind = m.get("kind");
+  r.envelope = {m.mid(), m.to(), kind.empty() ? "text" : kind, m.body(), m.get("summary"), m.get("sent_at")};
+  r.sender.address = m.from();
+  r.sender.machine = m.get("from_machine");
+  r.sender.session_id = m.get("from_session");
+  r.sender.incarnation = m.get("from_incarnation");
+  r.sender.name = m.get("from_name");
+  try {
+    r.sender.pid = m.get("from_pid").empty() ? 0 : std::stoll(m.get("from_pid"));
+  } catch (const std::exception &) {
+    r.sender.pid = 0;
+  }
+  if (m.find("radio_sub"))
+    r.radio = Provenance{m.get("radio_sub"), m.get("radio_src"), m.get("radio_to")};
+  return r;
+}
+
+} // namespace
+
+std::vector<Record> Mail::receive(const Lease &lease, std::chrono::milliseconds wait, std::size_t count) {
+  fence(lease);
+  // One consumer per address: the lease makes it exclusive, and a new holder
+  // inherits what the previous one received and did not acknowledge.
+  auto box = vstreams::Mailbox::of(*connection_, lease.address, "agent", "holder", prefix_);
+  box.join("0");
+  std::vector<Message> got;
+  for (auto &m : box.unacknowledged(count))
+    if (m.gone)
+      box.ack(m); // trimmed by retention meanwhile: nothing to deliver
+    else
+      got.push_back(std::move(m));
+  if (got.empty())
+    got = box.receive(count, wait);
+  // The lease may have been lost while waiting: then the new holder reads
+  // these, not us.
+  fence(lease);
+  std::vector<Record> out;
+  for (const auto &m : got)
+    out.push_back(record_of(m));
+  return out;
+}
+
+void Mail::ack(const Lease &lease, const std::vector<std::string> &msg_ids) {
+  const std::string lease_key = key("lease:", lease.address), mbox = key("mbox:", lease.address);
+  bool ours = true;
+  // Only the lease is watched: XACK of an id acknowledged meanwhile is
+  // harmless, and the reads below are read-only (a history XREADGROUP would
+  // count as a modification of the mailbox and abort the EXEC every time).
+  connection_->transaction({lease_key}, [&](Tx &tx) {
+    ours = tx.call("GET", lease_key).as_optional_string() == lease.token;
+    if (!ours)
+      return false;
+    Reply pending = connection_->command("XPENDING", mbox, "agent", "-", "+", 1000000);
+    if (!pending.is_array() || pending.size() == 0)
+      return false;
+    std::set<std::string> ids;
+    for (Reply p : pending)
+      ids.insert(p[0].str());
+    Reply span = tx.call("XRANGE", mbox, *ids.begin(), *ids.rbegin());
+    Args xack("XACK", mbox, "agent");
+    std::size_t n = 0;
+    for (const auto &m : parse_entries(span))
+      if (ids.count(m.id))
+        for (const auto &id : msg_ids)
+          if (m.mid() == id) {
+            xack.add(m.id);
+            n++;
+          }
+    if (!n)
+      return false;
+    tx.queue(std::move(xack));
+    return true;
+  });
+  if (!ours)
+    throw Fenced("the lease of " + lease.address + " was taken over or has expired");
+}
+
+std::vector<WakeRequest> Mail::wakes(std::string_view machine, std::chrono::milliseconds wait) {
+  if (machine.empty())
+    throw std::invalid_argument("agent-mail wakes need a machine");
+  const std::string group = "machine:" + std::string(machine);
+  auto wakes = vstreams::Mailbox::wake_queue(*connection_, group, "waker", prefix_);
+  // From the first call on: wakes before it are not this machine's history
+  // (the router's sweep wakes every unleased mailbox with unread mail again).
+  wakes.join("$");
+  std::vector<Message> got = wakes.unacknowledged(1000);
+  if (got.empty())
+    got = wakes.receive(100, wait);
+  std::vector<WakeRequest> out;
+  std::vector<std::string> seen;
+  for (const auto &w : got) {
+    const std::string &address = w.get("addr");
+    bool drop = w.gone || address.empty();
+    std::optional<std::string> meta;
+    if (!drop)
+      meta = connection_->call("GET", key("agent-meta:", address)).as_optional_string();
+    Identity who;
+    if (meta)
+      who = decode(address, *meta);
+    drop = drop || !meta || who.machine != machine ||
+           connection_->call("EXISTS", key("lease:", address)).integer() == 1;
+    for (const auto &a : seen)
+      drop = drop || a == address;
+    if (drop) {
+      wakes.ack(w);
+      continue;
+    }
+    seen.push_back(address);
+    out.push_back({w.id, address, who.session_id, who.cwd, w.get("reason_mid")});
+  }
+  return out;
+}
+
+void Mail::wake_ack(std::string_view machine, std::string_view wake_id, bool started, std::string_view detail) {
+  Pipeline p = connection_->pipeline();
+  p.add("MULTI");
+  p.add("XADD", key("wake-outcome", ""), "*", "wake", wake_id, "machine", machine, "outcome",
+        started ? "started" : "failed", "detail", detail);
+  p.add("XACK", key("wake", ""), "machine:" + std::string(machine), wake_id);
+  p.add("EXEC");
+  std::vector<Reply> r = p.run();
+  if (r.back().is_error())
+    throw ReplyError(r.back().str());
+  for (Reply x : r.back())
+    if (x.is_error())
+      throw ReplyError(x.str());
 }
 
 } // namespace vstreams::agent_mail

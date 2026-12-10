@@ -52,7 +52,7 @@ int main(int argc, char **argv) {
         }
         check(threw, "a send that was not stored throws");
         c.call("DEL", "mbox:self/a");
-        check(s.send("self/a", "m-" + run, "x") == vstreams::Sender::Result::Sent,
+        check(s.send("self/a", "m-" + run, "x").result == vstreams::Sender::Result::Sent,
               "the retry with the same mid is stored, not refused as a duplicate");
         check(c.call("XLEN", "mbox:self/a").integer() == 1, "exactly one copy");
 
@@ -170,6 +170,72 @@ int main(int argc, char **argv) {
         listed = directory.list();
         check(listed.size() == 1 && !listed[0].online, "retained registration remains reachable but stopped");
 
+        // ---- agent mail: post / receive / ack under a lease, wakes ----
+        c.call("DEL", "lease:self/m1", "sub:self/m1", "agent-meta:self/m1", "lease-gen:self/m1", "lease:self/m2",
+               "sub:self/m2", "agent-meta:self/m2", "lease-gen:self/m2", "mbox:self/m1", "mbox:self/m2", "wake",
+               "wake-outcome");
+        vstreams::agent_mail::Mail mail(c, "self");
+        auto m1 = directory.claim({"self/m1", "s1", "i1", "host-m", "/w1", "M1", 11}, "tok-m1").lease;
+        auto m2 = directory.claim({"self/m2", "s2", "i2", "host-m", "/w2", "M2", 12}, "tok-m2").lease;
+        check(m1 && m2, "two agents lease");
+        auto waker = mail.wakes("host-m", 0ms); // creates the machine's group
+        check(waker.empty(), "no wakes yet");
+        const vstreams::agent_mail::Envelope hello{"mm-" + run, "self/m2", "text", R"({"text":"hi"})", "greeting", "t0"};
+        auto a1 = mail.post(*m1, hello);
+        auto a2 = mail.post(*m1, hello);
+        check(a1.seq > 0 && !a1.duplicate && a1.live && !a1.routed, "post is accepted, recipient live");
+        check(a2.duplicate && a2.seq == a1.seq, "the same post again is a duplicate with the same seq");
+        bool rejected = false;
+        try {
+            auto other = hello;
+            other.payload = R"({"text":"changed"})";
+            mail.post(*m1, other);
+        } catch (const vstreams::Rejected &) {
+            rejected = true;
+        }
+        check(rejected, "a changed content under the same msg_id is rejected");
+        auto got = mail.receive(*m2, 0ms);
+        check(got.size() == 1 && got[0].envelope.msg_id == hello.msg_id && got[0].seq == a1.seq &&
+                  got[0].from == "self/m1" && got[0].sender.machine == "host-m" && got[0].sender.pid == 11 &&
+                  got[0].envelope.summary == "greeting",
+              "received with seq, sender and summary");
+        check(mail.receive(*m2, 0ms).size() == 1, "an unacknowledged message is received again");
+        mail.ack(*m2, {hello.msg_id});
+        check(mail.receive(*m2, 0ms).empty(), "nothing after the ack");
+        // a control message and its kind
+        mail.post(*m1, {"mc-" + run, "self/m2", "control", R"({"type":"x"})", "", "t1"});
+        auto ctl = mail.receive(*m2, 0ms);
+        check(ctl.size() == 1 && ctl[0].envelope.kind == "control", "a control message keeps its kind");
+        // fencing: a lease taken over cannot post, receive or ack
+        c.call("SET", "lease:self/m2", "stolen", "PX", 10000);
+        bool f1 = false, f2 = false, f3 = false;
+        try { mail.receive(*m2, 0ms); } catch (const vstreams::Fenced &) { f1 = true; }
+        try { mail.ack(*m2, {"mc-" + run}); } catch (const vstreams::Fenced &) { f2 = true; }
+        try { mail.post(*m2, {"mf-" + run, "self/m1", "text", "{}", "", ""}); } catch (const vstreams::Fenced &) { f3 = true; }
+        check(f1 && f2 && f3, "a fenced lease cannot receive, ack or post");
+        // the new holder inherits the unacknowledged control message
+        c.call("DEL", "lease:self/m2");
+        auto m2b = directory.claim({"self/m2", "s2b", "i2b", "host-m", "/w2b", "M2", 13}, "tok-m2b").lease;
+        auto inherited = mail.receive(*m2b, 0ms);
+        check(m2b && inherited.size() == 1 && inherited[0].envelope.msg_id == "mc-" + run,
+              "a new holder receives what the previous one did not acknowledge");
+        // wakes: mail for a stopped agent of this machine
+        directory.release(*m2b);
+        auto a3 = mail.post(*m1, {"mw-" + run, "self/m2", "text", "{}", "", ""});
+        check(!a3.live, "recipient stopped");
+        auto w = mail.wakes("host-m", 1000ms);
+        check(w.size() == 1 && w[0].address == "self/m2" && w[0].session_id == "s2b" && w[0].cwd == "/w2b" &&
+                  w[0].reason_msg_id == "mw-" + run,
+              "the machine gets a wake with session, cwd and reason");
+        check(mail.wakes("other-host", 0ms).empty(), "another machine does not");
+        mail.wake_ack("host-m", w.at(0).wake_id, true, "started pid 99");
+        check(mail.wakes("host-m", 0ms).empty(), "an acknowledged wake is not given again");
+        auto outcome = c.call("XRANGE", "wake-outcome", "-", "+");
+        check(outcome.size() == 1, "the outcome is recorded");
+
+        c.call("DEL", "lease:self/m1", "sub:self/m1", "agent-meta:self/m1", "lease-gen:self/m1", "lease:self/m2",
+               "sub:self/m2", "agent-meta:self/m2", "lease-gen:self/m2", "mbox:self/m1", "mbox:self/m2", "wake",
+               "wake-outcome");
         c.call("DEL", "sub:self/a", "mbox:self/a", "mbox:self/r", "lease:self/p", "sub:self/p",
                "lease:self/d", "sub:self/d", "agent-meta:self/d", "lease-gen:self/d");
     } catch (const std::exception &e) {

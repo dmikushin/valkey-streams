@@ -52,7 +52,7 @@ proc mailbox_send {level mid to from body} {
         r $level set dedup:$to:$mid 1 nx px 3600000
         if {$local} {
             r $level xadd mbox:$to * mid $mid to $to from $from body $body
-            if {!$leased} { r $level xadd wake * addr $to }
+            if {!$leased} { r $level xadd wake * addr $to reason_mid $mid }
         } else {
             r $level xadd inbox * mid $mid to $to from $from body $body
         }

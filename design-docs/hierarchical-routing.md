@@ -389,6 +389,37 @@ subscriber's node counts); a reactivation snapshot copies sources after
 snapshot, `subscriptions()` and the copy expiry read whole mailboxes (O(N)
 in the mailbox), not measured at production volume.
 
+## 11. Agent mail (the dario transport)
+
+`vstreams::agent_mail` (`client/cpp/include/vstreams/agent_mail.hpp`) is the
+protocol a dario agent process speaks to its node; addressing, dedup,
+fencing and authority depend only on the agent's address (its id under the
+node's locator) and its lease, never on the session/machine/pid fields, which
+travel as information.
+
+- `Directory`: the lease (`lease:<a>` = token, SET NX PX), a monotonic
+  generation (`lease-gen:<a>`), the registration (`sub:<a>`) and the
+  identity (`agent-meta:<a>`); a live holder is a conflict with its
+  machine/pid/incarnation; `list` = registered (reachable) and leased (online).
+- `Mail::post`: through `Sender`, fenced on the sender's lease token in the
+  send's own transaction (`Fenced` if lost). The idempotency record
+  `dedup:<digest(to, msg_id)>` holds a digest of the content, the stream and
+  the entry id: the same message again is a duplicate with the first answer,
+  another content under the same id is `Rejected`. Entry ids are chosen by
+  the sender (after the stream's last id) so that the record names its entry
+  in the same transaction. Fields: mid, to, from, kind (text|control), body =
+  the payload, summary, sent_at, from_machine/session/incarnation/name/pid.
+- `Mail::receive`: fenced before and after; one consumer `holder` of group
+  `agent` per address, so a new lease holder inherits what the previous one
+  received and did not acknowledge; unacknowledged first, then new (long
+  poll). `seq` = entry id as ms*65536 + n + 1.
+- `Mail::ack`: by msg_id, fenced in its transaction.
+- Wakes: each wake entry has `addr` and `reason_mid`; `wakes(machine)` reads
+  through the group `machine:<m>` (created at its first call), resolves the
+  address's identity and returns only wakes for agents registered on that
+  machine and not leased, once per address per batch; `wake_ack` writes
+  `wake-outcome` (7-day retention) and acknowledges in one transaction.
+
 ## Decisions (review panel)
 
 - A1: hierarchical locators route; the opaque agent id travels in `to_id` /

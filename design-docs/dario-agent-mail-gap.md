@@ -1,5 +1,14 @@
 # Dario agent-mail transport gap analysis
 
+Update 2026-12-10 (task #47): the client protocol rows below are implemented in
+`vstreams::agent_mail::Mail` (post with content-checked idempotency and lease
+fence, receive/ack through the group `agent` with one consumer per address,
+wakes per machine with outcomes) and the radio in the router; see
+`design-docs/hierarchical-routing.md` section 11. Decisions that differ from
+this analysis: the idempotency record lives one hour, not seven days (the
+approved memory budget: transport keys live an hour, recipients deduplicate
+by `msg_id`); sender session/machine/pid fields are informational only.
+
 Status: implementation input for task #47, 2026-12-10. The required contract is `dario_agent::mail::Transport` at dario commit `f65f67ca`; existing behavior is from this repository through `abf52f4` and the owner panel decisions recorded in `design-docs/hierarchical-routing.md`.
 
 ## Existing guarantees to reuse

@@ -38,6 +38,20 @@ class ReplyError : public Error {
     using Error::Error;
 };
 
+// A precondition of the request no longer holds - e.g. the lease it was made
+// under has been taken over or has expired. Nothing was done.
+class Fenced : public Error {
+  public:
+    using Error::Error;
+};
+
+// A request refused for good: repeating it cannot succeed (e.g. a mid that
+// was already used for another message).
+class Rejected : public ReplyError {
+  public:
+    using ReplyError::ReplyError;
+};
+
 // Where and how to connect. A unix socket, when set, wins over host/port.
 struct Options {
     std::string host = "127.0.0.1";
