@@ -246,7 +246,7 @@ int main(int argc, char **argv) {
                   conflict.holder->incarnation == "inc-d",
               "conflicting claim reports the holder's machine, pid and incarnation");
         bool listed_online = false; // (the examples leave their own registrations)
-        for (const auto &l : directory.list(*d))
+        for (const auto &l : directory.list(*d, *first.lease))
             if (l.identity.address == "self/d") listed_online = l.online && l.identity.machine == "host-d";
         check(listed_online, "directory lists a reachable online agent (as the agent)");
         check(directory.renew(*d, *first.lease), "renew through the agent's own connection");
@@ -575,7 +575,7 @@ int main(int argc, char **argv) {
         if (!m2) throw std::runtime_error("no lease for self/m2");
         auto m2c = connect_as(*m2);
         bool m2_under_m1 = false;
-        for (const auto &l : directory.list(*m2c))
+        for (const auto &l : directory.list(*m2c, *m2))
             if (l.identity.address == "self/m2") m2_under_m1 = l.identity.commissioner == std::string("self/m1");
         check(m2_under_m1, "and runs under the commissioner that reserved it");
         vstreams::agent_mail::Mail mail1(*m1c, "self"), mail2(*m2c, "self");
@@ -652,7 +652,7 @@ int main(int argc, char **argv) {
         }
         check(keyless, "a registration without a key reads as commissioner none for control authority");
         bool listed_none = false;
-        for (const auto &l : directory.list(*m1c))
+        for (const auto &l : directory.list(*m1c, *m1))
             if (l.identity.address == "self/k0") listed_none = !l.identity.commissioner;
         check(listed_none, "and is listed without a commissioner");
         // an address with any lease history, keyed or not, is not reservable:
@@ -865,6 +865,16 @@ int main(int argc, char **argv) {
         check(radio.get("radio_status") == "ok" && subs.find("self/sa") != std::string::npos &&
                   subs.find("self/sb") == std::string::npos,
               "a radio request subscribes its own address, whatever from it carries");
+        // re-review of 6f89634, finding 7: SCAN listed every key name of the
+        // node (no key pattern restricts it); the directory is the router's
+        check(nperm(*ca, vstreams::Args("SCAN", "0")) && nperm(*ca, vstreams::Args("KEYS", "*")) &&
+                  nperm(*ca, vstreams::Args("GET", "agent-meta:self/sb")) &&
+                  nperm(*ca, vstreams::Args("GET", "lease:self/sb")) && nperm(*ca, vstreams::Args("GET", "sub:self/sb")),
+              "an agent can neither SCAN nor read others' registrations, leases or keys");
+        bool sees_b = false;
+        for (const auto &l : directory.list(*ca, *la))
+            if (l.identity.address == "self/sb") sees_b = l.online && l.identity.machine == "host-b";
+        check(sees_b, "and lists the directory through the router");
         // finding: dedup pre-seeding
         check(nperm(*ca, vstreams::Args("SET", "dedup:x", "1")), "an agent cannot write dedup records");
         auto pa = mailb.post(*lb, {"same-" + run, "self/sa", "text", "b", "", "", "", ""});

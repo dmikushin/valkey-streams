@@ -607,17 +607,19 @@ ACL (with `--prefix`, every key pattern takes the prefix):
 
       ACL SETUSER vs-agent:<hex P>:<hex A> reset on #<SHA-256(T)>
           ~<P>mbox:<A> %R~<P>ctl:<A> %W~<P>req:<A> %R~<P>radio-mine:<A>
-          %R~<P>lease:* %R~<P>sub:* %R~<P>agent-meta:* %R~<P>agent-key:*
-          -@all +auth +hello +ping +get +exists +scan +watch +unwatch +multi
-          +exec +discard +xadd +xread +xrange +xrevrange +xlen +xreadgroup
-          +xack +xpending +xautoclaim +xinfo|groups +xinfo|stream
+          %R~<P>lease:<A> -@all +auth +hello +ping +get +exists +watch
+          +unwatch +multi +exec +discard +xadd +xread +xrange +xrevrange +xlen
+          +xreadgroup +xack +xpending +xautoclaim +xinfo|groups +xinfo|stream
           +xgroup|create
 
   (glob characters of the address escaped): its mailbox for receive and ack
   (group `agent`), its answers, its requests (write only: XADD), its radio
-  mirror, and the directory read by its fence and `Directory::list`
-  (`lease:` holds only SHA-256 of a random token). No DEL, XDEL, XTRIM,
-  XSETID, XGROUP DESTROY/SETID/DELCONSUMER, SET or ACL, on anything.
+  mirror and its own lease (the fence). No DEL, XDEL, XTRIM, XSETID, XGROUP
+  DESTROY/SETID/DELCONSUMER, SET or ACL, on anything; no SCAN, which no key
+  pattern restricts (it listed every key name of the node, re-review of
+  6f89634): `Directory::list` is a request (`directory_list` on `req:<a>`,
+  answered `list_reply` in `ctl:<a>` with every registration as netstring
+  records of address, agent-meta, keyed, online; `list_request()`).
 - the node's shared claim user, provisioned by the operator:
 
       ACL SETUSER vs-claim on >PASSWORD resetkeys %W~lease-req

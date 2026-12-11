@@ -297,21 +297,32 @@ void Directory::reserve(Connection &agent, const Lease &commissioner, std::strin
     refused(m, "reservation of " + std::string(address));
 }
 
-std::vector<Listing> Directory::list(Connection &reader) {
+std::vector<Listing> Directory::list(Connection &agent, const Lease &lease) {
+  const Message m = agent_request(agent, "directory_list", lease.address, {});
+  if (m.get("list_status") != "ok")
+    refused(m, "directory list for " + lease.address);
+  // netstring records of 4 fields: address, agent-meta, keyed, online
+  const std::string &enc = m.get("list");
+  std::vector<std::string> f;
+  for (std::size_t pos = 0; pos < enc.size();) {
+    const std::size_t colon = enc.find(':', pos);
+    if (colon == std::string::npos)
+      throw ReplyError("malformed directory list");
+    const std::size_t n = to_u64(enc.substr(pos, colon - pos), "directory list length");
+    if (colon + 1 + n >= enc.size() || enc[colon + 1 + n] != ',')
+      throw ReplyError("malformed directory list");
+    f.push_back(enc.substr(colon + 1, n));
+    pos = colon + 2 + n;
+  }
+  if (f.size() % 4)
+    throw ReplyError("malformed directory list");
   std::vector<Listing> listings;
-  const std::string registration_prefix = key("sub:", "");
-  std::string cursor = "0";
-  do {
-    Reply page = reader.call("SCAN", cursor, "MATCH", registration_prefix + "*", "COUNT", 100);
-    cursor = page[0].str();
-    for (Reply item : page[1]) {
-      const std::string address = item.str().substr(registration_prefix.size());
-      std::optional<Identity> identity = registration(reader, prefix_, address);
-      if (!identity)
-        continue;
-      listings.push_back({std::move(*identity), reader.call("EXISTS", key("lease:", address)).integer() == 1});
-    }
-  } while (cursor != "0");
+  for (std::size_t i = 0; i < f.size(); i += 4) {
+    Identity identity = decode(f[i], f[i + 1]);
+    if (f[i + 2] != "1")
+      identity.commissioner.reset(); // never endorsed: none (fail closed)
+    listings.push_back({std::move(identity), f[i + 3] == "1"});
+  }
   return listings;
 }
 

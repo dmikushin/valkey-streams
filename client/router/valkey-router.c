@@ -1447,10 +1447,9 @@ static char *exact_pattern(const char *perm, const char *kind, const char *addr)
  *   %R~ctl:<a>         answers of its router (XREAD, XREVRANGE)
  *   %W~req:<a>         its requests to the router (XADD only)
  *   %R~radio-mine:<a>  its radio subscriptions (Radio::subscriptions)
- *   %R~lease:* %R~sub:* %R~agent-meta:* %R~agent-key:*  the directory:
- *                      its own fence (GET lease:<a>) and Directory::list
- *                      (SCAN, GET, EXISTS); public information (lease:
- *                      holds SHA-256 of 32 random bytes)
+ *   %R~lease:<a>       its own fence (GET, WATCH of lease:<a>)
+ * No SCAN (no key pattern restricts it: it lists every key name of the
+ * node) and no directory keys: Directory::list is a request (list_request).
  * Commands: the ones those calls use, no others (no DEL, XDEL, XTRIM,
  * XSETID, XGROUP DESTROY/SETID/DELCONSUMER, SET, ACL, ...). */
 static void append_agent_user(valkeyContext *c, const char *addr, const char *hash) {
@@ -1459,31 +1458,19 @@ static void append_agent_user(valkeyContext *c, const char *addr, const char *ha
     snprintf(pass, sizeof(pass), "#%s", hash);
     char *pats[] = {exact_pattern("~", "mbox:", addr), exact_pattern("%R~", "ctl:", addr),
                     exact_pattern("%W~", "req:", addr), exact_pattern("%R~", "radio-mine:", addr),
-                    exact_pattern("%R~", "", "")};
-    free(pats[4]);
-    char *dir[4];
-    const char *kinds[] = {"lease:", "sub:", "agent-meta:", "agent-key:"};
-    for (int i = 0; i < 4; i++) {
-        char *k = key(kinds[i], "*");
-        dir[i] = xasprintf("%%R~%s", k);
-        free(k);
-    }
+                    exact_pattern("%R~", "lease:", addr)};
     const char *head[] = {"ACL", "SETUSER", user, "reset", "on", pass};
-    const char *cmds[] = {"-@all", "+auth", "+hello", "+ping", "+get", "+exists", "+scan", "+watch", "+unwatch",
+    const char *cmds[] = {"-@all", "+auth", "+hello", "+ping", "+get", "+exists", "+watch", "+unwatch",
                           "+multi", "+exec", "+discard", "+xadd", "+xread", "+xrange", "+xrevrange", "+xlen",
                           "+xreadgroup", "+xack", "+xpending", "+xautoclaim", "+xinfo|groups", "+xinfo|stream",
                           "+xgroup|create"};
     argv_t a = {0};
     for (size_t i = 0; i < sizeof(head) / sizeof(head[0]); i++) av_push(&a, head[i]);
-    for (int i = 0; i < 4; i++) av_push(&a, pats[i]);
-    for (int i = 0; i < 4; i++) av_push(&a, dir[i]);
+    for (int i = 0; i < 5; i++) av_push(&a, pats[i]);
     for (size_t i = 0; i < sizeof(cmds) / sizeof(cmds[0]); i++) av_push(&a, cmds[i]);
     valkeyAppendCommandArgv(c, a.argc, a.argv, a.len);
     av_free(&a);
-    for (int i = 0; i < 4; i++) {
-        free(pats[i]);
-        free(dir[i]);
-    }
+    for (int i = 0; i < 5; i++) free(pats[i]);
     free(user);
 }
 
@@ -3059,6 +3046,77 @@ out:
     return rc;
 }
 
+/* The directory for an agent (kind directory_list): every registration of
+ * this node - its address, its agent-meta record, whether a key is bound
+ * (a registration without one has no commissioner) and whether it is leased
+ * - as records (netstrings of 4 fields) in one answer, list_reply in
+ * ctl:<owner>. The router reads them, so agents need neither SCAN (which
+ * no key pattern restricts: it lists every key name) nor the directory
+ * keys. Returns like route_entry. */
+enum { DL_ADDR, DL_META, DL_KEYED, DL_ONLINE, DL_NFIELD };
+
+static int list_request(valkeyContext *c, const char *stream, const entry_t *e, const char *owner) {
+    const char *req = entry_text(e, "lease_req");
+    if (!req || !*req) return refuse_request(c, stream, e, owner, "directory_list", "refused", "lease_req missing");
+    char *pat = key("sub:*", NULL), cursor[32] = "0";
+    records_t recs = {0, DL_NFIELD, NULL};
+    int rc = -1;
+    const size_t skip = strlen(P) + 4;
+    do {
+        valkeyReply *page = valkeyCommand(c, "SCAN %s MATCH %s COUNT 1000", cursor, pat);
+        if (!page) goto out;
+        if (page->type != VALKEY_REPLY_ARRAY || page->elements != 2) {
+            freeReplyObject(page);
+            rc = refuse_request(c, stream, e, owner, "directory_list", "refused", "the directory could not be read");
+            goto out;
+        }
+        snprintf(cursor, sizeof(cursor), "%s", page->element[0]->str);
+        for (size_t i = 0; i < page->element[1]->elements; i++) {
+            const valkeyReply *k = page->element[1]->element[i];
+            if (strlen(k->str) != k->len || k->len <= skip) continue;
+            const char *addr = k->str + skip;
+            char *meta = key("agent-meta:", addr), *akey = key("agent-key:", addr), *lease = key("lease:", addr);
+            valkeyAppendCommand(c, "GET %s", meta);
+            valkeyAppendCommand(c, "EXISTS %s", akey);
+            valkeyAppendCommand(c, "EXISTS %s", lease);
+            free(meta);
+            free(akey);
+            free(lease);
+            valkeyReply *q[3] = {0};
+            int io = 0;
+            for (int j = 0; j < 3; j++)
+                if (valkeyGetReply(c, (void **)&q[j]) != VALKEY_OK) io = 1;
+            if (!io && q[0]->type == VALKEY_REPLY_STRING && strlen(q[0]->str) == q[0]->len) {
+                int n = rec_add(&recs);
+                rec_set(&recs, n, DL_ADDR, addr);
+                rec_set(&recs, n, DL_META, q[0]->str);
+                rec_set(&recs, n, DL_KEYED, q[1]->type == VALKEY_REPLY_INTEGER && q[1]->integer == 1 ? "1" : "0");
+                rec_set(&recs, n, DL_ONLINE, q[2]->type == VALKEY_REPLY_INTEGER && q[2]->integer == 1 ? "1" : "0");
+            }
+            for (int j = 0; j < 3; j++)
+                if (q[j]) freeReplyObject(q[j]);
+            if (io) {
+                freeReplyObject(page);
+                goto out;
+            }
+        }
+        freeReplyObject(page);
+    } while (strcmp(cursor, "0"));
+    {
+        size_t len;
+        char *enc = records_encode(&recs, &len), *ctl = key("ctl:", owner);
+        valkeyAppendCommand(c, "MULTI");
+        valkeyAppendCommand(c, "XADD %s * kind list_reply lease_req %s list_status ok list %b", ctl, req, enc, len);
+        free(enc);
+        free(ctl);
+        rc = finish_request(c, stream, e, 1, "directory list");
+    }
+out:
+    records_free(&recs);
+    free(pat);
+    return rc;
+}
+
 /* One entry of req:<owner>. */
 static int agent_request(valkeyContext *c, const char *stream, const entry_t *e, const char *owner) {
     const char *kind = entry_get(e, "kind");
@@ -3067,6 +3125,7 @@ static int agent_request(valkeyContext *c, const char *stream, const entry_t *e,
         return lease_request(c, stream, e, owner, NULL);
     if (k == K_TEXT || (kind && !strcmp(kind, "control"))) return post_request(c, stream, e, owner);
     if (k == K_RADIO_SUBSCRIBE || k == K_RADIO_UNSUBSCRIBE) return radio_forward(c, stream, e, owner);
+    if (kind && !strcmp(kind, "directory_list")) return list_request(c, stream, e, owner);
     return refuse_request(c, stream, e, owner, kind, "refused", "not a request an agent can make");
 }
 
@@ -3179,6 +3238,8 @@ static void *lease_main(void *arg) {
             ensure_group(c, hints);
             from_id = "0";
             rebuilt_at = 0;
+            claim_set_clear(); /* found again: by their hints and the walk */
+            snprintf(cursor, sizeof(cursor), "0");
         }
         if (now_ms() - rebuilt_at >= opt_sweep_ms) {
             int r = agent_users_rebuild(c);
@@ -3191,8 +3252,6 @@ static void *lease_main(void *arg) {
                 sleep_ms(500);
                 continue;
             }
-            claim_set_clear();
-            snprintf(cursor, sizeof(cursor), "0");
             rebuilt_at = now_ms();
         }
         if (now_ms() - users_swept_at >= AGENT_USER_SWEEP_MS) {
@@ -3250,6 +3309,8 @@ static void *lease_main(void *arg) {
             sleep_ms(1000);
             ensure_group(c, hints);
             rebuilt_at = 0; /* recreate the groups of req:<a>, rediscover the claim streams */
+            claim_set_clear();
+            snprintf(cursor, sizeof(cursor), "0");
             from_id = "0";
             continue;
         }

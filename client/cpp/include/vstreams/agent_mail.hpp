@@ -123,10 +123,11 @@ public:
   // Idempotent; LeaseRefused otherwise.
   void reserve(Connection &agent, const Lease &commissioner, std::string_view address,
                std::string_view public_key_hex, const Signer &commissioner_sign);
-  // Registered (reachable) and leased (online) agents, read through
-  // `reader` (an agent's connection or the operator's). A registration
+  // Registered (reachable) and leased (online) agents of the node, as a
+  // request of the leased agent `lease` through its own connection `agent`
+  // (the router reads the directory; agents cannot SCAN). A registration
   // without a bound key lists no commissioner.
-  std::vector<Listing> list(Connection &reader);
+  std::vector<Listing> list(Connection &agent, const Lease &lease);
 
 private:
   Connection *claims_;
