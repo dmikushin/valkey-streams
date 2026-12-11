@@ -74,10 +74,10 @@ bool valid_locator(std::string_view s);
 // entry of `answers` whose field `match` equals `value`, reading `answers`
 // after `answers_from` ("" for its current end, "0-0" for a stream made for
 // this one answer). Error if none came in time (the request may still be
-// handled).
+// handled). `then`, if given, is sent right after the request (a hint).
 Message ask(Connection &c, const std::string &requests, const std::string &answers, const Fields &fields,
             std::string_view match, const std::string &value, std::chrono::milliseconds timeout,
-            std::string answers_from = "");
+            std::string answers_from = "", std::optional<Args> then = std::nullopt);
 
 // A random id: `bytes` random bytes as lowercase hex (at most 32).
 std::string random_hex(std::size_t bytes);

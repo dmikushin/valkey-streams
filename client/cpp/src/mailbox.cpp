@@ -80,7 +80,7 @@ std::string random_hex(std::size_t bytes) {
 
 Message ask(Connection &c, const std::string &requests, const std::string &answers, const Fields &fields,
             std::string_view match, const std::string &value, std::chrono::milliseconds timeout,
-            std::string answers_from) {
+            std::string answers_from, std::optional<Args> then) {
     if (answers_from.empty()) { // the answer comes after the last entry already there
         Reply last = c.call("XREVRANGE", answers, "+", "-", "COUNT", 1);
         answers_from = last.size() ? last[0][0].str() : "0-0";
@@ -88,6 +88,7 @@ Message ask(Connection &c, const std::string &requests, const std::string &answe
     Args a("XADD", requests, "*");
     for (const auto &[k, v] : fields) a.add(k).add(v);
     c.call(a);
+    if (then) c.call(*then);
     const auto deadline = std::chrono::steady_clock::now() + timeout;
     for (;;) {
         auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());

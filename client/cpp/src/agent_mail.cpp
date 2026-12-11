@@ -162,14 +162,17 @@ std::string Directory::key(std::string_view kind, std::string_view address) cons
   return prefix_ + std::string(kind) + std::string(address);
 }
 
-// A claim's request (design "Commissioner"): into lease-req, which claimants
-// can write but not read, answered in ctl-claim:<answer>, a stream made for
-// this one answer under a random name.
+// A claim's request (design "Commissioner"): into the address's own claim
+// stream lease-req:<address>, which claimants can write but not read, plus a
+// hint (`to`) into lease-req that tells the router about it; answered in
+// ctl-claim:<answer>, a stream made for this one answer.
 Message Directory::claim_request(std::string_view kind, const std::string &address, const Fields &fields) {
   const std::string req = random_hex(16), answer = random_hex(32);
-  Fields f{{"kind", std::string(kind)}, {"to", address}, {"lease_req", req}, {"lease_answer", answer}};
+  Fields f{{"kind", std::string(kind)}, {"lease_req", req}, {"lease_answer", answer}};
   f.insert(f.end(), fields.begin(), fields.end());
-  return ask(*claims_, key("lease-req", ""), key("ctl-claim:", answer), f, "lease_req", req, timeout_, "0-0");
+  Args hint("XADD", key("lease-req", ""), "*", "to", address);
+  return ask(*claims_, key("lease-req:", address), key("ctl-claim:", answer), f, "lease_req", req, timeout_, "0-0",
+             std::move(hint));
 }
 
 // A leased agent's request: into req:<address>, through its own connection.

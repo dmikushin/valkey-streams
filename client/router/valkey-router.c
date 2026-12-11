@@ -1686,23 +1686,25 @@ static int lease_claim_decide(valkeyContext *c, const entry_t *e, const char *ad
     return 0;
 }
 
-/* Handles a lease request: from lease-req (`owner` NULL: lease_challenge and
- * lease_claim, for the address in `to`, answered into ctl-claim:<lease_answer>)
+/* Handles a lease request: from lease-req:<claim_addr> (`owner` NULL:
+ * lease_challenge and lease_claim, answered into ctl-claim:<lease_answer>)
  * or from the agent's own req:<owner> (lease_renew, lease_release,
  * lease_reserve, answered into ctl:<owner>). Returns like route_entry. */
-static int lease_request(valkeyContext *c, const char *stream, const entry_t *e, const char *owner) {
+static int lease_request(valkeyContext *c, const char *stream, const entry_t *e, const char *owner,
+                         const char *claim_addr) {
     const int kind = entry_kind(e);
     const char *req = entry_text(e, "lease_req"), *answer = entry_text(e, "lease_answer");
-    const char *addr = owner ? owner : entry_text(e, "to");
+    /* the address is the stream's: req:<owner> or lease-req:<claim_addr> */
+    const char *addr = owner ? owner : claim_addr;
     const char *misplaced = NULL;
     char *child = NULL;
     const int shared = owner == NULL;
     if (!req || !*req || !addr)
         misplaced = "malformed";
     else if (shared && (kind != K_LEASE_CHALLENGE && kind != K_LEASE_CLAIM))
-        misplaced = "lease-req takes lease_challenge and lease_claim only";
+        misplaced = "lease-req:<address> takes lease_challenge and lease_claim only";
     else if (!shared && kind == K_LEASE_CLAIM)
-        misplaced = "a claim goes to lease-req";
+        misplaced = "a claim goes to lease-req:<address>";
     else if (shared && !is_hex(answer, 32))
         misplaced = "lease_answer must be 64 lowercase hex digits";
     else if (classify(addr, &child) != R_LOCAL)
@@ -3056,28 +3058,110 @@ static int agent_request(valkeyContext *c, const char *stream, const entry_t *e,
     const char *kind = entry_get(e, "kind");
     const int k = entry_kind(e);
     if (k == K_LEASE_CHALLENGE || k == K_LEASE_RENEW || k == K_LEASE_RELEASE || k == K_LEASE_RESERVE)
-        return lease_request(c, stream, e, owner);
+        return lease_request(c, stream, e, owner, NULL);
     if (k == K_TEXT || (kind && !strcmp(kind, "control"))) return post_request(c, stream, e, owner);
     if (k == K_RADIO_SUBSCRIBE || k == K_RADIO_UNSUBSCRIBE) return radio_forward(c, stream, e, owner);
     return refuse_request(c, stream, e, owner, kind, "refused", "not a request an agent can make");
 }
 
-/* The request streams: lease-req (claims) and req:<a> of every leased
- * agent, in one XREADGROUP, in their own thread and connection; fenced by
- * router-lock like routing. The agent users are (re)made at every connect
- * and every sweep period: ACL state is not in the AOF. */
+/* The claim streams lease-req:<a> the lease thread reads (only that thread
+ * touches the set). A claimant writes its request there, then a hint (`to`)
+ * into lease-req; the router reads the hints, and as a recovery for lost
+ * hints (a claimant can trim lease-req with XADD MAXLEN) walks the keyspace
+ * with SCAN MATCH lease-req:*, COUNT 100 per round. A claim stream is
+ * deleted once empty. */
+static char **claim_addrs = NULL;
+static int nclaim = 0;
+
+static int claim_set_has(const char *addr) {
+    for (int i = 0; i < nclaim; i++)
+        if (!strcmp(claim_addrs[i], addr)) return 1;
+    return 0;
+}
+
+static void claim_set_remove(const char *addr) {
+    for (int i = 0; i < nclaim; i++)
+        if (!strcmp(claim_addrs[i], addr)) {
+            free(claim_addrs[i]);
+            claim_addrs[i] = claim_addrs[--nclaim];
+            return;
+        }
+}
+
+static void claim_set_clear(void) {
+    for (int i = 0; i < nclaim; i++) free(claim_addrs[i]);
+    nclaim = 0;
+}
+
+static void claim_stream_retire(valkeyContext *c, const char *addr);
+
+#define CLAIM_STREAM_MAX 16 /* entries kept per claim stream: a flood hurts only its own address */
+
+/* Starts reading lease-req:<addr>: its group, and its length bounded. A
+ * stream of something that is no leaf of this node is deleted. -1 on I/O
+ * error. */
+static int claim_stream_add(valkeyContext *c, const char *addr) {
+    if (claim_set_has(addr)) return 0;
+    char *k = key("lease-req:", addr), *child = NULL;
+    int local = locator_valid(addr) && classify(addr, &child) == R_LOCAL;
+    free(child);
+    valkeyReply *r = local ? valkeyCommand(c, "XGROUP CREATE %s router 0", k) : valkeyCommand(c, "DEL %s", k);
+    int ok = r != NULL;
+    if (r && local && (r->type != VALKEY_REPLY_ERROR || is_err(r, "BUSYGROUP"))) {
+        claim_addrs = xcheck(realloc(claim_addrs, (size_t)(nclaim + 1) * sizeof(char *)));
+        claim_addrs[nclaim++] = memdup0(addr, strlen(addr));
+    }
+    if (r) freeReplyObject(r);
+    if (ok && local) freeReplyObject(valkeyCommand(c, "XTRIM %s MAXLEN %d", k, CLAIM_STREAM_MAX));
+    free(k);
+    if (ok && local) claim_stream_retire(c, addr); /* an empty one (XADD MAXLEN 0) is not kept */
+    return ok ? 0 : -1;
+}
+
+/* Deletes lease-req:<addr> if it is empty (watched: a claim appended
+ * meanwhile keeps it). */
+static void claim_stream_retire(valkeyContext *c, const char *addr) {
+    char *k = key("lease-req:", addr);
+    valkeyReply *w = valkeyCommand(c, "WATCH %s", k), *n = w ? valkeyCommand(c, "XLEN %s", k) : NULL;
+    if (w) freeReplyObject(w);
+    if (n && n->type == VALKEY_REPLY_INTEGER && n->integer == 0) {
+        valkeyAppendCommand(c, "MULTI");
+        valkeyAppendCommand(c, "DEL %s", k);
+        valkeyAppendCommand(c, "EXEC");
+        int done = 0;
+        for (int i = 0; i < 3; i++) {
+            valkeyReply *x = NULL;
+            if (valkeyGetReply(c, (void **)&x) != VALKEY_OK) break;
+            if (i == 2) done = x->type == VALKEY_REPLY_ARRAY;
+            freeReplyObject(x);
+        }
+        if (done) claim_set_remove(addr);
+    } else {
+        freeReplyObject(valkeyCommand(c, "UNWATCH"));
+    }
+    if (n) freeReplyObject(n);
+    free(k);
+}
+
+/* The request streams: the claim hints (lease-req), every lease-req:<a>
+ * and the req:<a> of every leased agent, in one XREADGROUP, in their own
+ * thread and connection; fenced by router-lock like routing. The agent
+ * users are (re)made at every connect and every sweep period: ACL state is
+ * not in the AOF. */
 static void *lease_main(void *arg) {
     (void)arg;
-    char *shared = key("lease-req", NULL), *req_prefix = key("req:", NULL);
+    char *hints = key("lease-req", NULL), *req_prefix = key("req:", NULL), *claim_prefix = key("lease-req:", NULL);
+    char *claim_pat = key("lease-req:*", NULL);
     valkeyContext *c = NULL;
     const char *from_id = "0";
     long long rebuilt_at = 0;
+    char cursor[32] = "0";
     while (!stopping) {
         if (!c) {
             c = connect_retry(&local_ep, "local (lease)");
             if (!c) break;
             freeReplyObject(valkeyCommand(c, "CLIENT SETNAME valkey-router-lease"));
-            ensure_group(c, shared);
+            ensure_group(c, hints);
             from_id = "0";
             rebuilt_at = 0;
         }
@@ -3092,23 +3176,43 @@ static void *lease_main(void *arg) {
                 sleep_ms(500);
                 continue;
             }
+            claim_set_clear();
+            snprintf(cursor, sizeof(cursor), "0");
             rebuilt_at = now_ms();
         }
+        /* one step of the recovery walk over lease-req:* */
+        valkeyReply *sc = valkeyCommand(c, "SCAN %s MATCH %s COUNT 100", cursor, claim_pat);
+        if (!sc) {
+            valkeyFree(c);
+            c = NULL;
+            continue;
+        }
+        if (sc->type == VALKEY_REPLY_ARRAY && sc->elements == 2) {
+            snprintf(cursor, sizeof(cursor), "%s", sc->element[0]->str);
+            for (size_t i = 0; i < sc->element[1]->elements; i++) {
+                const valkeyReply *k = sc->element[1]->element[i];
+                if (strlen(k->str) != k->len) /* a NUL in the name: no address, never ours */
+                    freeReplyObject(valkeyCommand(c, "DEL %b", k->str, k->len));
+                else
+                    claim_stream_add(c, k->str + strlen(claim_prefix));
+            }
+        }
+        freeReplyObject(sc);
         argv_t a = {0};
         char block[16];
         snprintf(block, sizeof(block), "%d", opt_block_ms);
         const char *head[] = {"XREADGROUP", "GROUP", "router", "router", "COUNT", "100", "BLOCK", block, "STREAMS"};
         for (size_t i = 0; i < sizeof(head) / sizeof(head[0]); i++) av_push(&a, head[i]);
-        char **keys = xcheck(calloc((size_t)nreq + 1, sizeof(char *)));
-        av_push(&a, shared);
-        for (int i = 0; i < nreq; i++) {
-            keys[i] = key("req:", req_addrs[i]);
-            av_push(&a, keys[i]);
-        }
-        for (int i = 0; i <= nreq; i++) av_push(&a, from_id);
+        const int nkeys = 1 + nclaim + nreq;
+        char **keys = xcheck(calloc((size_t)nkeys, sizeof(char *)));
+        keys[0] = memdup0(hints, strlen(hints));
+        for (int i = 0; i < nclaim; i++) keys[1 + i] = key("lease-req:", claim_addrs[i]);
+        for (int i = 0; i < nreq; i++) keys[1 + nclaim + i] = key("req:", req_addrs[i]);
+        for (int i = 0; i < nkeys; i++) av_push(&a, keys[i]);
+        for (int i = 0; i < nkeys; i++) av_push(&a, from_id);
         valkeyReply *r = valkeyCommandArgv(c, a.argc, a.argv, a.len);
         av_free(&a);
-        for (int i = 0; i < nreq; i++) free(keys[i]);
+        for (int i = 0; i < nkeys; i++) free(keys[i]);
         free(keys);
         if (!r) {
             logmsg("local (lease): %s", c->errstr);
@@ -3120,12 +3224,14 @@ static void *lease_main(void *arg) {
             logmsg("XREADGROUP lease requests: %s", r->str);
             freeReplyObject(r);
             sleep_ms(1000);
-            ensure_group(c, shared);
-            rebuilt_at = 0; /* recreate the groups of req:<a> */
+            ensure_group(c, hints);
+            rebuilt_at = 0; /* recreate the groups of req:<a>, rediscover the claim streams */
             from_id = "0";
             continue;
         }
         int total = 0, lost = 0;
+        char **drained = NULL;
+        int ndrained = 0;
         if (r->type == VALKEY_REPLY_ARRAY)
             for (size_t s = 0; s < r->elements && !lost; s++) {
                 valkeyReply *sr = r->element[s];
@@ -3133,18 +3239,24 @@ static void *lease_main(void *arg) {
                 entry_t *es;
                 int n = parse_entry_list(sr->element[1], &es);
                 total += n;
-                const int is_shared = !strcmp(name, shared);
-                const char *owner = is_shared ? NULL : name + strlen(req_prefix);
+                const int is_hints = !strcmp(name, hints);
+                const int is_claim = !is_hints && !strncmp(name, claim_prefix, strlen(claim_prefix));
+                const char *owner = is_hints || is_claim ? NULL : name + strlen(req_prefix);
+                const char *claim_addr = is_claim ? name + strlen(claim_prefix) : NULL;
                 for (int i = 0; i < n; i++) {
                     int rc;
-                    if (es[i].nf < 0)
+                    if (es[i].nf < 0) {
                         rc = ack_del(c, name, es[i].id) ? 1 : -1;
-                    else if (is_shared)
-                        while ((rc = lease_request(c, name, &es[i], NULL)) == 0 && !stopping) {
+                    } else if (is_hints) {
+                        const char *to = entry_text(&es[i], "to");
+                        rc = (to && claim_stream_add(c, to) < 0) ? -1 : (ack_del(c, name, es[i].id) ? 1 : -1);
+                    } else if (is_claim) {
+                        while ((rc = lease_request(c, name, &es[i], NULL, claim_addr)) == 0 && !stopping) {
                         }
-                    else
+                    } else {
                         while ((rc = agent_request(c, name, &es[i], owner)) == 0 && !stopping) {
                         }
+                    }
                     if (rc == -2) {
                         logmsg("router-lock no longer ours; exiting so that only one router runs");
                         _exit(3); /* at once: the other threads must not route another entry */
@@ -3154,10 +3266,18 @@ static void *lease_main(void *arg) {
                         break;
                     }
                 }
+                if (is_claim && n) {
+                    drained = xcheck(realloc(drained, (size_t)(ndrained + 1) * sizeof(char *)));
+                    drained[ndrained++] = memdup0(claim_addr, strlen(claim_addr));
+                }
                 for (int i = 0; i < n; i++) entry_free(&es[i]);
                 free(es);
             }
         freeReplyObject(r);
+        if (!lost)
+            for (int i = 0; i < ndrained; i++) claim_stream_retire(c, drained[i]);
+        for (int i = 0; i < ndrained; i++) free(drained[i]);
+        free(drained);
         if (lost) {
             valkeyFree(c);
             c = NULL;
@@ -3166,8 +3286,10 @@ static void *lease_main(void *arg) {
         if (total == 0) from_id = strcmp(from_id, "0") ? "0" : ">";
     }
     if (c) valkeyFree(c);
-    free(shared);
+    free(hints);
     free(req_prefix);
+    free(claim_prefix);
+    free(claim_pat);
     return NULL;
 }
 

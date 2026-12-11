@@ -41,7 +41,8 @@ acknowledged.
 | `agent-key:<addr>` | string | the Ed25519 public key bound to `<addr>`, 64 lowercase hex digits (section 12) |
 | `agent-reserved-by:<addr>` | string | the commissioner that reserved `<addr>` for its bound key (section 12) |
 | `lease-nonces:<addr>` | string | the live challenges of `<addr>`, at most 4, each 60 s (section 12) |
-| `lease-req` | stream | claims (challenge, claim) through the shared claim user, consumed by the router; claimants may write it, not read it (section 12) |
+| `lease-req:<addr>` | stream | claims (challenge, claim) for `<addr>` through the shared claim user, consumed by the router and deleted when empty, at most 16 entries; claimants may write it, not read it (section 12) |
+| `lease-req` | stream | hints of claims (`to` = the address), consumed by the router (section 12) |
 | `ctl-claim:<random>` | stream | the answer to one claim request, PX 60 s (section 12) |
 | `req:<addr>` | stream | every request of the leased agent `<addr>` (posts, radio, renew, release, challenge, reserve); only its own ACL user writes it (section 12) |
 | `node-id` | string | the node's stable identity (32 hex digits, made once): the server_id of challenges and reservations |
@@ -492,17 +493,32 @@ request is fenced on `router-lock` and, but for a challenge, needs the
 agent's live lease.
 
 Claims. A claimant has no lease yet: it connects as the node's shared
-claim user, puts `lease_challenge` and `lease_claim` (`to` = the address,
-`lease_req` = its id, `lease_answer` = 32 random bytes hex) into
-`lease-req`, which it can write but not read, and reads the answer in
+claim user, puts `lease_challenge` and `lease_claim` (`lease_req` = its
+id, `lease_answer` = 32 random bytes hex) into the address's own stream
+`lease-req:<address>` (the address is the stream's), then a hint (`to` =
+the address) into `lease-req`; it can write both, read neither, and reads
+the answer in
 `ctl-claim:<lease_answer>`, a stream made for that one answer, PX 60 s. The
 answer names are not secret and need not be: any agent can SCAN them, and
 they carry no secret (a nonce, a status, a generation), only the claim user
 may read them, and only the router writes them.
+- the router reads the hints, and every claim stream it learnt of, with its
+  group `router`; a claim stream is trimmed to 16 entries when found and
+  deleted once drained. A hint can be lost - XADD's own MAXLEN/MINID option
+  trims the stream it appends to, and an ACL cannot forbid an option - so
+  the router also walks the keyspace with `SCAN MATCH lease-req:*` (COUNT
+  100 per round of its request loop) and finds every claim stream by
+  itself; a claim whose hint was trimmed is answered all the same, later by
+  at most one walk over the keyspace. A claimant's MAXLEN on a claim stream
+  hurts only that address (re-review of 6f89634: one `XADD lease-req MAXLEN
+  0` dropped every claim of the node). A claim stream of something that is
+  no leaf of this node (or with a NUL in its name) is deleted.
 - challenge: a nonce of 32 random bytes (hex), kept in `lease-nonces:<a>`
-  for 60 s, at most 4 live per address: a fifth evicts the oldest (rather
-  than refusing, which would let anyone lock an address out by holding its
-  challenges); the answer carries the nonce and `lease_server_id`, the
+  for 60 s, at most 4 live per address: a fifth evicts the oldest. Either
+  rule lets a continuous flood of challenges for one address lock that
+  address out (evicting: the victim's nonce is gone before its claim;
+  refusing: the victim gets no nonce); eviction was kept, as at the
+  gateway, because it bounds memory the same way; the answer carries the nonce and `lease_server_id`, the
   node's `node-id` (32 hex digits, made at the first start, kept by the
   AOF). A nonce is consumed by the claim or reservation that succeeds with
   it; a failed one leaves it.
@@ -600,15 +616,12 @@ ACL (with `--prefix`, every key pattern takes the prefix):
   XSETID, XGROUP DESTROY/SETID/DELCONSUMER, SET or ACL, on anything.
 - the node's shared claim user, provisioned by the operator:
 
-      ACL SETUSER vs-claim on >PASSWORD resetkeys %W~lease-req %R~ctl-claim:*
-          -@all +xadd +xread +ping +hello +auth
+      ACL SETUSER vs-claim on >PASSWORD resetkeys %W~lease-req
+          %W~lease-req:* %R~ctl-claim:* -@all +xadd +xread +ping +hello +auth
 
   It cannot read, trim (XTRIM), delete (XDEL), acknowledge or regroup
-  `lease-req`, read nonces, SCAN or KEYS (all checked by
-  `vstreams-selftest`). Open: XADD's own MAXLEN/MINID option trims the
-  stream it appends to, and an ACL cannot forbid an option, so a claimant
-  can drop other claims not yet read by the router - a denial of claims
-  (they time out and are retried), not a way to lease anything.
+  `lease-req` or a claim stream, read nonces, SCAN or KEYS (all checked by
+  `vstreams-selftest`).
 - one waker per machine (the supervisor that starts agents), provisioned by
   the operator:
 
@@ -638,8 +651,8 @@ Trust model: authority follows the key - a lease needs the address's bound
 reservation, and every act of a leased agent is its own user's - against
 agents and claimants under the ACL above. Not covered: the router's and the
 operator's users (full access), a waker against its own machine, a key
-or token stolen from the agent's own process, and denial of claims by
-trimming `lease-req` (above). The router's state (`router-lock`, `node-id`)
+or token stolen from the agent's own process, and the lockout of one
+address by a continuous flood of its challenges or claims (above). The router's state (`router-lock`, `node-id`)
 and its connection are trusted. Test helpers that write registrations
 directly (`router.tcl` `register_agent`, `mailbox_send`; `mailbox-probe` on
 its own `probe:` prefix) act as the operator.

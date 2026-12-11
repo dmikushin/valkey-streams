@@ -103,7 +103,8 @@ int main(int argc, char **argv) {
                   "contract reserve_vector: the signer's key and the signature");
         }
         // The node's shared claim user, with the documented rule.
-        c.call("ACL", "SETUSER", "vs-claim-selftest", "reset", "on", ">claim-pw", "%W~lease-req", "%R~ctl-claim:*",
+        c.call("ACL", "SETUSER", "vs-claim-selftest", "reset", "on", ">claim-pw", "%W~lease-req", "%W~lease-req:*",
+               "%R~ctl-claim:*",
                "-@all", "+xadd", "+xread", "+ping", "+hello", "+auth");
         vstreams::Options as_claimant = o;
         as_claimant.user = "vs-claim-selftest";
@@ -274,9 +275,10 @@ int main(int argc, char **argv) {
         {
             auto raw = [&](const char *kind, const vstreams::Fields &f) {
                 const std::string req = vstreams::random_hex(16), answer = vstreams::random_hex(32);
-                vstreams::Fields all{{"kind", kind}, {"to", "self/d"}, {"lease_req", req}, {"lease_answer", answer}};
+                vstreams::Fields all{{"kind", kind}, {"lease_req", req}, {"lease_answer", answer}};
                 all.insert(all.end(), f.begin(), f.end());
-                return vstreams::ask(claims, "lease-req", "ctl-claim:" + answer, all, "lease_req", req, 10s, "0-0");
+                return vstreams::ask(claims, "lease-req:self/d", "ctl-claim:" + answer, all, "lease_req", req, 10s, "0-0",
+                                     vstreams::Args("XADD", "lease-req", "*", "to", "self/d"));
             };
             const std::string token = vstreams::random_hex(32);
             auto claim_fields = [&](const std::string &nonce, const Key &k) {
@@ -376,20 +378,52 @@ int main(int argc, char **argv) {
                 check(answered == cases, "a fuzzed claim is always answered (refused, or valid)");
                 // self/d's registration back as the wake test expects it
                 if (auto back = directory.claim(identity, kd.public_hex(), kd.signer()).lease) directory.release(c, *back);
-                // the fields that route the request: no answer, dead-lettered
-                for (const char *name : {"to", "lease_req", "lease_answer", "kind"})
+                // the fields that route the request: no answer, dead-lettered;
+                // hints and claim streams of what is no leaf of this node
+                for (const char *name : {"lease_req", "lease_answer", "kind"})
                     for (const auto &v : values) {
-                        vstreams::Args a("XADD", "lease-req", "*");
+                        vstreams::Args a("XADD", "lease-req:self/d", "*");
                         for (const auto &p : base) a.add(p.first).add(p.second);
-                        for (const char *k : {"kind", "to", "lease_req", "lease_answer"})
-                            if (std::string(k) != name) a.add(k).add(std::string(k) == "kind" ? "lease_claim" : k == std::string("to") ? "self/d" : "z" + run);
+                        for (const char *k : {"kind", "lease_req", "lease_answer"})
+                            if (std::string(k) != name) a.add(k).add(std::string(k) == "kind" ? "lease_claim" : "z" + run);
                         if (v) a.add(name).add(*v);
                         claims.call(a);
+                        claims.call("XADD", "lease-req", "*", "to", "self/d");
                     }
+                for (const auto &v : values) {
+                    if (v) claims.call("XADD", "lease-req", "*", "to", *v);
+                    if (v) claims.call("XADD", "lease-req:" + *v, "*", "kind", "lease_challenge", "lease_req", "z", "lease_answer",
+                                       std::string(64, 'a'));
+                }
+                claims.call("XADD", "lease-req", "*", "nothing", "here");
+                claims.call("XADD", "lease-req:other/node/x", "*", "kind", "lease_challenge");
                 check(raw("lease_challenge", {}).get("lease_status") == "ok", "and the router still answers after them");
             }
             // the claim user: write lease-req, read its own answer, nothing else
+            // review of 6f89634, finding 4: a claimant's XADD MAXLEN trims only
+            // what it writes to; another address's claim is still answered.
+            // Here the victim's hint is lost (as if trimmed), the trim of the
+            // hints and of another claim stream follows, and the router finds
+            // the victim's claim stream by itself.
+            {
+                const std::string req = vstreams::random_hex(16), answer = vstreams::random_hex(32);
+                claims.call("XADD", "lease-req:self/d", "*", "kind", "lease_challenge", "lease_req", req, "lease_answer",
+                            answer);
+                claims.call("XADD", "lease-req", "MAXLEN", "0", "*", "to", "self/x");
+                claims.call("XADD", "lease-req:self/x", "MAXLEN", "0", "*", "kind", "lease_challenge");
+                vstreams::Message got;
+                for (int i = 0; i < 150 && got.get("lease_req") != req; i++) {
+                    vstreams::Reply r = claims.call("XREAD", "BLOCK", 100, "STREAMS", "ctl-claim:" + answer, "0-0");
+                    if (!r.is_nil() && r.size())
+                        for (auto &m : vstreams::parse_entries(r[0][1])) got = m;
+                }
+                check(got.get("lease_status") == "ok" && got.get("lease_nonce").size() == 64,
+                      "a claim whose hint was trimmed away is still answered (claim streams per address)");
+                check(c.call("XLEN", "lease-req:self/d").integer() == 0, "and its stream is drained");
+            }
             check(nperm(claims, vstreams::Args("XRANGE", "lease-req", "-", "+")) &&
+                      nperm(claims, vstreams::Args("XRANGE", "lease-req:self/d", "-", "+")) &&
+                      nperm(claims, vstreams::Args("XTRIM", "lease-req:self/d", "MAXLEN", "0")) &&
                       nperm(claims, vstreams::Args("XREADGROUP", "GROUP", "router", "x", "STREAMS", "lease-req", ">")) &&
                       nperm(claims, vstreams::Args("XDEL", "lease-req", "1-1")) &&
                       nperm(claims, vstreams::Args("XACK", "lease-req", "router", "1-1")) &&
@@ -773,6 +807,7 @@ int main(int argc, char **argv) {
               "nor delete, trim or destroy its own");
         // finding 4: lease-req (above, as the claim user), and agents have no access at all
         check(nperm(*ca, vstreams::Args("XADD", "lease-req", "*", "a", "b")) &&
+                  nperm(*ca, vstreams::Args("XADD", "lease-req:self/sb", "*", "a", "b")) &&
                   nperm(*ca, vstreams::Args("XRANGE", "lease-req", "-", "+")),
               "an agent's user has no access to lease-req");
         // finding: wakes
