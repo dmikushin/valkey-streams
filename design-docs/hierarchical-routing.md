@@ -585,7 +585,17 @@ status codes:
   has no lease history at all - no `lease:`,
   `lease-gen:`, `sub:`, `agent-meta:`, `agent-key:` or reservation, keyed or
   not, else 403 (its agent would be locked out) - unless it is this same
-  reservation again (200). A reserved address can be leased by the reserved
+  reservation again (200, before and after the child's first lease; it
+  changes nothing, not even the expiry). A reservation waits for its
+  child's first lease at most `--reservation-ttl` (default 24 h, the
+  contract's): `agent-key:` and `agent-reserved-by:` are written with that
+  expiry, so an unclaimed reservation counts as absent afterwards - the
+  address is free again and the commissioner may reserve again, and it no
+  longer counts under the cap. The child's first lease consumes it: the
+  key and the commissioner become the address's own record and no longer
+  expire. Signature before nonce: the claim and the reservation verify the
+  proof first, and remove the nonce only in the transaction of their
+  success. A reserved address can be leased by the reserved
   key only, naming the reserving commissioner - nobody can squat a child's
   address before its first lease (review finding 7) - and needs no
   endorsement: there is none any more. A never-used address reserved by

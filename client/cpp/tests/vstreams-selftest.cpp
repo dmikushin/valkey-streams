@@ -560,9 +560,22 @@ int main(int argc, char **argv) {
               "a lease naming another commissioner than the recorded one is refused");
         check(refused_status({"self/m2", "s2", "i2", "host-m", "/w2", "M2", 12, std::nullopt}, k2, k2.signer()) == 403,
               "a lease of a reserved address naming no commissioner is refused (no consent)");
+        {
+            const long long day = 24LL * 3600 * 1000;
+            const long long kt = c.call("PTTL", "agent-key:self/m2").integer(),
+                            rt = c.call("PTTL", "agent-reserved-by:self/m2").integer();
+            check(kt > day - 600000 && kt <= day && rt > day - 600000 && rt <= day,
+                  "an unclaimed reservation waits at most 24 h (key binding and commissioner together)");
+        }
         auto m2 = directory.claim({"self/m2", "s2", "i2", "host-m", "/w2", "M2", 12, std::string("self/m1")},
                                   k2.public_hex(), k2.signer()).lease;
         check(m2.has_value(), "the child leases with its reserved key, naming its commissioner, no endorsement");
+        check(c.call("PTTL", "agent-key:self/m2").integer() == -1 &&
+                  c.call("PTTL", "agent-reserved-by:self/m2").integer() == -1,
+              "the child's first lease consumes the reservation: its binding no longer expires");
+        check(reserve_status(*m1c, *m1, "self/m2", k2, k1.signer()) == 0 &&
+                  c.call("PTTL", "agent-key:self/m2").integer() == -1,
+              "the same reservation again after the first lease changes nothing (still 200)");
         // a reservation adopts nobody: reserving a fresh root agent's address
         // for its (public) key does not make it a child - its lease names no
         // commissioner and is refused, it never runs under the reserver
@@ -589,6 +602,13 @@ int main(int argc, char **argv) {
                 reserved += last == 0;
             }
             check(reserved == 14 && last == 403, "a commissioner's unclaimed reservations are capped at 16");
+            // an expired reservation counts as absent: the address is free,
+            // and it no longer counts against the cap
+            c.call("PEXPIRE", "agent-key:self/cap0", 1);
+            c.call("PEXPIRE", "agent-reserved-by:self/cap0", 1);
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            check(reserve_status(*m1c, *m1, "self/cap0", Key::generate(), k1.signer()) == 0,
+                  "an expired reservation frees its address for a new one (and its place under the cap)");
         }
         if (!m2) throw std::runtime_error("no lease for self/m2");
         auto m2c = connect_as(*m2);

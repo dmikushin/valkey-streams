@@ -52,6 +52,8 @@ start_server {tags {"cpp-examples external:skip"} overrides {appendonly yes appe
         if {$failed} {
             fail "vstreams-selftest failed:\n$out\nrouter log:\n[exec cat $log]"
         }
+        # print the checks so that a log shows each one
+        puts $out
         assert_match "*done" [string trim $out]
     }
 }

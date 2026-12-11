@@ -52,6 +52,9 @@ static long long opt_expire_margin = 3600 * 1000;    /* link entries expire at r
 static long long opt_alert_age = 3600 * 1000;        /* alert when the oldest link entry is older */
 static int opt_mem_alert_pct = 80;                   /* alert when used_memory reaches this % of maxmemory */
 static long long opt_radio_tombstone = 30LL * 24 * 3600 * 1000; /* inactive subscriptions are kept this long */
+/* A reservation not claimed by its child's first lease within this time
+ * expires: the address is free again (contract, agreed with the gateway). */
+static long long opt_reservation_ttl = 24LL * 3600 * 1000;
 /* Operator users the node needs (the shared claim user, the machines'
  * wakers): ACL state is not in the AOF, so they come from the server's
  * aclfile; the router refuses to start without them. */
@@ -1743,7 +1746,7 @@ static int lease_request(valkeyContext *c, const char *stream, const entry_t *e,
     size_t nonces_len = 0;
     char nonce_new[65] = "", genbuf[32] = "", holder[3][256];
     records_t nrecs = {0, LN_NFIELD, NULL}, resvs = {0, 1, NULL};
-    int resvs_changed = 0;
+    int resvs_changed = 0, reserve_same = 0;
     valkeyReply *own = NULL;
     int rc = -1, nonce_ok = 0;
     unsigned long long next_gen = 1;
@@ -1867,6 +1870,7 @@ static int lease_request(valkeyContext *c, const char *stream, const entry_t *e,
          * must have no lease history at all (a bound key, or a keyless
          * registration from before keys, would be locked out). */
         const int same = bound && !strcmp(bound, pub) && reserved_by && !strcmp(reserved_by, addr);
+        reserve_same = same;
         if (!a.status && !same) {
             const char *kinds[] = {"lease:", "lease-gen:", "sub:", "agent-meta:", "agent-key:", "agent-reserved-by:"};
             argv_t ex = {0};
@@ -2015,6 +2019,13 @@ static int lease_request(valkeyContext *c, const char *stream, const entry_t *e,
         if (!bound) {
             valkeyAppendCommand(c, "SET %s %s", akey, entry_text(e, "lease_key"));
             queued++;
+        } else if (reserved_by) {
+            /* The child's first lease consumes its reservation: the key and
+             * the commissioner it recorded are the address's own from now
+             * on, and no longer expire. */
+            valkeyAppendCommand(c, "SET %s %s", akey, bound); /* SET without PX: no expiry (PERSIST is not in this server) */
+            valkeyAppendCommand(c, "SET %s %s", resv, reserved_by);
+            queued += 2;
         }
         valkeyAppendCommand(c, "SET %s %s", gen, genbuf);
         valkeyAppendCommand(c, "SET %s %s NX PX %lld", lease, hash, ttl);
@@ -2032,9 +2043,13 @@ static int lease_request(valkeyContext *c, const char *stream, const entry_t *e,
         valkeyAppendCommand(c, "PEXPIRE %s %lld", sub, retention);
         valkeyAppendCommand(c, "PEXPIRE %s %lld", meta, retention);
         queued += 3;
-    } else if (ok && kind == K_LEASE_RESERVE) {
-        valkeyAppendCommand(c, "SET %s %s", akey, entry_text(e, "lease_key"));
-        valkeyAppendCommand(c, "SET %s %s", resv, addr);
+    } else if (ok && kind == K_LEASE_RESERVE && !reserve_same) {
+        /* A reservation waits for its child's first lease, at most
+         * --reservation-ttl: the key binding and the commissioner record
+         * expire together, and the address is free again. The same
+         * reservation again changes nothing (its time is not extended). */
+        valkeyAppendCommand(c, "SET %s %s PX %lld", akey, entry_text(e, "lease_key"), opt_reservation_ttl);
+        valkeyAppendCommand(c, "SET %s %s PX %lld", resv, addr, opt_reservation_ttl);
         queued += 2;
         if (resvs_changed) {
             size_t rl;
@@ -4019,7 +4034,7 @@ static void usage(void) {
             "         [--upstream-user U] [--upstream-pass-file F]\n"
             "         [--prefix P] [--max-hops N] [--dedup-ttl MS] [--block MS] [--lock-ttl MS]\n"
             "         [--link-max-len N] [--sweep-interval MS] [--retention MS] [--expire-margin MS]\n"
-            "         [--alert-age MS] [--mem-alert-pct N] [--radio-tombstone MS]\n"
+            "         [--alert-age MS] [--mem-alert-pct N] [--radio-tombstone MS] [--reservation-ttl MS]\n"
             "         [--claim-user USER] [--waker-user USER ...]\n"
             "NAME is the server's locator (root, root/site, ...). Without an upstream the server is a\n"
             "root: messages for addresses outside its subtree are dead-lettered and bounced.\n");
@@ -4054,6 +4069,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--alert-age")) opt_alert_age = atoll(v);
         else if (!strcmp(a, "--mem-alert-pct")) opt_mem_alert_pct = atoi(v);
         else if (!strcmp(a, "--radio-tombstone")) opt_radio_tombstone = atoll(v);
+        else if (!strcmp(a, "--reservation-ttl")) opt_reservation_ttl = atoll(v);
         else if ((!strcmp(a, "--claim-user") || !strcmp(a, "--waker-user")) && nrequired_users < MAX_REQUIRED_USERS)
             required_users[nrequired_users++] = v;
         else usage();
