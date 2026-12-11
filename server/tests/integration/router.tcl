@@ -29,10 +29,10 @@ proc router_stop {router {sig TERM}} {
     }
 }
 
-# The client send protocol of the design, on the server at `level`: a local
-# leaf with a registration goes straight into its mailbox (plus a wake entry
-# when unleased), anything else into the router's inbox; the idempotency key
-# is per recipient and lives one hour. (The client library keys it by a
+# Delivery as the operator does it, on the server at `level` (agents post
+# through the router, section 12): a local leaf with a registration goes
+# straight into its mailbox, anything else into the router's inbox; the
+# idempotency key is per recipient and lives one hour. (The client library keys it by a
 # 16-byte digest of to and mid, see mailbox-probe.c; the server does not care
 # which form a client uses, so the test keeps the readable one.)
 proc mailbox_send {level mid to from body} {
@@ -52,7 +52,6 @@ proc mailbox_send {level mid to from body} {
         r $level set dedup:$to:$mid 1 nx px 3600000
         if {$local} {
             r $level xadd mbox:$to * mid $mid to $to from $from body $body
-            if {!$leased} { r $level xadd wake * addr $to reason_mid $mid }
         } else {
             r $level xadd inbox * mid $mid to $to from $from body $body
         }
@@ -184,7 +183,6 @@ start_server [list overrides $aof_overrides] {
     test {Router: a message for a local subscriber stays local} {
         assert_equal sent [mailbox_send 0 l1 r/d/alice r/d/alice hello]
         assert_equal 1 [count_mids 0 mbox:r/d/alice l1]
-        assert_equal 1 [r xlen wake]
         after 300
         assert_equal 0 [r xlen inbox]
         assert_equal 0 [r xlen outbox]
@@ -504,18 +502,22 @@ start_server [list overrides $aof_overrides] {
     }
 
     test {Sweep: an unleased mailbox with unread entries is woken again on every sweep} {
-        r del wake
+        # into the wake stream of the machine the agent runs on ("host")
+        register_agent 0 r/d/alice ""
+        r del wake:host
         r xadd mbox:r/d/alice * mid w1 to r/d/alice from r/bob body x
         wait_for_condition 50 100 {
-            [count_field 0 wake sweep reason] >= 2
+            [count_field 0 wake:host sweep reason] >= 2
         } else {
             fail "no repeated sweep wake"
         }
+        set wl [r xrange wake:host - +]
+        assert_equal r/d/alice [dict get [lindex [lindex $wl end] 1] addr]
         r set lease:r/d/alice agent px 60000
         after 500
-        set last [lindex [lindex [r xrevrange wake + - count 1] 0] 0]
+        set last [lindex [lindex [r xrevrange wake:host + - count 1] 0] 0]
         after 1000
-        assert_equal {} [r xrange wake ($last +]
+        assert_equal {} [r xrange wake:host ($last +]
         r del lease:r/d/alice
     }
 

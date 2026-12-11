@@ -426,8 +426,8 @@ int main(int argc, char **argv) {
 
         // ---- agent mail: reservations, post / receive / ack, wakes ----
         c.call("DEL", "lease:self/m1", "sub:self/m1", "agent-meta:self/m1", "lease-gen:self/m1", "lease:self/m2",
-               "sub:self/m2", "agent-meta:self/m2", "lease-gen:self/m2", "mbox:self/m1", "mbox:self/m2", "wake",
-               "wake-outcome");
+               "sub:self/m2", "agent-meta:self/m2", "lease-gen:self/m2", "mbox:self/m1", "mbox:self/m2", "wake:host-m",
+               "wake:host-d", "wake-outcome:host-m", "wake-outcome:host-d");
         const Key k1 = Key::generate(), k2 = Key::generate(), stranger = Key::generate();
         // m1 started by hand (trust on first use); it reserves self/m2 for the
         // key of the child it spawns
@@ -512,16 +512,19 @@ int main(int argc, char **argv) {
             if (l.identity.address == "self/m2") m2_under_m1 = l.identity.commissioner == std::string("self/m1");
         check(m2_under_m1, "and runs under the commissioner that reserved it");
         vstreams::agent_mail::Mail mail1(*m1c, "self"), mail2(*m2c, "self");
-        // the per-machine waker, with the documented rule
-        c.call("ACL", "SETUSER", "vs-waker-host-m", "reset", "on", ">waker-pw", "~wake", "%W~wake-outcome",
-               "%R~agent-meta:*", "%R~agent-key:*", "%R~lease:*", "-@all", "+auth", "+hello", "+ping", "+get",
-               "+exists", "+multi", "+exec", "+xadd", "+xrange", "+xreadgroup", "+xack", "+xpending", "+xautoclaim",
-               "+xgroup|create");
-        vstreams::Options as_waker = o;
-        as_waker.user = "vs-waker-host-m";
-        as_waker.password = "waker-pw";
-        vstreams::Connection wc(as_waker);
-        vstreams::agent_mail::Mail waker(wc, "self");
+        // one waker per machine, with the documented rule
+        auto waker_options = [&](const std::string &machine) {
+            c.call("ACL", "SETUSER", "vs-waker-" + machine, "reset", "on", ">waker-pw", "~wake:" + machine,
+                   "%W~wake-outcome:" + machine, "%R~agent-meta:*", "%R~agent-key:*", "%R~lease:*", "-@all", "+auth",
+                   "+hello", "+ping", "+get", "+exists", "+multi", "+exec", "+xadd", "+xrange", "+xreadgroup", "+xack",
+                   "+xpending", "+xautoclaim", "+xgroup|create");
+            vstreams::Options w = o;
+            w.user = "vs-waker-" + machine;
+            w.password = "waker-pw";
+            return w;
+        };
+        vstreams::Connection wc(waker_options("host-m")), wdc(waker_options("host-d")), woc(waker_options("other-host"));
+        vstreams::agent_mail::Mail waker(wc, "self"), waker_d(wdc, "self"), waker_o(woc, "self");
         auto none_yet = waker.wakes("host-m", 0ms); // creates the machine's group
         check(none_yet.empty(), "no wakes yet");
         const vstreams::agent_mail::Envelope hello{"mm-" + run, "self/m2", "text", R"({"text":"hi"})", "greeting", "t0", "", ""};
@@ -611,15 +614,33 @@ int main(int argc, char **argv) {
               "a new holder receives what the previous one did not acknowledge");
         // wakes: mail for a stopped agent started by hand (self/d, on host-d)
         directory.release(*m2bc, *m2b);
-        auto hostd = waker.wakes("host-d", 0ms); // creates that machine's group
+        auto hostd = waker_d.wakes("host-d", 0ms); // creates that machine's group
         auto a3 = mail1.post(*m1, {"mw-" + run, "self/d", "text", "{}", "", "", "", ""});
         check(!a3.live && hostd.empty(), "recipient stopped");
-        auto w = waker.wakes("host-d", 1000ms);
+        auto w = waker_d.wakes("host-d", 1000ms);
         check(w.size() == 1 && w[0].address == "self/d" && w[0].session_id == "session-d" && w[0].cwd == "/work/d" &&
                   w[0].reason_msg_id == "mw-" + run,
               "the machine's waker gets a wake with session, cwd and reason");
-        check(waker.wakes("other-host", 0ms).empty(), "another machine does not");
-        waker.wake_ack("host-d", w.at(0).wake_id, true, "started pid 99");
+        check(waker_o.wakes("other-host", 0ms).empty() && c.call("XLEN", "wake:host-m").integer() == 0,
+              "another machine does not, and the wake is only in that machine's stream");
+        // review of 6f89634, finding 2: a waker of another machine can
+        // neither read, acknowledge, forge nor answer host-d's wakes
+        check(nperm(wc, vstreams::Args("XREADGROUP", "GROUP", "waker", "x", "STREAMS", "wake:host-d", "0")) &&
+                  nperm(wc, vstreams::Args("XACK", "wake:host-d", "waker", w.at(0).wake_id)) &&
+                  nperm(wc, vstreams::Args("XAUTOCLAIM", "wake:host-d", "waker", "x", "0", "0")) &&
+                  nperm(wc, vstreams::Args("XRANGE", "wake:host-d", "-", "+")) &&
+                  nperm(wc, vstreams::Args("XGROUP", "CREATE", "wake:host-d", "spy", "0")) &&
+                  nperm(wc, vstreams::Args("XADD", "wake:host-d", "*", "addr", "self/d")) &&
+                  nperm(wc, vstreams::Args("XADD", "wake-outcome:host-d", "*", "a", "b")),
+              "a waker of another machine can neither read, acknowledge, forge nor answer this machine's wakes");
+        bool foreign_ack = false;
+        try {
+            waker.wake_ack("host-d", w.at(0).wake_id, true, "not mine");
+        } catch (const vstreams::Error &) {
+            foreign_ack = true;
+        }
+        check(foreign_ack, "nor through the library");
+        waker_d.wake_ack("host-d", w.at(0).wake_id, true, "started pid 99");
         // mail for a stopped child wakes up its commissioner chain: m2's is
         // m1, which is live, so nobody
         mail1.post(*m1, {"mw2-" + run, "self/m2", "text", "{}", "", "", "", ""});
@@ -681,14 +702,14 @@ int main(int argc, char **argv) {
         if (k0l) directory.release(c, *k0l);
         bool unknown_wake = false;
         try {
-            waker.wake_ack("host-d", w.at(0).wake_id, true, "again");
+            waker_d.wake_ack("host-d", w.at(0).wake_id, true, "again");
         } catch (const vstreams::Rejected &) {
             unknown_wake = true;
         }
         check(unknown_wake, "acknowledging a wake twice (or an unknown one) is rejected");
         check(waker.wakes("host-m", 0ms).empty(), "an acknowledged wake is not given again");
-        auto outcome = c.call("XRANGE", "wake-outcome", "-", "+");
-        check(outcome.size() == 2, "the outcomes are recorded");
+        check(c.call("XLEN", "wake-outcome:host-d").integer() == 1 && c.call("XLEN", "wake-outcome:host-m").integer() == 1,
+              "the outcomes are recorded, each in its machine's stream");
 
         // ---- the review's findings, as two agents of one node (their own users) ----
         c.call("DEL", "mbox:self/sa", "mbox:self/sb", "radio-subs:self/chan");
@@ -755,10 +776,10 @@ int main(int argc, char **argv) {
                   nperm(*ca, vstreams::Args("XRANGE", "lease-req", "-", "+")),
               "an agent's user has no access to lease-req");
         // finding: wakes
-        check(nperm(*ca, vstreams::Args("XADD", "wake", "*", "addr", "self/m2")) &&
-                  nperm(*ca, vstreams::Args("XACK", "wake", "machine:host-m", "1-1")) &&
-                  nperm(*ca, vstreams::Args("XGROUP", "DESTROY", "wake", "machine:host-m")) &&
-                  nperm(*ca, vstreams::Args("XADD", "wake-outcome", "*", "a", "b")),
+        check(nperm(*ca, vstreams::Args("XADD", "wake:host-m", "*", "addr", "self/m2")) &&
+                  nperm(*ca, vstreams::Args("XACK", "wake:host-m", "waker", "1-1")) &&
+                  nperm(*ca, vstreams::Args("XGROUP", "DESTROY", "wake:host-m", "waker")) &&
+                  nperm(*ca, vstreams::Args("XADD", "wake-outcome:host-m", "*", "a", "b")),
               "an agent can neither forge nor suppress wakes");
         // finding: verdicts and router answers
         check(nperm(*ca, vstreams::Args("XADD", "inbox", "*", "kind", "control_verdict", "to", "self/sb")) &&
@@ -814,11 +835,11 @@ int main(int argc, char **argv) {
             directory.release(a2c, *la);
         }
         c.call("DEL", "mbox:self/sa", "mbox:self/sb", "radio-subs:self/chan", "radio-on:self/chan");
-        c.call("ACL", "DELUSER", "vs-waker-host-m");
+        c.call("ACL", "DELUSER", "vs-waker-host-m", "vs-waker-host-d", "vs-waker-other-host");
 
         c.call("DEL", "lease:self/m1", "sub:self/m1", "agent-meta:self/m1", "lease-gen:self/m1", "lease:self/m2",
-               "sub:self/m2", "agent-meta:self/m2", "lease-gen:self/m2", "mbox:self/m1", "mbox:self/m2", "wake",
-               "wake-outcome", "ctl:self/m1");
+               "sub:self/m2", "agent-meta:self/m2", "lease-gen:self/m2", "mbox:self/m1", "mbox:self/m2", "wake:host-m",
+               "wake:host-d", "wake-outcome:host-m", "wake-outcome:host-d", "ctl:self/m1");
         c.call("DEL", "agent-meta:self/r0", "agent-meta:self/c1", "agent-meta:self/g2", "sub:self/r0", "sub:self/c1",
                "sub:self/g2", "lease-gen:self/r0", "lease-gen:self/c1", "lease-gen:self/g2", "mbox:self/g2");
         // A command timeout ends a reply that does not come: the blocked read

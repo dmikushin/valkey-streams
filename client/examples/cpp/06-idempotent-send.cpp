@@ -15,7 +15,7 @@ using namespace std::chrono_literals;
 int main(int argc, char **argv) {
     return example::run([&] {
         vstreams::Connection c(example::options(argc, argv));
-        c.call("DEL", "mbox:example/alice", "mbox:example/bob", "wake");
+        c.call("DEL", "mbox:example/alice", "mbox:example/bob", "wake:example-host");
         // Registered for an hour, and nobody holds them afterwards.
         vstreams::agent_mail::Directory dir(c, "example", 10s, 1h);
         for (const char *agent : {"example/alice", "example/bob"}) dir.release(c, example::lease(dir, agent, agent));
@@ -38,8 +38,9 @@ int main(int argc, char **argv) {
         std::cout << "msg-1 also sent to example/bob\n";
 
         // Nobody holds alice's lease: the send also queued a wake entry.
-        example::check(c.call("XLEN", "wake").integer() == 2, "both unleased recipients were woken");
-        std::cout << "wake queue: " << c.call("XLEN", "wake").integer() << " entries\n";
+        // (into the wake queue of the machine they run on)
+        example::check(c.call("XLEN", "wake:example-host").integer() == 2, "both unleased recipients were woken");
+        std::cout << "wake queue: " << c.call("XLEN", "wake:example-host").integer() << " entries\n";
 
         // Not a leaf of this server: handed to the router.
         example::check(sender.send("elsewhere/dave", msg2, "far away").stream == "inbox",
@@ -57,6 +58,6 @@ int main(int argc, char **argv) {
         example::check(refused, "a reused mid with another content is refused");
 
         dir.release(c, carol);
-        c.call("DEL", "mbox:example/alice", "mbox:example/bob", "wake");
+        c.call("DEL", "mbox:example/alice", "mbox:example/bob", "wake:example-host");
     });
 }

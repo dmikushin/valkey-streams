@@ -150,8 +150,9 @@ Mailbox Mailbox::of(Connection &c, std::string_view address, std::string group, 
     return Mailbox(c, join_key(prefix, "mbox:", address), std::move(group), std::move(consumer));
 }
 
-Mailbox Mailbox::wake_queue(Connection &c, std::string group, std::string consumer, std::string_view prefix) {
-    return Mailbox(c, join_key(prefix, "wake"), std::move(group), std::move(consumer));
+Mailbox Mailbox::wake_queue(Connection &c, std::string_view machine, std::string consumer, std::string_view prefix) {
+    if (machine.empty()) throw std::invalid_argument("a wake queue needs a machine");
+    return Mailbox(c, join_key(prefix, "wake:", machine), "waker", std::move(consumer));
 }
 
 void Mailbox::join(std::string_view from_id) {

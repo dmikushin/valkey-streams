@@ -2251,6 +2251,70 @@ static void *link_main(void *arg) {
     return NULL;
 }
 
+/* ---- wakes: one stream per machine ---- */
+
+/* Who is woken for mail to the unleased leaf `addr`: the first agent up its
+ * (effective) commissioner chain that has none - the one a waker can start -
+ * on that agent's machine (agent-meta line 3). Not when the chain runs
+ * through an address this node does not know or in a cycle, or when that
+ * agent holds its lease. 1 with *stream = wake:<machine> and *target
+ * (malloc'd), 0 nobody, -1 I/O error. Reads only; call outside a MULTI. */
+static int wake_resolve(valkeyContext *c, const char *addr, char **stream, char **target) {
+    *stream = *target = NULL;
+    char *up = memdup0(addr, strlen(addr)), *seen[64];
+    int nseen = 0, rc = 0;
+    for (;;) {
+        for (int i = 0; i < nseen; i++)
+            if (!strcmp(seen[i], up)) goto done; /* a cycle wakes nobody */
+        if (nseen == 64) goto done;
+        seen[nseen++] = memdup0(up, strlen(up));
+        char *meta = key("agent-meta:", up), *akey = key("agent-key:", up);
+        valkeyReply *m = valkeyCommand(c, "GET %s", meta), *k = m ? valkeyCommand(c, "EXISTS %s", akey) : NULL;
+        free(meta);
+        free(akey);
+        if (!m || !k) {
+            if (m) freeReplyObject(m);
+            rc = -1;
+            goto done;
+        }
+        char *next = NULL;
+        int registered = meta_commissioner(m, k, &next);
+        freeReplyObject(k);
+        if (!registered) { /* a commissioner this node does not know wakes nobody */
+            freeReplyObject(m);
+            goto done;
+        }
+        if (next) {
+            freeReplyObject(m);
+            free(up);
+            up = next;
+            continue;
+        }
+        char machine[256];
+        meta_line(m, 2, machine, sizeof(machine));
+        freeReplyObject(m);
+        char *lease = key("lease:", up);
+        valkeyReply *l = valkeyCommand(c, "EXISTS %s", lease);
+        free(lease);
+        if (!l) {
+            rc = -1;
+            goto done;
+        }
+        int live = l->type == VALKEY_REPLY_INTEGER && l->integer == 1;
+        freeReplyObject(l);
+        if (live || !*machine) goto done; /* a live root is not woken */
+        *stream = key("wake:", machine);
+        *target = up;
+        up = NULL;
+        rc = 1;
+        goto done;
+    }
+done:
+    for (int i = 0; i < nseen; i++) free(seen[i]);
+    free(up);
+    return rc;
+}
+
 /* ---- inbox: route every message this server does not deliver directly ---- */
 
 /* Returns 1 routed, 0 not done (retry), -1 connection lost, -2 router-lock lost. */
@@ -2314,7 +2378,7 @@ static int route_entry(valkeyContext *c, const entry_t *e) {
     }
 
     char *inbox = key("inbox", NULL), *dead = key("dead", NULL), *outbox = key("outbox", NULL);
-    char *lock = key("router-lock", NULL), *wake = key("wake", NULL);
+    char *lock = key("router-lock", NULL);
     char *sub = key("sub:", to ? to : ""), *lease = key("lease:", to ? to : ""), *mbox = key("mbox:", to ? to : "");
     char *childk = key("child:", child ? child : ""), *down = key("down:", child ? child : "");
     char *rsubs = key("radio-subs:", to ? to : ""), *rmine = key("radio-mine:", to ? to : ""), *ctl = key("ctl:", to ? to : "");
@@ -2422,14 +2486,26 @@ static int route_entry(valkeyContext *c, const entry_t *e) {
         build_xadd(&xa, target, e, extra, cd.decided ? 6 : 4);
     }
     int queued = 0;
+    int with_wake = !reason && cls == R_LOCAL && local && !leased && kind != K_RADIO_REPLY && kind != K_CONTROL_VERDICT;
+    char *wake_stream = NULL, *wake_target = NULL;
+    if (with_wake) {
+        int w = wake_resolve(c, to, &wake_stream, &wake_target);
+        if (w < 0) {
+            av_free(&xa);
+            free(newpath);
+            goto out;
+        }
+        with_wake = w == 1;
+    }
     valkeyAppendCommand(c, "MULTI");
     valkeyAppendCommandArgv(c, xa.argc, xa.argv, xa.len);
     queued++;
-    int with_wake = !reason && cls == R_LOCAL && local && !leased && kind != K_RADIO_REPLY && kind != K_CONTROL_VERDICT;
     if (with_wake) {
-        valkeyAppendCommand(c, "XADD %s * addr %s reason_mid %s", wake, to, mid);
+        valkeyAppendCommand(c, "XADD %s * addr %s for %s reason_mid %s", wake_stream, wake_target, to, mid);
         queued++;
     }
+    free(wake_stream);
+    free(wake_target);
     if (!reason && mirror) {
         valkeyAppendCommand(c, "SET %s %b", rmine, mirror, mirror_len);
         queued++;
@@ -2518,8 +2594,7 @@ out:
     free(dead);
     free(outbox);
     free(lock);
-    free(wake);
-    return rc;
+        return rc;
 }
 
 static void *inbox_main(void *arg) {
@@ -2774,7 +2849,7 @@ static int post_request(valkeyContext *c, const char *stream, const entry_t *e, 
         return refuse_request(c, stream, e, owner, kindf, "refused", "kind is text or control");
     char *lock = key("router-lock", NULL), *ownlease = key("lease:", owner), *dedup = dedup_key(owner, to, mid);
     char *sub = key("sub:", to), *lease = key("lease:", to), *radio_on = key("radio-on:", to);
-    char *mbox = key("mbox:", to), *inbox = key("inbox", NULL), *wake = key("wake", NULL), *child = NULL;
+    char *mbox = key("mbox:", to), *inbox = key("inbox", NULL), *wake = NULL, *wake_target = NULL, *child = NULL;
     char digest[33], idbuf[48], *vals[8] = {0};
     int nvals = 0, rc = -1;
     content_digest(e, kind, digest);
@@ -2890,9 +2965,15 @@ static int post_request(valkeyContext *c, const char *stream, const entry_t *e, 
         av_free(&xa);
         goto out;
     }
-    size_t rl = strlen(digest) + strlen(target) + strlen(idbuf) + 8;
-    char *record = xcheck(malloc(rl));
-    snprintf(record, rl, "%s\n%s\n%s\n%s", digest, target, idbuf, leased ? "1" : "0");
+    int with_wake = 0;
+    if (here && !leased) { /* nobody holds the address: tell its machine's waker */
+        with_wake = wake_resolve(c, to, &wake, &wake_target);
+        if (with_wake < 0) {
+            av_free(&xa);
+            goto out;
+        }
+    }
+    char *record = xasprintf("%s\n%s\n%s\n%s", digest, target, idbuf, leased ? "1" : "0");
     int queued = 0;
     valkeyAppendCommand(c, "MULTI");
     valkeyAppendCommand(c, "SET %b %s NX PX %d", dedup, dedup_key_len(), record, DEDUP_TTL_MS);
@@ -2900,8 +2981,8 @@ static int post_request(valkeyContext *c, const char *stream, const entry_t *e, 
     queued += 2;
     av_free(&xa);
     free(record);
-    if (here && !leased) { /* nobody holds the address: tell whoever starts agents */
-        valkeyAppendCommand(c, "XADD %s * addr %s reason_mid %s", wake, to, mid);
+    if (with_wake == 1) {
+        valkeyAppendCommand(c, "XADD %s * addr %s for %s reason_mid %s", wake, wake_target, to, mid);
         queued++;
     }
     const char *pairs[] = {"post_status", "ok", "post_stream", target, "post_id", idbuf, "post_live", leased ? "1" : "0"};
@@ -2919,6 +3000,7 @@ out:
     free(mbox);
     free(inbox);
     free(wake);
+    free(wake_target);
     return rc;
 }
 
@@ -3244,18 +3326,19 @@ static int mailbox_needs_reader(valkeyContext *c, const char *mbox) {
 static void sweep_sub(valkeyContext *c, const char *subkey, void *arg) {
     int *woken = arg;
     const char *addr = subkey + strlen(P) + 4;
-    char *lease = key("lease:", addr), *mbox = key("mbox:", addr), *wake = key("wake", NULL);
+    char *lease = key("lease:", addr), *mbox = key("mbox:", addr), *wake = NULL, *target = NULL;
     valkeyReply *l = valkeyCommand(c, "EXISTS %s", lease);
     int leased = l && l->type == VALKEY_REPLY_INTEGER && l->integer == 1;
     if (l) freeReplyObject(l);
-    if (!leased && mailbox_needs_reader(c, mbox)) {
-        valkeyReply *x = valkeyCommand(c, "XADD %s * addr %s reason sweep", wake, addr);
+    if (!leased && mailbox_needs_reader(c, mbox) && wake_resolve(c, addr, &wake, &target) == 1) {
+        valkeyReply *x = valkeyCommand(c, "XADD %s * addr %s for %s reason sweep", wake, target, addr);
         if (x) freeReplyObject(x);
         (*woken)++;
     }
     free(lease);
     free(mbox);
     free(wake);
+    free(target);
 }
 
 /* Retention: mailboxes keep --retention of history (MINID trim); a mailbox
@@ -3466,9 +3549,9 @@ static void sweep_agent_users(valkeyContext *c);
 static void *sweep_main(void *arg) {
     (void)arg;
     valkeyContext *c = NULL;
-    char *lock = key("router-lock", NULL), *outbox = key("outbox", NULL), *dead = key("dead", NULL), *wake = key("wake", NULL);
+    char *lock = key("router-lock", NULL), *outbox = key("outbox", NULL), *dead = key("dead", NULL), *wake = key("wake:*", NULL);
     char *down_pat = key("down:*", NULL), *sub_pat = key("sub:*", NULL), *mbox_pat = key("mbox:*", NULL);
-    char *wake_outcome = key("wake-outcome", NULL);
+    char *wake_outcome = key("wake-outcome:*", NULL);
     char *ctl_pat = key("ctl:*", NULL), *rsubs_pat = key("radio-subs:*", NULL), *rmine_pat = key("radio-mine:*", NULL);
     const int is_subs = 1, is_mine = 0;
     while (!stopping) {
@@ -3492,10 +3575,9 @@ static void *sweep_main(void *arg) {
         long long cutoff = now_ms() - opt_retention;
         ok &= scan_keys(c, mbox_pat, sweep_mbox, &cutoff);
         valkeyReply *t1 = valkeyCommand(c, "XTRIM %s MINID %lld-0", dead, cutoff);
-        valkeyReply *t2 = valkeyCommand(c, "XTRIM %s MINID %lld-0", wake, cutoff);
+        ok &= scan_keys(c, wake, sweep_trim, &cutoff);
         ok &= scan_keys(c, wake_outcome, sweep_trim, &cutoff);
         if (t1) freeReplyObject(t1);
-        if (t2) freeReplyObject(t2);
         ok &= scan_keys(c, ctl_pat, sweep_trim, &cutoff);
         ok &= scan_keys(c, rsubs_pat, sweep_radio_records, (void *)&is_subs);
         ok &= scan_keys(c, rmine_pat, sweep_radio_records, (void *)&is_mine);

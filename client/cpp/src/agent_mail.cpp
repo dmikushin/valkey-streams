@@ -488,40 +488,25 @@ void Mail::ack(const Lease &lease, const std::vector<std::string> &msg_ids) {
 std::vector<WakeRequest> Mail::wakes(std::string_view machine, std::chrono::milliseconds wait) {
   if (machine.empty())
     throw std::invalid_argument("agent-mail wakes need a machine");
-  const std::string group = "machine:" + std::string(machine);
-  auto wakes = vstreams::Mailbox::wake_queue(*connection_, group, "waker", prefix_);
-  // From the first call on: wakes before it are not this machine's history
-  // (the router's sweep wakes every unleased mailbox with unread mail again).
-  wakes.join("$");
+  // wake:<machine>: the router puts a wake there for the agent of this
+  // machine it means to start (the root of the recipient's commissioner
+  // chain), so only this machine's waker reads it.
+  auto wakes = vstreams::Mailbox::wake_queue(*connection_, machine, "waker", prefix_);
+  wakes.join("0");
   std::vector<Message> got = wakes.unacknowledged(1000);
   if (got.empty())
     got = wakes.receive(100, wait);
   std::vector<WakeRequest> out;
   std::vector<std::string> seen;
   for (const auto &w : got) {
-    // The target: up the commissioner chain to the first agent that has none.
-    std::string address = w.get("addr");
+    // Checked again now: still registered here, on this machine, not leased,
+    // and once per address per batch.
+    const std::string address = w.get("addr");
+    std::optional<Identity> who;
     bool drop = w.gone || address.empty();
-    Identity who;
-    std::vector<std::string> chain;
-    while (!drop) {
-      for (const auto &a : chain)
-        drop = drop || a == address; // a cycle wakes nobody
-      if (drop)
-        break;
-      chain.push_back(address);
-      // A registration without a bound key has no commissioner.
-      auto registered = registration(*connection_, prefix_, address);
-      if (!registered) { // a commissioner this node does not know wakes nobody
-        drop = true;
-        break;
-      }
-      who = std::move(*registered);
-      if (!who.commissioner)
-        break;
-      address = *who.commissioner;
-    }
-    drop = drop || who.machine != machine ||
+    if (!drop)
+      who = registration(*connection_, prefix_, address);
+    drop = drop || !who || who->machine != machine ||
            connection_->call("EXISTS", key("lease:", address)).integer() == 1;
     for (const auto &a : seen)
       drop = drop || a == address;
@@ -530,22 +515,22 @@ std::vector<WakeRequest> Mail::wakes(std::string_view machine, std::chrono::mill
       continue;
     }
     seen.push_back(address);
-    out.push_back({w.id, address, who.session_id, who.cwd, w.get("reason_mid")});
+    out.push_back({w.id, address, who->session_id, who->cwd, w.get("reason_mid")});
   }
   return out;
 }
 
 void Mail::wake_ack(std::string_view machine, std::string_view wake_id, bool started, std::string_view detail) {
+  const std::string stream = key("wake:", machine);
   // Only a wake this machine was given and has not acknowledged.
-  Reply pending = connection_->command("XPENDING", key("wake", ""), "machine:" + std::string(machine), wake_id,
-                                       wake_id, 1);
+  Reply pending = connection_->command("XPENDING", stream, "waker", wake_id, wake_id, 1);
   if (!pending.is_array() || pending.size() == 0)
     throw Rejected("wake " + std::string(wake_id) + " is not pending for machine " + std::string(machine));
   Pipeline p = connection_->pipeline();
   p.add("MULTI");
-  p.add("XADD", key("wake-outcome", ""), "*", "wake", wake_id, "machine", machine, "outcome",
-        started ? "started" : "failed", "detail", detail);
-  p.add("XACK", key("wake", ""), "machine:" + std::string(machine), wake_id);
+  p.add("XADD", key("wake-outcome:", machine), "*", "wake", wake_id, "outcome", started ? "started" : "failed",
+        "detail", detail);
+  p.add("XACK", stream, "waker", wake_id);
   p.add("EXEC");
   std::vector<Reply> r = p.run();
   if (r.back().is_error())

@@ -28,7 +28,8 @@ acknowledged.
 | `sub:<addr>` | string | `<addr>` (a leaf of this server) is registered here |
 | `lease:<addr>` | string | the live lease of `<addr>`: SHA-256 of its token, written by the router (section 12) |
 | `mbox:<addr>` | stream | the mailbox of a local leaf, one consumer group per reader |
-| `wake` | stream | local addresses that got mail while unleased (written by the router, read by the per-machine wakers) |
+| `wake:<machine>` | stream | agents of `<machine>` to start: mail arrived for a local address nobody leases, and this is the agent the router decided to wake (`addr`, `for`, `reason_mid`); written by the router, read by that machine's waker (group `waker`) |
+| `wake-outcome:<machine>` | stream | outcomes of `<machine>`'s wakes, written by its waker (7 days) |
 | `inbox` | stream | messages this server has to route: posts of its agents for non-local addresses (through the router), forwarded by its upstream or children, bounces; consumed by the router (group `router`) |
 | `outbox` | stream | the link up: messages for the upstream, consumed by this server's router |
 | `down:<child>` | stream | the link down: messages for the child server `<child>`, consumed by the child's router |
@@ -107,12 +108,12 @@ recipients deduplicate by `mid`: the system as a whole is at-least-once
 - Send (client to its server): `WATCH dedup:<digest> sub:<to> lease:<to>`;
   `GET dedup:<digest>` (present: duplicate, done); `EXISTS sub:<to>`,
   `EXISTS lease:<to>`; `MULTI`; `SET dedup:<digest> 1 NX PX 3600000`; for a
-  registered local leaf `XADD mbox:<to>` (plus `XADD wake` if unleased), else
+  registered local leaf `XADD mbox:<to>` (plus `XADD wake:<machine>` if unleased), else
   `XADD inbox`; `EXEC` (nil: retry). The `EXEC` reply is the client's
   acknowledgement: the message is fsynced on its first server. There is no
   end-to-end receipt; failures come back as bounces (A6).
 - Routing (router, `inbox`): one `MULTI` moves the entry into `mbox:<to>`
-  (+ `wake`), `down:<child>` or `outbox` (the latter two with this router's id
+  (+ `wake:<machine>`), `down:<child>` or `outbox` (the latter two with this router's id
   appended to `path` and `hops` + 1), or into `dead` together with its bounce,
   and acknowledges it (`XACK` + `XDEL inbox`).
 - Links (router): the uplink reads this server's `outbox` and the downlink
@@ -194,10 +195,11 @@ Every `--sweep-interval` (default 60 s) the router that holds `router-lock`:
   when `used_memory` reaches `--mem-alert-pct` (default 80) % of
   `maxmemory`; each at most every 10 minutes;
 - wakes every registered, unleased address whose mailbox has entries no
-  group has read, or pending entries, or no group at all (`XADD wake * addr
-  <addr> reason sweep`): the wake decided at routing time is repeated until
+  group has read, or pending entries, or no group at all (`XADD
+  wake:<machine> * addr <agent to start> for <addr> reason sweep`): the wake
+  decided at routing time is repeated until
   someone takes the lease (decision A6);
-- trims `mbox:*`, `dead` and `wake` to `--retention` (default 7 days,
+- trims `mbox:*`, `dead`, `wake:*` and `wake-outcome:*` to `--retention` (default 7 days,
   `XTRIM MINID`), and deletes a mailbox that is empty and whose address is
   no longer registered.
 
@@ -433,11 +435,13 @@ travel as information.
   received and did not acknowledge; unacknowledged first, then new (long
   poll). `seq` = entry id as ms*65536 + n + 1.
 - `Mail::ack`: by msg_id, fenced in its transaction.
-- Wakes: each wake entry has `addr` and `reason_mid`; `wakes(machine)` reads
-  through the group `machine:<m>` (created at its first call), resolves the
-  address's identity and returns only wakes for agents registered on that
-  machine and not leased, once per address per batch; `wake_ack` writes
-  `wake-outcome` (7-day retention) and acknowledges in one transaction.
+- Wakes: the router writes each wake into `wake:<machine>` of the agent it
+  means to start (`addr`), with the recipient (`for`) and `reason_mid`;
+  `wakes(machine)` reads that stream through the group `waker` (created at
+  its first call, from the start of the stream) and returns the wakes whose
+  agent is still registered on that machine and not leased, once per address
+  per batch; `wake_ack` writes `wake-outcome:<machine>` (7-day retention) and
+  acknowledges in one transaction.
 
 ## 12. Commissioner: control authority and wake routing
 
@@ -608,18 +612,22 @@ ACL (with `--prefix`, every key pattern takes the prefix):
 - one waker per machine (the supervisor that starts agents), provisioned by
   the operator:
 
-      ACL SETUSER vs-waker-<machine> on >PASSWORD resetkeys ~wake
-          %W~wake-outcome %R~agent-meta:* %R~agent-key:* %R~lease:* -@all
-          +auth +hello +ping +get +exists +multi +exec +xadd +xrange
+      ACL SETUSER vs-waker-<machine> on >PASSWORD resetkeys ~wake:<machine>
+          %W~wake-outcome:<machine> %R~agent-meta:* %R~agent-key:* %R~lease:*
+          -@all +auth +hello +ping +get +exists +multi +exec +xadd +xrange
           +xreadgroup +xack +xpending +xautoclaim +xgroup|create
 
-  Wakers share the `wake` stream (consumer group per machine) and are
-  trusted among themselves; agents have no access to it.
+  (glob characters of the machine name escaped). Each machine has its own
+  streams, because a consumer group's name is no key and an ACL cannot
+  restrict it (re-review of 6f89634: a waker of one machine acknowledged,
+  read and forged another's wakes on the shared `wake` stream). A waker
+  reaches only its own machine's wakes; agents reach none.
 - the router and the operator's tooling: a user with full access.
 `vstreams-selftest` runs as these users: the agent cannot read, join,
 acknowledge, delete or trim another's mailbox (nor delete or trim its
-own), write the inbox, any answer stream, another's `req:`, `wake`,
-`wake-outcome`, `dedup:`, `lease-req`; a forged `from`, `from_*`, `path`,
+own), write the inbox, any answer stream, another's `req:`, `wake:*`,
+`wake-outcome:*`, `dedup:`, `lease-req`; a waker of one machine can neither
+read, acknowledge, forge nor answer another machine's wakes; a forged `from`, `from_*`, `path`,
 `radio_*` or `control_decided` is dropped; a radio request subscribes the
 requester; dedup is per sender; another agent cannot renew or release; the
 claim user is limited as above; a lost agent user is made again when the
@@ -629,7 +637,7 @@ Trust model: authority follows the key - a lease needs the address's bound
 (or reserved) key, a child's address is bound by its commissioner's
 reservation, and every act of a leased agent is its own user's - against
 agents and claimants under the ACL above. Not covered: the router's and the
-operator's users (full access), the wakers (trusted, shared `wake`), a key
+operator's users (full access), a waker against its own machine, a key
 or token stolen from the agent's own process, and denial of claims by
 trimming `lease-req` (above). The router's state (`router-lock`, `node-id`)
 and its connection are trusted. Test helpers that write registrations
@@ -670,10 +678,11 @@ holds against every agent of a node under the ACL of the agent keys above;
 only the router and the operator, trusted, could write a decided control.
 
 Wakes: mail to a stopped agent with a commissioner wakes the first agent up
-its commissioner chain that has none (`Mail::wakes`, resolved on the node at
-read time from the registrations, so a changed chain is followed as it is
-now); a chain through an address the node does not know, or a cycle, wakes
-nobody; a live root is not woken. `wake_ack` of a wake that is not pending
+its commissioner chain that has none (`wake_resolve()`, by the router when
+the mail arrives and at every sweep, from the registrations as they are
+then), in the stream of that agent's machine; a chain through an address
+the node does not know, or a cycle, wakes nobody; a live root is not
+woken. `wake_ack` of a wake that is not pending
 for the machine is `Rejected`, as the gateway answers 404.
 
 ## Decisions (review panel)

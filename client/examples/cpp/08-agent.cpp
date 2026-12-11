@@ -52,14 +52,14 @@ int main(int argc, char **argv) {
     return example::run([&] {
         const auto opts = example::options(argc, argv);
         vstreams::Connection user(opts), supervisor_conn(opts);
-        user.call("DEL", "mbox:example/echo", "mbox:example/user", "wake");
+        user.call("DEL", "mbox:example/echo", "mbox:example/user", "wake:example-host");
         // Both addresses registered (leased once through the router); the
         // user holds its own, nobody holds example/echo.
         vstreams::agent_mail::Directory dir(user, "example", 60s, 1h);
         dir.release(user, example::lease(dir, "example/echo", "echo-agent-1"));
         const auto user_lease = example::lease(dir, "example/user", "the-user");
 
-        auto wakes = vstreams::Mailbox::wake_queue(supervisor_conn, "supervisor", "s1");
+        auto wakes = vstreams::Mailbox::wake_queue(supervisor_conn, "example-host", "s1");
         wakes.join("$");
         auto answers = vstreams::Mailbox::of(user, "example/user", "user", "u1");
         answers.join();
@@ -117,6 +117,6 @@ int main(int argc, char **argv) {
         if (agent_error) std::rethrow_exception(agent_error);
 
         dir.release(user, user_lease);
-        user.call("DEL", "mbox:example/echo", "mbox:example/user", "wake");
+        user.call("DEL", "mbox:example/echo", "mbox:example/user", "wake:example-host");
     });
 }

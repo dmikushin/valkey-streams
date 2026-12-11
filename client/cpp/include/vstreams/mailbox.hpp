@@ -129,9 +129,13 @@ class Mailbox {
     // The mailbox of `address`, read as consumer `consumer` of group `group`.
     static Mailbox of(Connection &c, std::string_view address, std::string group, std::string consumer,
                       std::string_view prefix = "");
-    // The server's wake queue: one entry {addr: <address>} each time mail
-    // arrives for an address nobody holds the lease of.
-    static Mailbox wake_queue(Connection &c, std::string group, std::string consumer, std::string_view prefix = "");
+    // The wake queue of machine `machine`, wake:<machine>, read through the
+    // group `waker`: one entry {addr: <agent to start>, for: <recipient>,
+    // reason_mid} each time mail arrives for an address nobody holds the
+    // lease of; the router writes it into the stream of the machine whose
+    // agent it wakes (design-docs/hierarchical-routing.md, section 12).
+    static Mailbox wake_queue(Connection &c, std::string_view machine, std::string consumer,
+                              std::string_view prefix = "");
 
     // Creates the group if it does not exist yet, starting at `from_id`
     // ("0": everything already in the mailbox, "$": only what comes next).

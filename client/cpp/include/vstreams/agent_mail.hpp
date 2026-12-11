@@ -217,16 +217,17 @@ public:
   // Acknowledges delivered messages by msg_id; unknown ids are ignored.
   void ack(const Lease &lease, const std::vector<std::string> &msg_ids);
 
-  // Wakes for agents registered on `machine`, through that machine's own
-  // consumer group on this node's wake stream (created at the first call,
-  // from then on). Mail for an agent with a commissioner wakes the first
-  // agent up its commissioner chain that has none - the one a waker can
-  // start; a chain through an address this node does not know, or a cycle,
-  // wakes nobody. Wakes whose target runs on another machine, holds its
-  // lease, or was already named in the batch are acknowledged and dropped.
+  // Wakes for agents registered on `machine`, from that machine's own stream
+  // wake:<machine> (group `waker`), on a connection as that machine's waker
+  // user. The router decides whom to wake when the mail arrives: for an
+  // agent with a commissioner the first agent up its commissioner chain that
+  // has none - the one a waker can start; a chain through an address this
+  // node does not know, or a cycle, or a live root wakes nobody. Wakes whose
+  // target has since moved to another machine, holds its lease, or was
+  // already named in the batch are acknowledged and dropped.
   std::vector<WakeRequest> wakes(std::string_view machine,
                                  std::chrono::milliseconds wait);
-  // Records the outcome in the 7-day wake-outcome stream and acknowledges
+  // Records the outcome in the 7-day wake-outcome:<machine> stream and acknowledges
   // the wake, in one transaction. Rejected for a wake id this machine was
   // not given (or acknowledged already).
   void wake_ack(std::string_view machine, std::string_view wake_id,
