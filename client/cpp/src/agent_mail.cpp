@@ -342,12 +342,20 @@ std::string Mail::key(std::string_view kind, std::string_view address) const {
 
 std::uint64_t Mail::seq_of(const std::string &stream_id) {
   const auto dash = stream_id.find('-');
-  const std::uint64_t ms = std::stoull(stream_id.substr(0, dash));
-  const std::uint64_t n = dash == std::string::npos ? 0 : std::stoull(stream_id.substr(dash + 1));
+  std::uint64_t ms = 0, n = 0;
+  try {
+    ms = std::stoull(stream_id.substr(0, dash));
+    n = dash == std::string::npos ? 0 : std::stoull(stream_id.substr(dash + 1));
+  } catch (const std::exception &) {
+    throw ReplyError("stream id " + stream_id + " is no stream id a seq can encode");
+  }
   // ms since the epoch fits in 42 bits for millennia; 16 bits of sequence
-  // within one millisecond are far more than one mailbox receives.
+  // within one millisecond are far more than one mailbox receives. An id
+  // beyond what the 64 bits encode is refused, never wrapped.
   if (n >= 65536)
     throw ReplyError("stream id " + stream_id + " has a sequence beyond 16 bits");
+  if (ms > (UINT64_MAX - 65536) / 65536)
+    throw ReplyError("stream id " + stream_id + " is beyond the range of a seq");
   return ms * 65536 + n + 1;
 }
 

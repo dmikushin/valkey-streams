@@ -587,7 +587,9 @@ static int records_decode(const char *buf, size_t len, int nfield, records_t *ou
         size_t n = 0, start = pos;
         while (pos < len && buf[pos] >= '0' && buf[pos] <= '9' && n <= len) n = n * 10 + (size_t)(buf[pos++] - '0');
         if (pos == start || n > len || pos >= len || buf[pos] != ':' || len - pos - 1 < n + 1 || buf[pos + 1 + n] != ',') {
-            records_free(out);
+            for (int i = 0; i < nvals; i++) free(out->v[i]); /* nrec is 0: records_free would leak them */
+            free(out->v);
+            out->v = NULL;
             return 0;
         }
         out->v = xcheck(realloc(out->v, (size_t)(nvals + 1) * sizeof(char *)));
@@ -1441,9 +1443,11 @@ static char *exact_pattern(const char *perm, const char *kind, const char *addr)
 }
 
 /* ACL SETUSER <user> reset on #<hash> <rules>, appended (inside or outside a
- * MULTI). The rules, each needed by the agent-mail client on its own keys:
+ * MULTI), as selectors (one per kind of access, so that XADD reaches only
+ * req:<a>). The rules, each needed by the agent-mail client on its own keys:
  *   ~mbox:<a>          its mailbox: XREADGROUP, XACK, XPENDING, XAUTOCLAIM,
- *                      XRANGE, XINFO, XGROUP CREATE of the group `agent`
+ *                      XRANGE, XLEN, XINFO, XGROUP CREATE of the group
+ *                      `agent` - no XADD: only the router writes mailboxes
  *   %R~ctl:<a>         answers of its router (XREAD, XREVRANGE)
  *   %W~req:<a>         its requests to the router (XADD only)
  *   %R~radio-mine:<a>  its radio subscriptions (Radio::subscriptions)
@@ -1456,21 +1460,30 @@ static void append_agent_user(valkeyContext *c, const char *addr, const char *ha
     char *user = agent_user_name(addr);
     char pass[66];
     snprintf(pass, sizeof(pass), "#%s", hash);
-    char *pats[] = {exact_pattern("~", "mbox:", addr), exact_pattern("%R~", "ctl:", addr),
-                    exact_pattern("%W~", "req:", addr), exact_pattern("%R~", "radio-mine:", addr),
-                    exact_pattern("%R~", "lease:", addr)};
-    const char *head[] = {"ACL", "SETUSER", user, "reset", "on", pass};
-    const char *cmds[] = {"-@all", "+auth", "+hello", "+ping", "+get", "+exists", "+watch", "+unwatch",
-                          "+multi", "+exec", "+discard", "+xadd", "+xread", "+xrange", "+xrevrange", "+xlen",
-                          "+xreadgroup", "+xack", "+xpending", "+xautoclaim", "+xinfo|groups", "+xinfo|stream",
-                          "+xgroup|create"};
+    char *mbox = exact_pattern("~", "mbox:", addr), *req = exact_pattern("%W~", "req:", addr);
+    char *ctl = exact_pattern("%R~", "ctl:", addr), *mine = exact_pattern("%R~", "radio-mine:", addr);
+    char *lease = exact_pattern("%R~", "lease:", addr);
+    /* Selectors: a command runs if one of them allows it on its keys, so XADD
+     * reaches req:<a> only, never the agent's own mailbox. */
+    char *sel_mbox = xasprintf("(%s +xreadgroup +xack +xpending +xautoclaim +xinfo|groups +xinfo|stream +xrange "
+                               "+xlen +xgroup|create)",
+                               mbox);
+    char *sel_req = xasprintf("(%s +xadd)", req);
+    char *sel_read = xasprintf("(%s %s %s +get +exists +watch +xread +xrange +xrevrange +xlen)", ctl, mine, lease);
+    const char *args[] = {"ACL",   "SETUSER", user,      "reset",  "on",     pass,     "-@all",   "+auth", "+hello",
+                          "+ping", "+multi",  "+exec",   "+discard", "+unwatch", sel_mbox, sel_req, sel_read};
     argv_t a = {0};
-    for (size_t i = 0; i < sizeof(head) / sizeof(head[0]); i++) av_push(&a, head[i]);
-    for (int i = 0; i < 5; i++) av_push(&a, pats[i]);
-    for (size_t i = 0; i < sizeof(cmds) / sizeof(cmds[0]); i++) av_push(&a, cmds[i]);
+    for (size_t i = 0; i < sizeof(args) / sizeof(args[0]); i++) av_push(&a, args[i]);
     valkeyAppendCommandArgv(c, a.argc, a.argv, a.len);
     av_free(&a);
-    for (int i = 0; i < 5; i++) free(pats[i]);
+    free(mbox);
+    free(req);
+    free(ctl);
+    free(mine);
+    free(lease);
+    free(sel_mbox);
+    free(sel_req);
+    free(sel_read);
     free(user);
 }
 
@@ -1567,6 +1580,7 @@ static int agent_users_rebuild(valkeyContext *c) {
 /* The nonces of an address: lease-nonces:<a>, records of (nonce, expiry
  * ms), at most LEASE_NONCE_MAX live ones. */
 #define LEASE_NONCE_MAX 4
+#define RESERVE_MAX 16 /* reservations of one commissioner waiting for their first lease */
 enum { LN_NONCE, LN_EXPIRES, LN_NFIELD };
 
 static void nonces_prune(records_t *r, long long now) {
@@ -1728,7 +1742,8 @@ static int lease_request(valkeyContext *c, const char *stream, const entry_t *e,
     char *bound = NULL, *reserved_by = NULL, *encoded = NULL, *nonces_enc = NULL, *recorded = NULL, *owner_key = NULL;
     size_t nonces_len = 0;
     char nonce_new[65] = "", genbuf[32] = "", holder[3][256];
-    records_t nrecs = {0, LN_NFIELD, NULL};
+    records_t nrecs = {0, LN_NFIELD, NULL}, resvs = {0, 1, NULL};
+    int resvs_changed = 0;
     valkeyReply *own = NULL;
     int rc = -1, nonce_ok = 0;
     unsigned long long next_gen = 1;
@@ -1823,7 +1838,8 @@ static int lease_request(valkeyContext *c, const char *stream, const entry_t *e,
             lease_refuse(&a, "422", "lease_key is no point of the curve or of small order");
         if (!is_hex(sig, 64)) lease_refuse(&a, "400", "lease_signature must be 128 lowercase hex digits");
         if (!is_hex(nonce, 32)) lease_refuse(&a, "400", "lease_nonce must be 64 lowercase hex digits");
-        if (strchr(target, ' ')) lease_refuse(&a, "400", "an agent address cannot contain a space (ACL patterns)");
+        if (strpbrk(target, " ()\"'\\"))
+            lease_refuse(&a, "400", "an agent address cannot contain a space, parenthesis, quote or backslash (ACL rules)");
         if (!strcmp(target, addr)) lease_refuse(&a, "422", "an agent cannot commission itself");
         if (!a.status) {
             char *okey = key("agent-key:", addr);
@@ -1872,6 +1888,43 @@ static int lease_request(valkeyContext *c, const char *stream, const entry_t *e,
                 lease_refuse(&a, "403", "%s has a lease history or another reservation", target);
             freeReplyObject(n);
         }
+        /* At most RESERVE_MAX reservations of one commissioner wait for
+         * their first lease (reservations:<commissioner>, pruned of the
+         * claimed and the no longer its): a leased agent cannot buy up the
+         * node's names. */
+        if (!a.status && !same) {
+            char *rk = key("reservations:", addr);
+            valkeyReply *w = valkeyCommand(c, "WATCH %s", rk), *g = w ? valkeyCommand(c, "GET %s", rk) : NULL;
+            if (w) freeReplyObject(w);
+            if (!g) {
+                free(rk);
+                goto out;
+            }
+            if (g->type == VALKEY_REPLY_STRING) records_decode(g->str, g->len, 1, &resvs);
+            freeReplyObject(g);
+            free(rk);
+            for (int k = resvs.nrec - 1; k >= 0; k--) {
+                const char *child = rec_get(&resvs, k, 0);
+                char *gk = key("lease-gen:", child), *rb = key("agent-reserved-by:", child);
+                valkeyReply *x = valkeyCommand(c, "EXISTS %s", gk), *y = x ? valkeyCommand(c, "GET %s", rb) : NULL;
+                free(gk);
+                free(rb);
+                if (!x || !y) {
+                    if (x) freeReplyObject(x);
+                    goto out;
+                }
+                int waiting = x->type == VALKEY_REPLY_INTEGER && x->integer == 0 && y->type == VALKEY_REPLY_STRING &&
+                              !strcmp(y->str, addr);
+                freeReplyObject(x);
+                freeReplyObject(y);
+                if (!waiting) rec_remove(&resvs, k);
+            }
+            if (resvs.nrec >= RESERVE_MAX)
+                lease_refuse(&a, "403", "%s has %d reservations waiting for their first lease already", addr, RESERVE_MAX);
+            else
+                rec_set(&resvs, rec_add(&resvs), 0, target);
+            resvs_changed = 1;
+        }
         if (!a.status) {
             rec_remove(&nrecs, nonce_index);
             const char *rp[] = {"lease_address", target, "lease_commissioner", addr};
@@ -1903,7 +1956,8 @@ static int lease_request(valkeyContext *c, const char *stream, const entry_t *e,
             (void)strtoll(pid, &end, 10);
         }
         if (!pid || !*pid || *end || errno) lease_refuse(&a, "400", "lease_pid must be an integer");
-        if (strchr(addr, ' ')) lease_refuse(&a, "400", "an agent address cannot contain a space (ACL patterns)");
+        if (strpbrk(addr, " ()\"'\\"))
+            lease_refuse(&a, "400", "an agent address cannot contain a space, parenthesis, quote or backslash (ACL rules)");
         uint8_t pk[32];
         if (!hex_decode(pub, pk, 32))
             lease_refuse(&a, "400", "lease_key must be 64 lowercase hex digits");
@@ -1982,6 +2036,14 @@ static int lease_request(valkeyContext *c, const char *stream, const entry_t *e,
         valkeyAppendCommand(c, "SET %s %s", akey, entry_text(e, "lease_key"));
         valkeyAppendCommand(c, "SET %s %s", resv, addr);
         queued += 2;
+        if (resvs_changed) {
+            size_t rl;
+            char *enc = records_encode(&resvs, &rl), *rk = key("reservations:", addr);
+            valkeyAppendCommand(c, "SET %s %b", rk, enc, rl);
+            free(enc);
+            free(rk);
+            queued++;
+        }
     }
     size_t mn = strlen(req) + 11;
     char *rmid = xcheck(malloc(mn));
@@ -2049,6 +2111,7 @@ out:
     free(encoded);
     free(nonces_enc);
     records_free(&nrecs);
+    records_free(&resvs);
     if (own) freeReplyObject(own);
     free(lock);
     free(lease);
@@ -3161,6 +3224,10 @@ static void claim_set_clear(void) {
 static void claim_stream_retire(valkeyContext *c, const char *addr);
 
 #define CLAIM_STREAM_MAX 16 /* entries kept per claim stream: a flood hurts only its own address */
+/* Claim requests answered per second at most: each answer is a
+ * ctl-claim:<random> stream living 60 s, so at most 60 x this many exist
+ * (about 2.5 MB); a claim flood waits, it does not grow the store. */
+#define CLAIM_ANSWERS_PER_S 200
 
 /* Starts reading lease-req:<addr>: its group, and its length bounded. A
  * stream of something that is no leaf of this node is deleted. -1 on I/O
@@ -3223,7 +3290,8 @@ static void sweep_agent_users(valkeyContext *c);
 
 static void *lease_main(void *arg) {
     (void)arg;
-    long long users_swept_at = 0;
+    long long users_swept_at = 0, claim_tokens_at = now_ms();
+    double claim_tokens = CLAIM_ANSWERS_PER_S;
     char *hints = key("lease-req", NULL), *req_prefix = key("req:", NULL), *claim_prefix = key("lease-req:", NULL);
     char *claim_pat = key("lease-req:*", NULL);
     valkeyContext *c = NULL;
@@ -3335,11 +3403,29 @@ static void *lease_main(void *arg) {
                     } else if (is_hints) {
                         const char *to = entry_text(&es[i], "to");
                         rc = (to && claim_stream_add(c, to) < 0) ? -1 : (ack_del(c, name, es[i].id) ? 1 : -1);
-                    } else if (is_claim) {
-                        while ((rc = lease_request(c, name, &es[i], NULL, claim_addr)) == 0 && !stopping) {
-                        }
                     } else {
-                        while ((rc = agent_request(c, name, &es[i], owner)) == 0 && !stopping) {
+                        if (is_claim) { /* the claim answer budget: a token bucket */
+                            long long t = now_ms();
+                            claim_tokens += (double)(t - claim_tokens_at) * CLAIM_ANSWERS_PER_S / 1000.0;
+                            if (claim_tokens > CLAIM_ANSWERS_PER_S) claim_tokens = CLAIM_ANSWERS_PER_S;
+                            claim_tokens_at = t;
+                            if (claim_tokens < 1) {
+                                sleep_ms((long)((1 - claim_tokens) * 1000.0 / CLAIM_ANSWERS_PER_S) + 1);
+                                claim_tokens = 1;
+                                claim_tokens_at = now_ms();
+                            }
+                            claim_tokens -= 1;
+                        }
+                        /* An aborted EXEC (a watched key changed) is retried
+                         * after a pause that doubles up to 100 ms: a client
+                         * that keeps a watched key busy cannot make this
+                         * thread, which serves every agent, spin. */
+                        long pause = 1;
+                        while ((rc = is_claim ? lease_request(c, name, &es[i], NULL, claim_addr)
+                                              : agent_request(c, name, &es[i], owner)) == 0 &&
+                               !stopping) {
+                            sleep_ms(pause);
+                            if (pause < 100) pause *= 2;
                         }
                     }
                     if (rc == -2) {

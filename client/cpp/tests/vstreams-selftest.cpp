@@ -432,6 +432,14 @@ int main(int argc, char **argv) {
                 claims.call("XADD", "lease-req:other/node/x", "*", "kind", "lease_challenge");
                 check(raw("lease_challenge", {}).get("lease_status") == "ok", "and the router still answers after them");
             }
+            // claim answers are budgeted (200 a second): 300 challenges take
+            // at least half a second, so at most 60 s x 200 answer streams live
+            {
+                const auto t0 = std::chrono::steady_clock::now();
+                for (int i = 0; i < 300; i++) raw("lease_challenge", {});
+                const auto took = std::chrono::steady_clock::now() - t0;
+                check(took >= 450ms, "claim answers are rate-limited (300 challenges took at least 0.45 s)");
+            }
             // the claim user: write lease-req, read its own answer, nothing else
             // review of 6f89634, finding 4: a claimant's XADD MAXLEN trims only
             // what it writes to; another address's claim is still answered.
@@ -571,6 +579,16 @@ int main(int argc, char **argv) {
                 off_refused = e.status() == 422;
             }
             check(off_refused, "a reservation for a key off the curve is refused (422)");
+        }
+        // at most 16 reservations of one commissioner wait for their first
+        // lease (self/fresh and self/offcurve wait already)
+        {
+            int reserved = 0, last = 0;
+            for (int i = 0; i < 20 && last == 0; i++) {
+                last = reserve_status(*m1c, *m1, ("self/cap" + std::to_string(i)).c_str(), Key::generate(), k1.signer());
+                reserved += last == 0;
+            }
+            check(reserved == 14 && last == 403, "a commissioner's unclaimed reservations are capped at 16");
         }
         if (!m2) throw std::runtime_error("no lease for self/m2");
         auto m2c = connect_as(*m2);
@@ -778,6 +796,20 @@ int main(int argc, char **argv) {
         check(c.call("XLEN", "wake-outcome:host-d").integer() == 1 && c.call("XLEN", "wake-outcome:host-m").integer() == 1,
               "the outcomes are recorded, each in its machine's stream");
 
+        // re-review of 6f89634: Mail::seq_of wrapped ids beyond 2^48 ms
+        {
+            int refused_ids = 0;
+            for (const char *id : {"281474976710655-0", "18446744073709551615-0", "99999999999999999999-0", "1-65536"}) {
+                try {
+                    am::Mail::seq_of(id);
+                } catch (const vstreams::ReplyError &) {
+                    refused_ids++;
+                }
+            }
+            check(refused_ids == 4 && am::Mail::seq_of("281474976710654-65535") == 18446744073709486080ull,
+                  "a stream id beyond what a seq encodes is refused, not wrapped (the largest one still encodes)");
+            check(am::Mail::seq_of("1796952045168-0") == 1796952045168ull * 65536 + 1, "(an ordinary id encodes as before)");
+        }
         // ---- the review's findings, as two agents of one node (their own users) ----
         c.call("DEL", "mbox:self/sa", "mbox:self/sb", "radio-subs:self/chan");
         const Key ka = Key::generate(), kb = Key::generate();
@@ -833,11 +865,13 @@ int main(int argc, char **argv) {
                   nperm(*ca, vstreams::Args("XGROUP", "DESTROY", "mbox:self/sb", "agent")) &&
                   nperm(*ca, vstreams::Args("XDEL", "mbox:self/sb", "1-1")),
               "an agent cannot read, acknowledge, delete or join another's mailbox");
-        check(nperm(*ca, vstreams::Args("XDEL", "mbox:self/sa", "1-1")) &&
+        check(nperm(*ca, vstreams::Args("XADD", "mbox:self/sa", "*", "mid", "x", "from", "self/sb")) &&
+                  nperm(*ca, vstreams::Args("XADD", "mbox:self/sa", "9999999999999-0", "mid", "y")) &&
+                  nperm(*ca, vstreams::Args("XDEL", "mbox:self/sa", "1-1")) &&
                   nperm(*ca, vstreams::Args("XTRIM", "mbox:self/sa", "MAXLEN", "0")) &&
                   nperm(*ca, vstreams::Args("DEL", "mbox:self/sa")) &&
                   nperm(*ca, vstreams::Args("XGROUP", "DESTROY", "mbox:self/sa", "agent")),
-              "nor delete, trim or destroy its own");
+              "nor write (XADD: selectors allow it on req:<a> only), delete, trim or destroy its own");
         // finding 4: lease-req (above, as the claim user), and agents have no access at all
         check(nperm(*ca, vstreams::Args("XADD", "lease-req", "*", "a", "b")) &&
                   nperm(*ca, vstreams::Args("XADD", "lease-req:self/sb", "*", "a", "b")) &&

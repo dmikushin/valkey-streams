@@ -434,7 +434,7 @@ travel as information.
 - `Mail::receive`: fenced before and after; one consumer `holder` of group
   `agent` per address, so a new lease holder inherits what the previous one
   received and did not acknowledge; unacknowledged first, then new (long
-  poll). `seq` = entry id as ms*65536 + n + 1.
+  poll). `seq` = entry id as ms*65536 + n + 1; an id beyond what 64 bits encode (ms above 2^48 - 2) is refused, not wrapped.
 - `Mail::ack`: by msg_id, fenced in its transaction.
 - Wakes: the router writes each wake into `wake:<machine>` of the agent it
   means to start (`addr`), with the recipient (`for`) and `reason_mid`;
@@ -506,6 +506,11 @@ the answer in
 answer names are not secret and need not be: any agent can SCAN them, and
 they carry no secret (a nonce, a status, a generation), only the claim user
 may read them, and only the router writes them.
+- the router answers at most 200 claim requests a second (a token bucket in
+  its request thread): an answer stream lives 60 s, so at most 12000 exist
+  (about 2.5 MB), and a flood of claims waits instead of growing the store;
+  an aborted request is retried after a pause doubling up to 100 ms, not in
+  a spin;
 - the router reads the hints, and every claim stream it learnt of, with its
   group `router`; a claim stream is trimmed to 16 entries when found and
   deleted once drained. A hint can be lost - XADD's own MAXLEN/MINID option
@@ -574,7 +579,10 @@ status codes:
   bound key (422), the signature verifies (401), the nonce was issued for
   the commissioner's address (401, consumed on success), the request came
   through the commissioner's own `req:` (by construction), no cycle (422),
-  self (422), and the address has no lease history at all - no `lease:`,
+  self (422), at most 16 reservations of the commissioner waiting for their
+  first lease (`reservations:<commissioner>`, pruned of the claimed; 403
+  beyond: a leased agent cannot buy up the node's names), and the address
+  has no lease history at all - no `lease:`,
   `lease-gen:`, `sub:`, `agent-meta:`, `agent-key:` or reservation, keyed or
   not, else 403 (its agent would be locked out) - unless it is this same
   reservation again (200). A reserved address can be leased by the reserved
@@ -606,15 +614,21 @@ ACL (with `--prefix`, every key pattern takes the prefix):
 - each leased agent, made by the router (`append_agent_user()`), exactly:
 
       ACL SETUSER vs-agent:<hex P>:<hex A> reset on #<SHA-256(T)>
-          ~<P>mbox:<A> %R~<P>ctl:<A> %W~<P>req:<A> %R~<P>radio-mine:<A>
-          %R~<P>lease:<A> -@all +auth +hello +ping +get +exists +watch
-          +unwatch +multi +exec +discard +xadd +xread +xrange +xrevrange +xlen
-          +xreadgroup +xack +xpending +xautoclaim +xinfo|groups +xinfo|stream
-          +xgroup|create
+          -@all +auth +hello +ping +multi +exec +discard +unwatch
+          "(~<P>mbox:<A> +xreadgroup +xack +xpending +xautoclaim +xinfo|groups
+            +xinfo|stream +xrange +xlen +xgroup|create)"
+          "(%W~<P>req:<A> +xadd)"
+          "(%R~<P>ctl:<A> %R~<P>radio-mine:<A> %R~<P>lease:<A> +get +exists
+            +watch +xread +xrange +xrevrange +xlen)"
 
-  (glob characters of the address escaped): its mailbox for receive and ack
-  (group `agent`), its answers, its requests (write only: XADD), its radio
-  mirror and its own lease (the fence). No DEL, XDEL, XTRIM, XSETID, XGROUP
+  (each parenthesised selector one argument; glob characters of the
+  address escaped; an address with a space, parenthesis, quote or backslash
+  is refused at claim and reservation, 400): its mailbox for receive and
+  ack (group `agent`) but no XADD - only the router writes mailboxes (the
+  re-review of 6f89634: an agent wrote entries, and ids in the future, into
+  its own mailbox) - its requests (XADD only), its answers, its radio mirror
+  and its own lease (the fence). A command runs if one selector allows it on
+  its keys. No DEL, XDEL, XTRIM, XSETID, XGROUP
   DESTROY/SETID/DELCONSUMER, SET or ACL, on anything; no SCAN, which no key
   pattern restricts (it listed every key name of the node, re-review of
   6f89634): `Directory::list` is a request (`directory_list` on `req:<a>`,
