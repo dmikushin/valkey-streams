@@ -2935,6 +2935,11 @@ static int post_request(valkeyContext *c, const char *stream, const entry_t *e, 
     const int here = strcmp(kind, "control") && leaf && q[4]->type == VALKEY_REPLY_INTEGER && q[4]->integer == 1 &&
                      q[6]->type == VALKEY_REPLY_INTEGER && q[6]->integer == 0;
     const int leased = here && q[5]->type == VALKEY_REPLY_INTEGER && q[5]->integer == 1;
+    /* A leaf of this node that is not registered and nobody listens to (no
+     * channel) cannot take mail: refuse the post now, as the gateway does,
+     * instead of accepting it and bouncing it later. */
+    const int unknown_leaf = leaf && !(q[4]->type == VALKEY_REPLY_INTEGER && q[4]->integer == 1) &&
+                             !(q[6]->type == VALKEY_REPLY_INTEGER && q[6]->integer == 1);
     for (int j = 0; j < NQ; j++) freeReplyObject(q[j]);
     if (fenced || unlocked) {
         free(previous);
@@ -2947,6 +2952,12 @@ static int post_request(valkeyContext *c, const char *stream, const entry_t *e, 
         free(previous);
         freeReplyObject(lcmd(c, "UNWATCH"));
         rc = refuse_request(c, stream, e, owner, kindf, "fenced", "the sender's lease has expired or was released");
+        goto out;
+    }
+    if (unknown_leaf) {
+        free(previous);
+        freeReplyObject(lcmd(c, "UNWATCH"));
+        rc = refuse_request(c, stream, e, owner, kindf, "refused", "the recipient is not a registered agent of this node");
         goto out;
     }
     if (previous) { /* the same (from, to, mid) within the hour */

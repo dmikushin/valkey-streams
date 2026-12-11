@@ -839,6 +839,11 @@ int main(int argc, char **argv) {
         }
         check(forged.get("post_status") == "ok" && from_is_a,
               "a post's from and identity are the router's: a forged from, from_*, path and radio_* are dropped");
+        // a post to a leaf of this node that is not registered is refused at once
+        auto unknown = ask_a({{"mid", "unknown-" + run}, {"to", "self/nobody-" + run}, {"body", "x"}}, "post_req");
+        check(unknown.get("post_status") == "refused" &&
+                  unknown.get("post_reason").find("not a registered agent") != std::string::npos,
+              "a post to an unregistered leaf of this node is refused, not accepted and bounced");
         // finding 2: control_decided
         auto decided = ask_a({{"mid", "decided-" + run}, {"to", "self/sb"}, {"kind", "control"},
                               {"control_type", "shutdown_request"}, {"control_id", "d-" + run}, {"control_decided", "1"}},
