@@ -52,6 +52,12 @@ static long long opt_expire_margin = 3600 * 1000;    /* link entries expire at r
 static long long opt_alert_age = 3600 * 1000;        /* alert when the oldest link entry is older */
 static int opt_mem_alert_pct = 80;                   /* alert when used_memory reaches this % of maxmemory */
 static long long opt_radio_tombstone = 30LL * 24 * 3600 * 1000; /* inactive subscriptions are kept this long */
+/* Operator users the node needs (the shared claim user, the machines'
+ * wakers): ACL state is not in the AOF, so they come from the server's
+ * aclfile; the router refuses to start without them. */
+#define MAX_REQUIRED_USERS 64
+static const char *required_users[MAX_REQUIRED_USERS];
+static int nrequired_users = 0;
 static char lock_token[128];
 /* The node's stable identity (key node-id, made once at the first start,
  * kept by the AOF): the server_id of lease challenges and reservations. */
@@ -3741,6 +3747,23 @@ static void *sweep_main(void *arg) {
     return NULL;
 }
 
+/* Every user named by --claim-user / --waker-user exists: they are the
+ * operator's, from the server's aclfile (not in the AOF). 0 names the first
+ * that is missing. */
+static int operator_users_present(valkeyContext *c) {
+    for (int i = 0; i < nrequired_users; i++) {
+        valkeyReply *r = valkeyCommand(c, "ACL GETUSER %s", required_users[i]);
+        int present = r && r->type != VALKEY_REPLY_NIL && r->type != VALKEY_REPLY_ERROR;
+        if (!present)
+            logmsg("the ACL user %s is missing (%s): provision it in the server's aclfile, ACL is not in the AOF; "
+                   "refusing to start",
+                   required_users[i], r && r->type == VALKEY_REPLY_ERROR ? r->str : "no such user");
+        if (r) freeReplyObject(r);
+        if (!present) return 0;
+    }
+    return 1;
+}
+
 /* The node's identity, node-id: made once (SET NX) and kept by the AOF. */
 static int node_identity(valkeyContext *c) {
     char *k = key("node-id", NULL), fresh[33];
@@ -3839,6 +3862,7 @@ static void usage(void) {
             "         [--prefix P] [--max-hops N] [--dedup-ttl MS] [--block MS] [--lock-ttl MS]\n"
             "         [--link-max-len N] [--sweep-interval MS] [--retention MS] [--expire-margin MS]\n"
             "         [--alert-age MS] [--mem-alert-pct N] [--radio-tombstone MS]\n"
+            "         [--claim-user USER] [--waker-user USER ...]\n"
             "NAME is the server's locator (root, root/site, ...). Without an upstream the server is a\n"
             "root: messages for addresses outside its subtree are dead-lettered and bounced.\n");
     exit(2);
@@ -3872,6 +3896,8 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--alert-age")) opt_alert_age = atoll(v);
         else if (!strcmp(a, "--mem-alert-pct")) opt_mem_alert_pct = atoi(v);
         else if (!strcmp(a, "--radio-tombstone")) opt_radio_tombstone = atoll(v);
+        else if ((!strcmp(a, "--claim-user") || !strcmp(a, "--waker-user")) && nrequired_users < MAX_REQUIRED_USERS)
+            required_users[nrequired_users++] = v;
         else usage();
     }
     if (!opt_id || !locator_valid(opt_id)) usage();
@@ -3904,7 +3930,7 @@ int main(int argc, char **argv) {
         sleep_ms(500);
     }
     free(lock);
-    if (!node_identity(lc) || !agent_keys_valid(lc)) {
+    if (!node_identity(lc) || !agent_keys_valid(lc) || !operator_users_present(lc)) {
         char *lk = key("router-lock", NULL);
         freeReplyObject(valkeyCommand(lc, "DELIFEQ %s %s", lk, lock_token));
         free(lk);

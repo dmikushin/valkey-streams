@@ -509,7 +509,7 @@ start_server [list overrides $aof_overrides] {
         wait_for_condition 50 100 {
             [count_field 0 wake:host sweep reason] >= 2
         } else {
-            fail "no repeated sweep wake"
+            fail "no repeated sweep wake: wake:host=[r xrange wake:host - +] meta=[r get agent-meta:r/d/alice] lease=[r exists lease:r/d/alice] groups=[r xinfo groups mbox:r/d/alice]"
         }
         set wl [r xrange wake:host - +]
         assert_equal r/d/alice [dict get [lindex [lindex $wl end] 1] addr]
@@ -854,7 +854,7 @@ start_server [list overrides $aof_overrides] {
         wait_for_condition 50 100 {
             [count_mids -2 down:r/d [list radio:$id:u1 radio:$id:u2]] == 2
         } else {
-            fail "copies not queued for r/d"
+            fail "copies not queued for r/d: [router_state] carol=[r -1 xrange mbox:r/e/carol - +] subs=[r -1 get radio-subs:r/e/carol] r/e outbox=[r -1 xrange outbox - +] r inbox=[r -2 xrange inbox - +] down:r/d=[r -2 xrange down:r/d - +]"
         }
         # the unsubscription, as it arrives on carol's node (from r/d it would
         # need the stopped router)
@@ -1125,5 +1125,32 @@ start_server [list tags {"router external:skip"} overrides $aof_overrides] {
             fail "the node id changed"
         }
         router_stop $rt
+    }
+}
+
+start_server [list tags {"router external:skip"} overrides $aof_overrides] {
+    set ::router_ids {0 r}
+    r select 0
+    test {Router: a missing operator user (claim, waker) stops the router at its start, naming it} {
+        # ACL state is not in the AOF: a restarted server has only what its
+        # aclfile brings back
+        catch {r acl deluser vs-claim vs-waker-h1}
+        set rt [router_start 0 {} {--claim-user vs-claim --waker-user vs-waker-h1}]
+        set pid [lindex $rt 0]
+        wait_for_condition 100 50 {
+            [catch {exec ps -o stat= -p $pid} st] || [string match Z* $st]
+        } else {
+            fail "the router started without its operator users"
+        }
+        assert_match "*ACL user vs-claim is missing*refusing to start*" [exec cat [lindex $rt 1]]
+        assert_equal {} [r get router-lock]
+        r acl setuser vs-claim on >x
+        r acl setuser vs-waker-h1 on >x
+        set rt [router_start 0 {} {--claim-user vs-claim --waker-user vs-waker-h1}]
+        wait_for_condition 100 50 {[string match "*started*" [exec cat [lindex $rt 1]]]} else {
+            fail "the router did not start with its operator users"
+        }
+        router_stop $rt
+        r acl deluser vs-claim vs-waker-h1
     }
 }

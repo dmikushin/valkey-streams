@@ -9,8 +9,8 @@
 # PING and has finished loading its AOF.
 #
 # Installed by the valkey-streams package (cpack, server/deploy); the configuration is
-# /etc/valkey-streams/valkey-streams.conf, the password is in
-# /etc/valkey-streams/auth.conf (readable by root and the service only).
+# /etc/valkey-streams/valkey-streams.conf, the users are in
+# /etc/valkey-streams/users.acl and their passwords in *.pass beside it.
 
 [Unit]
 Description=valkey-streams agent mailbox server

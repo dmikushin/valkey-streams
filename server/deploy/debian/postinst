@@ -2,9 +2,12 @@
 # postinst of the valkey-streams package: what a host needs beyond the files
 # the package ships. Runs as root on install and upgrade.
 #   - the valkey-streams system user and group;
-#   - /etc/valkey-streams readable by that group only, and a requirepass
-#     generated once into auth.conf and kept across upgrades
-#     (read it with: sudo cat /etc/valkey-streams/auth.conf);
+#   - /etc/valkey-streams readable by that group only; the passwords of the
+#     users default (admin.pass), vs-claim (claim.pass) and vs-waker-<host>
+#     (waker.pass) generated once and kept across upgrades (an auth.conf of
+#     an older package gives its requirepass to default), and users.acl
+#     written from them at every configure (design-docs/hierarchical-
+#     routing.md, section 12; read a password with: sudo cat);
 #   - the service enabled and (re)started, unless another process holds the
 #     configured port: then the configuration fails and nothing is started.
 # Without a running systemd (a container, a chroot) the units are enabled but
@@ -28,6 +31,42 @@ port_taken() {
                       END { exit !found }' /proc/net/tcp /proc/net/tcp6 2>/dev/null
 }
 
+# The ACL users of the node, into $1 (the configuration directory) for the
+# service group $2: passwords made once, users.acl from them every time.
+write_users() {
+    dir=$1
+    group=$2
+    newpass() { head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n'; }
+    sha() { printf '%s' "$1" | sha256sum | cut -d' ' -f1; }
+    (
+        umask 077
+        if [ ! -f "$dir/admin.pass" ]; then
+            if [ -f "$dir/auth.conf" ]; then # before ACL users: requirepass
+                awk '$1 == "requirepass" {print $2}' "$dir/auth.conf" > "$dir/admin.pass"
+            else
+                newpass > "$dir/admin.pass"
+            fi
+        fi
+        [ -s "$dir/claim.pass" ] || newpass > "$dir/claim.pass"
+        [ -s "$dir/waker.pass" ] || newpass > "$dir/waker.pass"
+    )
+    rm -f "$dir/auth.conf"
+    host=$(hostname)
+    {
+        echo "user default on #$(sha "$(cat "$dir/admin.pass")") ~* +@all"
+        echo "user vs-claim on #$(sha "$(cat "$dir/claim.pass")") resetkeys %W~lease-req %W~lease-req:* %R~ctl-claim:* -@all +xadd +xread +ping +hello +auth"
+        echo "user vs-waker-$host on #$(sha "$(cat "$dir/waker.pass")") resetkeys ~wake:$host %W~wake-outcome:$host %R~agent-meta:* %R~agent-key:* %R~lease:* -@all +auth +hello +ping +get +exists +multi +exec +xadd +xrange +xreadgroup +xack +xpending +xautoclaim +xgroup|create"
+    } > "$dir/users.acl.new"
+    mv "$dir/users.acl.new" "$dir/users.acl"
+    # root owns them, the service group reads them: the service reads
+    # users.acl and admin.pass (valkey-streams-ctl) and writes neither; the
+    # claimants (agent processes) and the supervisor read claim.pass and
+    # waker.pass - they are members of the group anyway, which the unix
+    # socket (unixsocketperm 770) requires.
+    chown root:"$group" "$dir/users.acl" "$dir/admin.pass" "$dir/claim.pass" "$dir/waker.pass"
+    chmod 0640 "$dir/users.acl" "$dir/admin.pass" "$dir/claim.pass" "$dir/waker.pass"
+}
+
 case "$1" in
 configure)
     if ! getent passwd "$user" >/dev/null; then
@@ -38,15 +77,7 @@ configure)
     chown root:"$user" "$confdir" "$confdir/valkey-streams.conf"
     chmod 0750 "$confdir"
     chmod 0640 "$confdir/valkey-streams.conf"
-    if [ ! -f "$confdir/auth.conf" ]; then
-        (
-            umask 077
-            pass=$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')
-            printf 'requirepass %s\n' "$pass" > "$confdir/auth.conf"
-        )
-        chown root:"$user" "$confdir/auth.conf"
-        chmod 0640 "$confdir/auth.conf"
-    fi
+    write_users "$confdir" "$user"
 
     # The data directory; systemd's StateDirectory= keeps its ownership right
     # from then on, but a server started by hand needs it too.

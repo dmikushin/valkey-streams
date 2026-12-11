@@ -640,6 +640,20 @@ ACL (with `--prefix`, every key pattern takes the prefix):
   read and forged another's wakes on the shared `wake` stream). A waker
   reaches only its own machine's wakes; agents reach none.
 - the router and the operator's tooling: a user with full access.
+Provisioning: ACL state is not in the AOF, so the operator users come from
+the server's `aclfile`. The package (`server/deploy`) writes
+`/etc/valkey-streams/users.acl` with `default`, `vs-claim` and
+`vs-waker-<hostname>` (rules as above) from passwords it makes once
+(`admin.pass`, `claim.pass`, `waker.pass`, readable by the group
+`valkey-streams`, which claimants and the supervisor need for the socket
+anyway); with an aclfile `requirepass` would be ignored, so there is none.
+The router refuses to start, naming the user, if one named by
+`--claim-user` or `--waker-user` is missing. Agent users are never in the
+aclfile: the router makes them from the leases at every start; the file and
+its directory are root's and the unit has `ProtectSystem=strict`, so ACL
+SAVE cannot write them there (ACL SAVE writes a temporary file and renames
+it into the directory). Had an older file kept one, it would be gone 0.5 s
+after the router starts (no lease) or made anew (a lease).
 `vstreams-selftest` runs as these users: the agent cannot read, join,
 acknowledge, delete or trim another's mailbox (nor delete or trim its
 own), write the inbox, any answer stream, another's `req:`, `wake:*`,

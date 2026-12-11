@@ -8,13 +8,14 @@
 #   valkey-streams-ctl aofrw   start BGREWRITEAOF and wait for its result
 #                              (valkey-streams-aofrw.service, from the timer)
 #
-# The password is read from auth.conf and passed to valkey-cli through
-# VALKEYCLI_AUTH, so it never appears on a command line visible in ps.
+# The default user's password is read from admin.pass and passed to
+# valkey-cli through VALKEYCLI_AUTH, so it never appears on a command line
+# visible in ps.
 
 set -eu
 bin=@VALKEY_DEPLOY_BINDIR@
 sock=/run/valkey-streams/valkey.sock
-VALKEYCLI_AUTH=$(awk '$1 == "requirepass" {print $2}' /etc/valkey-streams/auth.conf)
+VALKEYCLI_AUTH=$(cat /etc/valkey-streams/admin.pass)
 export VALKEYCLI_AUTH
 
 cli() {

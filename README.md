@@ -260,11 +260,15 @@ The package installs the programs (`valkey-server` with its `valkey-check-aof`
 upgrades) and the systemd units `valkey-streams.service`,
 `valkey-streams-aofrw.service` and `valkey-streams-aofrw.timer`. Its maintainer
 scripts (`server/deploy/debian/`) create the `valkey-streams` system user,
-generate a `requirepass` once into `/etc/valkey-streams/auth.conf` (kept across
-upgrades; read it with `sudo cat`), enable the service and the timer and
+generate the passwords of the ACL users `default` (`admin.pass`), `vs-claim`
+(`claim.pass`) and `vs-waker-<hostname>` (`waker.pass`) once into
+`/etc/valkey-streams` (kept across upgrades; an `auth.conf` of an older
+package gives its `requirepass` to `default`; read them with `sudo cat`),
+write `/etc/valkey-streams/users.acl` (the server's `aclfile`; ACL state is
+not in the AOF) from them at every configure, enable the service and the timer and
 (re)start them; on a host without a running systemd (a container) the units
 are only enabled. `dpkg -r` stops and removes the service; `dpkg --purge` also
-removes the configuration, the password and the user, but keeps the data in
+removes the configuration, the passwords and the user, but keeps the data in
 `/var/lib/valkey-streams`.
 
 The server runs next to anything else on the host, with its own user, paths,
