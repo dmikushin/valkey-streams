@@ -18,8 +18,9 @@ int main(int argc, char **argv) {
         c.call("DEL", "mbox:example/alice", "mbox:example/bob", "wake");
         // Registered for an hour, and nobody holds them afterwards.
         vstreams::agent_mail::Directory dir(c, "example", 10s, 1h);
-        for (const char *agent : {"example/alice", "example/bob"})
-            example::check(dir.release(example::lease(dir, agent, agent)), "released");
+        for (const char *agent : {"example/alice", "example/bob"}) dir.release(c, example::lease(dir, agent, agent));
+        // The sender holds its own lease: a send is its request to the router.
+        const auto carol = example::lease(dir, "example/carol", "example/carol");
 
         vstreams::Sender sender(c, "example", "example/carol");
         const std::string msg1 = example::unique("msg-1"), msg2 = example::unique("msg-2");
@@ -55,6 +56,7 @@ int main(int argc, char **argv) {
         }
         example::check(refused, "a reused mid with another content is refused");
 
+        dir.release(c, carol);
         c.call("DEL", "mbox:example/alice", "mbox:example/bob", "wake");
     });
 }

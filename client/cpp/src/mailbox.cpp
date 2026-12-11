@@ -3,38 +3,12 @@
 #include <cstdint>
 #include <cstring>
 #include <cstdio>
-#include <sstream>
 #include <stdexcept>
 
-// SipHash-2-4 from Valkey's common code (common/src/siphash.c).
-extern "C" uint64_t siphash(const uint8_t *in, const size_t inlen, const uint8_t *k);
 
 namespace vstreams {
 
 namespace {
-
-// One hour: the idempotency window only has to cover retries of a send.
-constexpr long long kDedupTtlMs = 3600 * 1000;
-
-// prefix "dedup:" + 16 bytes of SipHash-2-4 over to NUL mid, with the keys
-// the router and the C reference client (mailbox-probe.c) use: 74.8 instead
-// of 122.8 bytes of server memory per key, and the recipient is part of it
-// because one mid may go to several recipients.
-std::string dedup_key(std::string_view prefix, std::string_view to, std::string_view mid) {
-    static const uint8_t k1[16] = {'v', 'a', 'l', 'k', 'e', 'y', '-', 's', 't', 'r', 'e', 'a', 'm', 's', '-', '1'};
-    static const uint8_t k2[16] = {'v', 'a', 'l', 'k', 'e', 'y', '-', 's', 't', 'r', 'e', 'a', 'm', 's', '-', '2'};
-    std::string in;
-    in.reserve(to.size() + 1 + mid.size());
-    in.append(to);
-    in.push_back('\0');
-    in.append(mid);
-    const auto *p = reinterpret_cast<const uint8_t *>(in.data());
-    uint64_t h[2] = {siphash(p, in.size(), k1), siphash(p, in.size(), k2)};
-    std::string key(prefix);
-    key += "dedup:";
-    key.append(reinterpret_cast<const char *>(h), sizeof(h));
-    return key;
-}
 
 std::string join_key(std::string_view prefix, std::string_view kind, std::string_view rest = {}) {
     std::string k(prefix);
@@ -88,48 +62,56 @@ std::vector<Message> parse_entries(const Reply &entries) {
     return out;
 }
 
+// ---- requests to the router ----
+
+std::string random_hex(std::size_t bytes) {
+    unsigned char b[32];
+    if (bytes > sizeof(b)) throw std::invalid_argument("random_hex: at most 32 bytes");
+    FILE *f = std::fopen("/dev/urandom", "rb");
+    if (!f || std::fread(b, 1, bytes, f) != bytes) {
+        if (f) std::fclose(f);
+        throw Error("cannot read /dev/urandom");
+    }
+    std::fclose(f);
+    char hex[65];
+    for (std::size_t i = 0; i < bytes; i++) std::snprintf(hex + 2 * i, 3, "%02x", b[i]);
+    return std::string(hex, 2 * bytes);
+}
+
+Message ask(Connection &c, const std::string &requests, const std::string &answers, const Fields &fields,
+            std::string_view match, const std::string &value, std::chrono::milliseconds timeout,
+            std::string answers_from) {
+    if (answers_from.empty()) { // the answer comes after the last entry already there
+        Reply last = c.call("XREVRANGE", answers, "+", "-", "COUNT", 1);
+        answers_from = last.size() ? last[0][0].str() : "0-0";
+    }
+    Args a("XADD", requests, "*");
+    for (const auto &[k, v] : fields) a.add(k).add(v);
+    c.call(a);
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    for (;;) {
+        auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
+        if (left.count() <= 0)
+            throw Error("no answer in " + answers + " within " + std::to_string(timeout.count()) + " ms");
+        Reply r = c.call("XREAD", "COUNT", 100, "BLOCK", left.count(), "STREAMS", answers, answers_from);
+        if (r.is_nil() || r.size() == 0) continue;
+        for (auto &m : parse_entries(r[0][1])) {
+            answers_from = m.id;
+            if (m.get(match) == value) return m;
+        }
+    }
+}
+
 // ---- Sender ----
 
-Sender::Sender(Connection &c, std::string server, std::string from, std::string from_id, std::string prefix)
-    : conn_(c), server_(std::move(server)), from_(std::move(from)), from_id_(std::move(from_id)),
-      prefix_(std::move(prefix)) {
+Sender::Sender(Connection &c, std::string server, std::string from, std::string prefix,
+               std::chrono::milliseconds timeout)
+    : conn_(c), server_(std::move(server)), from_(std::move(from)), prefix_(std::move(prefix)), timeout_(timeout) {
     require_locator(server_, "server");
     require_locator(from_, "sender address");
-}
-
-bool Sender::is_local(std::string_view to) const {
-    return to.size() > server_.size() + 1 && to.compare(0, server_.size(), server_) == 0 && to[server_.size()] == '/' &&
-           to.find('/', server_.size() + 1) == std::string_view::npos;
-}
-
-// "<ms>-<seq>" -> (ms, seq); "0-0" for a stream that does not exist yet.
-static std::pair<unsigned long long, unsigned long long> split_id(const std::string &id) {
-    const auto dash = id.find('-');
-    return {std::stoull(id.substr(0, dash)), dash == std::string::npos ? 0ull : std::stoull(id.substr(dash + 1))};
-}
-
-// The digest of what a send stores, to tell a retry from a different message
-// under the same mid: kind, body and the extra fields, each NUL-terminated.
-static std::string content_digest(std::string_view kind, std::string_view body, const Fields &extra) {
-    static const uint8_t k1[16] = {'v', 's', '-', 'c', 'o', 'n', 't', 'e', 'n', 't', '-', 'k', 'e', 'y', '-', '1'};
-    static const uint8_t k2[16] = {'v', 's', '-', 'c', 'o', 'n', 't', 'e', 'n', 't', '-', 'k', 'e', 'y', '-', '2'};
-    std::string in;
-    auto add = [&](std::string_view v) {
-        in.append(v);
-        in.push_back('\0');
-    };
-    add(kind);
-    add(body);
-    for (const auto &[k, v] : extra) {
-        add(k);
-        add(v);
-    }
-    const auto *p = reinterpret_cast<const uint8_t *>(in.data());
-    uint64_t h[2] = {siphash(p, in.size(), k1), siphash(p, in.size(), k2)};
-    char hex[33];
-    std::snprintf(hex, sizeof(hex), "%016llx%016llx", static_cast<unsigned long long>(h[0]),
-                  static_cast<unsigned long long>(h[1]));
-    return hex;
+    if (from_.size() <= server_.size() + 1 || from_.compare(0, server_.size(), server_) != 0 ||
+        from_[server_.size()] != '/' || from_.find('/', server_.size() + 1) != std::string::npos)
+        throw std::invalid_argument("sender " + from_ + " is not a leaf of server " + server_);
 }
 
 Sender::Receipt Sender::send(std::string_view to, std::string_view mid, std::string_view body, const Fields &extra,
@@ -140,93 +122,24 @@ Sender::Receipt Sender::send(std::string_view to, std::string_view mid, std::str
     if (!kind.empty() && kind != "text" && kind != "control")
         throw std::invalid_argument("Sender::send: kind is text or control");
     for (const auto &[k, v] : extra)
-        for (const char *reserved : {"mid", "to", "from", "body", "from_id", "kind", "path", "hops"})
-            if (k == reserved || k.rfind("radio_", 0) == 0)
-                throw std::invalid_argument("Sender::send: \"" + k + "\" is a protocol field");
-    const std::string dedup = dedup_key(prefix_, to, mid);
-    const std::string digest = content_digest(kind, body, extra);
-    const std::string sub = join_key(prefix_, "sub:", to), lease = join_key(prefix_, "lease:", to);
-    const std::string radio_on = join_key(prefix_, "radio-on:", to);
-    Receipt receipt;
-    std::string previous;
-    std::vector<std::string> watched{dedup, sub, lease, radio_on};
-    if (!fence_key_.empty()) watched.push_back(fence_key_);
-    bool fenced = false;
-    auto results = conn_.transaction(watched, [&](Tx &tx) {
-        receipt = {};
-        if (!fence_key_.empty() && tx.call("GET", fence_key_).as_optional_string() != fence_value_) {
-            fenced = true;
-            return false;
-        }
-        if (auto stored = tx.call("GET", dedup).as_optional_string()) {
-            previous = *stored;
-            return false;
-        }
-        // A registered leaf of this server is delivered here; anything else
-        // goes to the router, which delivers, forwards or bounces it. So does
-        // mail for a leaf somebody listens to (radio): the router makes the
-        // copies, in the same step as the delivery.
-        // A control always goes through the router, which decides on its
-        // authority (the commissioner).
-        const bool here = kind != "control" && is_local(to) && tx.call("EXISTS", sub).integer() == 1 &&
-                          tx.call("EXISTS", radio_on).integer() == 0;
-        const bool leased = here && tx.call("EXISTS", lease).integer() == 1;
-        receipt.stream = here ? join_key(prefix_, "mbox:", to) : join_key(prefix_, "inbox");
-        receipt.live = leased;
-        // The entry's id is chosen here, so that the dedup record can name
-        // it in the same transaction: after the stream's last id, at this
-        // client's clock when that is later. The stream is watched, so a
-        // concurrent append makes the transaction run again.
-        tx.call("WATCH", receipt.stream);
-        std::string last = "0-0";
-        Reply r = conn_.command("XINFO", "STREAM", receipt.stream); // an error reply: no stream yet
-        if (!r.is_error())
-            for (std::size_t i = 0; i + 1 < r.size(); i += 2)
-                if (r[i].view() == "last-generated-id") last = r[i + 1].str();
-        const auto [last_ms, last_seq] = split_id(last);
-        const unsigned long long now = static_cast<unsigned long long>(
-            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch())
-                .count());
-        receipt.id = now > last_ms ? std::to_string(now) + "-0" : std::to_string(last_ms) + "-" + std::to_string(last_seq + 1);
-        Args xadd("XADD", receipt.stream, receipt.id, "mid", mid, "to", to, "from", from_, "body", body);
-        if (!kind.empty()) xadd.add("kind").add(kind);
-        if (!from_id_.empty()) xadd.add("from_id").add(from_id_);
-        for (const auto &[k, v] : extra) xadd.add(k).add(v);
-        tx.queue("SET", dedup, digest + "\n" + receipt.stream + "\n" + receipt.id + "\n" + (leased ? "1" : "0"), "NX",
-                 "PX", kDedupTtlMs);
-        tx.queue(std::move(xadd));
-        // Nobody holds the address: tell whoever starts agents.
-        if (here && !leased) tx.queue("XADD", join_key(prefix_, "wake"), "*", "addr", to, "reason_mid", mid);
-        return true;
-    });
-    if (fenced) throw Fenced("send from " + from_ + ": " + fence_key_ + " no longer holds this sender's value");
-    if (!results) {
-        // The same mid to the same recipient within the hour: the same
-        // message again is a duplicate of the first send, anything else is
-        // refused.
-        std::istringstream in(previous);
-        std::string stored_digest, live;
-        std::getline(in, stored_digest);
-        std::getline(in, receipt.stream);
-        std::getline(in, receipt.id);
-        std::getline(in, live);
-        if (stored_digest != digest)
-            throw Rejected("mid " + std::string(mid) + " was already sent to " + std::string(to) +
-                           " with a different content");
-        receipt.result = Result::Duplicate;
-        receipt.live = live == "1";
-        return receipt;
-    }
-    // EXEC ran SET dedup and XADD; if the XADD failed (e.g. the mailbox key
-    // holds a string), the message was not stored but the dedup key was set:
-    // remove it, or the retry would be refused as a duplicate for an hour.
-    const Reply &stored = (*results)[1];
-    if (stored.is_error()) {
-        if (!(*results)[0].is_error()) conn_.command("DEL", dedup);
-        throw ReplyError("send to " + std::string(to) + " not stored: " + stored.str());
-    }
-    receipt.result = Result::Sent;
-    return receipt;
+        if (k != "summary" && k != "sent_at" && k != "control_type" && k != "control_id" && k != "to_id")
+            throw std::invalid_argument("Sender::send: \"" + k + "\" is not a field a sender may set");
+    const std::string req = random_hex(16);
+    Fields f{{"post_req", req}, {"mid", std::string(mid)}, {"to", std::string(to)}, {"body", std::string(body)}};
+    if (!kind.empty()) f.push_back({"kind", std::string(kind)});
+    for (const auto &p : extra) f.push_back(p);
+    const Message m = ask(conn_, join_key(prefix_, "req:", from_), join_key(prefix_, "ctl:", from_), f, "post_req",
+                          req, timeout_);
+    const std::string &status = m.get("post_status");
+    if (status == "fenced") throw Fenced("send from " + from_ + ": " + m.get("post_reason"));
+    if (status != "ok" && status != "duplicate")
+        throw Rejected("send of " + std::string(mid) + " to " + std::string(to) + " refused: " + m.get("post_reason"));
+    Receipt r;
+    r.result = status == "ok" ? Result::Sent : Result::Duplicate;
+    r.stream = m.get("post_stream");
+    r.id = m.get("post_id");
+    r.live = m.get("post_live") == "1";
+    return r;
 }
 
 // ---- Mailbox ----

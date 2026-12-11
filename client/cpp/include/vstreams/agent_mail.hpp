@@ -46,10 +46,12 @@ struct Claim {
 using Signer = std::function<std::string(std::string_view bytes)>;
 
 // A lease request the node refused for good. `status` is the gateway's HTTP
-// status for the same refusal: 403 (wrong key, bad proof or endorsement,
-// missing endorsement, used or expired nonce, a token that does not hold the
-// lease), 422 (commissioner unregistered, without a bound key, self, or a
-// cycle), 400 (a malformed request).
+// status for the same refusal: 401 (bad proof or reservation signature,
+// unknown, used or expired nonce, a weak key at lease time), 403 (an address
+// bound or reserved for another key or commissioner, a commissioner other
+// than the recorded one, an expired lease), 422 (commissioner unregistered
+// or keyless, self, a cycle, a weak key to reserve), 400 (a malformed
+// request).
 class LeaseRefused : public Rejected {
 public:
   LeaseRefused(int status, const std::string &what) : Rejected(what), status_(status) {}
@@ -60,57 +62,80 @@ private:
 };
 
 // The bytes an agent signs to prove its key at lease time, and the bytes a
-// commissioner signs to endorse a child's key (design-docs/hierarchical-
-// routing.md, "Commissioner"). Agents are named there by their bare id: the
-// address without "<node>/". `address` and `commissioner` must be leaves of
-// `node`; keys are 64 lowercase hex digits.
+// commissioner signs to reserve a child's address for the child's key
+// (design-docs/hierarchical-routing.md, "Commissioner"; the same as the
+// gateway's). Agents are named there by their bare id: the address without
+// "<node>/". Addresses must be leaves of `node`; keys are 64 lowercase hex
+// digits; `server_id` and `nonce` come from the router's challenge.
+//   lease:   "dario-agent-lease-v1\n{nonce}\n{address}\n{session_id}\n
+//             {incarnation}\n{commissioner or empty}\n{key}"
+//   reserve: "dario-agent-reserve-v1\n{server_id}\n{nonce}\n{commissioner}\n
+//             {address}\n{key}"
 std::string lease_proof_bytes(std::string_view node, std::string_view nonce, const Identity &identity,
                               std::string_view public_key_hex);
-std::string commission_bytes(std::string_view node, std::string_view commissioner, std::string_view address,
-                             std::string_view public_key_hex);
+std::string reserve_bytes(std::string_view node, std::string_view server_id, std::string_view nonce,
+                          std::string_view commissioner, std::string_view address, std::string_view public_key_hex);
 // Lowercase hex of raw bytes (signatures and keys travel as hex).
 std::string to_hex(std::string_view bytes);
-// H(T), what the store holds for the lease token T (lease:<address>): the
-// first 32 bytes of SHA-512 over "dario-lease-token-v1\n" + T, as 64
-// lowercase hex digits. T itself never reaches the store (design
-// "Commissioner"); fences compare lease:<address> with H(T).
+// SHA-256 of the lease token T as 64 lowercase hex digits: what the store
+// holds in lease:<address>, and the password hash of the agent's ACL user
+// (T is its password). Fences compare lease:<address> with it.
 std::string lease_token_hash(std::string_view token);
+// The ACL user of a leased agent: "vs-agent:<hex prefix>:<hex address>".
+std::string agent_user(std::string_view address, std::string_view prefix = "");
+// `base` with the agent's user and its lease token as the password: how an
+// agent connects once it holds `lease`.
+Options agent_options(Options base, const Lease &lease, std::string_view prefix = "");
 
-// Leases of the agents of node `node`. Every write is the node's router's:
-// each operation is a request into the node's stream lease-req, answered in
-// ctl:<address> within `timeout` (Error otherwise; the request may still be
-// handled, and a claim that was granted then simply expires).
+// Leases of the agents of node `node`. Every write is the node's router's.
+// A claim goes through `claims`, a connection as the node's shared claim
+// user (or the operator): into lease-req, answered in a fresh
+// ctl-claim:<random>. Everything a leased agent asks goes through its own
+// connection (agent_options) into req:<address>, answered in ctl:<address>.
+// Answers come within `timeout` (Error otherwise; the request may still be
+// handled).
 class Directory {
 public:
-  Directory(Connection &connection, std::string node, std::chrono::milliseconds lease_ttl,
+  Directory(Connection &claims, std::string node, std::chrono::milliseconds lease_ttl,
             std::chrono::milliseconds retention, std::string prefix = "",
             std::chrono::milliseconds timeout = std::chrono::seconds(10));
 
   // Leases identity.address (a leaf of the node) with the Ed25519 key
   // `public_key_hex`, proving it with `sign` over a nonce from the router.
-  // The first proven lease of an address binds its key; from then on only
-  // that key leases it. Naming a commissioner needs its `endorsement_hex`
-  // (its signature over commission_bytes), unless the address keeps the
-  // commissioner it already has under its bound key. A live holder is a
+  // An address reserved by a commissioner is leased only with the reserved
+  // key, and runs under that commissioner; an address nobody reserved binds
+  // the key of its first proven lease (an agent started by hand), and from
+  // then on only that key leases it. identity.commissioner must name the
+  // recorded one exactly (none for an agent nobody reserved): it is signed in
+  // the proof, the agent's consent. A live holder is a
   // conflict (Claim::holder); a refusal throws LeaseRefused. The token in
   // the Lease (32 random bytes, hex) is made here and known only to this
-  // client: the router gets and stores its hash. Renew and release need
-  // only the token; they travel in lease-req, which other agents cannot read.
-  Claim claim(const Identity &identity, std::string_view public_key_hex, const Signer &sign,
-              const std::optional<std::string> &endorsement_hex = std::nullopt);
-  bool renew(const Lease &lease);
-  bool release(const Lease &lease);
-  // Registered (reachable) and leased (online) agents. A registration
-  // without a bound key lists no commissioner (it was never endorsed).
-  std::vector<Listing> list();
+  // client: it is the password of the agent's ACL user.
+  Claim claim(const Identity &identity, std::string_view public_key_hex, const Signer &sign);
+  // Through the agent's own connection. renew: false if the lease is gone.
+  bool renew(Connection &agent, const Lease &lease);
+  // The router deletes the agent's user, which closes `agent` (and every
+  // other connection of that user): it is unusable afterwards.
+  void release(Connection &agent, const Lease &lease);
+  // The commissioner (holding `commissioner`, connected as it) reserves
+  // `address`, a leaf of this node nobody has bound, for the child's key
+  // `public_key_hex`, signing with its own key (`commissioner_sign`).
+  // Idempotent; LeaseRefused otherwise.
+  void reserve(Connection &agent, const Lease &commissioner, std::string_view address,
+               std::string_view public_key_hex, const Signer &commissioner_sign);
+  // Registered (reachable) and leased (online) agents, read through
+  // `reader` (an agent's connection or the operator's). A registration
+  // without a bound key lists no commissioner.
+  std::vector<Listing> list(Connection &reader);
 
 private:
-  Connection *connection_;
+  Connection *claims_;
   std::string node_;
   std::chrono::milliseconds lease_ttl_, retention_, timeout_;
   std::string prefix_;
   std::string key(std::string_view kind, std::string_view address) const;
-  Message request(std::string_view kind, const std::string &address, const Fields &fields);
+  Message claim_request(std::string_view kind, const std::string &address, const Fields &fields);
+  Message agent_request(Connection &agent, std::string_view kind, const std::string &address, const Fields &fields);
 };
 
 // A message as the agent-mail transport sends it. `kind` is "text" or
@@ -164,10 +189,13 @@ struct WakeRequest {
   std::string wake_id, address, session_id, cwd, reason_msg_id;
 };
 
-// The mail of agents that hold a Directory lease. Every operation is fenced
+// The mail of agents that hold a Directory lease, through the agent's own
+// connection (agent_options): post goes through the router (req:<address>),
+// receive and ack read the agent's own mailbox. Every operation is fenced
 // on the lease: a lease that was taken over or expired gives Fenced, and
 // nothing was done. Addresses are locators on the node `node` this
-// connection reaches.
+// connection reaches. wakes and wake_ack are the per-machine waker's, on a
+// connection as its waker user.
 class Mail {
 public:
   Mail(Connection &connection, std::string node, std::string prefix = "",

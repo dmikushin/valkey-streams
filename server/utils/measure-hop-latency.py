@@ -4,12 +4,15 @@
 Usage: server/utils/measure-hop-latency.py SENDER RECEIVER TO FROM [N]
   SENDER, RECEIVER: host:port of the server the message is sent on and of the
                     server that holds the recipient's mailbox (may be the same)
-  TO, FROM:         locators; TO must be registered (sub:TO) on RECEIVER
-Sends N messages (default 200) one at a time with the client protocol of the
-design (per-recipient dedup key, XADD inbox for a non-local address), each
-only after the previous one arrived, and reports send -> receive latency of a
-consumer blocked in XREADGROUP on RECEIVER, plus the PING round trip to each
-server. No dependencies beyond python3 (3.8 or later).
+  TO, FROM:         locators; TO must be registered (sub:TO) on RECEIVER, FROM
+                    must hold a lease (lease:FROM) on SENDER
+Sends N messages (default 200) one at a time as the agent FROM posts them:
+a request into req:FROM, which SENDER's router turns into the delivery (or
+the routing) of the message (section 12; the connection must be allowed to
+write req:FROM: the agent's own user, or the operator), each only after the
+previous one arrived, and reports send -> receive latency of a consumer
+blocked in XREADGROUP on RECEIVER, plus the PING round trip to each server.
+No dependencies beyond python3 (3.8 or later).
 """
 import socket, sys, threading, time, uuid
 
@@ -62,6 +65,8 @@ def main():
     n = int(sys.argv[5]) if len(sys.argv) > 5 else 200
     s, r, rr = Conn(sender), Conn(receiver), Conn(receiver)
     mbox = "mbox:" + to
+    if s.cmd("EXISTS", "lease:" + frm) != 1:
+        sys.exit(f"{frm} holds no lease on {sender}: its posts would be refused")
     r.cmd("XGROUP", "CREATE", mbox, "lat", "$", "MKSTREAM")
     for name, c in (("sender", s), ("receiver", r)):
         lat = []
@@ -92,9 +97,7 @@ def main():
         mid = str(uuid.uuid4())
         ev.clear()
         t0 = time.perf_counter()
-        s.send(("WATCH", f"dedup:{to}:{mid}"), ("GET", f"dedup:{to}:{mid}"))
-        s.send(("MULTI",), ("SET", f"dedup:{to}:{mid}", "1", "NX", "PX", "600000"),
-               ("XADD", "inbox", "*", "mid", mid, "to", to, "from", frm, "body", "latency"), ("EXEC",))
+        s.cmd("XADD", "req:" + frm, "*", "post_req", mid, "mid", mid, "to", to, "body", "latency")
         while mid not in got:
             if not ev.wait(10):
                 sys.exit(f"message {i} not delivered within 10 s")

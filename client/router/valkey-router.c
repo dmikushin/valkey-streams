@@ -53,6 +53,9 @@ static long long opt_alert_age = 3600 * 1000;        /* alert when the oldest li
 static int opt_mem_alert_pct = 80;                   /* alert when used_memory reaches this % of maxmemory */
 static long long opt_radio_tombstone = 30LL * 24 * 3600 * 1000; /* inactive subscriptions are kept this long */
 static char lock_token[128];
+/* The node's stable identity (key node-id, made once at the first start,
+ * kept by the AOF): the server_id of lease challenges and reservations. */
+static char node_id[33];
 static volatile sig_atomic_t stopping = 0;
 
 static void logmsg(const char *fmt, ...) {
@@ -392,11 +395,13 @@ enum {
     K_LEASE_CHALLENGE,
     K_LEASE_CLAIM,
     K_LEASE_RENEW,
-    K_LEASE_RELEASE
+    K_LEASE_RELEASE,
+    K_LEASE_RESERVE
 };
 
 static int is_lease_request(int kind) {
-    return kind == K_LEASE_CHALLENGE || kind == K_LEASE_CLAIM || kind == K_LEASE_RENEW || kind == K_LEASE_RELEASE;
+    return kind == K_LEASE_CHALLENGE || kind == K_LEASE_CLAIM || kind == K_LEASE_RENEW || kind == K_LEASE_RELEASE ||
+           kind == K_LEASE_RESERVE;
 }
 static int queue_control_verdict(valkeyContext *c, const entry_t *e, const char *status, const char *reason);
 
@@ -642,6 +647,7 @@ static int entry_kind(const entry_t *e) {
     if (!strcmp(k, "lease_claim")) return K_LEASE_CLAIM;
     if (!strcmp(k, "lease_renew")) return K_LEASE_RENEW;
     if (!strcmp(k, "lease_release")) return K_LEASE_RELEASE;
+    if (!strcmp(k, "lease_reserve")) return K_LEASE_RESERVE;
     return K_CONTROL;
 }
 
@@ -1178,13 +1184,16 @@ static int queue_control_verdict(valkeyContext *c, const entry_t *e, const char 
 
 /* ---- agent-key leases (design-docs/hierarchical-routing.md, "Commissioner") ----
  * The router is the only writer of lease:, lease-gen:, sub:, agent-meta:,
- * agent-key: and lease-nonce:. A client puts kind lease_challenge /
- * lease_claim / lease_renew / lease_release (to = the address, a leaf of
- * this node; lease_req = its request id) into the stream lease-req, which
- * agents may write but not read (renew and release carry the lease token);
- * each is handled in one WATCHed MULTI and answered with kind lease_reply
- * into ctl:<address>. The token itself never reaches the store: lease:<a>
- * holds its hash (lease_token_hash). */
+ * agent-key:, agent-reserved-by: and lease-nonces:, and of every agent's
+ * mail: agents only ask. A claimant (the shared claim user) puts
+ * lease_challenge / lease_claim (to = the address, lease_answer = where to
+ * answer) into lease-req and reads its answer in ctl-claim:<lease_answer>; a
+ * leased agent connects as its own ACL user (password: its lease token T;
+ * lease:<a> = SHA-256(T)) and puts every request - posts, radio requests,
+ * renew, release, challenges and reservations - into req:<a>, which only
+ * that user can write, so the router knows who asks; answers go to
+ * ctl:<a>. Each request is handled in one WATCHed MULTI fenced by
+ * router-lock. */
 
 #define LEASE_NONCE_TTL_MS 60000
 #define COMMISSIONER_MAX 128
@@ -1219,6 +1228,15 @@ static int ed25519_verifies(const char *sig_hex, const char *key_hex, const char
     return crypto_ed25519_check(sig, pk, (const uint8_t *)msg, strlen(msg)) == 0;
 }
 
+/* A key that can be bound: a point of the curve (Monocypher decodes it in
+ * crypto_eddsa_check_equation, which fails at once for a 32-byte string
+ * that is no point; with R = the identity, S = 0 and h = 0 the equation
+ * itself holds for every point) and not of small order. */
+static int ed25519_key_usable(const uint8_t pk[32]) {
+    uint8_t sig[64] = {1}, h[32] = {0}; /* R = (0, 1), the identity; S = 0 */
+    return !ge25519_has_small_order(pk) && crypto_eddsa_check_equation(sig, pk, h) == 0;
+}
+
 /* The bare agent id of a leaf of this node: the protocol's strings name
  * agents by id, as the gateway does; on valkey an address is
  * <node locator>/<agent id>. Callers have checked classify() == R_LOCAL. */
@@ -1238,27 +1256,15 @@ static char *lease_proof_message(const char *nonce, const char *address, const c
     return m;
 }
 
-/* "dario-agent-commission-v1\n{commissioner}\n{address}\n{key}" */
-static char *commission_message(const char *commissioner, const char *address, const char *pubkey) {
-    size_t n = 64 + strlen(commissioner) + strlen(address) + strlen(pubkey);
+/* "dario-agent-reserve-v1\n{server_id}\n{nonce}\n{commissioner}\n{address}\n{key}",
+ * agreed with the gateway: the commissioner's reservation of a child's
+ * address for the child's key, over a nonce of its own address. */
+static char *reserve_message(const char *nonce, const char *commissioner, const char *address, const char *pubkey) {
+    size_t n = 64 + strlen(node_id) + strlen(nonce) + strlen(commissioner) + strlen(address) + strlen(pubkey);
     char *m = xcheck(malloc(n));
-    snprintf(m, n, "dario-agent-commission-v1\n%s\n%s\n%s", bare_id(commissioner), bare_id(address), pubkey);
+    snprintf(m, n, "dario-agent-reserve-v1\n%s\n%s\n%s\n%s\n%s", node_id, nonce, bare_id(commissioner),
+             bare_id(address), pubkey);
     return m;
-}
-
-/* H(T): the first 32 bytes of SHA-512 over "dario-lease-token-v1\n" + T, as
- * 64 lowercase hex digits (out[65]). lease:<a> holds H of the lease token T,
- * which only its holder knows; vstreams computes the same
- * (agent_mail::lease_token_hash). */
-static void lease_token_hash(const char *token, char out[65]) {
-    static const char domain[] = "dario-lease-token-v1\n";
-    size_t dl = sizeof(domain) - 1, tl = strlen(token);
-    uint8_t *in = xcheck(malloc(dl + tl)), h[64];
-    memcpy(in, domain, dl);
-    memcpy(in + dl, token, tl);
-    crypto_sha512(h, in, dl + tl);
-    free(in);
-    for (int i = 0; i < 32; i++) sprintf(out + 2 * i, "%02x", h[i]);
 }
 
 /* Line `line` (0-based) of an agent-meta record (GET reply `r`) into out. */
@@ -1322,8 +1328,8 @@ static long long positive_field(const entry_t *e, const char *field) {
 }
 
 struct lease_answer {
-    const char *status; /* ok | conflict | refused */
-    const char *code;   /* the gateway's HTTP status: 200, 409, 400, 403, 422 */
+    const char *status; /* ok | conflict | refused | fenced */
+    const char *code;   /* the gateway's HTTP status: 200, 409, 400, 401, 403, 422 */
     char reason[512];
     const char *pairs[16];
     int npairs;
@@ -1339,18 +1345,271 @@ static void lease_refuse(struct lease_answer *a, const char *code, const char *f
     va_end(ap);
 }
 
-/* Decides a lease_claim under WATCH; fills `a` (refusal or conflict) or, on
- * success, leaves a->status NULL and sets *commissioner_ok. Returns -1 on
- * I/O error. `held`, `bound` (the bound key or NULL), `own` (agent-meta GET
- * reply) were read already. */
-static int lease_claim_decide(valkeyContext *c, const entry_t *e, const char *addr, const char *nonce_owner,
-                              const char *bound, valkeyReply *own, struct lease_answer *a) {
+/* ---- per-agent ACL users ----
+ * A leased agent connects as its own ACL user, whose password is its lease
+ * token T: the router sets it with #<SHA-256(T)>, the value lease:<a> holds.
+ * Its rules grant only the agent's own keys (agent_user_rules). */
+
+#define AGENT_USER_PREFIX "vs-agent:"
+
+static void hex_of(const char *s, size_t n, char *out) {
+    for (size_t i = 0; i < n; i++) sprintf(out + 2 * i, "%02x", (unsigned char)s[i]);
+    out[2 * n] = '\0';
+}
+
+/* "vs-agent:<hex of the key prefix>:<hex of the address>": no operator user
+ * starts with vs-agent:, and hex has no space, which user names cannot
+ * contain. */
+static char *agent_user_name(const char *addr) {
+    size_t pl = strlen(P), al = strlen(addr);
+    char *u = xcheck(malloc(strlen(AGENT_USER_PREFIX) + 2 * pl + 1 + 2 * al + 1));
+    strcpy(u, AGENT_USER_PREFIX);
+    hex_of(P, pl, u + strlen(u));
+    strcat(u, ":");
+    hex_of(addr, al, u + strlen(u));
+    return u;
+}
+
+/* The address of an agent user of this router's prefix, or NULL. */
+static char *agent_user_address(const char *user) {
+    char head[512];
+    size_t pl = strlen(P);
+    if (strlen(AGENT_USER_PREFIX) + 2 * pl + 1 >= sizeof(head)) return NULL;
+    strcpy(head, AGENT_USER_PREFIX);
+    hex_of(P, pl, head + strlen(head));
+    strcat(head, ":");
+    size_t hl = strlen(head);
+    if (strncmp(user, head, hl)) return NULL;
+    const char *h = user + hl;
+    size_t n = strlen(h);
+    if (n == 0 || n % 2) return NULL;
+    char *addr = xcheck(malloc(n / 2 + 1));
+    for (size_t i = 0; i < n / 2; i++) {
+        int hi = hex_digit(h[2 * i]), lo = hex_digit(h[2 * i + 1]);
+        if (hi < 0 || lo < 0) {
+            free(addr);
+            return NULL;
+        }
+        addr[i] = (char)(hi << 4 | lo);
+    }
+    addr[n / 2] = '\0';
+    return addr;
+}
+
+/* A key pattern for exactly `prefix_kind` + addr: glob characters of the
+ * address escaped, so that an address ending in a star cannot widen it. */
+static char *exact_pattern(const char *perm, const char *kind, const char *addr) {
+    char *k = key(kind, addr);
+    size_t n = strlen(k);
+    char *p = xcheck(malloc(strlen(perm) + 2 * n + 1)), *o = p;
+    o += sprintf(o, "%s", perm);
+    for (size_t i = 0; i < n; i++) {
+        if (strchr("*?[]\\", k[i])) *o++ = '\\';
+        *o++ = k[i];
+    }
+    *o = '\0';
+    free(k);
+    return p;
+}
+
+/* ACL SETUSER <user> reset on #<hash> <rules>, appended (inside or outside a
+ * MULTI). The rules, each needed by the agent-mail client on its own keys:
+ *   ~mbox:<a>          its mailbox: XREADGROUP, XACK, XPENDING, XAUTOCLAIM,
+ *                      XRANGE, XINFO, XGROUP CREATE of the group `agent`
+ *   %R~ctl:<a>         answers of its router (XREAD, XREVRANGE)
+ *   %W~req:<a>         its requests to the router (XADD only)
+ *   %R~radio-mine:<a>  its radio subscriptions (Radio::subscriptions)
+ *   %R~lease:* %R~sub:* %R~agent-meta:* %R~agent-key:*  the directory:
+ *                      its own fence (GET lease:<a>) and Directory::list
+ *                      (SCAN, GET, EXISTS); public information (lease:
+ *                      holds SHA-256 of 32 random bytes)
+ * Commands: the ones those calls use, no others (no DEL, XDEL, XTRIM,
+ * XSETID, XGROUP DESTROY/SETID/DELCONSUMER, SET, ACL, ...). */
+static void append_agent_user(valkeyContext *c, const char *addr, const char *hash) {
+    char *user = agent_user_name(addr);
+    char pass[66];
+    snprintf(pass, sizeof(pass), "#%s", hash);
+    char *pats[] = {exact_pattern("~", "mbox:", addr), exact_pattern("%R~", "ctl:", addr),
+                    exact_pattern("%W~", "req:", addr), exact_pattern("%R~", "radio-mine:", addr),
+                    exact_pattern("%R~", "", "")};
+    free(pats[4]);
+    char *dir[4];
+    const char *kinds[] = {"lease:", "sub:", "agent-meta:", "agent-key:"};
+    for (int i = 0; i < 4; i++) {
+        char *k = key(kinds[i], "*");
+        dir[i] = xcheck(malloc(strlen(k) + 4));
+        sprintf(dir[i], "%%R~%s", k);
+        free(k);
+    }
+    const char *head[] = {"ACL", "SETUSER", user, "reset", "on", pass};
+    const char *cmds[] = {"-@all", "+auth", "+hello", "+ping", "+get", "+exists", "+scan", "+watch", "+unwatch",
+                          "+multi", "+exec", "+discard", "+xadd", "+xread", "+xrange", "+xrevrange", "+xlen",
+                          "+xreadgroup", "+xack", "+xpending", "+xautoclaim", "+xinfo|groups", "+xinfo|stream",
+                          "+xgroup|create"};
+    argv_t a = {0};
+    for (size_t i = 0; i < sizeof(head) / sizeof(head[0]); i++) av_push(&a, head[i]);
+    for (int i = 0; i < 4; i++) av_push(&a, pats[i]);
+    for (int i = 0; i < 4; i++) av_push(&a, dir[i]);
+    for (size_t i = 0; i < sizeof(cmds) / sizeof(cmds[0]); i++) av_push(&a, cmds[i]);
+    valkeyAppendCommandArgv(c, a.argc, a.argv, a.len);
+    av_free(&a);
+    for (int i = 0; i < 4; i++) {
+        free(pats[i]);
+        free(dir[i]);
+    }
+    free(user);
+}
+
+static void append_agent_user_delete(valkeyContext *c, const char *addr) {
+    char *user = agent_user_name(addr);
+    valkeyAppendCommand(c, "ACL DELUSER %s", user);
+    free(user);
+}
+
+/* The leased addresses whose req:<a> the lease thread reads. Only that
+ * thread touches it. */
+static char **req_addrs = NULL;
+static int nreq = 0;
+
+static void req_set_add(const char *addr) {
+    for (int i = 0; i < nreq; i++)
+        if (!strcmp(req_addrs[i], addr)) return;
+    req_addrs = xcheck(realloc(req_addrs, (size_t)(nreq + 1) * sizeof(char *)));
+    req_addrs[nreq++] = memdup0(addr, strlen(addr));
+}
+
+static void req_set_remove(const char *addr) {
+    for (int i = 0; i < nreq; i++)
+        if (!strcmp(req_addrs[i], addr)) {
+            free(req_addrs[i]);
+            req_addrs[i] = req_addrs[--nreq];
+            return;
+        }
+}
+
+static void req_set_clear(void) {
+    for (int i = 0; i < nreq; i++) free(req_addrs[i]);
+    nreq = 0;
+}
+
+/* (Re)creates the user and the request stream's group of every live lease:
+ * ACL state is not in the AOF, so after the server restarted (or at our
+ * start) every leased agent's user is made again from lease:<a> = SHA-256
+ * of its token; also refreshes the set of request streams to read. 1 done,
+ * 0 retry later (e.g. LOADING), -1 I/O error. */
+static int agent_users_rebuild(valkeyContext *c) {
+    char *pat = key("lease:*", NULL);
+    char cursor[32] = "0";
+    int ok = 1;
+    req_set_clear();
+    do {
+        valkeyReply *r = valkeyCommand(c, "SCAN %s MATCH %s COUNT 1000", cursor, pat);
+        if (!r) {
+            free(pat);
+            return -1;
+        }
+        if (r->type != VALKEY_REPLY_ARRAY || r->elements != 2) {
+            if (r->type == VALKEY_REPLY_ERROR) logmsg("rebuilding agent users: %s", r->str);
+            freeReplyObject(r);
+            free(pat);
+            return 0;
+        }
+        snprintf(cursor, sizeof(cursor), "%s", r->element[0]->str);
+        valkeyReply *keys = r->element[1];
+        for (size_t i = 0; i < keys->elements && ok; i++) {
+            const char *addr = keys->element[i]->str + strlen(P) + strlen("lease:");
+            valkeyReply *g = valkeyCommand(c, "GET %s", keys->element[i]->str);
+            if (!g) {
+                ok = -1;
+                break;
+            }
+            if (g->type == VALKEY_REPLY_STRING && is_hex(g->str, 32)) {
+                append_agent_user(c, addr, g->str);
+                char *rq = key("req:", addr);
+                valkeyAppendCommand(c, "XGROUP CREATE %s router 0 MKSTREAM", rq);
+                free(rq);
+                for (int k = 0; k < 2 && ok == 1; k++) {
+                    valkeyReply *x = NULL;
+                    if (valkeyGetReply(c, (void **)&x) != VALKEY_OK) {
+                        ok = -1;
+                        break;
+                    }
+                    if (x->type == VALKEY_REPLY_ERROR && !is_err(x, "BUSYGROUP")) {
+                        logmsg("rebuilding the user of %s: %s", addr, x->str);
+                        if (is_err(x, "LOADING")) ok = 0;
+                    }
+                    freeReplyObject(x);
+                }
+                req_set_add(addr);
+            }
+            freeReplyObject(g);
+        }
+        freeReplyObject(r);
+    } while (ok == 1 && strcmp(cursor, "0"));
+    free(pat);
+    return ok;
+}
+
+/* The nonces of an address: lease-nonces:<a>, records of (nonce, expiry
+ * ms), at most LEASE_NONCE_MAX live ones. */
+#define LEASE_NONCE_MAX 4
+enum { LN_NONCE, LN_EXPIRES, LN_NFIELD };
+
+static void nonces_prune(records_t *r, long long now) {
+    for (int i = r->nrec - 1; i >= 0; i--)
+        if (atoll(rec_get(r, i, LN_EXPIRES)) <= now) rec_remove(r, i);
+}
+
+/* Walks the (effective) commissioner chain up from `commissioner`, which
+ * must be a registered agent of this node, refusing if it meets `addr` (a
+ * cycle). Every registration and key read is watched. *ckey: the
+ * commissioner's bound key (malloc'd) or NULL. -1 on I/O error. */
+static int commissioner_check(valkeyContext *c, const char *commissioner, const char *addr, struct lease_answer *a,
+                              char **ckey) {
+    char *up = NULL;
+    int keyed = 0;
+    *ckey = NULL;
+    int reg = effective_commissioner(c, commissioner, &up, &keyed, ckey);
+    if (reg < 0) return -1;
+    if (!reg) {
+        lease_refuse(a, "422", "commissioner %s has never registered on this node", commissioner);
+    } else {
+        for (int depth = 0; up && !a->status; depth++) {
+            if (!strcmp(up, addr) || depth > 1000) {
+                lease_refuse(a, "422", "commissioner %s of %s would close a commissioner cycle", commissioner, addr);
+                break;
+            }
+            char *next = NULL, *child = NULL;
+            int k2;
+            int local = classify(up, &child) == R_LOCAL;
+            free(child);
+            int r = local ? effective_commissioner(c, up, &next, &k2, NULL) : 0;
+            if (r < 0) {
+                free(up);
+                return -1;
+            }
+            free(up);
+            up = next; /* not registered or not ours: the chain ends here */
+        }
+    }
+    free(up);
+    return 0;
+}
+
+/* Decides a lease_claim under WATCH; fills `a` with a refusal, or leaves
+ * a->status NULL and sets *recorded_out to the commissioner the lease runs
+ * under (malloc'd, NULL for none). `bound` (the bound key or NULL),
+ * `reserved_by` (the reserving commissioner or NULL) and `own` (agent-meta
+ * GET reply) were read already, `nonce_ok` too. */
+static int lease_claim_decide(valkeyContext *c, const entry_t *e, const char *addr, int nonce_ok, const char *bound,
+                              const char *reserved_by, valkeyReply *own, struct lease_answer *a, char **recorded_out) {
     const char *pub = entry_text(e, "lease_key"), *nonce = entry_text(e, "lease_nonce");
-    const char *proof = entry_text(e, "lease_proof"), *endorsement = entry_text(e, "lease_endorsement");
+    const char *proof = entry_text(e, "lease_proof");
     const char *session = entry_text(e, "lease_session"), *incarnation = entry_text(e, "lease_incarnation");
     const char *commissioner = entry_text(e, "lease_commissioner");
-    if (!nonce_owner || strcmp(nonce_owner, addr)) {
-        lease_refuse(a, "403", "unknown, used or expired nonce");
+    *recorded_out = NULL;
+    if (!nonce_ok) {
+        lease_refuse(a, "401", "unknown, used or expired nonce");
         return 0;
     }
     if (bound && strcmp(bound, pub)) {
@@ -1361,76 +1620,70 @@ static int lease_claim_decide(valkeyContext *c, const entry_t *e, const char *ad
     int proven = ed25519_verifies(proof, pub, msg);
     free(msg);
     if (!proven) {
-        lease_refuse(a, "403", "the proof does not verify against the key");
+        lease_refuse(a, "401", "the proof does not verify against the key");
         return 0;
     }
-    if (!commissioner) return 0;
-    /* The commissioner must be a registered agent of this node, and naming
-     * it must not close a cycle: up its (effective) chain we must not meet
-     * ourselves. Every registration and key read is watched. */
-    char *up = NULL;
-    int keyed = 0;
-    char *ckey = NULL;
-    int reg = effective_commissioner(c, commissioner, &up, &keyed, &ckey);
-    if (reg < 0) return -1;
-    if (!reg) {
-        lease_refuse(a, "422", "commissioner %s has never registered on this node", commissioner);
+    /* The commissioner is recorded only by a reservation (or, for an address
+     * bound before reservations, by its registration under that key), and a
+     * lease must name it: the name is inside the signed proof, the agent's
+     * consent. Naming none is no consent (else a reservation of a root
+     * agent's fresh address for its public key would adopt it). */
+    char *recorded = NULL;
+    if (reserved_by) {
+        recorded = memdup0(reserved_by, strlen(reserved_by));
     } else {
-        for (int depth = 0; up && !a->status; depth++) {
-            if (!strcmp(up, addr) || depth > 1000) {
-                lease_refuse(a, "422", "commissioner %s of %s would close a commissioner cycle", commissioner, addr);
-                break;
-            }
-            char *next = NULL;
-            int k2;
-            char *child = NULL;
-            int local = classify(up, &child) == R_LOCAL;
-            free(child);
-            int r = local ? effective_commissioner(c, up, &next, &k2, NULL) : 0;
-            if (r < 0) {
-                free(up);
-                free(ckey);
-                return -1;
-            }
-            free(up);
-            up = next; /* not registered or not ours: the chain ends here */
-        }
-    }
-    free(up);
-    if (!a->status) {
-        /* An endorsement is required unless the address keeps the
-         * commissioner it already has under its bound key. */
-        char *recorded = NULL;
         valkeyReply one = {.type = VALKEY_REPLY_INTEGER, .integer = bound != NULL};
         meta_commissioner(own, &one, &recorded);
-        int keeps = bound && recorded && !strcmp(recorded, commissioner);
-        free(recorded);
-        if (!keeps) {
-            if (!endorsement) {
-                lease_refuse(a, "403", "naming commissioner %s needs its endorsement", commissioner);
-            } else if (!keyed) {
-                lease_refuse(a, "422", "commissioner %s has no bound key", commissioner);
-            } else {
-                char *cm = commission_message(commissioner, addr, pub);
-                int endorsed = ed25519_verifies(endorsement, ckey, cm);
-                free(cm);
-                if (!endorsed) lease_refuse(a, "403", "the endorsement does not verify against the key of %s", commissioner);
-            }
-        }
     }
-    free(ckey);
+    if (recorded && (!commissioner || strcmp(commissioner, recorded))) {
+        lease_refuse(a, "403", "%s runs under %s: its lease must name it as commissioner", addr, recorded);
+        free(recorded);
+        return 0;
+    }
+    if (commissioner && !recorded) {
+        /* As the gateway: naming a commissioner for an address nobody
+         * reserved is 422 if that commissioner is unregistered or keyless,
+         * otherwise 403. */
+        const char *code = "403";
+        if (!recorded) {
+            char *up = NULL, *ckey = NULL;
+            int keyed = 0, reg = effective_commissioner(c, commissioner, &up, &keyed, &ckey);
+            free(up);
+            free(ckey);
+            if (reg < 0) {
+                free(recorded);
+                return -1;
+            }
+            if (!reg || !keyed) code = "422";
+        }
+        lease_refuse(a, code, "the commissioner of %s is %s: only a reservation records one", addr,
+                     recorded ? recorded : "none");
+        free(recorded);
+        return 0;
+    }
+    *recorded_out = recorded;
     return 0;
 }
 
-/* Handles a lease request, an entry of `stream` (lease-req) pending in
- * group router. Returns like route_entry. */
-static int lease_request(valkeyContext *c, const char *stream, const entry_t *e) {
+/* Handles a lease request: from lease-req (`owner` NULL: lease_challenge and
+ * lease_claim, for the address in `to`, answered into ctl-claim:<lease_answer>)
+ * or from the agent's own req:<owner> (lease_renew, lease_release,
+ * lease_reserve, answered into ctl:<owner>). Returns like route_entry. */
+static int lease_request(valkeyContext *c, const char *stream, const entry_t *e, const char *owner) {
     const int kind = entry_kind(e);
-    const char *addr = entry_text(e, "to"), *req = entry_text(e, "lease_req");
+    const char *req = entry_text(e, "lease_req"), *answer = entry_text(e, "lease_answer");
+    const char *addr = owner ? owner : entry_text(e, "to");
     const char *misplaced = NULL;
     char *child = NULL;
-    if (!is_lease_request(kind) || !addr || !req || !*req || !entry_text(e, "mid"))
+    const int shared = owner == NULL;
+    if (!req || !*req || !addr)
         misplaced = "malformed";
+    else if (shared && (kind != K_LEASE_CHALLENGE && kind != K_LEASE_CLAIM))
+        misplaced = "lease-req takes lease_challenge and lease_claim only";
+    else if (!shared && kind == K_LEASE_CLAIM)
+        misplaced = "a claim goes to lease-req";
+    else if (shared && !is_hex(answer, 32))
+        misplaced = "lease_answer must be 64 lowercase hex digits";
     else if (classify(addr, &child) != R_LOCAL)
         misplaced = "a lease request is for a leaf of this node";
     free(child);
@@ -1438,31 +1691,45 @@ static int lease_request(valkeyContext *c, const char *stream, const entry_t *e)
     const char *op = kind == K_LEASE_CHALLENGE ? "challenge"
                      : kind == K_LEASE_CLAIM   ? "claim"
                      : kind == K_LEASE_RENEW   ? "renew"
-                                               : "release";
-    char *lock = key("router-lock", NULL), *lease = key("lease:", addr), *gen = key("lease-gen:", addr);
-    char *sub = key("sub:", addr), *meta = key("agent-meta:", addr), *akey = key("agent-key:", addr);
-    char *ctl = key("ctl:", addr), *nkey = NULL;
-    const char *nonce = entry_text(e, "lease_nonce");
-    if (kind == K_LEASE_CLAIM && is_hex(nonce, 32)) nkey = key("lease-nonce:", nonce);
+                     : kind == K_LEASE_RELEASE ? "release"
+                                               : "reserve";
+    /* reserve: the commissioner (owner) reserves `to` for a child's key */
+    const char *target = kind == K_LEASE_RESERVE ? entry_text(e, "to") : addr;
     struct lease_answer a;
     memset(&a, 0, sizeof(a));
-    char *bound = NULL, *nonce_owner = NULL, *encoded = NULL;
-    char token_hash[65] = "", nonce_new[65] = "", genbuf[32] = "", holder[3][256];
+    char *tchild = NULL;
+    if (!target || classify(target, &tchild) != R_LOCAL) {
+        free(tchild);
+        lease_refuse(&a, "400", "the reserved address must be an agent of this node");
+        target = addr;
+    } else {
+        free(tchild);
+    }
+    char *lock = key("router-lock", NULL), *lease = key("lease:", addr), *gen = key("lease-gen:", addr);
+    char *sub = key("sub:", addr), *meta = key("agent-meta:", addr), *akey = key("agent-key:", target);
+    char *nonces = key("lease-nonces:", addr), *resv = key("agent-reserved-by:", target);
+    char *ctl = shared ? key("ctl-claim:", answer) : key("ctl:", owner), *rq = key("req:", addr);
+    char *bound = NULL, *reserved_by = NULL, *encoded = NULL, *nonces_enc = NULL, *recorded = NULL, *owner_key = NULL;
+    size_t nonces_len = 0;
+    char nonce_new[65] = "", genbuf[32] = "", holder[3][256];
+    records_t nrecs = {0, LN_NFIELD, NULL};
     valkeyReply *own = NULL;
-    int rc = -1;
+    int rc = -1, nonce_ok = 0;
     unsigned long long next_gen = 1;
     long long ttl = positive_field(e, "lease_ttl"), retention = positive_field(e, "lease_retention");
+    const long long now = now_ms();
 
-    valkeyReply *r = lcmd(c, "WATCH %s %s %s %s %s %s %s", lock, lease, gen, sub, meta, akey, nkey ? nkey : lock);
+    valkeyReply *r = lcmd(c, "WATCH %s %s %s %s %s %s %s %s", lock, lease, gen, sub, meta, akey, nonces, resv);
     if (!r) goto out;
     freeReplyObject(r);
     valkeyAppendCommand(c, "GET %s", lock);
     valkeyAppendCommand(c, "GET %s", lease);
     valkeyAppendCommand(c, "GET %s", akey);
-    valkeyAppendCommand(c, "GET %s", nkey ? nkey : lock);
+    valkeyAppendCommand(c, "GET %s", nonces);
     valkeyAppendCommand(c, "GET %s", gen);
     valkeyAppendCommand(c, "GET %s", meta);
-    enum { NQ = 6 };
+    valkeyAppendCommand(c, "GET %s", resv);
+    enum { NQ = 7 };
     valkeyReply *q[NQ] = {0};
     for (int i = 0; i < NQ; i++)
         if (valkeyGetReply(c, (void **)&q[i]) != VALKEY_OK) {
@@ -1473,9 +1740,10 @@ static int lease_request(valkeyContext *c, const char *stream, const entry_t *e)
     int fenced = q[0]->type == VALKEY_REPLY_STRING && strcmp(q[0]->str, lock_token) != 0;
     int unlocked = q[0]->type != VALKEY_REPLY_STRING;
     const int held = q[1]->type == VALKEY_REPLY_STRING;
-    const char *current = held ? q[1]->str : NULL;
     if (q[2]->type == VALKEY_REPLY_STRING) bound = memdup0(q[2]->str, q[2]->len);
-    if (nkey && q[3]->type == VALKEY_REPLY_STRING) nonce_owner = memdup0(q[3]->str, q[3]->len);
+    if (q[3]->type == VALKEY_REPLY_STRING && !records_decode(q[3]->str, q[3]->len, LN_NFIELD, &nrecs))
+        nrecs.nrec = 0; /* not ours to keep: start again */
+    nonces_prune(&nrecs, now);
     if (q[4]->type == VALKEY_REPLY_STRING) {
         char *end;
         errno = 0;
@@ -1488,12 +1756,7 @@ static int lease_request(valkeyContext *c, const char *stream, const entry_t *e)
     }
     own = q[5];
     q[5] = NULL;
-    int token_matches = 0;
-    if (kind == K_LEASE_RENEW || kind == K_LEASE_RELEASE) {
-        const char *t = entry_text(e, "lease_token");
-        if (t && *t) lease_token_hash(t, token_hash);
-        token_matches = t && *t && current && !strcmp(token_hash, current);
-    }
+    if (q[6]->type == VALKEY_REPLY_STRING) reserved_by = memdup0(q[6]->str, q[6]->len);
     for (int j = 0; j < NQ; j++)
         if (q[j]) freeReplyObject(q[j]);
     if (fenced || unlocked) {
@@ -1502,19 +1765,105 @@ static int lease_request(valkeyContext *c, const char *stream, const entry_t *e)
         rc = fenced ? -2 : 0;
         goto out;
     }
+    const char *nonce = entry_text(e, "lease_nonce");
+    int nonce_index = -1;
+    for (int i = 0; nonce && i < nrecs.nrec; i++)
+        if (!strcmp(rec_get(&nrecs, i, LN_NONCE), nonce)) nonce_index = i;
+    nonce_ok = nonce_index >= 0;
 
     if (kind == K_LEASE_CHALLENGE) {
+        /* At most LEASE_NONCE_MAX live nonces per address: the oldest one
+         * makes room (a refusal would let anyone lock an address out by
+         * holding its nonces). */
+        while (nrecs.nrec >= LEASE_NONCE_MAX) rec_remove(&nrecs, 0);
         random_hex(nonce_new, 32);
+        int i = rec_add(&nrecs);
+        char exp[32];
+        snprintf(exp, sizeof(exp), "%lld", now + LEASE_NONCE_TTL_MS);
+        rec_set(&nrecs, i, LN_NONCE, nonce_new);
+        rec_set(&nrecs, i, LN_EXPIRES, exp);
         a.pairs[a.npairs++] = "lease_nonce";
         a.pairs[a.npairs++] = nonce_new;
+        a.pairs[a.npairs++] = "lease_server_id";
+        a.pairs[a.npairs++] = node_id;
     } else if (kind == K_LEASE_RENEW || kind == K_LEASE_RELEASE) {
+        /* Only the agent's own user writes req:<a>, and a new claim makes
+         * that user anew: a live lease here is the requester's. */
         if (kind == K_LEASE_RENEW && (ttl < 0 || retention < 0))
             lease_refuse(&a, "400", "lease_ttl and lease_retention must be positive integers");
-        else if (!token_matches)
-            lease_refuse(&a, "403", "the lease of %s is not held with this token", addr);
+        else if (!held)
+            lease_refuse(&a, "403", "the lease of %s has expired or was released", addr);
+    } else if (kind == K_LEASE_RESERVE) {
+        /* The commissioner (owner) reserves `target` for a child's key, in
+         * the order agreed with the gateway: its own key bound, the
+         * signature, its nonce, (the stream is its own), no cycle, the
+         * address free or reserved the same way already. */
+        uint8_t pk[32];
+        const char *pub = entry_text(e, "lease_key"), *sig = entry_text(e, "lease_signature");
+        if (!held) lease_refuse(&a, "403", "the lease of %s has expired or was released", addr);
+        if (!hex_decode(pub, pk, 32))
+            lease_refuse(&a, "400", "lease_key must be 64 lowercase hex digits");
+        else if (!ed25519_key_usable(pk))
+            lease_refuse(&a, "422", "lease_key is no point of the curve or of small order");
+        if (!is_hex(sig, 64)) lease_refuse(&a, "400", "lease_signature must be 128 lowercase hex digits");
+        if (!is_hex(nonce, 32)) lease_refuse(&a, "400", "lease_nonce must be 64 lowercase hex digits");
+        if (strchr(target, ' ')) lease_refuse(&a, "400", "an agent address cannot contain a space (ACL patterns)");
+        if (!strcmp(target, addr)) lease_refuse(&a, "422", "an agent cannot commission itself");
+        if (!a.status) {
+            char *okey = key("agent-key:", addr);
+            valkeyReply *w = lcmd(c, "WATCH %s", okey), *g = w ? lcmd(c, "GET %s", okey) : NULL;
+            free(okey);
+            if (w) freeReplyObject(w);
+            if (!g) goto out;
+            if (g->type == VALKEY_REPLY_STRING) owner_key = memdup0(g->str, g->len);
+            freeReplyObject(g);
+            if (!owner_key) lease_refuse(&a, "422", "%s has no bound key", addr); /* a */
+        }
+        if (!a.status) {
+            char *rm = reserve_message(nonce, addr, target, pub);
+            if (!ed25519_verifies(sig, owner_key, rm)) /* b (the owner's key was checked when bound) */
+                lease_refuse(&a, "401", "the reservation does not verify against the key of %s", addr);
+            free(rm);
+        }
+        if (!a.status && !nonce_ok) lease_refuse(&a, "401", "unknown, used or expired nonce"); /* c */
+        if (!a.status) { /* e */
+            char *ckey = NULL;
+            if (commissioner_check(c, addr, target, &a, &ckey) < 0) goto out;
+            free(ckey);
+        }
+        /* f: the same reservation again is accepted; otherwise the address
+         * must have no lease history at all (a bound key, or a keyless
+         * registration from before keys, would be locked out). */
+        const int same = bound && !strcmp(bound, pub) && reserved_by && !strcmp(reserved_by, addr);
+        if (!a.status && !same) {
+            const char *kinds[] = {"lease:", "lease-gen:", "sub:", "agent-meta:", "agent-key:", "agent-reserved-by:"};
+            argv_t ex = {0};
+            char *ks[6];
+            for (int i = 0; i < 6; i++) ks[i] = key(kinds[i], target);
+            av_push(&ex, "WATCH");
+            for (int i = 0; i < 6; i++) av_push(&ex, ks[i]);
+            valkeyReply *wr = valkeyCommandArgv(c, ex.argc, ex.argv, ex.len);
+            av_free(&ex);
+            ex = (argv_t){0};
+            av_push(&ex, "EXISTS");
+            for (int i = 0; i < 6; i++) av_push(&ex, ks[i]);
+            valkeyReply *n = wr ? valkeyCommandArgv(c, ex.argc, ex.argv, ex.len) : NULL;
+            av_free(&ex);
+            for (int i = 0; i < 6; i++) free(ks[i]);
+            if (wr) freeReplyObject(wr);
+            if (!n) goto out;
+            if (n->type != VALKEY_REPLY_INTEGER || n->integer != 0)
+                lease_refuse(&a, "403", "%s has a lease history or another reservation", target);
+            freeReplyObject(n);
+        }
+        if (!a.status) {
+            rec_remove(&nrecs, nonce_index);
+            const char *rp[] = {"lease_address", target, "lease_commissioner", addr};
+            for (int i = 0; i < 4; i++) a.pairs[a.npairs++] = rp[i];
+        }
     } else { /* claim */
         const char *pub = entry_text(e, "lease_key"), *proof = entry_text(e, "lease_proof");
-        const char *endorsement = entry_text(e, "lease_endorsement"), *commissioner = entry_text(e, "lease_commissioner");
+        const char *commissioner = entry_text(e, "lease_commissioner");
         const char *fields[] = {"lease_session", "lease_incarnation", "lease_machine", "lease_cwd", "lease_name"};
         for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); i++) {
             const char *v = entry_text(e, fields[i]);
@@ -1527,27 +1876,22 @@ static int lease_request(valkeyContext *c, const char *stream, const entry_t *e)
             (void)strtoll(pid, &end, 10);
         }
         if (!pid || !*pid || *end || errno) lease_refuse(&a, "400", "lease_pid must be an integer");
+        if (strchr(addr, ' ')) lease_refuse(&a, "400", "an agent address cannot contain a space (ACL patterns)");
         uint8_t pk[32];
         if (!hex_decode(pub, pk, 32))
             lease_refuse(&a, "400", "lease_key must be 64 lowercase hex digits");
-        else if (ge25519_has_small_order(pk))
-            lease_refuse(&a, "400", "lease_key is a point of small order: it would verify forged proofs");
+        else if (!ed25519_key_usable(pk)) /* never verifies, never binds */
+            lease_refuse(&a, "401", "lease_key is no point of the curve or of small order");
         if (!is_hex(entry_text(e, "lease_token_hash"), 32))
             lease_refuse(&a, "400", "lease_token_hash must be 64 lowercase hex digits");
         if (!is_hex(nonce, 32)) lease_refuse(&a, "400", "lease_nonce must be 64 lowercase hex digits");
         if (!is_hex(proof, 64)) lease_refuse(&a, "400", "lease_proof must be 128 lowercase hex digits");
-        if (entry_find(e, "lease_endorsement") >= 0 && !is_hex(endorsement, 64))
-            lease_refuse(&a, "400", "lease_endorsement must be 128 lowercase hex digits");
         if (ttl < 0 || retention < 0) lease_refuse(&a, "400", "lease_ttl and lease_retention must be positive integers");
         if (entry_find(e, "lease_commissioner") >= 0) {
             char *cchild = NULL;
             if (!commissioner || !*commissioner || strlen(commissioner) > COMMISSIONER_MAX || !locator_valid(commissioner))
                 lease_refuse(&a, "400", "commissioner must be a nonempty agent address of at most %d bytes",
                              COMMISSIONER_MAX);
-            else if (!strcmp(commissioner, addr))
-                lease_refuse(&a, "422", "an agent cannot commission itself");
-            else if (classify(commissioner, &cchild) != R_LOCAL)
-                lease_refuse(&a, "422", "commissioner %s is not an agent of this node", commissioner);
             free(cchild);
         }
         if (!a.status && held) {
@@ -1560,21 +1904,20 @@ static int lease_request(valkeyContext *c, const char *stream, const entry_t *e)
             const char *hp[] = {"lease_machine", holder[0], "lease_pid", holder[1], "lease_incarnation", holder[2]};
             for (int i = 0; i < 6; i++) a.pairs[a.npairs++] = hp[i];
         }
-        if (!a.status && lease_claim_decide(c, e, addr, nonce_owner, bound, own, &a) < 0) goto out;
+        if (!a.status && lease_claim_decide(c, e, addr, nonce_ok, bound, reserved_by, own, &a, &recorded) < 0) goto out;
         if (!a.status) {
-            /* The client's token T stays with it: the claim brings H(T). */
-            snprintf(token_hash, sizeof(token_hash), "%s", entry_text(e, "lease_token_hash"));
             snprintf(genbuf, sizeof(genbuf), "%llu", next_gen);
             const char *ok[] = {"lease_generation", genbuf, "lease_bound", bound ? "existing" : "new"};
             for (int i = 0; i < 4; i++) a.pairs[a.npairs++] = ok[i];
             const char *lines[] = {entry_text(e, "lease_session"), entry_text(e, "lease_incarnation"),
                                    entry_text(e, "lease_machine"), pid, entry_text(e, "lease_cwd"),
-                                   entry_text(e, "lease_name"), commissioner ? commissioner : ""};
+                                   entry_text(e, "lease_name"), recorded ? recorded : ""};
             size_t n = 1;
             for (int i = 0; i < 7; i++) n += strlen(lines[i]) + 1;
             encoded = xcheck(malloc(n));
             char *p = encoded;
             for (int i = 0; i < 7; i++) p += sprintf(p, i ? "\n%s" : "%s", lines[i]);
+            rec_remove(&nrecs, nonce_index); /* used: a failed claim leaves it */
         }
     }
     if (!a.status) {
@@ -1585,20 +1928,17 @@ static int lease_request(valkeyContext *c, const char *stream, const entry_t *e)
     const int ok = !strcmp(a.status, "ok");
     int queued = 0;
     valkeyAppendCommand(c, "MULTI");
-    /* A nonce is single-use: any claim that presents it consumes it. Its
-     * GET above was under WATCH, so this DEL is the GETDEL of the protocol
-     * (GETDEL itself is not in this server, commit ac4e482): a concurrent
-     * claim with the same nonce aborts this EXEC and then finds it gone. */
-    if (nonce_owner && !strcmp(nonce_owner, addr)) {
-        valkeyAppendCommand(c, "DEL %s", nkey);
+    if (ok && (kind == K_LEASE_CHALLENGE || kind == K_LEASE_CLAIM || kind == K_LEASE_RESERVE)) {
+        if (nrecs.nrec) {
+            nonces_enc = records_encode(&nrecs, &nonces_len);
+            valkeyAppendCommand(c, "SET %s %b PX %d", nonces, nonces_enc, nonces_len, LEASE_NONCE_TTL_MS);
+        } else {
+            valkeyAppendCommand(c, "DEL %s", nonces);
+        }
         queued++;
     }
-    if (ok && kind == K_LEASE_CHALLENGE) {
-        char *nk = key("lease-nonce:", nonce_new);
-        valkeyAppendCommand(c, "SET %s %s PX %d", nk, addr, LEASE_NONCE_TTL_MS);
-        free(nk);
-        queued++;
-    } else if (ok && kind == K_LEASE_CLAIM) {
+    if (ok && kind == K_LEASE_CLAIM) {
+        const char *hash = entry_text(e, "lease_token_hash");
         /* Trust on first use: an address without a key binds the agent's
          * own key, proven just now; never a commissioner's. */
         if (!bound) {
@@ -1606,18 +1946,25 @@ static int lease_request(valkeyContext *c, const char *stream, const entry_t *e)
             queued++;
         }
         valkeyAppendCommand(c, "SET %s %s", gen, genbuf);
-        valkeyAppendCommand(c, "SET %s %s NX PX %lld", lease, token_hash, ttl);
+        valkeyAppendCommand(c, "SET %s %s NX PX %lld", lease, hash, ttl);
         valkeyAppendCommand(c, "SET %s %s PX %lld", sub, addr, retention);
         valkeyAppendCommand(c, "SET %s %s PX %lld", meta, encoded, retention);
-        queued += 4;
+        /* The agent's user, anew: DELUSER closes every connection of a
+         * previous holder; the request stream starts empty. */
+        append_agent_user_delete(c, addr);
+        append_agent_user(c, addr, hash);
+        valkeyAppendCommand(c, "DEL %s", rq);
+        valkeyAppendCommand(c, "XGROUP CREATE %s router 0 MKSTREAM", rq);
+        queued += 8;
     } else if (ok && kind == K_LEASE_RENEW) {
-        valkeyAppendCommand(c, "SET %s %s PX %lld", lease, token_hash, ttl);
+        valkeyAppendCommand(c, "PEXPIRE %s %lld", lease, ttl);
         valkeyAppendCommand(c, "PEXPIRE %s %lld", sub, retention);
         valkeyAppendCommand(c, "PEXPIRE %s %lld", meta, retention);
         queued += 3;
-    } else if (ok && kind == K_LEASE_RELEASE) {
-        valkeyAppendCommand(c, "DEL %s", lease);
-        queued++;
+    } else if (ok && kind == K_LEASE_RESERVE) {
+        valkeyAppendCommand(c, "SET %s %s", akey, entry_text(e, "lease_key"));
+        valkeyAppendCommand(c, "SET %s %s", resv, addr);
+        queued += 2;
     }
     size_t mn = strlen(req) + 11;
     char *rmid = xcheck(malloc(mn));
@@ -1631,10 +1978,23 @@ static int lease_request(valkeyContext *c, const char *stream, const entry_t *e)
     valkeyAppendCommandArgv(c, xa.argc, xa.argv, xa.len);
     av_free(&xa);
     free(rmid);
+    queued++;
+    if (shared) { /* a claim's answer stream lives a minute */
+        valkeyAppendCommand(c, "PEXPIRE %s %d", ctl, LEASE_NONCE_TTL_MS);
+        queued++;
+    }
     valkeyAppendCommand(c, "XACK %s router %s", stream, e->id);
     valkeyAppendCommand(c, "XDEL %s %s", stream, e->id);
+    queued += 2;
+    if (ok && kind == K_LEASE_RELEASE) {
+        /* After the answer: the user goes, and with it the agent's
+         * connections (the release's own included). */
+        valkeyAppendCommand(c, "DEL %s", lease);
+        valkeyAppendCommand(c, "DEL %s", rq);
+        append_agent_user_delete(c, addr);
+        queued += 3;
+    }
     valkeyAppendCommand(c, "EXEC");
-    queued += 3;
     int io = 0, aborted = 0, failed = 0;
     for (int i = 0; i < queued + 2; i++) {
         valkeyReply *x = NULL;
@@ -1650,20 +2010,28 @@ static int lease_request(valkeyContext *c, const char *stream, const entry_t *e)
             if (failed) logmsg("lease %s %s failed: %s", op, e->id, x->str);
             if (x->type == VALKEY_REPLY_ARRAY)
                 for (size_t k = 0; k < x->elements; k++)
-                    if (x->element[k]->type == VALKEY_REPLY_ERROR)
+                    if (x->element[k]->type == VALKEY_REPLY_ERROR && !is_err(x->element[k], "BUSYGROUP"))
                         logmsg("lease %s %s: command %zu failed: %s", op, e->id, k, x->element[k]->str);
         }
         freeReplyObject(x);
     }
     if (io) goto out;
     if (failed) sleep_ms(1000);
-    if (!aborted && !failed)
-        logmsg("lease %s %s: %s%s%s", op, addr, a.status, *a.reason ? ": " : "", a.reason);
+    if (!aborted && !failed) {
+        logmsg("lease %s %s%s%s: %s%s%s", op, addr, kind == K_LEASE_RESERVE ? " -> " : "",
+               kind == K_LEASE_RESERVE ? target : "", a.status, *a.reason ? ": " : "", a.reason);
+        if (ok && kind == K_LEASE_CLAIM) req_set_add(addr);
+        if (ok && kind == K_LEASE_RELEASE) req_set_remove(addr);
+    }
     rc = aborted || failed ? 0 : 1;
 out:
     free(bound);
-    free(nonce_owner);
+    free(reserved_by);
+    free(recorded);
+    free(owner_key);
     free(encoded);
+    free(nonces_enc);
+    records_free(&nrecs);
     if (own) freeReplyObject(own);
     free(lock);
     free(lease);
@@ -1671,8 +2039,10 @@ out:
     free(sub);
     free(meta);
     free(akey);
+    free(nonces);
+    free(resv);
     free(ctl);
-    free(nkey);
+    free(rq);
     return rc;
 }
 
@@ -2187,62 +2557,513 @@ static void *inbox_main(void *arg) {
     return NULL;
 }
 
-/* The lease requests (lease-req), in their own thread and connection: the
- * same loop as the inbox, fenced the same way by router-lock. */
+/* ---- agent requests: req:<a>, written only by the agent's own user ----
+ * The router is the only writer of mailboxes, the inbox, dedup records and
+ * wakes: an agent posts by asking. `from` is the stream's owner, never a
+ * field. */
+
+#define DEDUP_TTL_MS 3600000
+
+/* Client fields a post may carry besides mid, to, kind and body; every
+ * other field (from, from_*, path, hops, control_decided, radio_*, ...) is
+ * the routers' and is dropped. */
+static const char *post_fields[] = {"summary", "sent_at", "control_type", "control_id", "to_id"};
+
+/* P "dedup:" + 16 bytes of SipHash over from NUL to NUL mid: the
+ * idempotency record of a post (binary, used with %b, dedup_key_len()). */
+static char *dedup_key(const char *from, const char *to, const char *mid) {
+    static const uint8_t k1[16] = {'v', 's', '-', 'd', 'e', 'd', 'u', 'p', '-', 'k', 'e', 'y', '-', '-', '-', '1'};
+    static const uint8_t k2[16] = {'v', 's', '-', 'd', 'e', 'd', 'u', 'p', '-', 'k', 'e', 'y', '-', '-', '-', '2'};
+    size_t fl = strlen(from), tl = strlen(to), ml = strlen(mid), pl = strlen(P);
+    uint8_t *in = xcheck(malloc(fl + tl + ml + 2));
+    memcpy(in, from, fl);
+    in[fl] = 0;
+    memcpy(in + fl + 1, to, tl);
+    in[fl + 1 + tl] = 0;
+    memcpy(in + fl + tl + 2, mid, ml);
+    uint64_t h[2] = {siphash(in, fl + tl + ml + 2, k1), siphash(in, fl + tl + ml + 2, k2)};
+    free(in);
+    char *k = xcheck(malloc(pl + 6 + 16));
+    memcpy(k, P, pl);
+    memcpy(k + pl, "dedup:", 6);
+    memcpy(k + pl + 6, h, 16);
+    return k;
+}
+
+static size_t dedup_key_len(void) {
+    return strlen(P) + 6 + 16;
+}
+
+/* The digest of what a post stores, to tell a retry from another message
+ * under the same mid: kind, body and the kept fields, each NUL-terminated. */
+static void content_digest(const entry_t *e, const char *kind, char out[33]) {
+    static const uint8_t k1[16] = {'v', 's', '-', 'c', 'o', 'n', 't', 'e', 'n', 't', '-', 'k', 'e', 'y', '-', '1'};
+    static const uint8_t k2[16] = {'v', 's', '-', 'c', 'o', 'n', 't', 'e', 'n', 't', '-', 'k', 'e', 'y', '-', '2'};
+    size_t n = 0;
+    int bi = entry_find(e, "body");
+    n += strlen(kind) + 1 + (bi >= 0 ? e->l[bi + 1] : 0) + 1;
+    for (size_t f = 0; f < sizeof(post_fields) / sizeof(post_fields[0]); f++) {
+        int i = entry_find(e, post_fields[f]);
+        if (i >= 0) n += strlen(post_fields[f]) + 1 + e->l[i + 1] + 1;
+    }
+    uint8_t *in = xcheck(malloc(n ? n : 1)), *p = in;
+#define PUT(s, len)                                                                                                    \
+    do {                                                                                                               \
+        memcpy(p, s, len);                                                                                             \
+        p += len;                                                                                                      \
+        *p++ = 0;                                                                                                      \
+    } while (0)
+    PUT(kind, strlen(kind));
+    if (bi >= 0)
+        PUT(e->f[bi + 1], e->l[bi + 1]);
+    else
+        *p++ = 0;
+    for (size_t f = 0; f < sizeof(post_fields) / sizeof(post_fields[0]); f++) {
+        int i = entry_find(e, post_fields[f]);
+        if (i >= 0) {
+            PUT(post_fields[f], strlen(post_fields[f]));
+            PUT(e->f[i + 1], e->l[i + 1]);
+        }
+    }
+#undef PUT
+    uint64_t h1 = siphash(in, (size_t)(p - in), k1), h2 = siphash(in, (size_t)(p - in), k2);
+    free(in);
+    snprintf(out, 33, "%016llx%016llx", (unsigned long long)h1, (unsigned long long)h2);
+}
+
+/* XADD ctl:<owner> * kind post_reply ... (appended inside a MULTI). */
+static void append_post_reply(valkeyContext *c, const char *owner, const char *req, const char **pairs, int npairs) {
+    char *ctl = key("ctl:", owner);
+    argv_t a = {0};
+    const char *head[] = {"XADD", ctl, "*", "kind", "post_reply", "post_req", req};
+    for (size_t i = 0; i < sizeof(head) / sizeof(head[0]); i++) av_push(&a, head[i]);
+    for (int i = 0; i < npairs; i++) av_push(&a, pairs[i]);
+    valkeyAppendCommandArgv(c, a.argc, a.argv, a.len);
+    av_free(&a);
+    free(ctl);
+}
+
+/* Runs MULTI <queued commands appended by the caller> XACK XDEL EXEC: the
+ * caller appended MULTI and `queued` commands. Returns like route_entry. */
+static int finish_request(valkeyContext *c, const char *stream, const entry_t *e, int queued, const char *what) {
+    valkeyAppendCommand(c, "XACK %s router %s", stream, e->id);
+    valkeyAppendCommand(c, "XDEL %s %s", stream, e->id);
+    valkeyAppendCommand(c, "EXEC");
+    queued += 2;
+    int io = 0, aborted = 0, failed = 0;
+    for (int i = 0; i < queued + 2; i++) {
+        valkeyReply *x = NULL;
+        if (valkeyGetReply(c, (void **)&x) != VALKEY_OK) {
+            io = 1;
+            break;
+        }
+        if (i > 0 && i <= queued && x->type == VALKEY_REPLY_ERROR)
+            logmsg("%s %s: command %d not queued: %s", what, e->id, i - 1, x->str);
+        if (i == queued + 1) {
+            aborted = x->type == VALKEY_REPLY_NIL;
+            failed = x->type == VALKEY_REPLY_ERROR;
+            if (failed) logmsg("%s %s failed: %s", what, e->id, x->str);
+            if (x->type == VALKEY_REPLY_ARRAY)
+                for (size_t k = 0; k < x->elements; k++)
+                    if (x->element[k]->type == VALKEY_REPLY_ERROR)
+                        logmsg("%s %s: command %zu failed: %s", what, e->id, k, x->element[k]->str);
+        }
+        freeReplyObject(x);
+    }
+    if (io) return -1;
+    if (failed) sleep_ms(1000);
+    return aborted || failed ? 0 : 1;
+}
+
+/* Answers a request of `owner` that is not handled (malformed, unknown
+ * kind, no lease) with a refusal in ctl:<owner>, and acknowledges it. */
+static int refuse_request(valkeyContext *c, const char *stream, const entry_t *e, const char *owner, const char *kind,
+                          const char *status, const char *reason) {
+    const char *req = entry_text(e, "post_req");
+    valkeyAppendCommand(c, "MULTI");
+    int queued = 0;
+    if (kind && (!strcmp(kind, "radio_subscribe") || !strcmp(kind, "radio_unsubscribe"))) {
+        const char *rr = entry_text(e, "radio_req");
+        char *ctl = key("ctl:", owner);
+        valkeyAppendCommand(c, "XADD %s * kind radio_reply radio_req %s radio_status error radio_error %s", ctl,
+                            rr ? rr : "", reason);
+        free(ctl);
+        queued++;
+    } else if (req) {
+        const char *pairs[] = {"post_status", status, "post_reason", reason};
+        append_post_reply(c, owner, req, pairs, 4);
+        queued++;
+    }
+    logmsg("request %s of %s refused: %s", e->id, owner, reason);
+    return finish_request(c, stream, e, queued, "request");
+}
+
+/* The registration fields of `owner` that travel with its posts:
+ * from_machine, from_session, from_incarnation, from_name, from_pid and,
+ * under a bound key, from_commissioner. Appends to `a` (values malloc'd in
+ * vals[], at most 6). */
+static int push_identity(valkeyContext *c, const char *owner, argv_t *a, char **vals) {
+    char *meta = key("agent-meta:", owner), *akey = key("agent-key:", owner);
+    valkeyReply *m = lcmd(c, "GET %s", meta), *k = m ? lcmd(c, "EXISTS %s", akey) : NULL;
+    free(meta);
+    free(akey);
+    if (!m || !k) {
+        if (m) freeReplyObject(m);
+        return -1;
+    }
+    int n = 0;
+    if (m->type == VALKEY_REPLY_STRING) {
+        static const char *names[] = {"from_session", "from_incarnation", "from_machine", "from_pid", NULL, "from_name"};
+        for (int line = 0; line < 6; line++) {
+            if (!names[line]) continue;
+            vals[n] = xcheck(malloc(256));
+            meta_line(m, line, vals[n], 256);
+            av_push(a, names[line]);
+            av_push(a, vals[n++]);
+        }
+        char *commissioner = NULL;
+        meta_commissioner(m, k, &commissioner);
+        if (commissioner) {
+            vals[n] = commissioner;
+            av_push(a, "from_commissioner");
+            av_push(a, vals[n++]);
+        }
+    }
+    freeReplyObject(m);
+    freeReplyObject(k);
+    return n;
+}
+
+/* A post (kind text or control) of `owner`: what Sender::send did in the
+ * client before, now with the router's authority. Fenced on the owner's
+ * live lease; idempotent on (from, to, mid) with the content; a registered
+ * leaf of this node without listeners gets it in its mailbox (and a wake
+ * when unleased), everything else (controls too) goes into the inbox. The
+ * entry id is chosen here so that the dedup record names it. Answers
+ * post_reply in ctl:<owner>. Returns like route_entry. */
+static int post_request(valkeyContext *c, const char *stream, const entry_t *e, const char *owner) {
+    const char *req = entry_text(e, "post_req"), *mid = entry_text(e, "mid"), *to = entry_text(e, "to");
+    const char *kindf = entry_text(e, "kind");
+    const char *kind = !kindf || !*kindf ? "" : kindf;
+    if (!req || !*req) return refuse_request(c, stream, e, owner, kindf, "refused", "post_req missing");
+    if (!mid || !*mid) return refuse_request(c, stream, e, owner, kindf, "refused", "a post needs a mid without NUL");
+    if (!to || !locator_valid(to)) return refuse_request(c, stream, e, owner, kindf, "refused", "invalid recipient address");
+    if (*kind && strcmp(kind, "text") && strcmp(kind, "control"))
+        return refuse_request(c, stream, e, owner, kindf, "refused", "kind is text or control");
+    char *lock = key("router-lock", NULL), *ownlease = key("lease:", owner), *dedup = dedup_key(owner, to, mid);
+    char *sub = key("sub:", to), *lease = key("lease:", to), *radio_on = key("radio-on:", to);
+    char *mbox = key("mbox:", to), *inbox = key("inbox", NULL), *wake = key("wake", NULL), *child = NULL;
+    char digest[33], idbuf[48], *vals[8] = {0};
+    int nvals = 0, rc = -1;
+    content_digest(e, kind, digest);
+    const int leaf = classify(to, &child) == R_LOCAL;
+    free(child);
+    valkeyAppendCommand(c, "WATCH %s %s %b %s %s %s", lock, ownlease, dedup, dedup_key_len(), sub, lease, radio_on);
+    valkeyAppendCommand(c, "GET %s", lock);
+    valkeyAppendCommand(c, "EXISTS %s", ownlease);
+    valkeyAppendCommand(c, "GET %b", dedup, dedup_key_len());
+    valkeyAppendCommand(c, "EXISTS %s", sub);
+    valkeyAppendCommand(c, "EXISTS %s", lease);
+    valkeyAppendCommand(c, "EXISTS %s", radio_on);
+    enum { NQ = 7 };
+    valkeyReply *q[NQ] = {0};
+    for (int i = 0; i < NQ; i++)
+        if (valkeyGetReply(c, (void **)&q[i]) != VALKEY_OK) {
+            for (int j = 0; j < NQ; j++)
+                if (q[j]) freeReplyObject(q[j]);
+            goto out;
+        }
+    int fenced = q[1]->type == VALKEY_REPLY_STRING && strcmp(q[1]->str, lock_token) != 0;
+    int unlocked = q[1]->type != VALKEY_REPLY_STRING;
+    const int holds = q[2]->type == VALKEY_REPLY_INTEGER && q[2]->integer == 1;
+    char *previous = q[3]->type == VALKEY_REPLY_STRING ? memdup0(q[3]->str, q[3]->len) : NULL;
+    const int here = strcmp(kind, "control") && leaf && q[4]->type == VALKEY_REPLY_INTEGER && q[4]->integer == 1 &&
+                     q[6]->type == VALKEY_REPLY_INTEGER && q[6]->integer == 0;
+    const int leased = here && q[5]->type == VALKEY_REPLY_INTEGER && q[5]->integer == 1;
+    for (int j = 0; j < NQ; j++) freeReplyObject(q[j]);
+    if (fenced || unlocked) {
+        free(previous);
+        freeReplyObject(lcmd(c, "UNWATCH"));
+        sleep_ms(unlocked ? 100 : 1000);
+        rc = fenced ? -2 : 0;
+        goto out;
+    }
+    if (!holds) {
+        free(previous);
+        freeReplyObject(lcmd(c, "UNWATCH"));
+        rc = refuse_request(c, stream, e, owner, kindf, "fenced", "the sender's lease has expired or was released");
+        goto out;
+    }
+    if (previous) { /* the same (from, to, mid) within the hour */
+        char *nl1 = strchr(previous, '\n'), *nl2 = nl1 ? strchr(nl1 + 1, '\n') : NULL, *nl3 = nl2 ? strchr(nl2 + 1, '\n') : NULL;
+        int same = nl1 && nl2 && nl3 && (size_t)(nl1 - previous) == strlen(digest) && !strncmp(previous, digest, 32);
+        freeReplyObject(lcmd(c, "UNWATCH"));
+        valkeyAppendCommand(c, "MULTI");
+        if (same) {
+            *nl2 = *nl3 = '\0';
+            const char *pairs[] = {"post_status", "duplicate", "post_stream", nl1 + 1, "post_id", nl2 + 1, "post_live",
+                                   nl3 + 1};
+            append_post_reply(c, owner, req, pairs, 8);
+        } else {
+            const char *pairs[] = {"post_status", "refused", "post_reason",
+                                   "this mid was already sent to this recipient with a different content"};
+            append_post_reply(c, owner, req, pairs, 4);
+        }
+        free(previous);
+        rc = finish_request(c, stream, e, 1, "post");
+        goto out;
+    }
+    const char *target = here ? mbox : inbox;
+    /* The entry id: after the stream's last id, at our clock when that is
+     * later; the stream is watched, so a concurrent append reruns this. */
+    valkeyReply *w = lcmd(c, "WATCH %s", target);
+    valkeyReply *info = w ? lcmd(c, "XINFO STREAM %s", target) : NULL;
+    if (w) freeReplyObject(w);
+    if (!info) goto out;
+    if (is_err(info, "WRONGTYPE")) { /* not stored, no dedup record: a retry goes through once fixed */
+        freeReplyObject(info);
+        freeReplyObject(lcmd(c, "UNWATCH"));
+        rc = refuse_request(c, stream, e, owner, kindf, "refused", "the recipient's stream holds another type");
+        goto out;
+    }
+    unsigned long long last_ms = 0, last_seq = 0;
+    if (info->type == VALKEY_REPLY_ARRAY || info->type == VALKEY_REPLY_MAP)
+        for (size_t i = 0; i + 1 < info->elements; i += 2)
+            if (info->element[i]->str && !strcmp(info->element[i]->str, "last-generated-id")) {
+                const char *id = info->element[i + 1]->str, *dash = strchr(id, '-');
+                last_ms = strtoull(id, NULL, 10);
+                last_seq = dash ? strtoull(dash + 1, NULL, 10) : 0;
+            }
+    freeReplyObject(info);
+    unsigned long long now = (unsigned long long)now_ms();
+    if (now > last_ms)
+        snprintf(idbuf, sizeof(idbuf), "%llu-0", now);
+    else
+        snprintf(idbuf, sizeof(idbuf), "%llu-%llu", last_ms, last_seq + 1);
+    argv_t xa = {0};
+    av_push(&xa, "XADD");
+    av_push(&xa, target);
+    av_push(&xa, idbuf);
+    const char *headf[] = {"mid", mid, "to", to, "from", owner, "from_id", bare_id(owner)};
+    for (int i = 0; i < 8; i++) av_push(&xa, headf[i]);
+    int bi = entry_find(e, "body");
+    av_push(&xa, "body");
+    if (bi >= 0)
+        av_pushn(&xa, e->f[bi + 1], e->l[bi + 1]);
+    else
+        av_push(&xa, "");
+    if (*kind) {
+        av_push(&xa, "kind");
+        av_push(&xa, kind);
+    }
+    for (size_t f = 0; f < sizeof(post_fields) / sizeof(post_fields[0]); f++) {
+        int i = entry_find(e, post_fields[f]);
+        if (i >= 0) {
+            av_push(&xa, post_fields[f]);
+            av_pushn(&xa, e->f[i + 1], e->l[i + 1]);
+        }
+    }
+    nvals = push_identity(c, owner, &xa, vals);
+    if (nvals < 0) {
+        av_free(&xa);
+        goto out;
+    }
+    size_t rl = strlen(digest) + strlen(target) + strlen(idbuf) + 8;
+    char *record = xcheck(malloc(rl));
+    snprintf(record, rl, "%s\n%s\n%s\n%s", digest, target, idbuf, leased ? "1" : "0");
+    int queued = 0;
+    valkeyAppendCommand(c, "MULTI");
+    valkeyAppendCommand(c, "SET %b %s NX PX %d", dedup, dedup_key_len(), record, DEDUP_TTL_MS);
+    valkeyAppendCommandArgv(c, xa.argc, xa.argv, xa.len);
+    queued += 2;
+    av_free(&xa);
+    free(record);
+    if (here && !leased) { /* nobody holds the address: tell whoever starts agents */
+        valkeyAppendCommand(c, "XADD %s * addr %s reason_mid %s", wake, to, mid);
+        queued++;
+    }
+    const char *pairs[] = {"post_status", "ok", "post_stream", target, "post_id", idbuf, "post_live", leased ? "1" : "0"};
+    append_post_reply(c, owner, req, pairs, 8);
+    queued++;
+    rc = finish_request(c, stream, e, queued, "post");
+out:
+    for (int i = 0; i < nvals; i++) free(vals[i]);
+    free(lock);
+    free(ownlease);
+    free(dedup);
+    free(sub);
+    free(lease);
+    free(radio_on);
+    free(mbox);
+    free(inbox);
+    free(wake);
+    return rc;
+}
+
+/* A radio request of `owner`: into the inbox with from = owner, where
+ * route_entry handles it as before (radio_request on the target's node).
+ * Fenced on the owner's live lease. */
+static int radio_forward(valkeyContext *c, const char *stream, const entry_t *e, const char *owner) {
+    const char *kind = entry_text(e, "kind"), *to = entry_text(e, "to"), *rr = entry_text(e, "radio_req");
+    if (!to || !rr || !*rr) return refuse_request(c, stream, e, owner, kind, "refused", "malformed radio request");
+    char *lock = key("router-lock", NULL), *ownlease = key("lease:", owner), *inbox = key("inbox", NULL);
+    int rc = -1;
+    valkeyAppendCommand(c, "WATCH %s %s", lock, ownlease);
+    valkeyAppendCommand(c, "GET %s", lock);
+    valkeyAppendCommand(c, "EXISTS %s", ownlease);
+    valkeyReply *q[3] = {0};
+    for (int i = 0; i < 3; i++)
+        if (valkeyGetReply(c, (void **)&q[i]) != VALKEY_OK) {
+            for (int j = 0; j < 3; j++)
+                if (q[j]) freeReplyObject(q[j]);
+            goto out;
+        }
+    int fenced = q[1]->type == VALKEY_REPLY_STRING && strcmp(q[1]->str, lock_token) != 0;
+    int unlocked = q[1]->type != VALKEY_REPLY_STRING;
+    int holds = q[2]->type == VALKEY_REPLY_INTEGER && q[2]->integer == 1;
+    for (int j = 0; j < 3; j++) freeReplyObject(q[j]);
+    if (fenced || unlocked) {
+        freeReplyObject(lcmd(c, "UNWATCH"));
+        sleep_ms(unlocked ? 100 : 1000);
+        rc = fenced ? -2 : 0;
+        goto out;
+    }
+    if (!holds) {
+        freeReplyObject(lcmd(c, "UNWATCH"));
+        rc = refuse_request(c, stream, e, owner, kind, "fenced", "the subscriber's lease has expired or was released");
+        goto out;
+    }
+    size_t n = strlen(rr) + 11;
+    char *mid = xcheck(malloc(n));
+    snprintf(mid, n, "radio-req:%s", rr);
+    valkeyAppendCommand(c, "MULTI");
+    valkeyAppendCommand(c, "XADD %s * kind %s mid %s to %s from %s radio_req %s", inbox, kind, mid, to, owner, rr);
+    free(mid);
+    rc = finish_request(c, stream, e, 1, "radio request");
+out:
+    free(lock);
+    free(ownlease);
+    free(inbox);
+    return rc;
+}
+
+/* One entry of req:<owner>. */
+static int agent_request(valkeyContext *c, const char *stream, const entry_t *e, const char *owner) {
+    const char *kind = entry_get(e, "kind");
+    const int k = entry_kind(e);
+    if (k == K_LEASE_CHALLENGE || k == K_LEASE_RENEW || k == K_LEASE_RELEASE || k == K_LEASE_RESERVE)
+        return lease_request(c, stream, e, owner);
+    if (k == K_TEXT || (kind && !strcmp(kind, "control"))) return post_request(c, stream, e, owner);
+    if (k == K_RADIO_SUBSCRIBE || k == K_RADIO_UNSUBSCRIBE) return radio_forward(c, stream, e, owner);
+    return refuse_request(c, stream, e, owner, kind, "refused", "not a request an agent can make");
+}
+
+/* The request streams: lease-req (claims) and req:<a> of every leased
+ * agent, in one XREADGROUP, in their own thread and connection; fenced by
+ * router-lock like routing. The agent users are (re)made at every connect
+ * and every sweep period: ACL state is not in the AOF. */
 static void *lease_main(void *arg) {
     (void)arg;
-    char *stream = key("lease-req", NULL);
+    char *shared = key("lease-req", NULL), *req_prefix = key("req:", NULL);
     valkeyContext *c = NULL;
     const char *from_id = "0";
+    long long rebuilt_at = 0;
     while (!stopping) {
         if (!c) {
             c = connect_retry(&local_ep, "local (lease)");
             if (!c) break;
-            ensure_group(c, stream);
+            freeReplyObject(valkeyCommand(c, "CLIENT SETNAME valkey-router-lease"));
+            ensure_group(c, shared);
             from_id = "0";
+            rebuilt_at = 0;
         }
-        valkeyReply *r = valkeyCommand(c, "XREADGROUP GROUP router router COUNT 100 BLOCK %d STREAMS %s %s",
-                                       opt_block_ms, stream, from_id);
+        if (now_ms() - rebuilt_at >= opt_sweep_ms) {
+            int r = agent_users_rebuild(c);
+            if (r < 0) {
+                valkeyFree(c);
+                c = NULL;
+                continue;
+            }
+            if (r == 0) {
+                sleep_ms(500);
+                continue;
+            }
+            rebuilt_at = now_ms();
+        }
+        argv_t a = {0};
+        char block[16];
+        snprintf(block, sizeof(block), "%d", opt_block_ms);
+        const char *head[] = {"XREADGROUP", "GROUP", "router", "router", "COUNT", "100", "BLOCK", block, "STREAMS"};
+        for (size_t i = 0; i < sizeof(head) / sizeof(head[0]); i++) av_push(&a, head[i]);
+        char **keys = xcheck(calloc((size_t)nreq + 1, sizeof(char *)));
+        av_push(&a, shared);
+        for (int i = 0; i < nreq; i++) {
+            keys[i] = key("req:", req_addrs[i]);
+            av_push(&a, keys[i]);
+        }
+        for (int i = 0; i <= nreq; i++) av_push(&a, from_id);
+        valkeyReply *r = valkeyCommandArgv(c, a.argc, a.argv, a.len);
+        av_free(&a);
+        for (int i = 0; i < nreq; i++) free(keys[i]);
+        free(keys);
         if (!r) {
             logmsg("local (lease): %s", c->errstr);
             valkeyFree(c);
             c = NULL;
             continue;
         }
-        if (r->type == VALKEY_REPLY_ERROR) { /* e.g. NOGROUP after FLUSHALL */
-            logmsg("XREADGROUP lease-req: %s", r->str);
+        if (r->type == VALKEY_REPLY_ERROR) { /* e.g. NOGROUP: a stream lost its group */
+            logmsg("XREADGROUP lease requests: %s", r->str);
             freeReplyObject(r);
             sleep_ms(1000);
-            ensure_group(c, stream);
+            ensure_group(c, shared);
+            rebuilt_at = 0; /* recreate the groups of req:<a> */
             from_id = "0";
             continue;
         }
-        entry_t *es;
-        int n = parse_entries(r, &es);
-        if (n == 0) from_id = strcmp(from_id, "0") ? "0" : ">";
-        freeReplyObject(r);
-        for (int i = 0; i < n; i++) {
-            int rc;
-            if (es[i].nf < 0)
-                rc = ack_del(c, stream, es[i].id) ? 1 : -1;
-            else
-                while ((rc = lease_request(c, stream, &es[i])) == 0 && !stopping) {
+        int total = 0, lost = 0;
+        if (r->type == VALKEY_REPLY_ARRAY)
+            for (size_t s = 0; s < r->elements && !lost; s++) {
+                valkeyReply *sr = r->element[s];
+                const char *name = sr->element[0]->str;
+                entry_t *es;
+                int n = parse_entry_list(sr->element[1], &es);
+                total += n;
+                const int is_shared = !strcmp(name, shared);
+                const char *owner = is_shared ? NULL : name + strlen(req_prefix);
+                for (int i = 0; i < n; i++) {
+                    int rc;
+                    if (es[i].nf < 0)
+                        rc = ack_del(c, name, es[i].id) ? 1 : -1;
+                    else if (is_shared)
+                        while ((rc = lease_request(c, name, &es[i], NULL)) == 0 && !stopping) {
+                        }
+                    else
+                        while ((rc = agent_request(c, name, &es[i], owner)) == 0 && !stopping) {
+                        }
+                    if (rc == -2) {
+                        logmsg("router-lock no longer ours; exiting so that only one router runs");
+                        _exit(3); /* at once: the other threads must not route another entry */
+                    }
+                    if (rc == -1) {
+                        lost = 1;
+                        break;
+                    }
                 }
-            if (rc == -2) {
-                logmsg("router-lock no longer ours; exiting so that only one router runs");
-                _exit(3); /* at once: the other threads must not route another entry */
+                for (int i = 0; i < n; i++) entry_free(&es[i]);
+                free(es);
             }
-            if (rc == -1) {
-                valkeyFree(c);
-                c = NULL;
-                break;
-            }
+        freeReplyObject(r);
+        if (lost) {
+            valkeyFree(c);
+            c = NULL;
+            continue;
         }
-        for (int i = 0; i < n; i++) entry_free(&es[i]);
-        free(es);
+        if (total == 0) from_id = strcmp(from_id, "0") ? "0" : ">";
     }
     if (c) valkeyFree(c);
-    free(stream);
+    free(shared);
+    free(req_prefix);
     return NULL;
 }
 
@@ -2618,6 +3439,8 @@ static void sweep_memory(valkeyContext *c) {
     freeReplyObject(r);
 }
 
+static void sweep_agent_users(valkeyContext *c);
+
 static void *sweep_main(void *arg) {
     (void)arg;
     valkeyContext *c = NULL;
@@ -2655,6 +3478,7 @@ static void *sweep_main(void *arg) {
         ok &= scan_keys(c, rsubs_pat, sweep_radio_records, (void *)&is_subs);
         ok &= scan_keys(c, rmine_pat, sweep_radio_records, (void *)&is_mine);
         sweep_memory(c);
+        sweep_agent_users(c);
         if (woken) logmsg("sweep woke %d unleased mailbox(es)", woken);
         if (!ok || c->err) {
             valkeyFree(c);
@@ -2674,6 +3498,90 @@ static void *sweep_main(void *arg) {
     free(rsubs_pat);
     free(rmine_pat);
     return NULL;
+}
+
+/* The node's identity, node-id: made once (SET NX) and kept by the AOF. */
+static int node_identity(valkeyContext *c) {
+    char *k = key("node-id", NULL), fresh[33];
+    random_hex(fresh, 16);
+    valkeyReply *s = valkeyCommand(c, "SET %s %s NX", k, fresh), *g = s ? valkeyCommand(c, "GET %s", k) : NULL;
+    free(k);
+    int ok = g && g->type == VALKEY_REPLY_STRING && is_hex(g->str, 16);
+    if (ok)
+        snprintf(node_id, sizeof(node_id), "%s", g->str);
+    else
+        logmsg("node-id is not 32 lowercase hex digits (%s): refusing to start", g && g->str ? g->str : "unreadable");
+    if (s) freeReplyObject(s);
+    if (g) freeReplyObject(g);
+    return ok;
+}
+
+/* Every bound key must be 32 bytes of lowercase hex and not of small order:
+ * a weak or malformed key in the store (bound before these checks, or
+ * written by hand) stops the router, naming it. */
+static int agent_keys_valid(valkeyContext *c) {
+    char *pat = key("agent-key:*", NULL), cursor[32] = "0";
+    int ok = 1;
+    do {
+        valkeyReply *r = valkeyCommand(c, "SCAN %s MATCH %s COUNT 1000", cursor, pat);
+        if (!r || r->type != VALKEY_REPLY_ARRAY || r->elements != 2) {
+            logmsg("checking agent keys: %s", r && r->str ? r->str : "no reply");
+            if (r) freeReplyObject(r);
+            ok = 0;
+            break;
+        }
+        snprintf(cursor, sizeof(cursor), "%s", r->element[0]->str);
+        for (size_t i = 0; i < r->element[1]->elements; i++) {
+            const char *k = r->element[1]->element[i]->str;
+            valkeyReply *g = valkeyCommand(c, "GET %s", k);
+            uint8_t pk[32];
+            if (!g || g->type != VALKEY_REPLY_STRING || !hex_decode(g->str, pk, 32) || !ed25519_key_usable(pk)) {
+                logmsg("%s is not a valid Ed25519 public key (%s): refusing to start", k,
+                       g && g->type == VALKEY_REPLY_STRING ? g->str : "not a string");
+                ok = 0;
+            }
+            if (g) freeReplyObject(g);
+        }
+        freeReplyObject(r);
+    } while (ok && strcmp(cursor, "0"));
+    free(pat);
+    return ok;
+}
+
+/* Removes the user of every agent whose lease is gone (expired). */
+static void sweep_agent_users(valkeyContext *c) {
+    valkeyReply *u = valkeyCommand(c, "ACL USERS");
+    if (!u || u->type != VALKEY_REPLY_ARRAY) {
+        if (u) freeReplyObject(u);
+        return;
+    }
+    for (size_t i = 0; i < u->elements; i++) {
+        char *addr = agent_user_address(u->element[i]->str);
+        if (!addr) continue;
+        char *lease = key("lease:", addr), *rq = key("req:", addr);
+        valkeyReply *w = valkeyCommand(c, "WATCH %s", lease), *x = w ? valkeyCommand(c, "EXISTS %s", lease) : NULL;
+        int gone = x && x->type == VALKEY_REPLY_INTEGER && x->integer == 0;
+        if (w) freeReplyObject(w);
+        if (x) freeReplyObject(x);
+        if (gone) {
+            valkeyAppendCommand(c, "MULTI");
+            valkeyAppendCommand(c, "ACL DELUSER %s", u->element[i]->str);
+            valkeyAppendCommand(c, "DEL %s", rq);
+            valkeyAppendCommand(c, "EXEC");
+            for (int k = 0; k < 4; k++) {
+                valkeyReply *y = NULL;
+                if (valkeyGetReply(c, (void **)&y) != VALKEY_OK) break;
+                freeReplyObject(y);
+            }
+            logmsg("removed the user of %s: its lease has expired", addr);
+        } else {
+            freeReplyObject(valkeyCommand(c, "UNWATCH"));
+        }
+        free(lease);
+        free(rq);
+        free(addr);
+    }
+    freeReplyObject(u);
 }
 
 static void on_signal(int sig) {
@@ -2753,7 +3661,14 @@ int main(int argc, char **argv) {
         sleep_ms(500);
     }
     free(lock);
-    logmsg("started (%s)", up_ep.host || up_ep.sock ? "with upstream" : "root");
+    if (!node_identity(lc) || !agent_keys_valid(lc)) {
+        char *lk = key("router-lock", NULL);
+        freeReplyObject(valkeyCommand(lc, "DELIFEQ %s %s", lk, lock_token));
+        free(lk);
+        valkeyFree(lc);
+        return 2;
+    }
+    logmsg("started (%s), node id %s", up_ep.host || up_ep.sock ? "with upstream" : "root", node_id);
 
     pthread_t tl, ti, tq, tu, td, ts;
     pthread_create(&tl, NULL, lock_main, lc);

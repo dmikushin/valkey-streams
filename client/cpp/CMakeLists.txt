@@ -21,8 +21,9 @@ target_include_directories(vstreams PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include"
 # the link line, needs common's sds too; a static archive is not searched
 # again, so programs also link the common objects themselves: VSTREAMS_LIBS.
 target_link_libraries(vstreams PUBLIC valkey::valkey valkey_common_client)
-# Monocypher's SHA-512 for the lease token hash (agent_mail::lease_token_hash).
-target_link_libraries(vstreams PRIVATE monocypher)
+# Valkey's common sha256.c (in valkey_common_client) for the lease token hash
+# (agent_mail::lease_token_hash): ACL #<hash> is SHA-256 of the password.
+target_include_directories(vstreams PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../../common/src")
 set(VSTREAMS_LIBS vstreams valkey::valkey valkey_common_client)
 
 set(VSTREAMS_EXAMPLES 01-hello 02-stream 03-consumer-group 04-long-poll 05-lease 06-idempotent-send 07-redelivery 08-agent)
@@ -47,6 +48,7 @@ endif ()
 add_executable(vstreams-selftest "${CMAKE_CURRENT_SOURCE_DIR}/tests/vstreams-selftest.cpp")
 target_compile_options(vstreams-selftest PRIVATE -Wall -Wextra -Wpedantic)
 target_link_libraries(vstreams-selftest PRIVATE ${VSTREAMS_LIBS} monocypher ${VALKEY_CLIENT_LDFLAGS})
+target_include_directories(vstreams-selftest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../../common/src")
 set_target_properties(vstreams-selftest PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${VALKEY_BINARY_DIR}/bin")
 if (BUILD_SANITIZER)
     target_compile_options(vstreams-selftest PRIVATE ${VALKEY_SANITIZER_CFLAGS})

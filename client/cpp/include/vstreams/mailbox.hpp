@@ -70,22 +70,36 @@ using Fields = std::vector<std::pair<std::string, std::string>>;
 // Whether `s` is a well-formed address or server locator (see above).
 bool valid_locator(std::string_view s);
 
+// Puts `fields` into the stream `requests` and waits up to `timeout` for the
+// entry of `answers` whose field `match` equals `value`, reading `answers`
+// after `answers_from` ("" for its current end, "0-0" for a stream made for
+// this one answer). Error if none came in time (the request may still be
+// handled).
+Message ask(Connection &c, const std::string &requests, const std::string &answers, const Fields &fields,
+            std::string_view match, const std::string &value, std::chrono::milliseconds timeout,
+            std::string answers_from = "");
+
+// A random id: `bytes` random bytes as lowercase hex (at most 32).
+std::string random_hex(std::size_t bytes);
+
 class Sender {
   public:
     enum class Result { Sent, Duplicate };
 
     // `server` is the locator of the server this connection goes to, `from`
-    // the sender's own address (where bounces come back), `from_id` its
-    // stable agent id (sent as from_id when not empty; a bounce carries it
-    // back as to_id). `prefix` is the common key prefix of the deployment,
-    // normally empty.
-    Sender(Connection &c, std::string server, std::string from, std::string from_id = "", std::string prefix = "");
+    // the sender's own address, a leaf of it that holds a lease: a send is
+    // a request to the server's router through req:<from>, which only the
+    // agent's own ACL user can write; the router sets from, from_id and the
+    // sender's identity fields itself. `prefix` is the common key prefix of
+    // the deployment, normally empty.
+    Sender(Connection &c, std::string server, std::string from, std::string prefix = "",
+           std::chrono::milliseconds timeout = std::chrono::seconds(10));
 
-    // What a send did: Sent, or Duplicate when this mid already went to this
-    // recipient with the same content within the hour (nothing stored
-    // again); the stream it was appended to (mbox:<to>, or the router's
-    // inbox for anything not delivered here) and its entry id; whether the
-    // recipient held its lease (a local recipient only).
+    // What a send did: Sent, or Duplicate when this sender already sent this
+    // mid to this recipient with the same content within the hour (nothing
+    // stored again); the stream it was appended to (mbox:<to>, or the
+    // router's inbox for anything not delivered here) and its entry id;
+    // whether the recipient held its lease (a local recipient only).
     struct Receipt {
         Result result = Result::Sent;
         std::string stream, id;
@@ -97,30 +111,17 @@ class Sender {
     // hour; the same mid with another content is refused with Rejected).
     // `kind` is empty or "text" for text and "control" for a control
     // message, which the radio never copies. Extra fields travel with the
-    // message, e.g. {"to_id", <recipient's agent id>}; the protocol's own
-    // fields (mid, to, from, body, from_id, kind, path, hops, and every
-    // radio_* field) are not allowed there. Throws ReplyError if the server
-    // could not store the message (then nothing was stored and the send may
-    // be retried with the same mid).
+    // message: only summary, sent_at, control_type, control_id and to_id
+    // (std::invalid_argument for any other). Fenced if the sender's lease is
+    // gone; Error if the router did not answer within the timeout (then the
+    // send may be retried with the same mid).
     Receipt send(std::string_view to, std::string_view mid, std::string_view body, const Fields &extra = {},
                  std::string_view kind = {});
 
-    // Whether `to` is delivered by this server itself (a leaf of it), rather
-    // than through the router.
-    bool is_local(std::string_view to) const;
-
-    // Every later send checks, in its own transaction, that `key` still holds
-    // `value` (e.g. the sender's lease its token), and throws Fenced without
-    // storing anything if it does not.
-    void require(std::string key, std::string value) {
-        fence_key_ = std::move(key);
-        fence_value_ = std::move(value);
-    }
-
   private:
     Connection &conn_;
-    std::string server_, from_, from_id_, prefix_;
-    std::string fence_key_, fence_value_;
+    std::string server_, from_, prefix_;
+    std::chrono::milliseconds timeout_;
 };
 
 class Mailbox {

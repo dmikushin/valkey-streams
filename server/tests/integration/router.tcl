@@ -137,11 +137,12 @@ proc entries_with {level stream field value} {
 # incarnation, machine, pid, cwd, name, commissioner, and the bound key (a
 # registration without one has no commissioner). These tests are about
 # routing and authority, not about leasing (vstreams-selftest proves the
-# leases): the operator writes the state directly.
+# leases): the operator writes the state directly. The key is a valid one (the
+# contract's test key "lead"): the router refuses to start on a weak key.
 proc register_agent {level address commissioner} {
     r $level set sub:$address $address
     r $level set agent-meta:$address "s-$address\ni\nhost\n1\n/w\n$address\n$commissioner"
-    r $level set agent-key:$address [string repeat 0 64]
+    r $level set agent-key:$address 264446b8741470d4b364ef1f8d60753d769e2c4e89af4144876328fe0ec093a1
 }
 
 # A control as Mail::post sends it: always into the sender's node inbox.
@@ -1091,4 +1092,36 @@ start_server [list overrides $aof_overrides] {
 
     foreach rt $routers { router_stop $rt }
 }
+}
+
+start_server [list tags {"router external:skip"} overrides $aof_overrides] {
+    set ::router_ids {0 r}
+    r select 0
+    test {Router: a weak bound key in the store stops the router at its start, naming the key} {
+        # the all-zero key verifies forged signatures (review of C2)
+        r set agent-key:r/weak [string repeat 0 64]
+        set rt [router_start 0]
+        set pid [lindex $rt 0]
+        wait_for_condition 100 50 {
+            [catch {exec ps -o stat= -p $pid} st] || [string match Z* $st]
+        } else {
+            fail "the router started with a weak key in the store"
+        }
+        assert_match "*agent-key:r/weak is not a valid Ed25519 public key*refusing to start*" [exec cat [lindex $rt 1]]
+        assert_equal {} [r get router-lock]
+        r del agent-key:r/weak
+    }
+    test {Router: the node id is made once and kept} {
+        set rt [router_start 0]
+        wait_for_condition 100 50 {[r get node-id] ne {}} else { fail "no node-id" }
+        set id [r get node-id]
+        assert_match {[0-9a-f]*} $id
+        assert_equal 32 [string length $id]
+        router_stop $rt
+        set rt [router_start 0]
+        wait_for_condition 100 50 {[string match "*node id $id*" [exec cat [lindex $rt 1]]]} else {
+            fail "the node id changed"
+        }
+        router_stop $rt
+    }
 }

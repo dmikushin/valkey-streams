@@ -28,19 +28,6 @@ std::vector<std::string> decode_fields(std::string_view s) {
 // radio-mine:<address>: id, to, created, active, inactive_at, expired.
 constexpr std::size_t kMirrorFields = 6;
 
-std::string random_hex() {
-    unsigned char b[16];
-    FILE *f = std::fopen("/dev/urandom", "rb");
-    if (!f || std::fread(b, 1, sizeof(b), f) != sizeof(b)) {
-        if (f) std::fclose(f);
-        throw Error("cannot read /dev/urandom");
-    }
-    std::fclose(f);
-    char hex[33];
-    for (int i = 0; i < 16; i++) std::snprintf(hex + 2 * i, 3, "%02x", b[i]);
-    return hex;
-}
-
 long long to_ll(const std::string &s) {
     return s.empty() ? 0 : std::stoll(s);
 }
@@ -63,27 +50,13 @@ Radio::Radio(Connection &c, std::string address, std::string prefix, std::chrono
 Message Radio::request(const char *kind, std::string_view to) {
     if (!valid_locator(to)) throw std::invalid_argument("Radio: \"" + std::string(to) + "\" is not a valid locator");
     if (to == address_) throw std::invalid_argument("Radio: an agent cannot subscribe to itself");
-    const std::string ctl = prefix_ + "ctl:" + address_, req = random_hex();
-    // Read the answer from after the last entry already there.
-    Reply last = conn_->call("XREVRANGE", ctl, "+", "-", "COUNT", 1);
-    std::string from_id = last.size() ? last[0][0].str() : "0-0";
-    conn_->call("XADD", prefix_ + "inbox", "*", "kind", kind, "mid", "radio-req:" + req, "to", to, "from", address_,
-                "radio_req", req);
-    const auto deadline = std::chrono::steady_clock::now() + timeout_;
-    for (;;) {
-        auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
-        if (left.count() <= 0)
-            throw Error("radio: no answer from the node of " + std::string(to) + " within " +
-                        std::to_string(timeout_.count()) + " ms");
-        Reply r = conn_->call("XREAD", "COUNT", 100, "BLOCK", left.count(), "STREAMS", ctl, from_id);
-        if (r.is_nil() || r.size() == 0) continue;
-        for (const auto &m : parse_entries(r[0][1])) {
-            from_id = m.id;
-            if (m.get("radio_req") != req) continue;
-            if (m.get("radio_status") != "ok") throw ReplyError("radio: " + m.get("radio_error"));
-            return m;
-        }
-    }
+    // A request of the subscriber's own, through req:<address>: the router
+    // sets the subscriber (from) itself.
+    const std::string req = random_hex(16);
+    const Message m = ask(*conn_, prefix_ + "req:" + address_, prefix_ + "ctl:" + address_,
+                          {{"kind", kind}, {"to", std::string(to)}, {"radio_req", req}}, "radio_req", req, timeout_);
+    if (m.get("radio_status") != "ok") throw ReplyError("radio: " + m.get("radio_error"));
+    return m;
 }
 
 Subscription Radio::subscribe(std::string_view to) {

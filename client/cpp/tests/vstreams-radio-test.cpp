@@ -33,7 +33,8 @@ int main(int argc, char **argv) {
         c.call("SELECT", 0);
         r.call("SELECT", 0);
         const std::string run = std::to_string(std::chrono::system_clock::now().time_since_epoch().count());
-        // Registered by a lease through the router of r/d, then released.
+        // Leased through the router of r/d; the agent then works as its own
+        // ACL user.
         vstreams::agent_mail::Directory dir(c, "r/d", 10s, 1h);
         const auto key = agent_key::Key::generate();
         vstreams::agent_mail::Identity me;
@@ -41,8 +42,9 @@ int main(int argc, char **argv) {
         me.name = "cpp-agent";
         auto claim = dir.claim(me, key.public_hex(), key.signer());
         check(claim.lease.has_value(), "r/d/cpp is leased through its router");
-        if (claim.lease) dir.release(*claim.lease);
-        vstreams::Radio radio(c, "r/d/cpp");
+        if (!claim.lease) return 1;
+        vstreams::Connection agent(vstreams::agent_mail::agent_options(node, *claim.lease));
+        vstreams::Radio radio(agent, "r/d/cpp");
 
         auto s = radio.subscribe("r/e/cpp-channel");
         check(s.created && s.active && !s.subscription_id.empty() && s.to == "r/e/cpp-channel", "subscribe creates");
@@ -50,9 +52,18 @@ int main(int argc, char **argv) {
         check(!again.created && again.backlog_copies == 0 && again.subscription_id == s.subscription_id,
               "subscribe again is idempotent");
 
+        // bob, on the root, sends as itself: leased through the root's router
+        vstreams::agent_mail::Directory root_dir(r, "r", 10s, 1h);
+        const auto bob_key = agent_key::Key::generate();
+        vstreams::agent_mail::Identity bob_id;
+        bob_id.address = "r/bob";
+        bob_id.name = "bob";
+        auto bob_lease = root_dir.claim(bob_id, bob_key.public_hex(), bob_key.signer()).lease;
+        check(bob_lease.has_value(), "r/bob is leased through the root's router");
+        if (!bob_lease) return 1;
         vstreams::Sender bob(r, "r", "r/bob");
         bob.send("r/e/cpp-channel", "cpp-" + run, "hello carol");
-        auto box = vstreams::Mailbox::of(c, "r/d/cpp", "agent", "c1");
+        auto box = vstreams::Mailbox::of(agent, "r/d/cpp", "agent", "c1");
         box.join();
         auto got = box.receive(10, 10s);
         const std::string mid = "radio:" + s.subscription_id + ":cpp-" + run;

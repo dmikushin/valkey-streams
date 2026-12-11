@@ -5,10 +5,19 @@
 
 #include "agent-key.hpp"
 
+extern "C" {
+#include "sha256.h" // Valkey common/src
+}
+
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <dirent.h>
+#include <fstream>
+#include <iterator>
+#include <map>
+#include <memory>
+#include <sstream>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -34,13 +43,81 @@ static int open_fds() {
 
 int main(int argc, char **argv) {
     vstreams::Options o;
+    std::string vectors;
     for (int i = 1; i + 1 < argc; i += 2) {
         if (!std::strcmp(argv[i], "-h")) o.host = argv[i + 1];
         if (!std::strcmp(argv[i], "-p")) o.port = std::stoi(argv[i + 1]);
+        if (!std::strcmp(argv[i], "-v")) vectors = argv[i + 1];
     }
     try {
         vstreams::Connection c(o);
         const std::string run = std::to_string(std::chrono::system_clock::now().time_since_epoch().count());
+
+        namespace am = vstreams::agent_mail;
+        using agent_key::Key;
+        auto closed = [](vstreams::Connection &x) {
+            try {
+                return x.command(vstreams::Args("PING")).is_error();
+            } catch (const vstreams::Error &) {
+                return true;
+            }
+        };
+        // The contract shared with the gateway (free-code
+        // contracts/agent-mail-v2.json, lease_proof.reserve_vector): the same
+        // reservation text and signature, byte for byte. Test keys are
+        // seeded with sha256("test-agent-key:" + name).
+        {
+            std::ifstream in(vectors);
+            const std::string json((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            const std::size_t at = json.find("\"reserve_vector\"");
+            auto field = [&](const std::string &name) {
+                const std::string k = "\"" + name + "\": \"";
+                std::size_t p = json.find(k, at);
+                if (at == std::string::npos || p == std::string::npos) return std::string();
+                std::string out;
+                for (p += k.size(); p < json.size() && json[p] != '"'; p++) {
+                    if (json[p] == '\\' && p + 1 < json.size()) {
+                        p++;
+                        out.push_back(json[p] == 'n' ? '\n' : json[p]);
+                    } else {
+                        out.push_back(json[p]);
+                    }
+                }
+                return out;
+            };
+            auto test_key = [](const std::string &name) {
+                const std::string in = "test-agent-key:" + name;
+                SHA256_CTX ctx;
+                BYTE seed[32];
+                sha256_init(&ctx);
+                sha256_update(&ctx, reinterpret_cast<const BYTE *>(in.data()), in.size());
+                sha256_final(&ctx, seed);
+                return Key::from_seed(seed);
+            };
+            const Key signer = test_key(field("signer"));
+            const std::string text = am::reserve_bytes("n", field("server_id"), field("nonce"), "n/" + field("commissioner"),
+                                                       "n/" + field("address"), field("key"));
+            check(at != std::string::npos && !field("text").empty() && text == field("text"),
+                  "contract reserve_vector: the reservation text, byte for byte");
+            check(signer.public_hex() == field("signer_key") && am::to_hex(signer.sign(text)) == field("signature"),
+                  "contract reserve_vector: the signer's key and the signature");
+        }
+        // The node's shared claim user, with the documented rule.
+        c.call("ACL", "SETUSER", "vs-claim-selftest", "reset", "on", ">claim-pw", "%W~lease-req", "%R~ctl-claim:*",
+               "-@all", "+xadd", "+xread", "+ping", "+hello", "+auth");
+        vstreams::Options as_claimant = o;
+        as_claimant.user = "vs-claim-selftest";
+        as_claimant.password = "claim-pw";
+        vstreams::Connection claims(as_claimant);
+        // 30 s: every lease operation is a round trip through the router with
+        // fsyncs (appendfsync always), which took up to 1 s each on a loaded
+        // test host; 2 s expired leases between two steps.
+        am::Directory directory(claims, "self", 30s, 60s);
+        c.call("DEL", "agent-key:self/b", "agent-reserved-by:self/b", "lease:self/b");
+        const Key kb0 = Key::generate();
+        auto sender_lease = directory.claim({"self/b", "sb0", "ib0", "host-b", "/b", "B", 1, std::nullopt},
+                                            kb0.public_hex(), kb0.signer()).lease;
+        check(sender_lease.has_value(), "the sender of the send tests leases self/b");
 
         // A send whose XADD fails inside EXEC (the mailbox key holds a
         // string) must not report Sent, and must not leave its dedup key:
@@ -142,43 +219,44 @@ int main(int argc, char **argv) {
         check(zero, "receive(0) is refused rather than meaning 'no limit'");
 
         // ---- agent-key leases (design "Commissioner"), through the router of "self" ----
-        namespace am = vstreams::agent_mail;
-        using agent_key::Key;
-        c.call("DEL", "lease:self/d", "sub:self/d", "agent-meta:self/d", "lease-gen:self/d", "agent-key:self/d");
-        // 30 s: every lease operation is a round trip through the router with
-        // fsyncs (appendfsync always), which took up to 1 s each on a loaded
-        // test host; 2 s expired leases between two steps.
-        am::Directory directory(c, "self", 30s, 60s);
+        // Claims go through the shared claim user, everything else as the
+        // agents' own users; `c` is the operator.
+        c.call("DEL", "lease:self/d", "sub:self/d", "agent-meta:self/d", "lease-gen:self/d", "agent-key:self/d",
+               "lease-nonces:self/d", "agent-reserved-by:self/d");
+        auto nperm = [&](vstreams::Connection &x, vstreams::Args a) {
+            vstreams::Reply r = x.command(std::move(a));
+            return r.is_error() && r.str().find("NOPERM") != std::string::npos;
+        };
+        auto connect_as = [&](const am::Lease &l) { return std::make_unique<vstreams::Connection>(am::agent_options(o, l)); };
         const Key kd = Key::generate(), other = Key::generate();
         am::Identity identity{"self/d", "session-d", "inc-d", "host-d", "/work/d", "D", 42, std::nullopt};
         auto first = directory.claim(identity, kd.public_hex(), kd.signer());
         check(first.lease && first.lease->generation == 1 && first.lease->token.size() == 64,
               "first claim leases with generation 1 and the client's own token");
-        check(first.lease && c.call("GET", "lease:self/d").str() == am::lease_token_hash(first.lease->token) &&
-                  c.call("GET", "lease:self/d").str() != first.lease->token,
-              "the store holds the token's hash, not the token");
+        if (!first.lease) throw std::runtime_error("no lease");
+        check(c.call("GET", "lease:self/d").str() == am::lease_token_hash(first.lease->token) &&
+                  am::lease_token_hash(first.lease->token).size() == 64,
+              "the store holds SHA-256 of the token, not the token");
         check(c.call("GET", "agent-key:self/d").str() == kd.public_hex(), "first proven claim binds the key");
+        auto d = connect_as(*first.lease);
+        check(d->call("PING").str() == "PONG", "the agent connects as its own user with its token");
         auto conflict = directory.claim(identity, kd.public_hex(), kd.signer());
         check(!conflict.lease && conflict.holder && conflict.holder->machine == "host-d" && conflict.holder->pid == 42 &&
                   conflict.holder->incarnation == "inc-d",
               "conflicting claim reports the holder's machine, pid and incarnation");
         bool listed_online = false; // (the examples leave their own registrations)
-        for (const auto &l : directory.list())
+        for (const auto &l : directory.list(*d))
             if (l.identity.address == "self/d") listed_online = l.online && l.identity.machine == "host-d";
-        check(listed_online, "directory lists a reachable online agent");
-        // renew and release need the token only: another Directory, no key
-        {
-            am::Directory bare(c, "self", 30s, 60s);
-            am::Lease copy{"self/d", first.lease->token, 0, 30s};
-            check(bare.renew(copy), "renew works by token alone");
-            am::Lease wrong{"self/d", std::string(64, '0'), 0, 30s};
-            check(!bare.renew(wrong) && !bare.release(wrong), "a wrong token neither renews nor releases");
-        }
-        check(directory.release(*first.lease), "release by token");
-        auto refused_status = [&](const am::Identity &who, const Key &k, const am::Signer &sign,
-                                  const std::optional<std::string> &endorsement = std::nullopt) {
+        check(listed_online, "directory lists a reachable online agent (as the agent)");
+        check(directory.renew(*d, *first.lease), "renew through the agent's own connection");
+        directory.release(*d, *first.lease);
+        check(closed(*d), "release closes the agent's connections");
+        check(c.call("EXISTS", "lease:self/d").integer() == 0 &&
+                  c.command("ACL", "GETUSER", am::agent_user("self/d")).is_nil(),
+              "release removes the lease and the agent's user");
+        auto refused_status = [&](const am::Identity &who, const Key &k, const am::Signer &sign) {
             try {
-                directory.claim(who, k.public_hex(), sign, endorsement);
+                directory.claim(who, k.public_hex(), sign);
             } catch (const am::LeaseRefused &e) {
                 std::cout << "      (" << e.status() << ": " << e.what() << ")\n";
                 return e.status();
@@ -188,36 +266,25 @@ int main(int argc, char **argv) {
         check(refused_status(identity, other, other.signer()) == 403, "another key is refused for a bound address");
         auto second = directory.claim(identity, kd.public_hex(), kd.signer());
         check(second.lease && second.lease->generation == 2, "the bound key retakes the address after release");
-        check(directory.release(*second.lease), "and releases it");
+        if (second.lease) directory.release(c, *second.lease); // the operator may ask for an agent
         // a proof over other bytes
-        check(refused_status(identity, kd, [&](std::string_view b) { return kd.sign(std::string(b) + "x"); }) == 403,
+        check(refused_status(identity, kd, [&](std::string_view b) { return kd.sign(std::string(b) + "x"); }) == 401,
               "a wrong proof is refused");
-        // nonces: single use, 60 s
+        // nonces: issued for 60 s, used once, a failed claim keeps them
         {
             auto raw = [&](const char *kind, const vstreams::Fields &f) {
-                const std::string req = "raw-" + run + "-" + std::to_string(std::rand());
-                vstreams::Reply last = c.call("XREVRANGE", "ctl:self/d", "+", "-", "COUNT", 1);
-                std::string from = last.size() ? last[0][0].str() : "0-0";
-                vstreams::Args a("XADD", "lease-req", "*", "kind", kind, "mid", "lease-req:" + req, "to", "self/d", "from",
-                                 "self/d", "lease_req", req);
-                for (const auto &p : f) a.add(p.first).add(p.second);
-                c.call(a);
-                for (int i = 0; i < 100; i++) {
-                    vstreams::Reply r = c.call("XREAD", "BLOCK", 100, "STREAMS", "ctl:self/d", from);
-                    if (r.is_nil() || r.size() == 0) continue;
-                    for (auto &m : vstreams::parse_entries(r[0][1])) {
-                        from = m.id;
-                        if (m.get("lease_req") == req) return m;
-                    }
-                }
-                throw std::runtime_error("no lease answer");
+                const std::string req = vstreams::random_hex(16), answer = vstreams::random_hex(32);
+                vstreams::Fields all{{"kind", kind}, {"to", "self/d"}, {"lease_req", req}, {"lease_answer", answer}};
+                all.insert(all.end(), f.begin(), f.end());
+                return vstreams::ask(claims, "lease-req", "ctl-claim:" + answer, all, "lease_req", req, 10s, "0-0");
             };
-            auto claim_fields = [&](const std::string &nonce) {
-                return vstreams::Fields{{"lease_token_hash", am::lease_token_hash("raw-token-" + run)},
+            const std::string token = vstreams::random_hex(32);
+            auto claim_fields = [&](const std::string &nonce, const Key &k) {
+                return vstreams::Fields{{"lease_token_hash", am::lease_token_hash(token)},
                                         {"lease_key", kd.public_hex()},
                                         {"lease_nonce", nonce},
-                                        {"lease_proof", am::to_hex(kd.sign(am::lease_proof_bytes("self", nonce, identity,
-                                                                                                    kd.public_hex())))},
+                                        {"lease_proof", am::to_hex(k.sign(am::lease_proof_bytes("self", nonce, identity,
+                                                                                                   kd.public_hex())))},
                                         {"lease_session", identity.session_id},
                                         {"lease_incarnation", identity.incarnation},
                                         {"lease_machine", identity.machine},
@@ -227,37 +294,63 @@ int main(int argc, char **argv) {
                                         {"lease_ttl", "30000"},
                                         {"lease_retention", "60000"}};
             };
-            const std::string n1 = raw("lease_challenge", {}).get("lease_nonce");
-            const long long nonce_ttl = c.call("PTTL", "lease-nonce:" + n1).integer();
-            check(n1.size() == 64 && nonce_ttl > 55000 && nonce_ttl <= 60000, "a challenge issues a 32-byte nonce for 60 s");
-            auto ok = raw("lease_claim", claim_fields(n1));
-            check(ok.get("lease_status") == "ok" && c.call("EXISTS", "lease-nonce:" + n1).integer() == 0,
-                  "a raw claim with the nonce is accepted and consumes it");
-            check(ok.get("lease_token").empty() && !ok.find("lease_token"), "the claim's answer carries no token");
-            check(raw("lease_release", {{"lease_token", "raw-token-" + run}}).get("lease_status") == "ok",
-                  "the raw lease is released by its token");
-            auto replay = raw("lease_claim", claim_fields(n1));
-            check(replay.get("lease_status") == "refused" && replay.get("lease_code") == "403",
-                  "a replayed nonce is refused");
+            const auto ch = raw("lease_challenge", {});
+            const std::string n1 = ch.get("lease_nonce");
+            const long long nonce_ttl = c.call("PTTL", "lease-nonces:self/d").integer();
+            check(n1.size() == 64 && ch.get("lease_server_id") == c.call("GET", "node-id").str() &&
+                      ch.get("lease_server_id").size() == 32 && nonce_ttl > 55000 && nonce_ttl <= 60000,
+                  "a challenge issues a 32-byte nonce for 60 s, with the node's server id");
+            auto wrong = raw("lease_claim", claim_fields(n1, other));
+            auto ok = raw("lease_claim", claim_fields(n1, kd));
+            check(wrong.get("lease_status") == "refused" && ok.get("lease_status") == "ok",
+                  "a failed claim does not burn the nonce: the right proof with it still leases");
+            check(ok.find("lease_token") == nullptr, "the claim's answer carries no token");
+            am::Lease raw_lease{"self/d", token, 0, 30s};
+            {
+                auto rd = connect_as(raw_lease);
+                directory.release(*rd, raw_lease);
+            }
+            auto replay = raw("lease_claim", claim_fields(n1, kd));
+            check(replay.get("lease_status") == "refused" && replay.get("lease_code") == "401",
+                  "a used nonce is refused");
             const std::string n2 = raw("lease_challenge", {}).get("lease_nonce");
-            c.call("PEXPIRE", "lease-nonce:" + n2, 1); // as if its 60 s had passed
+            c.call("PEXPIRE", "lease-nonces:self/d", 1); // as if its 60 s had passed
             std::this_thread::sleep_for(20ms);
-            auto expired = raw("lease_claim", claim_fields(n2));
-            check(expired.get("lease_status") == "refused" && expired.get("lease_code") == "403",
+            auto expired = raw("lease_claim", claim_fields(n2, kd));
+            check(expired.get("lease_status") == "refused" && expired.get("lease_code") == "401",
                   "an expired nonce is refused");
+            for (int i = 0; i < 6; i++) raw("lease_challenge", {});
+            const std::size_t live = c.call("GET", "lease-nonces:self/d").str().size();
+            check(live > 0 && live < 6 * 80, "at most 4 live nonces per address (the oldest make room)");
             // a small-order key (here all zero, with an all-zero proof, which
             // crypto_ed25519_check accepts for every message) is never bound
-            {
-                const std::string n3 = raw("lease_challenge", {}).get("lease_nonce");
-                auto f = claim_fields(n3);
-                for (auto &p : f) {
-                    if (p.first == "lease_key") p.second = std::string(64, '0');
-                    if (p.first == "lease_proof") p.second = std::string(128, '0');
-                }
-                auto zero = raw("lease_claim", f);
-                check(zero.get("lease_status") == "refused" && zero.get("lease_code") == "400",
-                      "a small-order (all-zero) key is refused");
+            auto f = claim_fields(raw("lease_challenge", {}).get("lease_nonce"), kd);
+            for (auto &p : f) {
+                if (p.first == "lease_key") p.second = std::string(64, '0');
+                if (p.first == "lease_proof") p.second = std::string(128, '0');
             }
+            auto zero = raw("lease_claim", f);
+            check(zero.get("lease_status") == "refused" && zero.get("lease_code") == "401",
+                  "a small-order (all-zero) key is refused");
+            // a 32-byte string that is no point of the curve (y = 2)
+            f = claim_fields(raw("lease_challenge", {}).get("lease_nonce"), kd);
+            for (auto &p : f)
+                if (p.first == "lease_key") p.second = "02" + std::string(62, '0');
+            auto off = raw("lease_claim", f);
+            check(off.get("lease_status") == "refused" && off.get("lease_code") == "401" &&
+                      c.call("GET", "agent-key:self/d").str() == kd.public_hex(),
+                  "a key off the curve is refused");
+            // the claim user: write lease-req, read its own answer, nothing else
+            check(nperm(claims, vstreams::Args("XRANGE", "lease-req", "-", "+")) &&
+                      nperm(claims, vstreams::Args("XREADGROUP", "GROUP", "router", "x", "STREAMS", "lease-req", ">")) &&
+                      nperm(claims, vstreams::Args("XDEL", "lease-req", "1-1")) &&
+                      nperm(claims, vstreams::Args("XACK", "lease-req", "router", "1-1")) &&
+                      nperm(claims, vstreams::Args("XTRIM", "lease-req", "MAXLEN", "0")) &&
+                      nperm(claims, vstreams::Args("XGROUP", "DESTROY", "lease-req", "router")) &&
+                      nperm(claims, vstreams::Args("XSETID", "lease-req", "0-1")) &&
+                      nperm(claims, vstreams::Args("GET", "lease-nonces:self/d")) &&
+                      nperm(claims, vstreams::Args("SCAN", "0")) && nperm(claims, vstreams::Args("KEYS", "*")),
+                  "the claim user can neither read, trim, delete nor acknowledge lease-req, nor read nonces or scan");
             // one path: a lease request in the inbox is dead-lettered, not handled
             c.call("XADD", "inbox", "*", "kind", "lease_challenge", "mid", "inbox-lease-" + run, "to", "self/d",
                    "from", "self/d", "lease_req", "inbox-" + run);
@@ -270,7 +363,6 @@ int main(int argc, char **argv) {
             }
             check(dead, "a lease request in the inbox is dead-lettered, not handled");
         }
-
         // control characters in a locator: the signed texts are joined with
         // newlines, so "self/a\nb" is no address
         check(!vstreams::valid_locator("self/a\nb") && !vstreams::valid_locator("self/a\x7f") &&
@@ -283,246 +375,374 @@ int main(int argc, char **argv) {
             newline_refused = true;
         }
         check(newline_refused, "a claim for an address with a newline is refused");
-        // ---- agent mail: post / receive / ack under a lease, wakes ----
+
+        // ---- agent mail: reservations, post / receive / ack, wakes ----
         c.call("DEL", "lease:self/m1", "sub:self/m1", "agent-meta:self/m1", "lease-gen:self/m1", "lease:self/m2",
                "sub:self/m2", "agent-meta:self/m2", "lease-gen:self/m2", "mbox:self/m1", "mbox:self/m2", "wake",
                "wake-outcome");
-        vstreams::agent_mail::Mail mail(c, "self");
         const Key k1 = Key::generate(), k2 = Key::generate(), stranger = Key::generate();
-        // m1 commissioned m2 (spawned it); m1 itself was started by hand
+        // m1 started by hand (trust on first use); it reserves self/m2 for the
+        // key of the child it spawns
         auto m1 = directory.claim({"self/m1", "s1", "i1", "host-m", "/w1", "M1", 11, std::nullopt}, k1.public_hex(),
                                   k1.signer()).lease;
-        const am::Identity m2_id{"self/m2", "s2", "i2", "host-m", "/w2", "M2", 12, std::string("self/m1")};
-        check(refused_status(m2_id, k2, k2.signer()) == 403, "a child's first lease without the endorsement is refused");
-        check(refused_status(m2_id, k2, k2.signer(), stranger.endorse("self", "self/m1", "self/m2", k2.public_hex())) == 403,
-              "an endorsement by a key that is not the commissioner's is refused");
-        auto m2 = directory.claim(m2_id, k2.public_hex(), k2.signer(),
-                                  k1.endorse("self", "self/m1", "self/m2", k2.public_hex()))
-                      .lease;
-        check(m1 && m2, "two agents lease; the child with its commissioner's endorsement");
-        auto waker = mail.wakes("host-m", 0ms); // creates the machine's group
-        check(waker.empty(), "no wakes yet");
+        if (!m1) throw std::runtime_error("no lease for self/m1");
+        auto m1c = connect_as(*m1);
+        auto reserve_status = [&](vstreams::Connection &x, const am::Lease &l, const char *addr, const Key &child,
+                                  const am::Signer &sign) {
+            try {
+                directory.reserve(x, l, addr, child.public_hex(), sign);
+            } catch (const am::LeaseRefused &e) {
+                std::cout << "      (" << e.status() << ": " << e.what() << ")\n";
+                return e.status();
+            }
+            return 0;
+        };
+        check(reserve_status(*m1c, *m1, "self/m2", k2, stranger.signer()) == 401,
+              "a reservation not signed by the commissioner's key is refused");
+        check(reserve_status(*m1c, *m1, "self/m2", k2, k1.signer()) == 0, "the commissioner reserves its child's address");
+        check(reserve_status(*m1c, *m1, "self/m2", k2, k1.signer()) == 0, "the same reservation again is accepted");
+        check(c.call("GET", "agent-key:self/m2").str() == k2.public_hex() &&
+                  c.call("GET", "agent-reserved-by:self/m2").str() == "self/m1",
+              "the reservation binds the child's key and records the commissioner");
+        // squatting (review finding 7): nobody else can take the reserved address
+        check(refused_status({"self/m2", "s", "i", "host-x", "/x", "X", 9, std::nullopt}, stranger, stranger.signer()) == 403,
+              "a reserved address cannot be squatted with another key");
+        check(reserve_status(*m1c, *m1, "self/m2", stranger, k1.signer()) == 403,
+              "an address reserved for one key cannot be reserved for another");
+        check(refused_status({"self/m2", "s2", "i2", "host-m", "/w2", "M2", 12, std::string("self/d")}, k2, k2.signer()) == 403,
+              "a lease naming another commissioner than the recorded one is refused");
+        check(refused_status({"self/m2", "s2", "i2", "host-m", "/w2", "M2", 12, std::nullopt}, k2, k2.signer()) == 403,
+              "a lease of a reserved address naming no commissioner is refused (no consent)");
+        auto m2 = directory.claim({"self/m2", "s2", "i2", "host-m", "/w2", "M2", 12, std::string("self/m1")},
+                                  k2.public_hex(), k2.signer()).lease;
+        check(m2.has_value(), "the child leases with its reserved key, naming its commissioner, no endorsement");
+        // a reservation adopts nobody: reserving a fresh root agent's address
+        // for its (public) key does not make it a child - its lease names no
+        // commissioner and is refused, it never runs under the reserver
+        const Key kf = Key::generate();
+        check(reserve_status(*m1c, *m1, "self/fresh", kf, k1.signer()) == 0 &&
+                  refused_status({"self/fresh", "s", "i", "host-m", "/w", "F", 1, std::nullopt}, kf, kf.signer()) == 403,
+              "a reservation of another agent's address does not adopt it");
+        check(reserve_status(*m1c, *m1, "self/offcurve", Key::generate(), k1.signer()) == 0, "(a fresh address reserves)");
+        {
+            bool off_refused = false;
+            try {
+                directory.reserve(*m1c, *m1, "self/offcurve2", "02" + std::string(62, '0'), k1.signer());
+            } catch (const am::LeaseRefused &e) {
+                off_refused = e.status() == 422;
+            }
+            check(off_refused, "a reservation for a key off the curve is refused (422)");
+        }
+        if (!m2) throw std::runtime_error("no lease for self/m2");
+        auto m2c = connect_as(*m2);
+        bool m2_under_m1 = false;
+        for (const auto &l : directory.list(*m2c))
+            if (l.identity.address == "self/m2") m2_under_m1 = l.identity.commissioner == std::string("self/m1");
+        check(m2_under_m1, "and runs under the commissioner that reserved it");
+        vstreams::agent_mail::Mail mail1(*m1c, "self"), mail2(*m2c, "self");
+        // the per-machine waker, with the documented rule
+        c.call("ACL", "SETUSER", "vs-waker-host-m", "reset", "on", ">waker-pw", "~wake", "%W~wake-outcome",
+               "%R~agent-meta:*", "%R~agent-key:*", "%R~lease:*", "-@all", "+auth", "+hello", "+ping", "+get",
+               "+exists", "+multi", "+exec", "+xadd", "+xrange", "+xreadgroup", "+xack", "+xpending", "+xautoclaim",
+               "+xgroup|create");
+        vstreams::Options as_waker = o;
+        as_waker.user = "vs-waker-host-m";
+        as_waker.password = "waker-pw";
+        vstreams::Connection wc(as_waker);
+        vstreams::agent_mail::Mail waker(wc, "self");
+        auto none_yet = waker.wakes("host-m", 0ms); // creates the machine's group
+        check(none_yet.empty(), "no wakes yet");
         const vstreams::agent_mail::Envelope hello{"mm-" + run, "self/m2", "text", R"({"text":"hi"})", "greeting", "t0", "", ""};
-        auto a1 = mail.post(*m1, hello);
-        auto a2 = mail.post(*m1, hello);
+        auto a1 = mail1.post(*m1, hello);
+        auto a2 = mail1.post(*m1, hello);
         check(a1.seq > 0 && !a1.duplicate && a1.live && !a1.routed, "post is accepted, recipient live");
         check(a2.duplicate && a2.seq == a1.seq, "the same post again is a duplicate with the same seq");
         bool rejected = false;
         try {
             auto changed = hello;
             changed.payload = R"({"text":"changed"})";
-            mail.post(*m1, changed);
+            mail1.post(*m1, changed);
         } catch (const vstreams::Rejected &) {
             rejected = true;
         }
         check(rejected, "a changed content under the same msg_id is rejected");
-        auto got = mail.receive(*m2, 0ms);
+        auto got = mail2.receive(*m2, 0ms);
         check(got.size() == 1 && got[0].envelope.msg_id == hello.msg_id && got[0].seq == a1.seq &&
                   got[0].from == "self/m1" && got[0].sender.machine == "host-m" && got[0].sender.pid == 11 &&
                   got[0].envelope.summary == "greeting",
               "received with seq, sender and summary");
-        check(mail.receive(*m2, 0ms).size() == 1, "an unacknowledged message is received again");
-        mail.ack(*m2, {hello.msg_id});
-        check(mail.receive(*m2, 0ms).empty(), "nothing after the ack");
+        check(mail2.receive(*m2, 0ms).size() == 1, "an unacknowledged message is received again");
+        mail2.ack(*m2, {hello.msg_id});
+        check(mail2.receive(*m2, 0ms).empty(), "nothing after the ack");
         // a bounce the router put into the mailbox is received as such
         c.call("XADD", "mbox:self/m2", "*", "kind", "bounce", "mid", "bounce:self/x,mb-" + run, "to", "self/m2",
                "from", "self", "reason", "unknown", "orig_mid", "mb-" + run, "orig_to", "self/x", "orig_body", "{}");
-        auto bounced = mail.receive(*m2, 0ms);
+        auto bounced = mail2.receive(*m2, 0ms);
         check(bounced.size() == 1 && bounced[0].envelope.kind == "bounce" && bounced[0].bounce &&
                   bounced[0].bounce->original_msg_id == "mb-" + run && bounced[0].bounce->original_to == "self/x" &&
                   bounced[0].bounce->reason == "unknown" && bounced[0].from == "self",
               "a bounce is received with the message it answers and the reason");
-        mail.ack(*m2, {"bounce:self/x,mb-" + run});
-        // a control from the commissioner: decided by the router, kind and
-        // type kept, the sender's commissioner carried
-        mail.post(*m1, {"mc-" + run, "self/m2", "control", R"({"type":"shutdown_request"})", "", "t1",
-                        "shutdown_request", "stop-" + run});
-        auto ctl = mail.receive(*m2, 2000ms);
-        check(ctl.size() == 1 && ctl[0].envelope.kind == "control" && ctl[0].envelope.control_type == "shutdown_request",
+        mail2.ack(*m2, {"bounce:self/x,mb-" + run});
+        // a control from the commissioner: decided by the router
+        mail1.post(*m1, {"mc-" + run, "self/m2", "control", R"({"type":"shutdown_request"})", "", "t1",
+                         "shutdown_request", "stop-" + run});
+        auto ctl = mail2.receive(*m2, 2000ms);
+        check(ctl.size() == 1 && ctl[0].envelope.kind == "control" && ctl[0].envelope.control_type == "shutdown_request" &&
+                  ctl[0].sender.commissioner == std::nullopt,
               "a control from the commissioner is delivered with its kind and type");
         bool refused_up = false;
         try {
-            mail.post(*m1, {"mu-" + run, "self/m2", "control", "{}", "", "", "idle_notification", ""});
+            mail1.post(*m1, {"mu-" + run, "self/m2", "control", "{}", "", "", "idle_notification", ""});
         } catch (const vstreams::Rejected &) {
             refused_up = true;
         }
         check(refused_up, "an up control from an agent without a commissioner is refused");
         // a registration without a bound key (written before keys) has no
-        // commissioner for control authority, the listing and wakes
+        // commissioner for control authority and the listing
+        c.call("DEL", "agent-key:self/k0", "agent-reserved-by:self/k0");
         c.call("SET", "sub:self/k0", "self/k0", "PX", 60000);
         c.call("SET", "agent-meta:self/k0", "sk0\nik0\nhost-m\n30\n/wk0\nK0\nself/m1", "PX", 60000);
         bool keyless = false;
         try {
-            mail.post(*m1, {"mk-" + run, "self/k0", "control", "{}", "", "", "shutdown_request", "k0-" + run});
+            mail1.post(*m1, {"mk-" + run, "self/k0", "control", "{}", "", "", "shutdown_request", "k0-" + run});
         } catch (const vstreams::Rejected &e) {
             keyless = std::string(e.what()).find("has none") != std::string::npos;
         }
         check(keyless, "a registration without a key reads as commissioner none for control authority");
         bool listed_none = false;
-        for (const auto &l : directory.list())
+        for (const auto &l : directory.list(*m1c))
             if (l.identity.address == "self/k0") listed_none = !l.identity.commissioner;
         check(listed_none, "and is listed without a commissioner");
-        // fencing: a lease taken over cannot post, receive or ack
-        c.call("SET", "lease:self/m2", "stolen", "PX", 10000);
-        bool f1 = false, f2 = false, f3 = false;
-        try { mail.receive(*m2, 0ms); } catch (const vstreams::Fenced &) { f1 = true; }
-        try { mail.ack(*m2, {"mc-" + run}); } catch (const vstreams::Fenced &) { f2 = true; }
-        try { mail.post(*m2, {"mf-" + run, "self/m1", "text", "{}", "", "", "", ""}); } catch (const vstreams::Fenced &) { f3 = true; }
-        check(f1 && f2 && f3, "a fenced lease cannot receive, ack or post");
-        // the new holder inherits the unacknowledged control message
+        // an address with any lease history, keyed or not, is not reservable:
+        // its agent would be locked out
+        check(reserve_status(*m1c, *m1, "self/k0", Key::generate(), k1.signer()) == 403,
+              "an address with a lease history (a keyless registration) cannot be reserved");
+        check(reserve_status(*m1c, *m1, "self/d", Key::generate(), k1.signer()) == 403,
+              "nor one with a bound key");
+        // fencing: a lease that is gone cannot post, receive or ack
         c.call("DEL", "lease:self/m2");
-        auto m2b = directory.claim({"self/m2", "s2b", "i2b", "host-m", "/w2b", "M2", 13, std::nullopt}, k2.public_hex(),
-                                   k2.signer()).lease;
-        auto inherited = mail.receive(*m2b, 0ms);
-        check(m2b && inherited.size() == 1 && inherited[0].envelope.msg_id == "mc-" + run,
+        bool f1 = false, f2 = false, f3 = false;
+        try { mail2.receive(*m2, 0ms); } catch (const vstreams::Fenced &) { f1 = true; }
+        try { mail2.ack(*m2, {"mc-" + run}); } catch (const vstreams::Fenced &) { f2 = true; }
+        try { mail2.post(*m2, {"mf-" + run, "self/m1", "text", "{}", "", "", "", ""}); } catch (const vstreams::Fenced &) { f3 = true; }
+        check(f1 && f2 && f3, "a fenced lease cannot receive, ack or post");
+        // the new holder inherits the unacknowledged control message, and
+        // the previous holder's connections are closed
+        auto m2b = directory.claim({"self/m2", "s2b", "i2b", "host-m", "/w2b", "M2", 13, std::string("self/m1")},
+                                   k2.public_hex(), k2.signer()).lease;
+        if (!m2b) throw std::runtime_error("no second lease for self/m2");
+        check(closed(*m2c), "a new lease closes the previous holder's connections");
+        auto m2bc = connect_as(*m2b);
+        vstreams::agent_mail::Mail mail2b(*m2bc, "self");
+        auto inherited = mail2b.receive(*m2b, 0ms);
+        check(inherited.size() == 1 && inherited[0].envelope.msg_id == "mc-" + run,
               "a new holder receives what the previous one did not acknowledge");
-        // wakes: mail for a stopped agent of this machine
-        directory.release(*m2b);
-        auto a3 = mail.post(*m1, {"mw-" + run, "self/m2", "text", "{}", "", "", "", ""});
-        check(!a3.live, "recipient stopped");
-        auto w = mail.wakes("host-m", 1000ms);
-        check(w.size() == 1 && w[0].address == "self/m2" && w[0].session_id == "s2b" && w[0].cwd == "/w2b" &&
+        // wakes: mail for a stopped agent started by hand (self/d, on host-d)
+        directory.release(*m2bc, *m2b);
+        auto hostd = waker.wakes("host-d", 0ms); // creates that machine's group
+        auto a3 = mail1.post(*m1, {"mw-" + run, "self/d", "text", "{}", "", "", "", ""});
+        check(!a3.live && hostd.empty(), "recipient stopped");
+        auto w = waker.wakes("host-d", 1000ms);
+        check(w.size() == 1 && w[0].address == "self/d" && w[0].session_id == "session-d" && w[0].cwd == "/work/d" &&
                   w[0].reason_msg_id == "mw-" + run,
-              "the machine gets a wake with session, cwd and reason");
-        check(mail.wakes("other-host", 0ms).empty(), "another machine does not");
-        mail.wake_ack("host-m", w.at(0).wake_id, true, "started pid 99");
-        // wakes follow the commissioner chain to its root
+              "the machine's waker gets a wake with session, cwd and reason");
+        check(waker.wakes("other-host", 0ms).empty(), "another machine does not");
+        waker.wake_ack("host-d", w.at(0).wake_id, true, "started pid 99");
+        // mail for a stopped child wakes up its commissioner chain: m2's is
+        // m1, which is live, so nobody
+        mail1.post(*m1, {"mw2-" + run, "self/m2", "text", "{}", "", "", "", ""});
+        check(waker.wakes("host-m", 300ms).empty(), "a stopped child whose commissioner is live wakes nobody");
+        // wakes follow the commissioner chain to its root: r0 <- c1 <- g2
         c.call("DEL", "agent-meta:self/r0", "agent-meta:self/c1", "agent-meta:self/g2", "sub:self/r0", "sub:self/c1",
                "sub:self/g2", "lease-gen:self/r0", "lease-gen:self/c1", "lease-gen:self/g2", "mbox:self/g2");
         const Key kr0 = Key::generate(), kc1 = Key::generate(), kg2 = Key::generate();
         auto r0 = directory.claim({"self/r0", "sr0", "ir0", "host-m", "/wr0", "R0", 20, std::nullopt}, kr0.public_hex(),
                                   kr0.signer()).lease;
+        if (!r0) throw std::runtime_error("no lease for self/r0");
+        auto r0c = connect_as(*r0);
+        directory.reserve(*r0c, *r0, "self/c1", kc1.public_hex(), kr0.signer());
         auto c1 = directory.claim({"self/c1", "sc1", "ic1", "host-m", "/wc1", "C1", 21, std::string("self/r0")},
-                                  kc1.public_hex(), kc1.signer(),
-                                  kr0.endorse("self", "self/r0", "self/c1", kc1.public_hex())).lease;
+                                  kc1.public_hex(), kc1.signer()).lease;
+        if (!c1) throw std::runtime_error("no lease for self/c1");
+        auto c1c = connect_as(*c1);
+        directory.reserve(*c1c, *c1, "self/g2", kg2.public_hex(), kc1.signer());
         auto g2 = directory.claim({"self/g2", "sg2", "ig2", "host-m", "/wg2", "G2", 22, std::string("self/c1")},
-                                  kg2.public_hex(), kg2.signer(),
-                                  kc1.endorse("self", "self/c1", "self/g2", kg2.public_hex())).lease;
-        check(r0 && c1 && g2, "a root, its child and its grandchild lease");
-        directory.release(*r0);
-        directory.release(*c1);
-        directory.release(*g2);
-        // the bound child keeps its commissioner without a new endorsement
-        auto c1b = directory.claim({"self/c1", "sc1", "ic1", "host-m", "/wc1", "C1", 21, std::string("self/r0")},
-                                   kc1.public_hex(), kc1.signer()).lease;
-        check(c1b.has_value(), "a bound child keeps its commissioner without a new endorsement");
-        if (c1b) directory.release(*c1b);
-        check(directory.renew(*m1), "the sender renews its lease");
-        mail.post(*m1, {"mg-" + run, "self/g2", "text", "{}", "", "", "", ""});
-        auto wr = mail.wakes("host-m", 1000ms);
+                                  kg2.public_hex(), kg2.signer()).lease;
+        check(g2.has_value(), "a root, its child and its grandchild lease, each reserved by its commissioner");
+        if (!g2) throw std::runtime_error("no lease for self/g2");
+        auto g2c = connect_as(*g2);
+        // a cycle is refused at reservation: g2 may not reserve r0 (g2 <- c1 <- r0)
+        check(reserve_status(*g2c, *g2, "self/r0", kr0, kg2.signer()) == 422,
+              "a reservation that would close a commissioner cycle is refused");
+        check(reserve_status(*g2c, *g2, "self/g2", kg2, kg2.signer()) == 422, "an agent cannot reserve itself");
+        directory.release(*g2c, *g2);
+        directory.release(*c1c, *c1);
+        directory.release(*r0c, *r0);
+        check(directory.renew(*m1c, *m1), "the sender renews its lease");
+        mail1.post(*m1, {"mg-" + run, "self/g2", "text", "{}", "", "", "", ""});
+        auto wr = waker.wakes("host-m", 1000ms);
         check(wr.size() == 1 && wr[0].address == "self/r0" && wr[0].session_id == "sr0" && wr[0].reason_msg_id == "mg-" + run,
               "mail to a stopped grandchild wakes the root of its commissioner chain");
-        mail.wake_ack("host-m", wr.at(0).wake_id, true, "");
+        waker.wake_ack("host-m", wr.at(0).wake_id, true, "");
         // a live root is not woken
         auto r0b = directory.claim({"self/r0", "sr0", "ir0", "host-m", "/wr0", "R0", 20, std::nullopt}, kr0.public_hex(),
                                    kr0.signer()).lease;
-        directory.renew(*m1);
-        mail.post(*m1, {"mg2-" + run, "self/g2", "text", "{}", "", "", "", ""});
-        check(mail.wakes("host-m", 300ms).empty(), "a chain whose root is live wakes nobody");
-        directory.release(*r0b);
-        // a commissioner cycle is refused at lease time: r0 may not name g2
-        // (g2 <- c1 <- r0), even with g2's endorsement
-        check(refused_status({"self/r0", "sr0", "ir0", "host-m", "/wr0", "R0", 20, std::string("self/g2")}, kr0,
-                             kr0.signer(), kg2.endorse("self", "self/g2", "self/r0", kr0.public_hex())) == 422,
-              "a commissioner that would close a cycle is refused");
+        mail1.post(*m1, {"mg2-" + run, "self/g2", "text", "{}", "", "", "", ""});
+        check(waker.wakes("host-m", 300ms).empty(), "a chain whose root is live wakes nobody");
+        if (r0b) directory.release(c, *r0b);
         // a cycle and a commissioner this node does not know wake nobody
         // (registrations rewritten by the operator, as an inconsistent store)
         c.call("SET", "agent-meta:self/c1", "sc1\nic1\nhost-m\n21\n/wc1\nC1\nself/g2");
-        directory.renew(*m1);
-        mail.post(*m1, {"mg3-" + run, "self/g2", "text", "{}", "", "", "", ""});
-        check(mail.wakes("host-m", 300ms).empty(), "a commissioner cycle wakes nobody");
+        c.call("DEL", "agent-reserved-by:self/c1");
+        mail1.post(*m1, {"mg3-" + run, "self/g2", "text", "{}", "", "", "", ""});
+        check(waker.wakes("host-m", 300ms).empty(), "a commissioner cycle wakes nobody");
         c.call("SET", "agent-meta:self/c1", "sc1\nic1\nhost-m\n21\n/wc1\nC1\nelsewhere/x");
-        directory.renew(*m1);
-        mail.post(*m1, {"mg4-" + run, "self/g2", "text", "{}", "", "", "", ""});
-        check(mail.wakes("host-m", 300ms).empty(), "an unknown commissioner wakes nobody");
-        // self-commission, unregistered and unkeyed commissioners
-        const Key ks = Key::generate();
-        check(refused_status({"self/sc", "s", "i", "host-m", "/w", "S", 1, std::string("self/sc")}, ks, ks.signer(),
-                             ks.endorse("self", "self/sc", "self/sc", ks.public_hex())) == 422,
-              "an agent cannot commission itself");
-        check(refused_status({"self/u1", "s", "i", "host-m", "/w", "U", 1, std::string("self/nobody")}, ks, ks.signer(),
-                             ks.endorse("self", "self/nobody", "self/u1", ks.public_hex())) == 422,
-              "an unregistered commissioner is refused");
-        check(refused_status({"self/u2", "s", "i", "host-m", "/w", "U", 1, std::string("self/k0")}, ks, ks.signer(),
-                             ks.endorse("self", "self/k0", "self/u2", ks.public_hex())) == 422,
-              "a commissioner without a bound key is refused");
-        // the address registered before keys binds the key of its first proven lease
+        mail1.post(*m1, {"mg4-" + run, "self/g2", "text", "{}", "", "", "", ""});
+        check(waker.wakes("host-m", 300ms).empty(), "an unknown commissioner wakes nobody");
+        // the address registered before keys binds the key of its first
+        // proven lease, without the commissioner its registration names
         const Key k0 = Key::generate();
         auto k0l = directory.claim({"self/k0", "sk0", "ik0", "host-m", "/wk0", "K0", 30, std::nullopt}, k0.public_hex(),
                                    k0.signer()).lease;
         check(k0l && c.call("GET", "agent-key:self/k0").str() == k0.public_hex(),
               "an address registered before keys binds its first proven key");
-        if (k0l) directory.release(*k0l);
+        if (k0l) directory.release(c, *k0l);
         bool unknown_wake = false;
         try {
-            mail.wake_ack("host-m", w.at(0).wake_id, true, "again");
+            waker.wake_ack("host-d", w.at(0).wake_id, true, "again");
         } catch (const vstreams::Rejected &) {
             unknown_wake = true;
         }
         check(unknown_wake, "acknowledging a wake twice (or an unknown one) is rejected");
-        check(mail.wakes("host-m", 0ms).empty(), "an acknowledged wake is not given again");
+        check(waker.wakes("host-m", 0ms).empty(), "an acknowledged wake is not given again");
         auto outcome = c.call("XRANGE", "wake-outcome", "-", "+");
         check(outcome.size() == 2, "the outcomes are recorded");
 
-        // ---- the router is the only writer: an agent's ACL user ----
-        // (design "Commissioner", "ACL"): read-only on the lease keys.
-        c.call("ACL", "SETUSER", "agent-selftest", "reset", "on", ">agent-pw", "~mbox:*", "~dedup:*", "~inbox", "~wake",
-               "~wake-outcome", "%W~lease-req", "%R~ctl:*", "%R~radio-on:*", "%R~radio-mine:*", "%R~lease:*", "%R~lease-gen:*",
-               "%R~sub:*", "%R~agent-meta:*", "%R~agent-key:*", "%R~lease-nonce:*", "+@all", "-@dangerous",
-               "-@admin");
-        {
-            vstreams::Options as_agent = o;
-            as_agent.user = "agent-selftest";
-            as_agent.password = "agent-pw";
-            vstreams::Connection ac(as_agent);
-            int denied = 0;
-            for (const char *k : {"lease:self/acl", "sub:self/acl", "agent-meta:self/acl", "agent-key:self/acl",
-                                  "lease-gen:self/acl"}) {
-                vstreams::Reply r = ac.command("SET", k, "forged");
-                if (r.is_error() && r.str().find("NOPERM") != std::string::npos) denied++;
-            }
-            check(denied == 5 && c.call("EXISTS", "lease:self/acl").integer() == 0,
-                  "the agent ACL user cannot write lease, registration or key directly");
-            am::Directory agent_dir(ac, "self", 30s, 60s);
-            const Key ka = Key::generate();
-            auto la = agent_dir.claim({"self/acl", "sa", "ia", "host-a", "/wa", "A", 7, std::nullopt}, ka.public_hex(),
-                                      ka.signer()).lease;
-            check(la && c.call("GET", "lease:self/acl").str() == am::lease_token_hash(la->token),
-                  "but it leases through the router");
-            int unreadable = 0;
-            for (vstreams::Args a : {vstreams::Args("XRANGE", "lease-req", "-", "+"),
-                                     vstreams::Args("XREAD", "STREAMS", "lease-req", "0"),
-                                     vstreams::Args("XREADGROUP", "GROUP", "router", "peer", "STREAMS", "lease-req", ">")}) {
-                vstreams::Reply r = ac.command(a);
-                if (r.is_error() && r.str().find("NOPERM") != std::string::npos) unreadable++;
-            }
-            check(unreadable == 3, "the agent user can write lease-req but not XRANGE, XREAD or XREADGROUP it");
-            // A peer of the node with the same rights: every value it can read
-            // under lease:self/acl and ctl:self/acl, tried as the token.
-            {
-                vstreams::Connection peer_c(as_agent);
-                am::Directory peer(peer_c, "self", 30s, 60s);
-                std::vector<std::string> seen{peer_c.call("GET", "lease:self/acl").str()};
-                bool token_seen = seen[0] == la->token;
-                for (vstreams::Reply entry : peer_c.call("XRANGE", "ctl:self/acl", "-", "+"))
-                    for (vstreams::Reply v : entry[1]) {
-                        seen.push_back(v.str());
-                        token_seen = token_seen || v.str().find(la->token) != std::string::npos;
-                    }
-                check(!token_seen && seen.size() > 1, "no token can be read from lease:* or ctl:*");
-                bool took = false;
-                for (const auto &guess : seen) {
-                    am::Lease stolen{"self/acl", guess, 0, 30s};
-                    took = took || peer.renew(stolen) || peer.release(stolen);
-                }
-                check(!took && c.call("GET", "lease:self/acl").str() == am::lease_token_hash(la->token),
-                      "another agent of the node can neither renew nor release a lease it does not hold");
-            }
-            am::Mail agent_mail(ac, "self");
-            check(la && agent_mail.receive(*la, 0ms).empty() && agent_dir.renew(*la) && agent_dir.release(*la),
-                  "and receives, renews and releases under that lease");
+        // ---- the review's findings, as two agents of one node (their own users) ----
+        c.call("DEL", "mbox:self/sa", "mbox:self/sb", "radio-subs:self/chan");
+        const Key ka = Key::generate(), kb = Key::generate();
+        auto la = directory.claim({"self/sa", "sa", "ia", "host-a", "/wa", "A", 7, std::nullopt}, ka.public_hex(),
+                                  ka.signer()).lease;
+        auto lb = directory.claim({"self/sb", "sb", "ib", "host-b", "/wb", "B", 8, std::nullopt}, kb.public_hex(),
+                                  kb.signer()).lease;
+        if (!la || !lb) throw std::runtime_error("no leases for self/sa, self/sb");
+        auto ca = connect_as(*la), cb = connect_as(*lb);
+        vstreams::agent_mail::Mail mailb(*cb, "self");
+        auto ask_a = [&](vstreams::Fields f, const char *match) {
+            const std::string req = vstreams::random_hex(16);
+            f.push_back({match, req});
+            return vstreams::ask(*ca, "req:self/sa", "ctl:self/sa", f, match, req, 10s);
+        };
+        // finding 1: forged from
+        auto forged = ask_a({{"mid", "forged-" + run}, {"to", "self/sb"}, {"body", "x"}, {"from", "self/sb"},
+                             {"from_machine", "evil"}, {"path", "x"}, {"radio_sub", "x"}},
+                            "post_req");
+        bool from_is_a = false;
+        for (vstreams::Reply entry : c.call("XRANGE", "mbox:self/sb", "-", "+")) {
+            vstreams::Message m;
+            for (std::size_t k = 0; k + 1 < entry[1].size(); k += 2) m.fields.emplace_back(entry[1][k].str(), entry[1][k + 1].str());
+            if (m.mid() == "forged-" + run)
+                from_is_a = m.from() == "self/sa" && m.get("from_machine") == "host-a" && !m.find("path") &&
+                            !m.find("radio_sub") && m.from_id() == "sa";
         }
-        c.call("ACL", "DELUSER", "agent-selftest");
+        check(forged.get("post_status") == "ok" && from_is_a,
+              "a post's from and identity are the router's: a forged from, from_*, path and radio_* are dropped");
+        // finding 2: control_decided
+        auto decided = ask_a({{"mid", "decided-" + run}, {"to", "self/sb"}, {"kind", "control"},
+                              {"control_type", "shutdown_request"}, {"control_id", "d-" + run}, {"control_decided", "1"}},
+                             "post_req");
+        bool refused_decided = false;
+        for (int i = 0; i < 50 && !refused_decided; i++) {
+            for (vstreams::Reply entry : ca->call("XRANGE", "ctl:self/sa", "-", "+")) {
+                std::string mid, status;
+                for (std::size_t k = 0; k + 1 < entry[1].size(); k += 2) {
+                    if (entry[1][k].str() == "control_mid") mid = entry[1][k + 1].str();
+                    if (entry[1][k].str() == "control_status") status = entry[1][k + 1].str();
+                }
+                refused_decided = refused_decided || (mid == "decided-" + run && status == "refused");
+            }
+            if (!refused_decided) std::this_thread::sleep_for(100ms);
+        }
+        check(decided.get("post_status") == "ok" && refused_decided,
+              "a client's control_decided is dropped: the control is decided, and refused to a non-commissioner");
+        // finding 3: another's mailbox
+        check(nperm(*ca, vstreams::Args("XREADGROUP", "GROUP", "agent", "thief", "STREAMS", "mbox:self/sb", ">")) &&
+                  nperm(*ca, vstreams::Args("XRANGE", "mbox:self/sb", "-", "+")) &&
+                  nperm(*ca, vstreams::Args("XACK", "mbox:self/sb", "agent", "1-1")) &&
+                  nperm(*ca, vstreams::Args("XGROUP", "CREATE", "mbox:self/sb", "thief", "0")) &&
+                  nperm(*ca, vstreams::Args("XGROUP", "DESTROY", "mbox:self/sb", "agent")) &&
+                  nperm(*ca, vstreams::Args("XDEL", "mbox:self/sb", "1-1")),
+              "an agent cannot read, acknowledge, delete or join another's mailbox");
+        check(nperm(*ca, vstreams::Args("XDEL", "mbox:self/sa", "1-1")) &&
+                  nperm(*ca, vstreams::Args("XTRIM", "mbox:self/sa", "MAXLEN", "0")) &&
+                  nperm(*ca, vstreams::Args("DEL", "mbox:self/sa")) &&
+                  nperm(*ca, vstreams::Args("XGROUP", "DESTROY", "mbox:self/sa", "agent")),
+              "nor delete, trim or destroy its own");
+        // finding 4: lease-req (above, as the claim user), and agents have no access at all
+        check(nperm(*ca, vstreams::Args("XADD", "lease-req", "*", "a", "b")) &&
+                  nperm(*ca, vstreams::Args("XRANGE", "lease-req", "-", "+")),
+              "an agent's user has no access to lease-req");
+        // finding: wakes
+        check(nperm(*ca, vstreams::Args("XADD", "wake", "*", "addr", "self/m2")) &&
+                  nperm(*ca, vstreams::Args("XACK", "wake", "machine:host-m", "1-1")) &&
+                  nperm(*ca, vstreams::Args("XGROUP", "DESTROY", "wake", "machine:host-m")) &&
+                  nperm(*ca, vstreams::Args("XADD", "wake-outcome", "*", "a", "b")),
+              "an agent can neither forge nor suppress wakes");
+        // finding: verdicts and router answers
+        check(nperm(*ca, vstreams::Args("XADD", "inbox", "*", "kind", "control_verdict", "to", "self/sb")) &&
+                  nperm(*ca, vstreams::Args("XADD", "ctl:self/sb", "*", "kind", "control_verdict")) &&
+                  nperm(*ca, vstreams::Args("XADD", "ctl:self/sa", "*", "kind", "lease_reply")) &&
+                  nperm(*ca, vstreams::Args("XRANGE", "ctl:self/sb", "-", "+")),
+              "an agent cannot write the inbox or any answer stream, nor read another's");
+        auto verdict_kind = ask_a({{"kind", "control_verdict"}, {"to", "self/sb"}, {"mid", "v-" + run}}, "post_req");
+        check(verdict_kind.get("post_status") == "refused", "a request of a router kind is refused");
+        // finding: radio in another's name
+        check(nperm(*ca, vstreams::Args("XADD", "req:self/sb", "*", "kind", "radio_subscribe")),
+              "an agent cannot write another's request stream");
+        auto radio = ask_a({{"kind", "radio_subscribe"}, {"to", "self/chan"}, {"from", "self/sb"}}, "radio_req");
+        const std::string subs = c.call("GET", "radio-subs:self/chan").as_optional_string().value_or("");
+        check(radio.get("radio_status") == "ok" && subs.find("self/sa") != std::string::npos &&
+                  subs.find("self/sb") == std::string::npos,
+              "a radio request subscribes its own address, whatever from it carries");
+        // finding: dedup pre-seeding
+        check(nperm(*ca, vstreams::Args("SET", "dedup:x", "1")), "an agent cannot write dedup records");
+        auto pa = mailb.post(*lb, {"same-" + run, "self/sa", "text", "b", "", "", "", ""});
+        vstreams::agent_mail::Mail maila(*ca, "self");
+        auto pb = maila.post(*la, {"same-" + run, "self/sb", "text", "a", "", "", "", ""});
+        auto pc = maila.post(*la, {"same-" + run, "self/sa", "text", "a", "", "", "", ""});
+        check(!pa.duplicate && !pb.duplicate && !pc.duplicate,
+              "dedup is per sender: another sender's mid cannot block a post");
+        // renew and release only by the holder
+        check(nperm(*cb, vstreams::Args("XADD", "req:self/sa", "*", "kind", "lease_release")),
+              "another agent can neither renew nor release a lease it does not hold");
+        // the agents' users come back after they were lost (as after a
+        // server restart, ACL state is not in the AOF): the router's lease
+        // connection reconnects and makes them again from lease:<a>
+        c.call("ACL", "DELUSER", am::agent_user("self/sa"));
+        {
+            std::istringstream in(c.call("CLIENT", "LIST").str());
+            for (std::string l; std::getline(in, l);)
+                if (l.find("name=valkey-router-lease") != std::string::npos)
+                    c.call("CLIENT", "KILL", "ID", l.substr(3, l.find(' ') - 3));
+        }
+        bool back = false;
+        for (int i = 0; i < 100 && !back; i++) {
+            try {
+                vstreams::Connection again(am::agent_options(o, *la));
+                back = again.call("PING").str() == "PONG";
+            } catch (const vstreams::Error &) {
+                std::this_thread::sleep_for(100ms);
+            }
+        }
+        check(back, "a lost agent user is made again from its lease when the router reconnects");
+        cb.reset();
+        directory.release(c, *lb);
+        {
+            vstreams::Connection a2c(am::agent_options(o, *la));
+            directory.release(a2c, *la);
+        }
+        c.call("DEL", "mbox:self/sa", "mbox:self/sb", "radio-subs:self/chan", "radio-on:self/chan");
+        c.call("ACL", "DELUSER", "vs-waker-host-m");
 
         c.call("DEL", "lease:self/m1", "sub:self/m1", "agent-meta:self/m1", "lease-gen:self/m1", "lease:self/m2",
                "sub:self/m2", "agent-meta:self/m2", "lease-gen:self/m2", "mbox:self/m1", "mbox:self/m2", "wake",

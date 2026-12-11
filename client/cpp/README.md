@@ -13,10 +13,10 @@ in the static preset). The headers:
 - `lease.hpp` - `Lease::acquire / renew / release` (SET NX PX, SET PX IFEQ,
   DELIFEQ), released by its destructor.
 - `mailbox.hpp` - the mailbox protocol of
-  `design-docs/hierarchical-routing.md`: `Sender::send` (idempotency key per
-  recipient, local delivery or the router's inbox, wake entry for an
-  unleased address; throws if the server could not store the message, and
-  then removes its dedup key so the retry goes through), `Mailbox` (`join`,
+  `design-docs/hierarchical-routing.md`: `Sender::send` (a request of the
+  leased sender into req:<from>, which the router carries out: idempotent per
+  sender, recipient and mid, local delivery or routing, wake entry for an
+  unleased address; a refusal throws, and nothing was stored), `Mailbox` (`join`,
   `receive` with long poll, `ack`, `unacknowledged` - entries deleted
   meanwhile come back as `gone`, to acknowledge - `reclaim` after a crash,
   the wake queue).

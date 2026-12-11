@@ -1,0 +1,1756 @@
+{
+  "version": 2,
+  "base_path": "/api/agents",
+  "semantics": {
+    "captures": "Save response JSON pointers under capture names; substitute ${name} in later requests",
+    "assert": "Response contains each asserted key recursively; arrays match exactly",
+    "time": "server_time and accepted_at are gateway Unix seconds; sent_at is an opaque sender string",
+    "list": "GET list returns {agents:[{address,name,machine,cwd,state,pending}]}",
+    "inbox": "Message record contains payload, not text; transport identity fields unchanged; nullable from_commissioner is stamped from sender lease."
+  },
+  "vectors": [
+    {
+      "name": "register sender",
+      "method": "POST",
+      "path": "/lease",
+      "body": {
+        "address": "a1111111111111111",
+        "session_id": "sender-session",
+        "incarnation": "sender-process",
+        "pid": 10,
+        "machine": "host-a",
+        "cwd": "/project",
+        "name": "sender"
+      },
+      "status": 200,
+      "assert": {
+        "lease_gen": 1,
+        "ttl_s": 60
+      },
+      "capture": {
+        "sender": "/lease_id"
+      }
+    },
+    {
+      "name": "register receiver",
+      "method": "POST",
+      "path": "/lease",
+      "body": {
+        "address": "a2222222222222222",
+        "session_id": "receiver-session",
+        "incarnation": "receiver-process",
+        "pid": 20,
+        "machine": "host-b",
+        "cwd": "/project",
+        "name": "receiver"
+      },
+      "status": 200,
+      "assert": {
+        "lease_gen": 1
+      },
+      "capture": {
+        "receiver": "/lease_id"
+      }
+    },
+    {
+      "name": "live takeover refused",
+      "method": "POST",
+      "path": "/lease",
+      "body": {
+        "address": "a2222222222222222",
+        "session_id": "receiver-session",
+        "incarnation": "twin-process",
+        "pid": 21,
+        "machine": "host-b",
+        "cwd": "/project",
+        "name": "receiver",
+        "takeover": true
+      },
+      "status": 409,
+      "assert": {
+        "machine": "host-b",
+        "pid": 20,
+        "incarnation": "receiver-process"
+      }
+    },
+    {
+      "name": "send",
+      "method": "POST",
+      "path": "/messages",
+      "body": {
+        "msg_id": "019ce100-0000-7000-8000-000000000001",
+        "to": "a2222222222222222",
+        "summary": "greeting",
+        "sent_at": "2026-10-14T00:00:00Z",
+        "from_lease_id": "${sender}",
+        "payload": {
+          "kind": "text",
+          "text": "hello"
+        }
+      },
+      "status": 200,
+      "assert": {
+        "msg_id": "019ce100-0000-7000-8000-000000000001",
+        "seq": 1,
+        "recipient": "live"
+      },
+      "capture": {
+        "accepted": "/accepted_at"
+      }
+    },
+    {
+      "name": "retry",
+      "method": "POST",
+      "path": "/messages",
+      "body": {
+        "msg_id": "019ce100-0000-7000-8000-000000000001",
+        "to": "a2222222222222222",
+        "summary": "greeting",
+        "sent_at": "2026-10-14T00:00:00Z",
+        "from_lease_id": "${sender}",
+        "payload": {
+          "kind": "text",
+          "text": "hello"
+        }
+      },
+      "status": 200,
+      "assert": {
+        "seq": 1,
+        "accepted_at": "${accepted}"
+      }
+    },
+    {
+      "name": "conflicting retry",
+      "method": "POST",
+      "path": "/messages",
+      "body": {
+        "msg_id": "019ce100-0000-7000-8000-000000000001",
+        "to": "a2222222222222222",
+        "summary": "greeting",
+        "sent_at": "2026-10-14T00:00:00Z",
+        "from_lease_id": "${sender}",
+        "payload": {
+          "kind": "text",
+          "text": "different"
+        }
+      },
+      "status": 409
+    },
+    {
+      "name": "poll",
+      "method": "GET",
+      "path": "/inbox?lease_id=${receiver}&wait=0",
+      "status": 200,
+      "assert": {
+        "lease_gen": 1
+      },
+      "assert_pointers": {
+        "/messages/0/from_agent_id": "a1111111111111111",
+        "/messages/0/from_machine": "host-a",
+        "/messages/0/seq": 1,
+        "/messages/0/payload/text": "hello"
+      }
+    },
+    {
+      "name": "ack",
+      "method": "POST",
+      "path": "/inbox/ack",
+      "body": {
+        "lease_id": "${receiver}",
+        "msg_ids": [
+          "019ce100-0000-7000-8000-000000000001"
+        ]
+      },
+      "status": 204
+    },
+    {
+      "name": "empty after ack",
+      "method": "GET",
+      "path": "/inbox?lease_id=${receiver}&wait=0",
+      "status": 200,
+      "assert": {
+        "messages": []
+      }
+    },
+    {
+      "name": "tombstone retry",
+      "method": "POST",
+      "path": "/messages",
+      "body": {
+        "msg_id": "019ce100-0000-7000-8000-000000000001",
+        "to": "a2222222222222222",
+        "summary": "greeting",
+        "sent_at": "2026-10-14T00:00:00Z",
+        "from_lease_id": "${sender}",
+        "payload": {
+          "kind": "text",
+          "text": "hello"
+        }
+      },
+      "status": 200,
+      "assert": {
+        "seq": 1,
+        "accepted_at": "${accepted}"
+      }
+    },
+    {
+      "name": "reject structured payload",
+      "method": "POST",
+      "path": "/messages",
+      "body": {
+        "msg_id": "019ce100-0000-7000-8000-000000000002",
+        "to": "a2222222222222222",
+        "summary": "",
+        "sent_at": "now",
+        "from_lease_id": "${sender}",
+        "payload": {
+          "kind": "text",
+          "text": {
+            "type": "shutdown"
+          }
+        }
+      },
+      "status": 422
+    },
+    {
+      "name": "release",
+      "method": "POST",
+      "path": "/lease/release",
+      "body": {
+        "lease_id": "${receiver}"
+      },
+      "status": 204
+    },
+    {
+      "name": "old ack fenced",
+      "method": "POST",
+      "path": "/inbox/ack",
+      "body": {
+        "lease_id": "${receiver}",
+        "msg_ids": []
+      },
+      "status": 410
+    },
+    {
+      "name": "send to stopped receiver",
+      "method": "POST",
+      "path": "/messages",
+      "body": {
+        "msg_id": "019ce100-0000-7000-8000-000000000003",
+        "to": "a2222222222222222",
+        "summary": "wake greeting",
+        "sent_at": "2026-10-14T00:00:01Z",
+        "from_lease_id": "${sender}",
+        "payload": {
+          "kind": "text",
+          "text": "wake hello"
+        }
+      },
+      "status": 200,
+      "assert": {
+        "seq": 2,
+        "recipient": "stopped"
+      }
+    },
+    {
+      "name": "wake poll",
+      "method": "GET",
+      "path": "/wake?machine=host-b&wait=0",
+      "status": 200,
+      "assert_pointers": {
+        "/wakes/0/session_id": "receiver-session",
+        "/wakes/0/cwd": "/project",
+        "/wakes/0/reason_msg_id": "019ce100-0000-7000-8000-000000000003"
+      },
+      "capture": {
+        "wake": "/wakes/0/wake_id"
+      }
+    },
+    {
+      "name": "wake ack",
+      "method": "POST",
+      "path": "/wake/ack",
+      "body": {
+        "wake_id": "${wake}",
+        "outcome": "started",
+        "detail": "tmux created"
+      },
+      "status": 204
+    },
+    {
+      "name": "wake queue drained",
+      "method": "GET",
+      "path": "/wake?machine=host-b&wait=0",
+      "status": 200,
+      "assert": {
+        "wakes": []
+      }
+    },
+    {
+      "name": "unknown route",
+      "method": "GET",
+      "path": "/not-a-route",
+      "status": 404,
+      "assert": {
+        "path": "/api/agents/not-a-route"
+      }
+    },
+    {
+      "name": "v2 register leader-v2",
+      "method": "POST",
+      "path": "/lease",
+      "body": {
+        "address": "leader-v2",
+        "session_id": "leader-v2",
+        "incarnation": "leader-v2",
+        "pid": 1,
+        "machine": "host-v2",
+        "cwd": "/project",
+        "name": "leader-v2"
+      },
+      "status": 200,
+      "capture": {
+        "lead_v2": "/lease_id"
+      }
+    },
+    {
+      "name": "v2 register member-v2",
+      "method": "POST",
+      "path": "/lease",
+      "body": {
+        "address": "member-v2",
+        "session_id": "member-v2",
+        "incarnation": "member-v2",
+        "pid": 1,
+        "machine": "host-v2",
+        "cwd": "/project",
+        "name": "member-v2",
+        "commissioner": "leader-v2"
+      },
+      "status": 200,
+      "capture": {
+        "member_v2": "/lease_id"
+      }
+    },
+    {
+      "name": "v2 register other-v2",
+      "method": "POST",
+      "path": "/lease",
+      "body": {
+        "address": "other-v2",
+        "session_id": "other-v2",
+        "incarnation": "other-v2",
+        "pid": 1,
+        "machine": "host-v2",
+        "cwd": "/project",
+        "name": "other-v2",
+        "commissioner": "leader-v2"
+      },
+      "status": 200,
+      "capture": {
+        "other_v2": "/lease_id"
+      }
+    },
+    {
+      "name": "v2 reject team relation",
+      "method": "POST",
+      "path": "/lease",
+      "body": {
+        "address": "team-v2",
+        "session_id": "team-v2",
+        "incarnation": "t",
+        "pid": 1,
+        "machine": "host-v2",
+        "cwd": "/project",
+        "name": "t",
+        "team_id": "x",
+        "participant_role": "lead",
+        "leader_address": "team-v2"
+      },
+      "status": 422
+    },
+    {
+      "name": "v2 reject self commission",
+      "method": "POST",
+      "path": "/lease",
+      "body": {
+        "address": "self-v2",
+        "session_id": "self-v2",
+        "incarnation": "s",
+        "pid": 1,
+        "machine": "host-v2",
+        "cwd": "/project",
+        "name": "s",
+        "commissioner": "self-v2"
+      },
+      "status": 422
+    },
+    {
+      "name": "v2 permission request",
+      "method": "POST",
+      "path": "/messages",
+      "body": {
+        "msg_id": "019ce100-0000-7000-8000-000000000064",
+        "to": "leader-v2",
+        "payload": {
+          "kind": "control",
+          "control": {
+            "type": "permission_request",
+            "request_id": "req-v2",
+            "agent_id": "forged",
+            "tool_name": "Read",
+            "tool_use_id": "tool-v2",
+            "description": "read",
+            "input": {
+              "path": "/x"
+            },
+            "permission_suggestions": []
+          }
+        },
+        "summary": "",
+        "sent_at": "now",
+        "from_lease_id": "${member_v2}"
+      },
+      "status": 200
+    },
+    {
+      "name": "v2 stamped sender and relation",
+      "method": "GET",
+      "path": "/inbox?lease_id=${lead_v2}&wait=0",
+      "status": 200,
+      "assert_pointers": {
+        "/messages/0/payload/control/agent_id": "member-v2",
+        "/messages/0/from_commissioner": "leader-v2"
+      }
+    },
+    {
+      "name": "v2 permission response",
+      "method": "POST",
+      "path": "/messages",
+      "body": {
+        "msg_id": "019ce100-0000-7000-8000-000000000065",
+        "to": "member-v2",
+        "payload": {
+          "kind": "control",
+          "control": {
+            "type": "permission_response",
+            "request_id": "req-v2",
+            "subtype": "success",
+            "response": {}
+          }
+        },
+        "summary": "",
+        "sent_at": "now",
+        "from_lease_id": "${lead_v2}"
+      },
+      "status": 200
+    },
+    {
+      "name": "v2 second response conflicts",
+      "method": "POST",
+      "path": "/messages",
+      "body": {
+        "msg_id": "019ce100-0000-7000-8000-000000000066",
+        "to": "member-v2",
+        "payload": {
+          "kind": "control",
+          "control": {
+            "type": "permission_response",
+            "request_id": "req-v2",
+            "subtype": "error",
+            "error": "no"
+          }
+        },
+        "summary": "",
+        "sent_at": "now",
+        "from_lease_id": "${lead_v2}"
+      },
+      "status": 409
+    },
+    {
+      "name": "v2 wrong reply recipient",
+      "method": "POST",
+      "path": "/messages",
+      "body": {
+        "msg_id": "019ce100-0000-7000-8000-000000000067",
+        "to": "other-v2",
+        "payload": {
+          "kind": "control",
+          "control": {
+            "type": "permission_response",
+            "request_id": "req-v2",
+            "subtype": "success"
+          }
+        },
+        "summary": "",
+        "sent_at": "now",
+        "from_lease_id": "${lead_v2}"
+      },
+      "status": 422
+    },
+    {
+      "name": "v2 unknown correlation",
+      "method": "POST",
+      "path": "/messages",
+      "body": {
+        "msg_id": "019ce100-0000-7000-8000-000000000068",
+        "to": "member-v2",
+        "payload": {
+          "kind": "control",
+          "control": {
+            "type": "permission_response",
+            "request_id": "missing",
+            "subtype": "success"
+          }
+        },
+        "summary": "",
+        "sent_at": "now",
+        "from_lease_id": "${lead_v2}"
+      },
+      "status": 422
+    },
+    {
+      "name": "v2 wrong direction",
+      "method": "POST",
+      "path": "/messages",
+      "body": {
+        "msg_id": "019ce100-0000-7000-8000-000000000069",
+        "to": "leader-v2",
+        "payload": {
+          "kind": "control",
+          "control": {
+            "type": "mode_set_request",
+            "mode": "plan",
+            "from": "forged"
+          }
+        },
+        "summary": "",
+        "sent_at": "now",
+        "from_lease_id": "${member_v2}"
+      },
+      "status": 422
+    },
+    {
+      "name": "v2 peer is not the commissioner",
+      "method": "POST",
+      "path": "/messages",
+      "body": {
+        "msg_id": "019ce100-0000-7000-8000-00000000006e",
+        "to": "member-v2",
+        "payload": {
+          "kind": "control",
+          "control": {
+            "type": "shutdown_request",
+            "requestId": "peer",
+            "from": "other-v2",
+            "timestamp": "now"
+          }
+        },
+        "summary": "",
+        "sent_at": "now",
+        "from_lease_id": "${other_v2}"
+      },
+      "status": 422
+    },
+    {
+      "name": "v2 no lifetime owner",
+      "method": "POST",
+      "path": "/messages",
+      "body": {
+        "msg_id": "019ce100-0000-7000-8000-00000000006f",
+        "to": "leader-v2",
+        "payload": {
+          "kind": "control",
+          "control": {
+            "type": "shutdown_request",
+            "requestId": "up",
+            "from": "member-v2",
+            "timestamp": "now"
+          }
+        },
+        "summary": "",
+        "sent_at": "now",
+        "from_lease_id": "${member_v2}"
+      },
+      "status": 422
+    },
+    {
+      "name": "v2 request to a non-commissioner",
+      "method": "POST",
+      "path": "/messages",
+      "body": {
+        "msg_id": "019ce100-0000-7000-8000-000000000070",
+        "to": "other-v2",
+        "payload": {
+          "kind": "control",
+          "control": {
+            "type": "plan_approval_request",
+            "from": "member-v2",
+            "timestamp": "now",
+            "planFilePath": "/p",
+            "planContent": "p",
+            "requestId": "plan-peer"
+          }
+        },
+        "summary": "",
+        "sent_at": "now",
+        "from_lease_id": "${member_v2}"
+      },
+      "status": 422
+    },
+    {
+      "name": "v2 commissioner stops its agent",
+      "method": "POST",
+      "path": "/messages",
+      "body": {
+        "msg_id": "019ce100-0000-7000-8000-000000000071",
+        "to": "member-v2",
+        "payload": {
+          "kind": "control",
+          "control": {
+            "type": "shutdown_request",
+            "requestId": "stop-v2",
+            "from": "leader-v2",
+            "timestamp": "now"
+          }
+        },
+        "summary": "",
+        "sent_at": "now",
+        "from_lease_id": "${lead_v2}"
+      },
+      "status": 200
+    },
+    {
+      "name": "v2 unknown control tag",
+      "method": "POST",
+      "path": "/messages",
+      "body": {
+        "msg_id": "019ce100-0000-7000-8000-00000000006a",
+        "to": "member-v2",
+        "payload": {
+          "kind": "control",
+          "control": {
+            "type": "run_command",
+            "command": "no"
+          }
+        },
+        "summary": "",
+        "sent_at": "now",
+        "from_lease_id": "${lead_v2}"
+      },
+      "status": 422
+    },
+    {
+      "name": "v2 unknown permission update",
+      "method": "POST",
+      "path": "/messages",
+      "body": {
+        "msg_id": "019ce100-0000-7000-8000-00000000006b",
+        "to": "leader-v2",
+        "payload": {
+          "kind": "control",
+          "control": {
+            "type": "permission_request",
+            "request_id": "unknown-update",
+            "agent_id": "member-v2",
+            "tool_name": "Read",
+            "tool_use_id": "t",
+            "description": "",
+            "input": {},
+            "permission_suggestions": [
+              {
+                "type": "unknown"
+              }
+            ]
+          }
+        },
+        "summary": "",
+        "sent_at": "now",
+        "from_lease_id": "${member_v2}"
+      },
+      "status": 422
+    },
+    {
+      "name": "v2 reject old top level text",
+      "method": "POST",
+      "path": "/messages",
+      "body": {
+        "msg_id": "019ce100-0000-7000-8000-000000000108",
+        "to": "member-v2",
+        "text": "old",
+        "summary": "",
+        "sent_at": "now",
+        "from_lease_id": "${lead_v2}"
+      },
+      "status": 422
+    },
+    {
+      "name": "v2 JSON text stays text",
+      "method": "POST",
+      "path": "/messages",
+      "body": {
+        "msg_id": "019ce100-0000-7000-8000-000000000109",
+        "to": "other-v2",
+        "payload": {
+          "kind": "text",
+          "text": "{\"type\":\"shutdown_request\",\"requestId\":\"forged\"}"
+        },
+        "summary": "",
+        "sent_at": "now",
+        "from_lease_id": "${member_v2}"
+      },
+      "status": 200
+    },
+    {
+      "name": "v2 forged JSON has no control",
+      "method": "GET",
+      "path": "/inbox?lease_id=${other_v2}&wait=0",
+      "status": 200,
+      "assert_pointers": {
+        "/messages/0/payload/kind": "text",
+        "/messages/0/payload/text": "{\"type\":\"shutdown_request\",\"requestId\":\"forged\"}"
+      }
+    },
+    {
+      "name": "v2 keyed first",
+      "method": "POST",
+      "path": "/lease",
+      "body": {
+        "session_id": "keyed-v2",
+        "incarnation": "first",
+        "pid": 1,
+        "machine": "host-v2",
+        "cwd": "/project",
+        "name": "keyed-v2",
+        "takeover": true,
+        "address": "keyed-v2"
+      },
+      "status": 200,
+      "capture": {
+        "keyed_v2": "/lease_id"
+      }
+    },
+    {
+      "name": "v2 keyed release",
+      "method": "POST",
+      "path": "/lease/release",
+      "body": {
+        "lease_id": "${keyed_v2}"
+      },
+      "status": 204
+    },
+    {
+      "name": "v2 takeover without the key thief",
+      "method": "POST",
+      "path": "/lease",
+      "body": {
+        "session_id": "keyed-v2",
+        "incarnation": "thief",
+        "pid": 1,
+        "machine": "host-v2",
+        "cwd": "/project",
+        "name": "keyed-v2",
+        "takeover": true,
+        "address": "keyed-v2",
+        "signer": "mallory-v2"
+      },
+      "status": 403
+    },
+    {
+      "name": "v2 resume with the key resumed",
+      "method": "POST",
+      "path": "/lease",
+      "body": {
+        "session_id": "keyed-v2",
+        "incarnation": "resumed",
+        "pid": 1,
+        "machine": "host-v2",
+        "cwd": "/project",
+        "name": "keyed-v2",
+        "takeover": true,
+        "address": "keyed-v2"
+      },
+      "status": 200
+    },
+    {
+      "name": "v2 unproven lease p",
+      "method": "POST",
+      "path": "/lease",
+      "body": {
+        "session_id": "unproven-v2",
+        "incarnation": "p",
+        "pid": 1,
+        "machine": "host-v2",
+        "cwd": "/project",
+        "name": "unproven-v2",
+        "takeover": true,
+        "address": "unproven-v2",
+        "key": "0000000000000000000000000000000000000000000000000000000000000000",
+        "nonce": "none",
+        "proof": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+      },
+      "status": 401
+    },
+    {
+      "name": "v2 unregistered commissioner o",
+      "method": "POST",
+      "path": "/lease",
+      "body": {
+        "session_id": "orphan-v2",
+        "incarnation": "o",
+        "pid": 1,
+        "machine": "host-v2",
+        "cwd": "/project",
+        "name": "orphan-v2",
+        "takeover": true,
+        "address": "orphan-v2",
+        "commissioner": "ghost-v2"
+      },
+      "status": 422
+    },
+    {
+      "name": "v2 forged commissioner f",
+      "method": "POST",
+      "path": "/lease",
+      "body": {
+        "session_id": "forged-v2",
+        "incarnation": "f",
+        "pid": 1,
+        "machine": "host-v2",
+        "cwd": "/project",
+        "name": "forged-v2",
+        "takeover": true,
+        "address": "forged-v2",
+        "commissioner": "leader-v2",
+        "reserver": "mallory-v2"
+      },
+      "status": 403
+    },
+    {
+      "name": "v2 a bound agent is not re-commissioned (a cycle would need it) c",
+      "method": "POST",
+      "path": "/lease",
+      "body": {
+        "session_id": "leader-v2",
+        "incarnation": "c",
+        "pid": 1,
+        "machine": "host-v2",
+        "cwd": "/project",
+        "name": "leader-v2",
+        "takeover": true,
+        "address": "leader-v2",
+        "commissioner": "member-v2"
+      },
+      "status": 403
+    }
+  ],
+  "$defs": {
+    "PermissionUpdate": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "addRules"
+            },
+            "rules": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "toolName": {
+                    "type": "string",
+                    "maxLength": 65536
+                  },
+                  "ruleContent": {
+                    "type": "string",
+                    "maxLength": 65536
+                  }
+                },
+                "required": [
+                  "toolName"
+                ],
+                "additionalProperties": false
+              },
+              "maxItems": 128
+            },
+            "behavior": {
+              "enum": [
+                "allow",
+                "deny"
+              ]
+            },
+            "destination": {
+              "enum": [
+                "userSettings",
+                "projectSettings",
+                "localSettings",
+                "session",
+                "cliArg"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "rules",
+            "behavior",
+            "destination"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "replaceRules"
+            },
+            "rules": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "toolName": {
+                    "type": "string",
+                    "maxLength": 65536
+                  },
+                  "ruleContent": {
+                    "type": "string",
+                    "maxLength": 65536
+                  }
+                },
+                "required": [
+                  "toolName"
+                ],
+                "additionalProperties": false
+              },
+              "maxItems": 128
+            },
+            "behavior": {
+              "enum": [
+                "allow",
+                "deny"
+              ]
+            },
+            "destination": {
+              "enum": [
+                "userSettings",
+                "projectSettings",
+                "localSettings",
+                "session",
+                "cliArg"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "rules",
+            "behavior",
+            "destination"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "removeRules"
+            },
+            "rules": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "toolName": {
+                    "type": "string",
+                    "maxLength": 65536
+                  },
+                  "ruleContent": {
+                    "type": "string",
+                    "maxLength": 65536
+                  }
+                },
+                "required": [
+                  "toolName"
+                ],
+                "additionalProperties": false
+              },
+              "maxItems": 128
+            },
+            "behavior": {
+              "enum": [
+                "allow",
+                "deny"
+              ]
+            },
+            "destination": {
+              "enum": [
+                "userSettings",
+                "projectSettings",
+                "localSettings",
+                "session",
+                "cliArg"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "rules",
+            "behavior",
+            "destination"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "setMode"
+            },
+            "mode": {
+              "enum": [
+                "acceptEdits",
+                "default",
+                "dontAsk",
+                "plan"
+              ]
+            },
+            "destination": {
+              "enum": [
+                "userSettings",
+                "projectSettings",
+                "localSettings",
+                "session",
+                "cliArg"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "mode",
+            "destination"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "addDirectories"
+            },
+            "directories": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "maxLength": 65536
+              },
+              "maxItems": 128
+            },
+            "destination": {
+              "enum": [
+                "userSettings",
+                "projectSettings",
+                "localSettings",
+                "session",
+                "cliArg"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "directories",
+            "destination"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "removeDirectories"
+            },
+            "directories": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "maxLength": 65536
+              },
+              "maxItems": 128
+            },
+            "destination": {
+              "enum": [
+                "userSettings",
+                "projectSettings",
+                "localSettings",
+                "session",
+                "cliArg"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "directories",
+            "destination"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "Control": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "permission_request"
+            },
+            "request_id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            },
+            "agent_id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            },
+            "tool_name": {
+              "type": "string",
+              "maxLength": 65536
+            },
+            "tool_use_id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            },
+            "description": {
+              "type": "string",
+              "maxLength": 65536
+            },
+            "input": {
+              "type": "object",
+              "x-max-depth": 16
+            },
+            "permission_suggestions": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/PermissionUpdate"
+              },
+              "maxItems": 128
+            }
+          },
+          "required": [
+            "type",
+            "request_id",
+            "agent_id",
+            "tool_name",
+            "tool_use_id",
+            "description",
+            "input",
+            "permission_suggestions"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "permission_response"
+            },
+            "request_id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            },
+            "subtype": {
+              "const": "success"
+            },
+            "response": {
+              "type": "object",
+              "properties": {
+                "updated_input": {
+                  "type": "object",
+                  "x-max-depth": 16
+                },
+                "permission_updates": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/$defs/PermissionUpdate"
+                  },
+                  "maxItems": 128
+                }
+              },
+              "required": [],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "type",
+            "request_id",
+            "subtype"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "permission_response"
+            },
+            "request_id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            },
+            "subtype": {
+              "const": "error"
+            },
+            "error": {
+              "type": "string",
+              "maxLength": 65536
+            }
+          },
+          "required": [
+            "type",
+            "request_id",
+            "subtype",
+            "error"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "plan_approval_request"
+            },
+            "from": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            },
+            "timestamp": {
+              "type": "string",
+              "maxLength": 65536
+            },
+            "planFilePath": {
+              "type": "string",
+              "maxLength": 65536
+            },
+            "planContent": {
+              "type": "string",
+              "maxLength": 65536
+            },
+            "requestId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            }
+          },
+          "required": [
+            "type",
+            "from",
+            "timestamp",
+            "planFilePath",
+            "planContent",
+            "requestId"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "plan_approval_response"
+            },
+            "requestId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            },
+            "approved": {
+              "type": "boolean"
+            },
+            "feedback": {
+              "type": "string",
+              "maxLength": 65536
+            },
+            "timestamp": {
+              "type": "string",
+              "maxLength": 65536
+            },
+            "permissionMode": {
+              "enum": [
+                "acceptEdits",
+                "default",
+                "dontAsk",
+                "plan"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "requestId",
+            "approved",
+            "timestamp"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "shutdown_request"
+            },
+            "requestId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            },
+            "from": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            },
+            "reason": {
+              "type": "string",
+              "maxLength": 65536
+            },
+            "timestamp": {
+              "type": "string",
+              "maxLength": 65536
+            }
+          },
+          "required": [
+            "type",
+            "requestId",
+            "from",
+            "timestamp"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "shutdown_approved"
+            },
+            "requestId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            },
+            "from": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            },
+            "timestamp": {
+              "type": "string",
+              "maxLength": 65536
+            },
+            "paneId": {
+              "type": "string",
+              "maxLength": 65536
+            },
+            "backendType": {
+              "type": "string",
+              "maxLength": 65536
+            }
+          },
+          "required": [
+            "type",
+            "requestId",
+            "from",
+            "timestamp"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "shutdown_rejected"
+            },
+            "requestId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            },
+            "from": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            },
+            "reason": {
+              "type": "string",
+              "maxLength": 65536
+            },
+            "timestamp": {
+              "type": "string",
+              "maxLength": 65536
+            }
+          },
+          "required": [
+            "type",
+            "requestId",
+            "from",
+            "reason",
+            "timestamp"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "team_permission_update"
+            },
+            "permissionUpdate": {
+              "type": "object",
+              "properties": {
+                "type": {
+                  "const": "addRules"
+                },
+                "rules": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "toolName": {
+                        "type": "string",
+                        "maxLength": 65536
+                      },
+                      "ruleContent": {
+                        "type": "string",
+                        "maxLength": 65536
+                      }
+                    },
+                    "required": [
+                      "toolName"
+                    ],
+                    "additionalProperties": false
+                  },
+                  "maxItems": 128
+                },
+                "behavior": {
+                  "enum": [
+                    "allow",
+                    "deny"
+                  ]
+                },
+                "destination": {
+                  "const": "session"
+                }
+              },
+              "required": [
+                "type",
+                "rules",
+                "behavior",
+                "destination"
+              ],
+              "additionalProperties": false
+            },
+            "directoryPath": {
+              "type": "string",
+              "maxLength": 65536
+            },
+            "toolName": {
+              "type": "string",
+              "maxLength": 65536
+            }
+          },
+          "required": [
+            "type",
+            "permissionUpdate",
+            "directoryPath",
+            "toolName"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "mode_set_request"
+            },
+            "mode": {
+              "enum": [
+                "acceptEdits",
+                "default",
+                "dontAsk",
+                "plan"
+              ]
+            },
+            "from": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            }
+          },
+          "required": [
+            "type",
+            "mode",
+            "from"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "task_assignment"
+            },
+            "taskId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            },
+            "subject": {
+              "type": "string",
+              "maxLength": 65536
+            },
+            "description": {
+              "type": "string",
+              "maxLength": 65536
+            },
+            "assignedBy": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            },
+            "timestamp": {
+              "type": "string",
+              "maxLength": 65536
+            }
+          },
+          "required": [
+            "type",
+            "taskId",
+            "subject",
+            "description",
+            "assignedBy",
+            "timestamp"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "idle_notification"
+            },
+            "from": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            },
+            "timestamp": {
+              "type": "string",
+              "maxLength": 65536
+            },
+            "idleReason": {
+              "enum": [
+                "available",
+                "interrupted",
+                "failed"
+              ]
+            },
+            "summary": {
+              "type": "string",
+              "maxLength": 65536
+            },
+            "completedTaskId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            },
+            "completedStatus": {
+              "enum": [
+                "resolved",
+                "blocked",
+                "failed"
+              ]
+            },
+            "failureReason": {
+              "type": "string",
+              "maxLength": 65536
+            }
+          },
+          "required": [
+            "type",
+            "from",
+            "timestamp"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "Payload": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "text"
+            },
+            "text": {
+              "type": "string",
+              "maxLength": 65536
+            }
+          },
+          "required": [
+            "kind",
+            "text"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "control"
+            },
+            "control": {
+              "$ref": "#/$defs/Control"
+            }
+          },
+          "required": [
+            "kind",
+            "control"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    }
+  },
+  "send_schema": {
+    "type": "object",
+    "properties": {
+      "msg_id": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 256
+      },
+      "to": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 256
+      },
+      "payload": {
+        "$ref": "#/$defs/Payload"
+      },
+      "summary": {
+        "type": "string",
+        "maxLength": 65536
+      },
+      "sent_at": {
+        "type": "string",
+        "maxLength": 65536
+      },
+      "from_lease_id": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 256
+      }
+    },
+    "required": [
+      "msg_id",
+      "to",
+      "payload",
+      "summary",
+      "sent_at",
+      "from_lease_id"
+    ],
+    "additionalProperties": false
+  },
+  "lease_commission_schema": {
+    "type": "object",
+    "properties": {
+      "commissioner": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 128
+      }
+    },
+    "required": [
+      "commissioner"
+    ],
+    "additionalProperties": false
+  },
+  "lease_proof": {
+    "challenge": "POST /lease/challenge {address} -> {nonce, ttl_s, server_id}; nonce single-use, 60 s, bound to the address; server_id is the server's stable identity (32 lowercase hex), made at its first start",
+    "lease_fields": "key (Ed25519 public key, 64 lowercase hex), nonce, proof (signature, 128 lowercase hex)",
+    "proof_text": "dario-agent-lease-v1\\n{nonce}\\n{address}\\n{session_id}\\n{incarnation}\\n{commissioner or empty}\\n{key}",
+    "rules": "bad/used/foreign nonce or proof 401; weak or malformed key never verifies or binds; address bound or reserved for another key 403; an address neither bound nor reserved (a root agent) binds the first proven key (trust on first use); a lease's commissioner must be the recorded one (the reservation's, or the one it was bound under), else 403 - naming none is no consent and is 403 too; naming a commissioner for an unreserved address: unregistered or keyless 422, otherwise 403. /reserve: unregistered or keyless commissioner 422, weak key 422, bad nonce or signature 401, cycle 422, an address with any lease history (keyed or not) or reserved for another key or commissioner 403, the same reservation again 200; a registration journaled without key replays with no commissioner; a journal record with a weak or malformed key keeps the routes down",
+    "vector_directives": "a /lease vector body is signed by the runner with the test key of its address (seed sha256(\"test-agent-key:\"+name)); signer names another test key; a body naming a commissioner is first reserved by the runner, signed by the commissioner's test key or by reserver's, unless it carries unreserved; the reservation's own outcome is not asserted (a refused reservation shows as the lease's refusal); a body with proof is sent as written",
+    "reserve": "POST /reserve {commissioner, address, key, nonce, signature} -> {address, commissioner}: the commissioner reserves its child's address for the child's key at spawn; nonce is a challenge for the COMMISSIONER's address; signature by the commissioner's bound key",
+    "reserve_text": "dario-agent-reserve-v1\\n{server_id}\\n{nonce}\\n{commissioner}\\n{address}\\n{key}",
+    "reserve_vector": {
+      "signer": "lead",
+      "signer_key": "264446b8741470d4b364ef1f8d60753d769e2c4e89af4144876328fe0ec093a1",
+      "server_id": "0123456789abcdef0123456789abcdef",
+      "nonce": "abababababababababababababababababababababababababababababababab",
+      "commissioner": "a1111111111111111",
+      "address": "a2222222222222222",
+      "key": "30d618e7c0758e458d1b21ac4df9a554a0e356b694cfe5b4b02874375d001f4c",
+      "text": "dario-agent-reserve-v1\n0123456789abcdef0123456789abcdef\nabababababababababababababababababababababababababababababababab\na1111111111111111\na2222222222222222\n30d618e7c0758e458d1b21ac4df9a554a0e356b694cfe5b4b02874375d001f4c",
+      "signature": "f3fada5747437a2ca092868bafc3edde86104f4b124ed6324222e9adf5dbf4351e25cce6b849ebe4c39859ce13e57127788f587a45ff82905bb78ced1a635e0f"
+    }
+  },
+  "constraints": {
+    "request_bytes": 262144,
+    "text_bytes": 65536,
+    "string_bytes": 65536,
+    "id_bytes": 256,
+    "array_items": 128,
+    "json_depth": 16,
+    "json_depth_rule": "input object root depth=1; scalar children depth=2; every nested container adds 1; maximum including leaves=16",
+    "unknown_fields": "422 at all declared object boundaries; input and updated_input permit arbitrary JSON keys",
+    "relation": "text needs no relation. A lease may name its commissioner: the agent id that manages its lifetime (the agent that spawned it; none for an agent started by hand). commissioned_to_commissioner controls require sender.commissioner == to; commissioner_to_commissioned controls require recipient.commissioner == sender address, else 422 naming the reason (a recipient with no commissioner is stopped only by its human owner). Recipient can be stopped; use its last journaled lease. A child is woken through its commissioner chain up to the first agent with none.",
+    "commissioned_to_commissioner": [
+      "permission_request",
+      "plan_approval_request",
+      "idle_notification",
+      "shutdown_approved",
+      "shutdown_rejected"
+    ],
+    "commissioner_to_commissioned": [
+      "permission_response",
+      "plan_approval_response",
+      "shutdown_request",
+      "team_permission_update",
+      "mode_set_request",
+      "task_assignment"
+    ],
+    "stamping": "gateway overwrites control.from, control.agent_id, control.assignedBy when those fields exist with sender lease address. Inbox carries from_commissioner (nullable), stamped from the sender lease. Never parse text as controls.",
+    "correlation": {
+      "key": [
+        "commissioned_address",
+        "request_type",
+        "request_id"
+      ],
+      "pairs": {
+        "permission_request": [
+          "permission_response"
+        ],
+        "plan_approval_request": [
+          "plan_approval_response"
+        ],
+        "shutdown_request": [
+          "shutdown_approved",
+          "shutdown_rejected"
+        ]
+      },
+      "id_field": {
+        "permission_request": "request_id",
+        "permission_response": "request_id",
+        "default": "requestId"
+      },
+      "retention_s": 2592000,
+      "retention_from": "request accepted_at; expires at age >= retention_s; request ack/expiry does not remove correlation",
+      "response": "reverse original addresses and session_ids, same commissioner relation, paired response type; resumed generation of same address+session allowed; first response wins; same msg_id+same payload retries200; a distinct reply msg_id for the same correlation409; reused request key distinct msg_id409",
+      "persistence": "correlation and winning response are journaled atomically with accepted message; compaction retains correlation independently of message/tombstone"
+    },
+    "hash": "SHA256 canonical payload after stamping plus msg_id,to,summary,sent_at and stable sender address; lease_id/generation excluded; object key order irrelevant"
+  }
+}

@@ -48,7 +48,9 @@ struct Unsubscribed {
 class Radio {
   public:
     // `address` is the subscriber's own address on the node `c` is connected
-    // to; `timeout` bounds the wait for the answer of the target's node.
+    // to, which holds a lease: `c` is its own connection (agent_mail::
+    // agent_options), and its requests go through req:<address>. `timeout`
+    // bounds the wait for the answer of the target's node.
     Radio(Connection &c, std::string address, std::string prefix = "",
           std::chrono::milliseconds timeout = std::chrono::seconds(10));
 

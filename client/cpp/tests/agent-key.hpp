@@ -8,6 +8,7 @@
 
 #include <monocypher-ed25519.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <stdexcept>
@@ -31,6 +32,14 @@ struct Key {
         crypto_ed25519_key_pair(k.secret, k.pub, seed); // wipes the seed
         return k;
     }
+    // The key of a fixed 32-byte seed (the contract vectors).
+    static Key from_seed(const std::uint8_t seed_in[32]) {
+        std::uint8_t seed[32];
+        std::copy(seed_in, seed_in + 32, seed);
+        Key k;
+        crypto_ed25519_key_pair(k.secret, k.pub, seed);
+        return k;
+    }
     // The same key on every run for `name` (BLAKE2b of it as the seed): an
     // example that runs twice must lease its addresses with the key its
     // first run bound to them. Not a secret: for examples only.
@@ -51,12 +60,6 @@ struct Key {
     }
     vstreams::agent_mail::Signer signer() const {
         return [k = *this](std::string_view bytes) { return k.sign(bytes); };
-    }
-    // This key's endorsement of `child_key_hex` for `address`, as `commissioner`.
-    std::string endorse(std::string_view node, std::string_view commissioner, std::string_view address,
-                        std::string_view child_key_hex) const {
-        return vstreams::agent_mail::to_hex(
-            sign(vstreams::agent_mail::commission_bytes(node, commissioner, address, child_key_hex)));
     }
 };
 
