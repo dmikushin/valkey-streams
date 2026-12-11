@@ -1451,7 +1451,10 @@ static char *exact_pattern(const char *perm, const char *kind, const char *addr)
  *   ~mbox:<a>          its mailbox: XREADGROUP, XACK, XPENDING, XAUTOCLAIM,
  *                      XRANGE, XLEN, XINFO, XGROUP CREATE of the group
  *                      `agent` - no XADD: only the router writes mailboxes
- *   %R~ctl:<a>         answers of its router (XREAD, XREVRANGE)
+ *   %R~ctl:<a>         answers of its router and wake notices (XREAD,
+ *                      XREVRANGE)
+ *   %R~mbox:<a>        with ctl:<a> in the same selector, so that one
+ *                      XREAD BLOCK waits for mail and notices together
  *   %W~req:<a>         its requests to the router (XADD only)
  *   %R~radio-mine:<a>  its radio subscriptions (Radio::subscriptions)
  *   %R~lease:<a>       its own fence (GET, WATCH of lease:<a>)
@@ -1465,14 +1468,14 @@ static void append_agent_user(valkeyContext *c, const char *addr, const char *ha
     snprintf(pass, sizeof(pass), "#%s", hash);
     char *mbox = exact_pattern("~", "mbox:", addr), *req = exact_pattern("%W~", "req:", addr);
     char *ctl = exact_pattern("%R~", "ctl:", addr), *mine = exact_pattern("%R~", "radio-mine:", addr);
-    char *lease = exact_pattern("%R~", "lease:", addr);
+    char *lease = exact_pattern("%R~", "lease:", addr), *rmbox = exact_pattern("%R~", "mbox:", addr);
     /* Selectors: a command runs if one of them allows it on its keys, so XADD
      * reaches req:<a> only, never the agent's own mailbox. */
     char *sel_mbox = xasprintf("(%s +xreadgroup +xack +xpending +xautoclaim +xinfo|groups +xinfo|stream +xrange "
                                "+xlen +xgroup|create)",
                                mbox);
     char *sel_req = xasprintf("(%s +xadd)", req);
-    char *sel_read = xasprintf("(%s %s %s +get +exists +watch +xread +xrange +xrevrange +xlen)", ctl, mine, lease);
+    char *sel_read = xasprintf("(%s %s %s %s +get +exists +watch +xread +xrange +xrevrange +xlen)", ctl, rmbox, mine, lease);
     const char *args[] = {"ACL",   "SETUSER", user,      "reset",  "on",     pass,     "-@all",   "+auth", "+hello",
                           "+ping", "+multi",  "+exec",   "+discard", "+unwatch", sel_mbox, sel_req, sel_read};
     argv_t a = {0};
@@ -1484,6 +1487,7 @@ static void append_agent_user(valkeyContext *c, const char *addr, const char *ha
     free(ctl);
     free(mine);
     free(lease);
+    free(rmbox);
     free(sel_mbox);
     free(sel_req);
     free(sel_read);
@@ -2324,37 +2328,81 @@ static void *link_main(void *arg) {
     return NULL;
 }
 
-/* ---- wakes: one stream per machine ---- */
+/* ---- wakes: a notice to the nearest live ancestor, else the machine's waker ---- */
 
-/* Who is woken for mail to the unleased leaf `addr`: the first agent up its
- * (effective) commissioner chain that has none - the one a waker can start -
- * on that agent's machine (agent-meta line 3). Not when the chain runs
- * through an address this node does not know or in a cycle, or when that
- * agent holds its lease. 1 with *stream = wake:<machine> and *target
- * (malloc'd), 0 nobody, -1 I/O error. Reads only; call outside a MULTI. */
-static int wake_resolve(valkeyContext *c, const char *addr, char **stream, char **target) {
-    *stream = *target = NULL;
+#define WAKE_NOTICE_TTL_MS 60000
+
+enum { WAKE_NONE = 0, WAKE_MACHINE = 1, WAKE_NOTICE = 2 };
+
+/* Who is woken for mail to the unleased leaf `addr`, walking up its
+ * (effective) commissioner chain: the first ancestor A that holds its lease
+ * (lease:<A> exists) gets a notice in its own ctl:<A> naming the stopped
+ * agent C it commissions directly on that chain - the one A can resume (C is
+ * `addr` itself or a stopped agent above it; started, C is the live ancestor
+ * of what lies below) - (WAKE_NOTICE, *stream = the hold key
+ * wake-notice:<A>,<C>, *target = A, *agent = C), unless a notice for (A, C)
+ * is held (handed out within 60 s), which is nobody; with no live
+ * ancestor, the root (the first agent without a commissioner) is started by
+ * its machine's waker (WAKE_MACHINE, *stream = wake:<machine of the root>,
+ * *target = the root). Nobody (WAKE_NONE) when the chain runs through an
+ * address this node does not know or in a cycle, or is longer than 64.
+ * -1 on an I/O error. Strings malloc'd (*agent only for a notice). Reads
+ * only, but WATCHes the hold key: call outside a MULTI, and run the wake in
+ * the MULTI that follows. */
+static int wake_resolve(valkeyContext *c, const char *addr, char **stream, char **target, char **agent) {
+    *stream = *target = *agent = NULL;
     char *up = memdup0(addr, strlen(addr)), *seen[64];
-    int nseen = 0, rc = 0;
+    int nseen = 0, rc = WAKE_NONE;
     for (;;) {
         for (int i = 0; i < nseen; i++)
             if (!strcmp(seen[i], up)) goto done; /* a cycle wakes nobody */
         if (nseen == 64) goto done;
         seen[nseen++] = memdup0(up, strlen(up));
-        char *meta = key("agent-meta:", up), *akey = key("agent-key:", up);
+        char *meta = key("agent-meta:", up), *akey = key("agent-key:", up), *lease = key("lease:", up);
         valkeyReply *m = valkeyCommand(c, "GET %s", meta), *k = m ? valkeyCommand(c, "EXISTS %s", akey) : NULL;
+        valkeyReply *l = k ? valkeyCommand(c, "EXISTS %s", lease) : NULL;
         free(meta);
         free(akey);
-        if (!m || !k) {
+        free(lease);
+        if (!m || !k || !l) {
             if (m) freeReplyObject(m);
+            if (k) freeReplyObject(k);
             rc = -1;
             goto done;
         }
+        const int live = l->type == VALKEY_REPLY_INTEGER && l->integer == 1;
+        freeReplyObject(l);
         char *next = NULL;
         int registered = meta_commissioner(m, k, &next);
         freeReplyObject(k);
-        if (!registered) { /* a commissioner this node does not know wakes nobody */
+        if (!registered) { /* an address this node does not know wakes nobody */
             freeReplyObject(m);
+            free(next);
+            goto done;
+        }
+        if (live && nseen > 1) { /* the nearest live ancestor: a notice to it */
+            freeReplyObject(m);
+            free(next);
+            const char *child = seen[nseen - 2]; /* the stopped agent below `up` on this chain */
+            char *dedup = xasprintf("%swake-notice:%s,%s", P, up, child); /* no locator holds a comma */
+            valkeyReply *w = valkeyCommand(c, "WATCH %s", dedup), *x = w ? valkeyCommand(c, "EXISTS %s", dedup) : NULL;
+            if (w) freeReplyObject(w);
+            if (!x) {
+                free(dedup);
+                rc = -1;
+                goto done;
+            }
+            const int outstanding = x->type == VALKEY_REPLY_INTEGER && x->integer == 1;
+            freeReplyObject(x);
+            if (outstanding) { /* one notice per (A, C) per 60 s, whatever its ack says */
+                free(dedup);
+                goto done;
+            }
+            *agent = memdup0(child, strlen(child));
+            *stream = dedup;
+            *target = up;
+            up = NULL;
+            rc = WAKE_NOTICE;
             goto done;
         }
         if (next) {
@@ -2366,26 +2414,46 @@ static int wake_resolve(valkeyContext *c, const char *addr, char **stream, char 
         char machine[256];
         meta_line(m, 2, machine, sizeof(machine));
         freeReplyObject(m);
-        char *lease = key("lease:", up);
-        valkeyReply *l = valkeyCommand(c, "EXISTS %s", lease);
-        free(lease);
-        if (!l) {
-            rc = -1;
-            goto done;
-        }
-        int live = l->type == VALKEY_REPLY_INTEGER && l->integer == 1;
-        freeReplyObject(l);
-        if (live || !*machine) goto done; /* a live root is not woken */
+        if (live || !*machine) goto done; /* `addr` itself leased, or no machine */
         *stream = key("wake:", machine);
         *target = up;
         up = NULL;
-        rc = 1;
+        rc = WAKE_MACHINE;
         goto done;
     }
 done:
     for (int i = 0; i < nseen; i++) free(seen[i]);
     free(up);
     return rc;
+}
+
+/* Appends (inside a MULTI) the wake wake_resolve() chose for mail to `to`
+ * (reason_mid `mid`, or reason "sweep" when NULL). Returns the number of
+ * commands queued. A notice: XADD ctl:<target> * kind wake_request wake_id
+ * <id> agent_id <agent> reason_msg_id <mid>, the hold key holding the id and
+ * wake-id:<id> = "<target>\n<agent>", both PX 60 s; nobody deletes them (an
+ * ack of "started" comes before the agent leases: clearing the hold then
+ * would start it twice). */
+static int append_wake(valkeyContext *c, int how, const char *stream, const char *target, const char *agent,
+                       const char *to, const char *mid) {
+    if (how == WAKE_MACHINE) {
+        if (mid)
+            valkeyAppendCommand(c, "XADD %s * addr %s for %s reason_mid %s", stream, target, to, mid);
+        else
+            valkeyAppendCommand(c, "XADD %s * addr %s for %s reason sweep", stream, target, to);
+        return 1;
+    }
+    if (how != WAKE_NOTICE) return 0;
+    char id[33];
+    random_hex(id, 16);
+    char *idkey = key("wake-id:", id), *ctl = key("ctl:", target);
+    valkeyAppendCommand(c, "SET %s %s PX %d", stream, id, WAKE_NOTICE_TTL_MS);
+    valkeyAppendCommand(c, "SET %s %s\n%s PX %d", idkey, target, agent, WAKE_NOTICE_TTL_MS);
+    valkeyAppendCommand(c, "XADD %s * kind wake_request wake_id %s agent_id %s reason_msg_id %s", ctl, id, agent,
+                        mid ? mid : "");
+    free(idkey);
+    free(ctl);
+    return 3;
 }
 
 /* ---- inbox: route every message this server does not deliver directly ---- */
@@ -2560,25 +2628,23 @@ static int route_entry(valkeyContext *c, const entry_t *e) {
     }
     int queued = 0;
     int with_wake = !reason && cls == R_LOCAL && local && !leased && kind != K_RADIO_REPLY && kind != K_CONTROL_VERDICT;
-    char *wake_stream = NULL, *wake_target = NULL;
+    char *wake_stream = NULL, *wake_target = NULL, *wake_agent = NULL;
     if (with_wake) {
-        int w = wake_resolve(c, to, &wake_stream, &wake_target);
-        if (w < 0) {
+        with_wake = wake_resolve(c, to, &wake_stream, &wake_target, &wake_agent);
+        if (with_wake < 0) {
             av_free(&xa);
             free(newpath);
             goto out;
         }
-        with_wake = w == 1;
     }
     valkeyAppendCommand(c, "MULTI");
     valkeyAppendCommandArgv(c, xa.argc, xa.argv, xa.len);
     queued++;
-    if (with_wake) {
-        valkeyAppendCommand(c, "XADD %s * addr %s for %s reason_mid %s", wake_stream, wake_target, to, mid);
-        queued++;
-    }
+    const int nwake = append_wake(c, with_wake, wake_stream, wake_target, wake_agent, to, mid);
+    queued += nwake;
     free(wake_stream);
     free(wake_target);
+    free(wake_agent);
     if (!reason && mirror) {
         valkeyAppendCommand(c, "SET %s %b", rmine, mirror, mirror_len);
         queued++;
@@ -2626,8 +2692,10 @@ static int route_entry(valkeyContext *c, const entry_t *e) {
                 write_failed = 1;
                 logmsg("XADD %s for %s failed after the entry was acknowledged: %s", target, e->id, x->element[0]->str);
             }
-            if (with_wake && x->type == VALKEY_REPLY_ARRAY && x->elements > 1 && x->element[1]->type == VALKEY_REPLY_ERROR)
-                logmsg("wake entry for %s failed: %s", to, x->element[1]->str);
+            if (x->type == VALKEY_REPLY_ARRAY)
+                for (int k = 1; k <= nwake && (size_t)k < x->elements; k++)
+                    if (x->element[k]->type == VALKEY_REPLY_ERROR)
+                        logmsg("wake for %s failed: %s", to, x->element[k]->str);
         }
         freeReplyObject(x);
     }
@@ -2922,7 +2990,7 @@ static int post_request(valkeyContext *c, const char *stream, const entry_t *e, 
         return refuse_request(c, stream, e, owner, kindf, "refused", "kind is text or control");
     char *lock = key("router-lock", NULL), *ownlease = key("lease:", owner), *dedup = dedup_key(owner, to, mid);
     char *sub = key("sub:", to), *lease = key("lease:", to), *radio_on = key("radio-on:", to);
-    char *mbox = key("mbox:", to), *inbox = key("inbox", NULL), *wake = NULL, *wake_target = NULL, *child = NULL;
+    char *mbox = key("mbox:", to), *inbox = key("inbox", NULL), *wake = NULL, *wake_target = NULL, *wake_agent = NULL, *child = NULL;
     char digest[33], idbuf[48], *vals[8] = {0};
     int nvals = 0, rc = -1;
     content_digest(e, kind, digest);
@@ -3050,8 +3118,8 @@ static int post_request(valkeyContext *c, const char *stream, const entry_t *e, 
         goto out;
     }
     int with_wake = 0;
-    if (here && !leased) { /* nobody holds the address: tell its machine's waker */
-        with_wake = wake_resolve(c, to, &wake, &wake_target);
+    if (here && !leased) { /* nobody holds the address: wake its nearest live ancestor or its root */
+        with_wake = wake_resolve(c, to, &wake, &wake_target, &wake_agent);
         if (with_wake < 0) {
             av_free(&xa);
             goto out;
@@ -3065,10 +3133,7 @@ static int post_request(valkeyContext *c, const char *stream, const entry_t *e, 
     queued += 2;
     av_free(&xa);
     free(record);
-    if (with_wake == 1) {
-        valkeyAppendCommand(c, "XADD %s * addr %s for %s reason_mid %s", wake, wake_target, to, mid);
-        queued++;
-    }
+    queued += append_wake(c, with_wake, wake, wake_target, wake_agent, to, mid);
     const char *pairs[] = {"post_status", "ok", "post_stream", target, "post_id", idbuf, "post_live", leased ? "1" : "0"};
     append_post_reply(c, owner, req, pairs, 8);
     queued++;
@@ -3085,6 +3150,7 @@ out:
     free(inbox);
     free(wake);
     free(wake_target);
+    free(wake_agent);
     return rc;
 }
 
@@ -3206,6 +3272,125 @@ out:
     return rc;
 }
 
+/* XADD ctl:<owner> * kind wake_reply wake_req <req> wake_status ok|refused
+ * [wake_code <http status> wake_reason <why>], appended (in a MULTI). */
+static void append_wake_reply(valkeyContext *c, const char *owner, const char *req, const char *code,
+                              const char *reason) {
+    char *ctl = key("ctl:", owner);
+    if (code)
+        valkeyAppendCommand(c, "XADD %s * kind wake_reply wake_req %s wake_status refused wake_code %s wake_reason %s",
+                            ctl, req, code, reason);
+    else
+        valkeyAppendCommand(c, "XADD %s * kind wake_reply wake_req %s wake_status ok", ctl, req);
+    free(ctl);
+}
+
+/* wake_ack of `owner` for the notice wake_id: checked now that outcome is
+ * started or failed (422), that `owner` holds its lease (403), that the
+ * notice (wake-id:<id>) exists (404 otherwise: unknown or older than 60 s)
+ * and was issued to `owner` (403). Then, in one transaction: the outcome
+ * into wake-outcome:<owner's machine> (fields wake, outcome, detail, addr =
+ * owner, for = the agent the notice named; all set here) and the answer
+ * wake_reply in ctl:<owner>. The hold stays until its 60 s run out, whatever
+ * the outcome: "started" comes before the agent leases. Returns like
+ * route_entry. */
+static int wake_ack_request(valkeyContext *c, const char *stream, const entry_t *e, const char *owner) {
+    const char *req = entry_text(e, "wake_req"), *id = entry_text(e, "wake_id");
+    const char *outcome = entry_text(e, "outcome"), *detailf = entry_text(e, "detail");
+    const char *detail = detailf ? detailf : "";
+    const char *refusal = NULL, *code = "400";
+    if (!req || !*req)
+        refusal = "wake_req missing";
+    else if (!id || !*id || strlen(id) > 64)
+        refusal = "wake_id missing";
+    else if (!outcome || (strcmp(outcome, "started") && strcmp(outcome, "failed"))) {
+        code = "422";
+        refusal = "wake outcome must be started or failed";
+    }
+    else if (strlen(detail) > 4096)
+        refusal = "detail is at most 4096 bytes";
+    if (refusal) {
+        valkeyAppendCommand(c, "MULTI");
+        int queued = 0;
+        if (req && *req) {
+            append_wake_reply(c, owner, req, code, refusal);
+            queued++;
+        }
+        logmsg("wake ack %s of %s refused: %s", e->id, owner, refusal);
+        return finish_request(c, stream, e, queued, "wake ack");
+    }
+    char *lock = key("router-lock", NULL), *ownlease = key("lease:", owner), *idkey = key("wake-id:", id);
+    char *meta = key("agent-meta:", owner);
+    int rc = -1;
+    valkeyAppendCommand(c, "WATCH %s %s %s %s", lock, ownlease, idkey, meta);
+    valkeyAppendCommand(c, "GET %s", lock);
+    valkeyAppendCommand(c, "EXISTS %s", ownlease);
+    valkeyAppendCommand(c, "GET %s", idkey);
+    valkeyAppendCommand(c, "GET %s", meta);
+    enum { NQ = 5 };
+    valkeyReply *q[NQ] = {0};
+    for (int i = 0; i < NQ; i++)
+        if (valkeyGetReply(c, (void **)&q[i]) != VALKEY_OK) {
+            for (int j = 0; j < NQ; j++)
+                if (q[j]) freeReplyObject(q[j]);
+            goto out;
+        }
+    const int unlocked = q[1]->type != VALKEY_REPLY_STRING;
+    const int fenced = !unlocked && strcmp(q[1]->str, lock_token) != 0;
+    const int holds = q[2]->type == VALKEY_REPLY_INTEGER && q[2]->integer == 1;
+    char *notice = q[3]->type == VALKEY_REPLY_STRING ? memdup0(q[3]->str, q[3]->len) : NULL;
+    char machine[256] = "";
+    if (q[4]->type == VALKEY_REPLY_STRING) meta_line(q[4], 2, machine, sizeof(machine));
+    for (int j = 0; j < NQ; j++) freeReplyObject(q[j]);
+    char *nl = notice ? strchr(notice, '\n') : NULL;
+    if (nl) *nl = '\0';
+    if (fenced || unlocked) {
+        refusal = "";
+    } else if (!holds) {
+        code = "403";
+        refusal = "the acker's lease has expired or was released";
+    } else if (!notice || !nl) {
+        code = "404";
+        refusal = "no such wake notice (unknown, acknowledged or older than 60 s)";
+    } else if (strcmp(notice, owner)) {
+        code = "403";
+        refusal = "this wake notice was not issued to the acker";
+    } else if (!*machine) {
+        code = "403";
+        refusal = "the acker has no machine to record the outcome for";
+    }
+    if (fenced || unlocked) {
+        free(notice);
+        freeReplyObject(lcmd(c, "UNWATCH"));
+        sleep_ms(unlocked ? 100 : 1000);
+        rc = fenced ? -2 : 0;
+        goto out;
+    }
+    if (refusal) {
+        free(notice);
+        freeReplyObject(lcmd(c, "UNWATCH"));
+        valkeyAppendCommand(c, "MULTI");
+        append_wake_reply(c, owner, req, code, refusal);
+        logmsg("wake ack %s of %s refused: %s", e->id, owner, refusal);
+        rc = finish_request(c, stream, e, 1, "wake ack");
+        goto out;
+    }
+    char *outcomes = key("wake-outcome:", machine);
+    valkeyAppendCommand(c, "MULTI");
+    valkeyAppendCommand(c, "XADD %s * wake %s outcome %s detail %s addr %s for %s", outcomes, id, outcome, detail,
+                        owner, nl + 1);
+    append_wake_reply(c, owner, req, NULL, NULL);
+    free(outcomes);
+    free(notice);
+    rc = finish_request(c, stream, e, 2, "wake ack");
+out:
+    free(lock);
+    free(ownlease);
+    free(idkey);
+    free(meta);
+    return rc;
+}
+
 /* One entry of req:<owner>. */
 static int agent_request(valkeyContext *c, const char *stream, const entry_t *e, const char *owner) {
     const char *kind = entry_get(e, "kind");
@@ -3215,6 +3400,7 @@ static int agent_request(valkeyContext *c, const char *stream, const entry_t *e,
     if (k == K_TEXT || (kind && !strcmp(kind, "control"))) return post_request(c, stream, e, owner);
     if (k == K_RADIO_SUBSCRIBE || k == K_RADIO_UNSUBSCRIBE) return radio_forward(c, stream, e, owner);
     if (kind && !strcmp(kind, "directory_list")) return list_request(c, stream, e, owner);
+    if (kind && !strcmp(kind, "wake_ack")) return wake_ack_request(c, stream, e, owner);
     return refuse_request(c, stream, e, owner, kind, "refused", "not a request an agent can make");
 }
 
@@ -3645,19 +3831,31 @@ static int mailbox_needs_reader(valkeyContext *c, const char *mbox) {
 static void sweep_sub(valkeyContext *c, const char *subkey, void *arg) {
     int *woken = arg;
     const char *addr = subkey + strlen(P) + 4;
-    char *lease = key("lease:", addr), *mbox = key("mbox:", addr), *wake = NULL, *target = NULL;
+    char *lease = key("lease:", addr), *mbox = key("mbox:", addr), *wake = NULL, *target = NULL, *agent = NULL;
     valkeyReply *l = valkeyCommand(c, "EXISTS %s", lease);
     int leased = l && l->type == VALKEY_REPLY_INTEGER && l->integer == 1;
     if (l) freeReplyObject(l);
-    if (!leased && mailbox_needs_reader(c, mbox) && wake_resolve(c, addr, &wake, &target) == 1) {
-        valkeyReply *x = valkeyCommand(c, "XADD %s * addr %s for %s reason sweep", wake, target, addr);
-        if (x) freeReplyObject(x);
-        (*woken)++;
+    int how = !leased && mailbox_needs_reader(c, mbox) ? wake_resolve(c, addr, &wake, &target, &agent) : WAKE_NONE;
+    if (how > WAKE_NONE) { /* the same resolution and dedup as a mail's wake */
+        valkeyAppendCommand(c, "MULTI");
+        const int n = append_wake(c, how, wake, target, agent, addr, NULL);
+        valkeyAppendCommand(c, "EXEC");
+        int done = 0;
+        for (int i = 0; i < n + 2; i++) {
+            valkeyReply *x = NULL;
+            if (valkeyGetReply(c, (void **)&x) != VALKEY_OK) break;
+            if (i == n + 1) done = x->type == VALKEY_REPLY_ARRAY;
+            freeReplyObject(x);
+        }
+        if (done) (*woken)++;
+    } else if (how == WAKE_NONE) {
+        freeReplyObject(valkeyCommand(c, "UNWATCH"));
     }
     free(lease);
     free(mbox);
     free(wake);
     free(target);
+    free(agent);
 }
 
 /* Retention: mailboxes keep --retention of history (MINID trim); a mailbox

@@ -29,7 +29,9 @@ acknowledged.
 | `lease:<addr>` | string | the live lease of `<addr>`: SHA-256 of its token, written by the router (section 12) |
 | `mbox:<addr>` | stream | the mailbox of a local leaf, one consumer group per reader |
 | `wake:<machine>` | stream | agents of `<machine>` to start: mail arrived for a local address nobody leases, and this is the agent the router decided to wake (`addr`, `for`, `reason_mid`); written by the router, read by that machine's waker (group `waker`) |
-| `wake-outcome:<machine>` | stream | outcomes of `<machine>`'s wakes, written by its waker (7 days) |
+| `wake-outcome:<machine>` | stream | outcomes of `<machine>`'s wakes, written by its waker, and of the wake notices answered by its agents, written by the router (7 days) |
+| `wake-notice:<A>,<C>` | string | the hold of a wake notice to the live agent `<A>` for the stopped agent `<C>` it commissions: the wake id, PX 60 s, deleted by nobody (a comma is in no locator) |
+| `wake-id:<id>` | string | a wake notice handed out: `<A>\n<C>`, PX 60 s; what its ack is checked against |
 | `inbox` | stream | messages this server has to route: posts of its agents for non-local addresses (through the router), forwarded by its upstream or children, bounces; consumed by the router (group `router`) |
 | `outbox` | stream | the link up: messages for the upstream, consumed by this server's router |
 | `down:<child>` | stream | the link down: messages for the child server `<child>`, consumed by the child's router |
@@ -196,10 +198,13 @@ Every `--sweep-interval` (default 60 s) the router that holds `router-lock`:
   when `used_memory` reaches `--mem-alert-pct` (default 80) % of
   `maxmemory`; each at most every 10 minutes;
 - wakes every registered, unleased address whose mailbox has entries no
-  group has read, or pending entries, or no group at all (`XADD
-  wake:<machine> * addr <agent to start> for <addr> reason sweep`): the wake
-  decided at routing time is repeated until
-  someone takes the lease (decision A6);
+  group has read, or pending entries, or no group at all, resolved and held
+  as a mail's wake (section 12): a notice to the nearest live ancestor
+  (`reason_msg_id` empty) once its 60 s hold has run out, else `XADD
+  wake:<machine> * addr <agent to start> for <addr> reason sweep`: the wake
+  decided at routing time is repeated until someone takes the lease
+  (decision A6), and a router restart loses none (the holds and the mail are
+  in the store);
 - trims `mbox:*`, `dead`, `wake:*` and `wake-outcome:*` to `--retention` (default 7 days,
   `XTRIM MINID`), and deletes a mailbox that is empty and whose address is
   no longer registered.
@@ -436,6 +441,19 @@ travel as information.
   received and did not acknowledge; unacknowledged first, then new (long
   poll). `seq` = entry id as ms*65536 + n + 1; an id beyond what 64 bits encode (ms above 2^48 - 2) is refused, not wrapped.
 - `Mail::ack`: by msg_id, fenced in its transaction.
+- Wake notices (section 12): `receive` returns them next to the records
+  (`Received{records, notices}`, `WakeNotice{wake_id, agent_id,
+  reason_msg_id}`), read from `ctl:<a>` with XREAD by a cursor of the `Mail`
+  object: never through the mailbox's group, and without touching the
+  answers in `ctl:` (every answer wait reads `ctl:` by its own cursor and
+  matches its request id, so neither consumes the other). A `Mail` starts
+  its cursor 60 s before the last entry of `ctl:` (the router's clock): a new
+  process sees again the notices it can still answer. The wait ends at the
+  first mail or notice: one `XREAD BLOCK` over `mbox:<a>` and `ctl:<a>`
+  (after a non-blocking group read; the mailbox's last id is taken before
+  it, so nothing slips between). `wake_notice_ack(lease, wake_id, started,
+  detail)` asks the router (`wake_ack`, answered `wake_reply`);
+  `WakeAckRefused` carries 403, 404, 422 or 400.
 - Wakes: the router writes each wake into `wake:<machine>` of the agent it
   means to start (`addr`), with the recipient (`for`) and `reason_mid`;
   `wakes(machine)` reads that stream through the group `waker` (created at
@@ -490,9 +508,11 @@ requester from the stream's name, never from a field:
 - radio requests (`radio_subscribe`, `radio_unsubscribe`): put into the
   inbox with from = the requester, then handled as in section 10;
 - `lease_renew`, `lease_release`, `lease_challenge`, `lease_reserve`;
+- `directory_list`; `wake_ack`, the answer to a wake notice (below);
 - any other kind is refused.
 Answers go to `ctl:<a>` (`post_reply`, `lease_reply`, `radio_reply`,
-`control_verdict`), which the agent can read and nobody else can. Every
+`control_verdict`, `list_reply`, `wake_reply`; and the router's wake
+notices `wake_request`), which the agent can read and nobody else can. Every
 request is fenced on `router-lock` and, but for a challenge, needs the
 agent's live lease.
 
@@ -734,13 +754,44 @@ with the requester as `from` and `control_decided` dropped), so authority
 holds against every agent of a node under the ACL of the agent keys above;
 only the router and the operator, trusted, could write a decided control.
 
-Wakes: mail to a stopped agent with a commissioner wakes the first agent up
-its commissioner chain that has none (`wake_resolve()`, by the router when
-the mail arrives and at every sweep, from the registrations as they are
-then), in the stream of that agent's machine; a chain through an address
-the node does not know, or a cycle, wakes nobody; a live root is not
-woken. `wake_ack` of a wake that is not pending
-for the machine is `Rejected`, as the gateway answers 404.
+Wakes (live-ancestor wakes agreed with the gateway, dario-gateway
+0149c3e): mail to a stopped agent walks up its commissioner chain
+(`wake_resolve()`, by the router when the mail arrives - at a post and at
+routing - and at every sweep, from the registrations as they are then; at
+most 64 steps). The first agent A up the chain that holds its lease
+(`lease:<A>` exists) gets a notice in its own `ctl:<A>`, which only A's
+user reads:
+
+    XADD ctl:<A> * kind wake_request wake_id <32 hex> agent_id <C> reason_msg_id <mid>
+
+C is the stopped agent A commissions directly on that chain - the one A
+can resume; for mail to a grandchild G under a stopped child C, A is
+noticed for C, and C, once started, is the live ancestor that resumes G
+(the gateway derives the same at A's poll). Stopped agents on the way are
+skipped. A notice is not mail: no mailbox, no radio copy, no sender. It is
+held 60 s from when it is written (`wake-notice:<A>,<C>` = the id and
+`wake-id:<id>` = `A\nC`, PX 60000, in the MULTI of the delivery): while
+held, further mail for C or below adds none; nobody deletes the hold, an
+ack included - "started" comes before C leases, and clearing the hold then
+would start C twice. After it the next mail, or the sweep while unread mail
+waits, notices again. A notice whose A lost its lease is not moved: the
+next mail resolves anew. With no live agent up the chain, the root (the
+first agent without a commissioner) is woken in `wake:<machine of the
+root>` as before; a chain through an address the node does not know, or a
+cycle, wakes nobody. The registration has no "wakeable" flag (the gateway's
+has one): every stopped agent is woken.
+
+A answers through `req:<A>`: `kind wake_ack wake_req <id> wake_id <id>
+outcome started|failed detail <text>`. The router checks at that time: an
+outcome other than started or failed is 422, A's lease gone is 403, an
+unknown or expired (60 s) id is 404, a notice issued to another agent is
+403; then, in one transaction, `XADD wake-outcome:<A's machine (agent-meta
+line 3)> * wake <id> outcome <o> detail <d> addr <A> for <C>` (every field
+the router's) and the answer `kind wake_reply wake_req <id> wake_status
+ok|refused [wake_code <status> wake_reason <why>]` in `ctl:<A>`. An agent's
+user reads `mbox:<A>` also in the selector of `ctl:<A>`, so that one
+XREAD BLOCK waits for both. `wake_ack` of a machine wake that is not
+pending for the machine is `Rejected`, as the gateway answers 404.
 
 ## Decisions (review panel)
 
