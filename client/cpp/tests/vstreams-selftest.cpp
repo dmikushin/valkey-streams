@@ -255,6 +255,39 @@ int main(int argc, char **argv) {
         check(c.call("EXISTS", "lease:self/d").integer() == 0 &&
                   c.command("ACL", "GETUSER", am::agent_user("self/d")).is_nil(),
               "release removes the lease and the agent's user");
+        // review of 6f89634, finding 5: an expired lease's token reads nothing
+        // and authenticates nobody within 2 s (the user is deleted, its
+        // connections closed), not only at the next 60 s sweep
+        {
+            am::Directory brief(claims, "self", 1s, 60s);
+            const Key ke = Key::generate();
+            c.call("DEL", "agent-key:self/exp", "agent-reserved-by:self/exp");
+            auto le = brief.claim({"self/exp", "s", "i", "host-e", "/e", "E", 1, std::nullopt}, ke.public_hex(),
+                                  ke.signer()).lease;
+            if (!le) throw std::runtime_error("no lease for self/exp");
+            auto ce = connect_as(*le);
+            check(ce->call("XRANGE", "mbox:self/exp", "-", "+").size() == 0, "(the holder reads its mailbox)");
+            std::this_thread::sleep_for(1100ms); // expired: no renewal
+            const auto expired_at = std::chrono::steady_clock::now();
+            bool gone = false;
+            while (!gone && std::chrono::steady_clock::now() - expired_at < 2s) {
+                bool auth_fails = false;
+                try {
+                    vstreams::Connection again(am::agent_options(o, *le));
+                } catch (const vstreams::Error &) {
+                    auth_fails = true;
+                }
+                bool read_fails = false;
+                try {
+                    read_fails = ce->command(vstreams::Args("XRANGE", "mbox:self/exp", "-", "+")).is_error();
+                } catch (const vstreams::Error &) {
+                    read_fails = true;
+                }
+                gone = auth_fails && read_fails;
+                if (!gone) std::this_thread::sleep_for(50ms);
+            }
+            check(gone, "after its lease expired the old token can neither read nor AUTH within 2 s");
+        }
         auto refused_status = [&](const am::Identity &who, const Key &k, const am::Signer &sign) {
             try {
                 directory.claim(who, k.public_hex(), sign);

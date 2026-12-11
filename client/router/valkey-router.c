@@ -3148,8 +3148,17 @@ static void claim_stream_retire(valkeyContext *c, const char *addr) {
  * thread and connection; fenced by router-lock like routing. The agent
  * users are (re)made at every connect and every sweep period: ACL state is
  * not in the AOF. */
+static void sweep_agent_users(valkeyContext *c);
+
+/* How often the users of expired leases are deleted: a lease expires by its
+ * PX, and only this deletes the user (ACL DELUSER, closing its
+ * connections), so the period bounds how long an expired token still
+ * reads its own mailbox. Independent of --sweep-interval. */
+#define AGENT_USER_SWEEP_MS 500
+
 static void *lease_main(void *arg) {
     (void)arg;
+    long long users_swept_at = 0;
     char *hints = key("lease-req", NULL), *req_prefix = key("req:", NULL), *claim_prefix = key("lease-req:", NULL);
     char *claim_pat = key("lease-req:*", NULL);
     valkeyContext *c = NULL;
@@ -3180,6 +3189,15 @@ static void *lease_main(void *arg) {
             snprintf(cursor, sizeof(cursor), "0");
             rebuilt_at = now_ms();
         }
+        if (now_ms() - users_swept_at >= AGENT_USER_SWEEP_MS) {
+            sweep_agent_users(c);
+            users_swept_at = now_ms();
+            if (c->err) {
+                valkeyFree(c);
+                c = NULL;
+                continue;
+            }
+        }
         /* one step of the recovery walk over lease-req:* */
         valkeyReply *sc = valkeyCommand(c, "SCAN %s MATCH %s COUNT 100", cursor, claim_pat);
         if (!sc) {
@@ -3200,7 +3218,7 @@ static void *lease_main(void *arg) {
         freeReplyObject(sc);
         argv_t a = {0};
         char block[16];
-        snprintf(block, sizeof(block), "%d", opt_block_ms);
+        snprintf(block, sizeof(block), "%d", opt_block_ms < AGENT_USER_SWEEP_MS ? opt_block_ms : AGENT_USER_SWEEP_MS);
         const char *head[] = {"XREADGROUP", "GROUP", "router", "router", "COUNT", "100", "BLOCK", block, "STREAMS"};
         for (size_t i = 0; i < sizeof(head) / sizeof(head[0]); i++) av_push(&a, head[i]);
         const int nkeys = 1 + nclaim + nreq;
@@ -3666,8 +3684,6 @@ static void sweep_memory(valkeyContext *c) {
     freeReplyObject(r);
 }
 
-static void sweep_agent_users(valkeyContext *c);
-
 static void *sweep_main(void *arg) {
     (void)arg;
     valkeyContext *c = NULL;
@@ -3704,7 +3720,6 @@ static void *sweep_main(void *arg) {
         ok &= scan_keys(c, rsubs_pat, sweep_radio_records, (void *)&is_subs);
         ok &= scan_keys(c, rmine_pat, sweep_radio_records, (void *)&is_mine);
         sweep_memory(c);
-        sweep_agent_users(c);
         if (woken) logmsg("sweep woke %d unleased mailbox(es)", woken);
         if (!ok || c->err) {
             valkeyFree(c);
@@ -3774,7 +3789,9 @@ static int agent_keys_valid(valkeyContext *c) {
     return ok;
 }
 
-/* Removes the user of every agent whose lease is gone (expired). */
+/* Removes the user of every agent whose lease is gone (expired): ACL
+ * DELUSER, which closes the user's connections (a reset would leave them
+ * authenticated). */
 static void sweep_agent_users(valkeyContext *c) {
     valkeyReply *u = valkeyCommand(c, "ACL USERS");
     if (!u || u->type != VALKEY_REPLY_ARRAY) {

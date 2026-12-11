@@ -473,8 +473,12 @@ stores that in `lease:<a>` and sets the user with `#<SHA-256(T)>` (Valkey's
 ACL password hash). On every successful claim the router deletes the user
 and makes it anew (ACL DELUSER closes every connection of a previous
 holder) and empties `req:<a>`; on release it deletes the user after the
-answer (closing the agent's connections, the releasing one too); the sweep
-deletes the users whose lease expired. ACL state is not in the AOF: the
+answer (closing the agent's connections, the releasing one too); every
+500 ms, whatever `--sweep-interval` is, the request thread deletes (ACL
+DELUSER, which closes their connections; a reset would leave them
+authenticated) the users whose lease expired, so an expired token reads
+nothing and authenticates nobody within a second (re-review of 6f89634: up
+to the 60 s sweep before). ACL state is not in the AOF: the
 router's request thread makes every leased agent's user again from
 `lease:<a>` whenever it (re)connects - at its start and after the server
 restarted - and once per sweep period. The agent's every request goes into
