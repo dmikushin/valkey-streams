@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -184,6 +185,35 @@ struct Accepted {
   bool duplicate = false;
 };
 
+// A wake notice for the lease holder: `agent_id` is a stopped agent it
+// commissions directly, and mail (`reason_msg_id`; empty for the sweep's
+// periodic re-wake) waits on it or on a stopped agent below it - the holder
+// is the nearest live agent up that chain, and `agent_id` the one it can
+// resume. Not mail: from ctl:<holder>, never from a mailbox. Held 60 s once
+// written: no second notice for the same agent meanwhile, acknowledged or
+// not. Answer it with Mail::wake_notice_ack within those 60 s.
+struct WakeNotice {
+  std::string wake_id, agent_id, reason_msg_id;
+};
+
+// What receive returns: the mail, and next to it the wake notices.
+struct Received {
+  std::vector<Record> records;
+  std::vector<WakeNotice> notices;
+};
+
+// A wake_notice_ack the node refused: `status` 403 (not issued to the
+// acker, or the acker's lease is gone), 404 (unknown or older than 60 s),
+// 422 (an outcome other than started or failed), 400 (malformed).
+class WakeAckRefused : public Rejected {
+public:
+  WakeAckRefused(int status, const std::string &what) : Rejected(what), status_(status) {}
+  int status() const { return status_; }
+
+private:
+  int status_;
+};
+
 // A wake: mail arrived for an address nobody holds, and the agent registered
 // under it runs on the machine that asked.
 struct WakeRequest {
@@ -212,18 +242,30 @@ public:
   Accepted post(const Lease &sender, const Envelope &envelope);
   // The lease's unacknowledged messages, oldest first: those already
   // delivered and not acknowledged (e.g. before a crash or by a previous
-  // holder), else up to `wait` for new ones.
-  std::vector<Record> receive(const Lease &lease, std::chrono::milliseconds wait,
-                              std::size_t count = 100);
+  // holder), else up to `wait` for new ones - and, separately, the wake
+  // notices the router put into ctl:<address> since the last call (at the
+  // first call of this Mail for the address: those of the last 60 s, the
+  // ones that can still be acknowledged). The wait ends at the first mail
+  // or notice. Notices are read by a cursor of this object, never through
+  // the mailbox's group and without disturbing the answers in ctl:.
+  Received receive(const Lease &lease, std::chrono::milliseconds wait, std::size_t count = 100);
+  // Answers a wake notice given to `lease`: the router records the outcome
+  // in wake-outcome:<this agent's machine>. The hold stays until its 60 s
+  // run out either way ("started" comes before the agent leases).
+  // WakeAckRefused if the router refuses (see there); Error if no answer
+  // came in time.
+  void wake_notice_ack(const Lease &lease, std::string_view wake_id, bool started, std::string_view detail);
   // Acknowledges delivered messages by msg_id; unknown ids are ignored.
   void ack(const Lease &lease, const std::vector<std::string> &msg_ids);
 
   // Wakes for agents registered on `machine`, from that machine's own stream
   // wake:<machine> (group `waker`), on a connection as that machine's waker
-  // user. The router decides whom to wake when the mail arrives: for an
-  // agent with a commissioner the first agent up its commissioner chain that
-  // has none - the one a waker can start; a chain through an address this
-  // node does not know, or a cycle, or a live root wakes nobody. Wakes whose
+  // user. The router decides whom to wake when the mail arrives: the
+  // nearest live ancestor in the commissioner chain gets a WakeNotice
+  // instead; only with none live does the root of the chain (the first
+  // agent without a commissioner, the one a waker can start) come here; a
+  // chain through an address this node does not know, or a cycle, wakes
+  // nobody. Wakes whose
   // target has since moved to another machine, holds its lease, or was
   // already named in the batch are acknowledged and dropped.
   std::vector<WakeRequest> wakes(std::string_view machine,
@@ -241,6 +283,9 @@ private:
   Connection *connection_;
   std::string node_, prefix_;
   std::chrono::milliseconds control_timeout_;
+  // Per address: the id in ctl:<address> after which notices are new.
+  std::map<std::string, std::string> notice_from_;
+  std::vector<WakeNotice> read_notices(const std::string &address, const Reply &entries);
   std::string key(std::string_view kind, std::string_view address) const;
   void fence(const Lease &lease);
   void await_verdict(const std::string &sender, const std::string &msg_id, const std::string &since_id);

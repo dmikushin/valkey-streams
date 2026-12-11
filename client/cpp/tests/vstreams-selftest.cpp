@@ -646,18 +646,18 @@ int main(int argc, char **argv) {
             rejected = true;
         }
         check(rejected, "a changed content under the same msg_id is rejected");
-        auto got = mail2.receive(*m2, 0ms);
+        auto got = mail2.receive(*m2, 0ms).records;
         check(got.size() == 1 && got[0].envelope.msg_id == hello.msg_id && got[0].seq == a1.seq &&
                   got[0].from == "self/m1" && got[0].sender.machine == "host-m" && got[0].sender.pid == 11 &&
                   got[0].envelope.summary == "greeting",
               "received with seq, sender and summary");
-        check(mail2.receive(*m2, 0ms).size() == 1, "an unacknowledged message is received again");
+        check(mail2.receive(*m2, 0ms).records.size() == 1, "an unacknowledged message is received again");
         mail2.ack(*m2, {hello.msg_id});
-        check(mail2.receive(*m2, 0ms).empty(), "nothing after the ack");
+        check(mail2.receive(*m2, 0ms).records.empty(), "nothing after the ack");
         // a bounce the router put into the mailbox is received as such
         c.call("XADD", "mbox:self/m2", "*", "kind", "bounce", "mid", "bounce:self/x,mb-" + run, "to", "self/m2",
                "from", "self", "reason", "unknown", "orig_mid", "mb-" + run, "orig_to", "self/x", "orig_body", "{}");
-        auto bounced = mail2.receive(*m2, 0ms);
+        auto bounced = mail2.receive(*m2, 0ms).records;
         check(bounced.size() == 1 && bounced[0].envelope.kind == "bounce" && bounced[0].bounce &&
                   bounced[0].bounce->original_msg_id == "mb-" + run && bounced[0].bounce->original_to == "self/x" &&
                   bounced[0].bounce->reason == "unknown" && bounced[0].from == "self",
@@ -666,7 +666,7 @@ int main(int argc, char **argv) {
         // a control from the commissioner: decided by the router
         mail1.post(*m1, {"mc-" + run, "self/m2", "control", R"({"type":"shutdown_request"})", "", "t1",
                          "shutdown_request", "stop-" + run});
-        auto ctl = mail2.receive(*m2, 2000ms);
+        auto ctl = mail2.receive(*m2, 2000ms).records;
         check(ctl.size() == 1 && ctl[0].envelope.kind == "control" && ctl[0].envelope.control_type == "shutdown_request" &&
                   ctl[0].sender.commissioner == std::nullopt,
               "a control from the commissioner is delivered with its kind and type");
@@ -714,7 +714,7 @@ int main(int argc, char **argv) {
         check(closed(*m2c), "a new lease closes the previous holder's connections");
         auto m2bc = connect_as(*m2b);
         vstreams::agent_mail::Mail mail2b(*m2bc, "self");
-        auto inherited = mail2b.receive(*m2b, 0ms);
+        auto inherited = mail2b.receive(*m2b, 0ms).records;
         check(inherited.size() == 1 && inherited[0].envelope.msg_id == "mc-" + run,
               "a new holder receives what the previous one did not acknowledge");
         // wakes: mail for a stopped agent started by hand (self/d, on host-d)
@@ -749,7 +749,103 @@ int main(int argc, char **argv) {
         // mail for a stopped child wakes up its commissioner chain: m2's is
         // m1, which is live, so nobody
         mail1.post(*m1, {"mw2-" + run, "self/m2", "text", "{}", "", "", "", ""});
-        check(waker.wakes("host-m", 300ms).empty(), "a stopped child whose commissioner is live wakes nobody");
+        check(waker.wakes("host-m", 300ms).empty() && c.call("XLEN", "wake:host-m").integer() == 0,
+              "a stopped child whose commissioner is live wakes no machine's waker");
+        // ... but its commissioner, through a notice in its own ctl:
+        auto noticed = mail1.receive(*m1, 1000ms);
+        check(noticed.notices.size() == 1 && noticed.notices[0].agent_id == "self/m2" &&
+                  noticed.notices[0].reason_msg_id == "mw2-" + run && noticed.notices[0].wake_id.size() == 32,
+              "mail to a stopped child of a live commissioner reaches the commissioner's receive as a notice");
+        // the cases below go on (and fail one by one) where notices are missing
+        auto first_id = [](const std::vector<am::WakeNotice> &v) { return v.empty() ? std::string() : v[0].wake_id; };
+        auto ack_status = [&](am::Mail &m, const am::Lease &l, const std::string &id, bool started = true,
+                              const std::string &detail = "") {
+            try {
+                m.wake_notice_ack(l, id, started, detail);
+                return 200;
+            } catch (const am::WakeAckRefused &e) {
+                return e.status();
+            } catch (const vstreams::Error &) {
+                return -1; // no answer, or the acker's connection was closed with its lease
+            }
+        };
+        const std::string notice1 = first_id(noticed.notices);
+        // one notice per (commissioner, stopped child) per 60 s
+        mail1.post(*m1, {"mw3-" + run, "self/m2", "text", "{}", "", "", "", ""});
+        check(mail1.receive(*m1, 300ms).notices.empty() && c.call("PTTL", "wake-notice:self/m1,self/m2").integer() > 0,
+              "a second mail within 60 s adds no second notice");
+        // a notice is no request of the receiving Mail's own: an answer wait
+        // on ctl: skips it, and receive skips the answers
+        check(directory.renew(*m1c, *m1), "an answer wait on ctl: is not disturbed by notices");
+        check(ack_status(mail1, *m1, notice1, true, "started pid 77") == 200, "the commissioner answers the notice");
+        {
+            bool recorded = false;
+            for (const auto &e : vstreams::parse_entries(c.call("XRANGE", "wake-outcome:host-m", "-", "+")))
+                recorded = recorded || (e.get("wake") == notice1 && e.get("outcome") == "started" &&
+                                        e.get("detail") == "started pid 77" && e.get("addr") == "self/m1" &&
+                                        e.get("for") == "self/m2");
+            check(recorded, "the ack records the outcome in wake-outcome:<the acker's machine>");
+        }
+        // "started" comes before the child leases: the hold stays its 60 s
+        mail1.post(*m1, {"mw3b-" + run, "self/m2", "text", "{}", "", "", "", ""});
+        check(c.call("PTTL", "wake-notice:self/m1,self/m2").integer() > 0 && mail1.receive(*m1, 300ms).notices.empty(),
+              "the ack does not clear the hold: a mail right after it notices nobody");
+        {
+            const std::string req = vstreams::random_hex(16);
+            bool unprocessable = false;
+            try {
+                const auto bad = vstreams::ask(*m1c, "req:self/m1", "ctl:self/m1",
+                                               {{"kind", "wake_ack"}, {"wake_req", req}, {"wake_id", notice1},
+                                                {"outcome", "maybe"}, {"detail", ""}},
+                                               "wake_req", req, 10s);
+                unprocessable = bad.get("wake_status") == "refused" && bad.get("wake_code") == "422";
+            } catch (const vstreams::Error &) {
+            }
+            check(unprocessable,
+                  "an ack with an outcome other than started or failed is refused (422)");
+        }
+        // after the hold ran out (shortened here) the next mail notices
+        // again; through a radio subscription (m1 listens to m2) the mail
+        // takes the routing path
+        c.call("PEXPIRE", "wake-notice:self/m1,self/m2", 1);
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        vstreams::Radio radio1(*m1c, "self/m1");
+        radio1.subscribe("self/m2");
+        mail1.post(*m1, {"mw4-" + run, "self/m2", "text", "{}", "", "", "", ""});
+        std::vector<am::WakeNotice> renoticed;
+        std::vector<am::Record> copies;
+        auto has_copy = [&] {
+            for (const auto &r : copies)
+                if (r.radio && r.radio->source_msg_id == "mw4-" + run) return true;
+            return false;
+        };
+        for (int i = 0; i < 20 && (renoticed.empty() || !has_copy()); i++) {
+            auto r = mail1.receive(*m1, 300ms);
+            renoticed.insert(renoticed.end(), r.notices.begin(), r.notices.end());
+            copies.insert(copies.end(), r.records.begin(), r.records.end());
+            std::vector<std::string> mids; // the backlog copied at subscription comes first
+            for (const auto &x : r.records) mids.push_back(x.envelope.msg_id);
+            if (!mids.empty()) mail1.ack(*m1, mids);
+        }
+        check(renoticed.size() == 1 && renoticed[0].reason_msg_id == "mw4-" + run && renoticed[0].wake_id != notice1,
+              "after the hold a new mail notices again (also on the routing path)");
+        {
+            check(has_copy(), "(the radio copy of that mail reached the listener)");
+            check(ack_status(mail1, *m1, first_id(renoticed), false, "no slot") == 200, "(and answers it: failed)");
+            radio1.unsubscribe("self/m2");
+            // nowhere in a mailbox (mail or radio copy) is there a notice
+            bool leaked = false;
+            std::string cursor = "0";
+            do {
+                auto page = c.call("SCAN", cursor, "MATCH", "mbox:*", "COUNT", 1000);
+                cursor = page[0].str();
+                for (auto k : page[1])
+                    for (const auto &e : vstreams::parse_entries(c.call("XRANGE", k.str(), "-", "+")))
+                        leaked = leaked || e.find("wake_id") || e.get("kind") == "wake_request";
+            } while (cursor != "0");
+            check(!leaked && c.call("XLEN", "wake:host-m").integer() == 0,
+                  "a notice never appears in a mailbox or a radio copy, nor in the machine's wake stream");
+        }
         // wakes follow the commissioner chain to its root: r0 <- c1 <- g2
         c.call("DEL", "agent-meta:self/r0", "agent-meta:self/c1", "agent-meta:self/g2", "sub:self/r0", "sub:self/c1",
                "sub:self/g2", "lease-gen:self/r0", "lease-gen:self/c1", "lease-gen:self/g2", "mbox:self/g2");
@@ -775,7 +871,23 @@ int main(int argc, char **argv) {
         check(reserve_status(*g2c, *g2, "self/g2", kg2, kg2.signer()) == 422, "an agent cannot reserve itself");
         directory.release(*g2c, *g2);
         directory.release(*c1c, *c1);
-        directory.release(*r0c, *r0);
+        // the parent stopped, the grandparent live: the grandparent is noticed
+        vstreams::agent_mail::Mail mail_r0(*r0c, "self");
+        mail_r0.receive(*r0, 0ms);
+        mail1.post(*m1, {"mgp-" + run, "self/g2", "text", "{}", "", "", "", ""});
+        auto gp = mail_r0.receive(*r0, 1000ms);
+        check(gp.notices.size() == 1 && gp.notices[0].agent_id == "self/c1" && gp.notices[0].reason_msg_id == "mgp-" + run &&
+                  waker.wakes("host-m", 0ms).empty(),
+              "a grandchild whose parent is stopped and grandparent live wakes the grandparent, naming the child it can "
+              "resume (the stopped parent)");
+        check(ack_status(mail1, *m1, first_id(gp.notices)) == 403, "an ack by another agent is refused (403)");
+        check(ack_status(mail_r0, *r0, std::string(32, 'f')) == 404, "an ack of an unknown id is refused (404)");
+        c.call("DEL", "lease:self/r0"); // the lease expires
+        {
+            const int st = ack_status(mail_r0, *r0, first_id(gp.notices));
+            check((st == 403 || st == -1) && c.call("EXISTS", ("wake-id:" + first_id(gp.notices)).c_str()).integer() == 1,
+                  "an ack after the acker lost its lease is refused, and records nothing");
+        }
         check(directory.renew(*m1c, *m1), "the sender renews its lease");
         mail1.post(*m1, {"mg-" + run, "self/g2", "text", "{}", "", "", "", ""});
         auto wr = waker.wakes("host-m", 1000ms);
@@ -813,7 +925,7 @@ int main(int argc, char **argv) {
         }
         check(unknown_wake, "acknowledging a wake twice (or an unknown one) is rejected");
         check(waker.wakes("host-m", 0ms).empty(), "an acknowledged wake is not given again");
-        check(c.call("XLEN", "wake-outcome:host-d").integer() == 1 && c.call("XLEN", "wake-outcome:host-m").integer() == 1,
+        check(c.call("XLEN", "wake-outcome:host-d").integer() == 1 && c.call("XLEN", "wake-outcome:host-m").integer() == 3,
               "the outcomes are recorded, each in its machine's stream");
 
         // re-review of 6f89634: Mail::seq_of wrapped ids beyond 2^48 ms

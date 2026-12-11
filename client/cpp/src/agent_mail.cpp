@@ -448,8 +448,40 @@ Record record_of(const Message &m) {
 
 } // namespace
 
-std::vector<Record> Mail::receive(const Lease &lease, std::chrono::milliseconds wait, std::size_t count) {
+// The wake notices among `entries` of ctl:<address> (an XREAD stream
+// reply part), advancing the cursor past them all.
+std::vector<WakeNotice> Mail::read_notices(const std::string &address, const Reply &entries) {
+  std::vector<WakeNotice> out;
+  for (const auto &m : parse_entries(entries)) {
+    notice_from_[address] = m.id;
+    if (!m.gone && m.get("kind") == "wake_request")
+      out.push_back({m.get("wake_id"), m.get("agent_id"), m.get("reason_msg_id")});
+  }
+  return out;
+}
+
+Received Mail::receive(const Lease &lease, std::chrono::milliseconds wait, std::size_t count) {
   fence(lease);
+  const std::string ctl = key("ctl:", lease.address), mbox = key("mbox:", lease.address);
+  // The notice cursor: notices live 60 s, so a new reader starts 60 s before
+  // the last entry of ctl: (the router's clock), not at the stream's start.
+  if (!notice_from_.count(lease.address)) {
+    Reply last = connection_->call("XREVRANGE", ctl, "+", "-", "COUNT", 1);
+    std::string from = "0-0";
+    if (last.size()) {
+      const std::string id = last[0][0].str();
+      const std::uint64_t ms = std::stoull(id.substr(0, id.find('-')));
+      from = ms > 60000 ? std::to_string(ms - 60000) + "-0" : "0-0";
+    }
+    notice_from_[lease.address] = from;
+  }
+  Received out;
+  auto pending_notices = [&] {
+    Reply r = connection_->call("XREAD", "COUNT", 1000, "STREAMS", ctl, notice_from_[lease.address]);
+    if (!r.is_nil() && r.size() != 0)
+      for (auto &n : read_notices(lease.address, r[0][1]))
+        out.notices.push_back(std::move(n));
+  };
   // One consumer per address: the lease makes it exclusive, and a new holder
   // inherits what the previous one received and did not acknowledge.
   auto box = vstreams::Mailbox::of(*connection_, lease.address, "agent", "holder", prefix_);
@@ -460,15 +492,57 @@ std::vector<Record> Mail::receive(const Lease &lease, std::chrono::milliseconds 
       box.ack(m); // trimmed by retention meanwhile: nothing to deliver
     else
       got.push_back(std::move(m));
-  if (got.empty())
-    got = box.receive(count, wait);
+  pending_notices();
+  if (got.empty()) {
+    // The mailbox's last id before the group read: anything after it is new
+    // to the group too, so the wait below misses nothing.
+    Reply last = connection_->call("XREVRANGE", mbox, "+", "-", "COUNT", 1);
+    const std::string mbox_from = last.size() ? last[0][0].str() : "0-0";
+    got = box.receive(count, std::chrono::milliseconds(0));
+    if (got.empty() && out.notices.empty() && wait.count() > 0) {
+      // Wait for mail and notices together: one XREAD BLOCK on both (the
+      // agent's ACL reads both in one selector).
+      Reply r = connection_->call("XREAD", "COUNT", 1000, "BLOCK", wait.count(), "STREAMS", mbox, ctl, mbox_from,
+                                  notice_from_[lease.address]);
+      bool mail = false;
+      if (!r.is_nil())
+        for (Reply s : r) {
+          if (s[0].str() == ctl) {
+            for (auto &n : read_notices(lease.address, s[1]))
+              out.notices.push_back(std::move(n));
+          } else if (s[1].size()) {
+            mail = true;
+          }
+        }
+      if (mail)
+        got = box.receive(count, std::chrono::milliseconds(0));
+    }
+  }
   // The lease may have been lost while waiting: then the new holder reads
   // these, not us.
   fence(lease);
-  std::vector<Record> out;
   for (const auto &m : got)
-    out.push_back(record_of(m));
+    out.records.push_back(record_of(m));
   return out;
+}
+
+void Mail::wake_notice_ack(const Lease &lease, std::string_view wake_id, bool started, std::string_view detail) {
+  const std::string req = random_hex(16);
+  const Message m = ask(*connection_, key("req:", lease.address), key("ctl:", lease.address),
+                        {{"kind", "wake_ack"},
+                         {"wake_req", req},
+                         {"wake_id", std::string(wake_id)},
+                         {"outcome", started ? "started" : "failed"},
+                         {"detail", std::string(detail)}},
+                        "wake_req", req, control_timeout_);
+  if (m.get("wake_status") == "ok")
+    return;
+  int status = 0;
+  try {
+    status = std::stoi(m.get("wake_code"));
+  } catch (const std::exception &) {
+  }
+  throw WakeAckRefused(status, "wake notice " + std::string(wake_id) + " ack refused: " + m.get("wake_reason"));
 }
 
 void Mail::ack(const Lease &lease, const std::vector<std::string> &msg_ids) {
