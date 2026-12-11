@@ -88,11 +88,24 @@ static char *memdup0(const char *s, size_t len) {
     return d;
 }
 
+/* printf into a buffer of exactly the needed size (malloc'd): no length is
+ * ever computed apart from the strings actually formatted. */
+static char *xasprintf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static char *xasprintf(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(NULL, 0, fmt, ap);
+    va_end(ap);
+    if (n < 0) abort();
+    char *s = xcheck(malloc((size_t)n + 1));
+    va_start(ap, fmt);
+    vsnprintf(s, (size_t)n + 1, fmt, ap);
+    va_end(ap);
+    return s;
+}
+
 static char *key(const char *a, const char *b) {
-    size_t n = strlen(P) + strlen(a) + (b ? strlen(b) : 0) + 1;
-    char *k = xcheck(malloc(n));
-    snprintf(k, n, "%s%s%s", P, a, b ? b : "");
-    return k;
+    return xasprintf("%s%s%s", P, a, b ? b : "");
 }
 
 static void sleep_ms(long ms) {
@@ -587,11 +600,13 @@ static int records_decode(const char *buf, size_t len, int nfield, records_t *ou
 }
 
 static char *records_encode(const records_t *r, size_t *len) {
-    size_t cap = 16;
-    for (int i = 0; i < r->nrec * r->nfield; i++) cap += strlen(r->v[i]) + 24;
-    char *out = xcheck(malloc(cap)), *p = out;
-    for (int i = 0; i < r->nrec * r->nfield; i++) p += sprintf(p, "%zu:%s,", strlen(r->v[i]), r->v[i]);
-    *len = (size_t)(p - out);
+    size_t cap = 1;
+    for (int i = 0; i < r->nrec * r->nfield; i++) cap += (size_t)snprintf(NULL, 0, "%zu:%s,", strlen(r->v[i]), r->v[i]);
+    char *out = xcheck(malloc(cap));
+    size_t used = 0;
+    for (int i = 0; i < r->nrec * r->nfield; i++)
+        used += (size_t)snprintf(out + used, cap - used, "%zu:%s,", strlen(r->v[i]), r->v[i]);
+    *len = used;
     return out;
 }
 
@@ -629,7 +644,7 @@ static void random_hex(char *out, size_t bytes) {
         abort();
     }
     fclose(f);
-    for (size_t i = 0; i < bytes; i++) sprintf(out + 2 * i, "%02x", b[i]);
+    for (size_t i = 0; i < bytes; i++) snprintf(out + 2 * i, 3, "%02x", b[i]);
 }
 
 /* What an entry is, by its `kind` field: no kind (or "text") is user text,
@@ -1237,34 +1252,32 @@ static int ed25519_key_usable(const uint8_t pk[32]) {
     return !ge25519_has_small_order(pk) && crypto_eddsa_check_equation(sig, pk, h) == 0;
 }
 
-/* The bare agent id of a leaf of this node: the protocol's strings name
+/* The bare agent id of a leaf of this node (the protocol's strings name
  * agents by id, as the gateway does; on valkey an address is
- * <node locator>/<agent id>. Callers have checked classify() == R_LOCAL. */
+ * <node locator>/<agent id>), or NULL if `address` is not one. */
 static const char *bare_id(const char *address) {
-    return address + strlen(opt_id) + 1;
+    size_t n = strlen(opt_id);
+    if (!address || strncmp(address, opt_id, n) || address[n] != '/' || !address[n + 1] || strchr(address + n + 1, '/'))
+        return NULL;
+    return address + n + 1;
 }
 
-/* "dario-agent-lease-v1\n{nonce}\n{address}\n{session}\n{incarnation}\n{commissioner}\n{key}" */
+/* "dario-agent-lease-v1\n{nonce}\n{address}\n{session}\n{incarnation}\n{commissioner}\n{key}",
+ * or NULL if an address or commissioner is not a leaf of this node. */
 static char *lease_proof_message(const char *nonce, const char *address, const char *session, const char *incarnation,
                                  const char *commissioner, const char *pubkey) {
-    const char *parts[] = {"dario-agent-lease-v1", nonce, bare_id(address), session, incarnation,
-                           commissioner ? bare_id(commissioner) : "", pubkey};
-    size_t n = 1;
-    for (size_t i = 0; i < 7; i++) n += strlen(parts[i]) + 1;
-    char *m = xcheck(malloc(n)), *p = m;
-    for (size_t i = 0; i < 7; i++) p += sprintf(p, i ? "\n%s" : "%s", parts[i]);
-    return m;
+    const char *a = bare_id(address), *cm = commissioner ? bare_id(commissioner) : "";
+    if (!a || !cm) return NULL;
+    return xasprintf("dario-agent-lease-v1\n%s\n%s\n%s\n%s\n%s\n%s", nonce, a, session, incarnation, cm, pubkey);
 }
 
 /* "dario-agent-reserve-v1\n{server_id}\n{nonce}\n{commissioner}\n{address}\n{key}",
  * agreed with the gateway: the commissioner's reservation of a child's
  * address for the child's key, over a nonce of its own address. */
 static char *reserve_message(const char *nonce, const char *commissioner, const char *address, const char *pubkey) {
-    size_t n = 64 + strlen(node_id) + strlen(nonce) + strlen(commissioner) + strlen(address) + strlen(pubkey);
-    char *m = xcheck(malloc(n));
-    snprintf(m, n, "dario-agent-reserve-v1\n%s\n%s\n%s\n%s\n%s", node_id, nonce, bare_id(commissioner),
-             bare_id(address), pubkey);
-    return m;
+    const char *c = bare_id(commissioner), *a = bare_id(address);
+    if (!c || !a) return NULL;
+    return xasprintf("dario-agent-reserve-v1\n%s\n%s\n%s\n%s\n%s", node_id, nonce, c, a, pubkey);
 }
 
 /* Line `line` (0-based) of an agent-meta record (GET reply `r`) into out. */
@@ -1352,34 +1365,41 @@ static void lease_refuse(struct lease_answer *a, const char *code, const char *f
 
 #define AGENT_USER_PREFIX "vs-agent:"
 
-static void hex_of(const char *s, size_t n, char *out) {
-    for (size_t i = 0; i < n; i++) sprintf(out + 2 * i, "%02x", (unsigned char)s[i]);
+/* Lowercase hex of s[0..n) (malloc'd). */
+static char *hex_dup(const char *s, size_t n) {
+    char *out = xcheck(malloc(2 * n + 1));
+    for (size_t i = 0; i < n; i++) snprintf(out + 2 * i, 3, "%02x", (unsigned char)s[i]);
     out[2 * n] = '\0';
+    return out;
+}
+
+/* "vs-agent:<hex of the key prefix>:", the start of every agent user's name
+ * of this router (malloc'd). */
+static char *agent_user_head(void) {
+    char *hp = hex_dup(P, strlen(P));
+    char *h = xasprintf("%s%s:", AGENT_USER_PREFIX, hp);
+    free(hp);
+    return h;
 }
 
 /* "vs-agent:<hex of the key prefix>:<hex of the address>": no operator user
  * starts with vs-agent:, and hex has no space, which user names cannot
  * contain. */
 static char *agent_user_name(const char *addr) {
-    size_t pl = strlen(P), al = strlen(addr);
-    char *u = xcheck(malloc(strlen(AGENT_USER_PREFIX) + 2 * pl + 1 + 2 * al + 1));
-    strcpy(u, AGENT_USER_PREFIX);
-    hex_of(P, pl, u + strlen(u));
-    strcat(u, ":");
-    hex_of(addr, al, u + strlen(u));
+    char *head = agent_user_head(), *ha = hex_dup(addr, strlen(addr));
+    char *u = xasprintf("%s%s", head, ha);
+    free(head);
+    free(ha);
     return u;
 }
 
 /* The address of an agent user of this router's prefix, or NULL. */
 static char *agent_user_address(const char *user) {
-    char head[512];
-    size_t pl = strlen(P);
-    if (strlen(AGENT_USER_PREFIX) + 2 * pl + 1 >= sizeof(head)) return NULL;
-    strcpy(head, AGENT_USER_PREFIX);
-    hex_of(P, pl, head + strlen(head));
-    strcat(head, ":");
+    char *head = agent_user_head();
     size_t hl = strlen(head);
-    if (strncmp(user, head, hl)) return NULL;
+    int ours = !strncmp(user, head, hl);
+    free(head);
+    if (!ours) return NULL;
     const char *h = user + hl;
     size_t n = strlen(h);
     if (n == 0 || n % 2) return NULL;
@@ -1401,9 +1421,11 @@ static char *agent_user_address(const char *user) {
 static char *exact_pattern(const char *perm, const char *kind, const char *addr) {
     char *k = key(kind, addr);
     size_t n = strlen(k);
-    char *p = xcheck(malloc(strlen(perm) + 2 * n + 1)), *o = p;
-    o += sprintf(o, "%s", perm);
-    for (size_t i = 0; i < n; i++) {
+    size_t pl = strlen(perm);
+    char *p = xcheck(malloc(pl + 2 * n + 1)), *o = p;
+    memcpy(o, perm, pl);
+    o += pl;
+    for (size_t i = 0; i < n; i++) { /* at most two bytes per byte of k */
         if (strchr("*?[]\\", k[i])) *o++ = '\\';
         *o++ = k[i];
     }
@@ -1437,8 +1459,7 @@ static void append_agent_user(valkeyContext *c, const char *addr, const char *ha
     const char *kinds[] = {"lease:", "sub:", "agent-meta:", "agent-key:"};
     for (int i = 0; i < 4; i++) {
         char *k = key(kinds[i], "*");
-        dir[i] = xcheck(malloc(strlen(k) + 4));
-        sprintf(dir[i], "%%R~%s", k);
+        dir[i] = xasprintf("%%R~%s", k);
         free(k);
     }
     const char *head[] = {"ACL", "SETUSER", user, "reset", "on", pass};
@@ -1617,7 +1638,7 @@ static int lease_claim_decide(valkeyContext *c, const entry_t *e, const char *ad
         return 0;
     }
     char *msg = lease_proof_message(nonce, addr, session, incarnation, commissioner, pub);
-    int proven = ed25519_verifies(proof, pub, msg);
+    int proven = msg && ed25519_verifies(proof, pub, msg);
     free(msg);
     if (!proven) {
         lease_refuse(a, "401", "the proof does not verify against the key");
@@ -1821,7 +1842,7 @@ static int lease_request(valkeyContext *c, const char *stream, const entry_t *e,
         }
         if (!a.status) {
             char *rm = reserve_message(nonce, addr, target, pub);
-            if (!ed25519_verifies(sig, owner_key, rm)) /* b (the owner's key was checked when bound) */
+            if (!rm || !ed25519_verifies(sig, owner_key, rm)) /* b (the owner's key was checked when bound) */
                 lease_refuse(&a, "401", "the reservation does not verify against the key of %s", addr);
             free(rm);
         }
@@ -1864,6 +1885,17 @@ static int lease_request(valkeyContext *c, const char *stream, const entry_t *e,
     } else { /* claim */
         const char *pub = entry_text(e, "lease_key"), *proof = entry_text(e, "lease_proof");
         const char *commissioner = entry_text(e, "lease_commissioner");
+        /* First of all: a commissioner is a leaf of this node (the signed
+         * text names it by its bare id), or the claim names none. */
+        if (entry_find(e, "lease_commissioner") >= 0) {
+            if (!commissioner || !*commissioner || strlen(commissioner) > COMMISSIONER_MAX || !locator_valid(commissioner))
+                lease_refuse(&a, "400", "commissioner must be a nonempty agent address of at most %d bytes",
+                             COMMISSIONER_MAX);
+            else if (!bare_id(commissioner))
+                lease_refuse(&a, "422", "commissioner %s is not an agent of this node", commissioner);
+            else if (!strcmp(commissioner, addr))
+                lease_refuse(&a, "422", "an agent cannot commission itself");
+        }
         const char *fields[] = {"lease_session", "lease_incarnation", "lease_machine", "lease_cwd", "lease_name"};
         for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); i++) {
             const char *v = entry_text(e, fields[i]);
@@ -1887,13 +1919,6 @@ static int lease_request(valkeyContext *c, const char *stream, const entry_t *e,
         if (!is_hex(nonce, 32)) lease_refuse(&a, "400", "lease_nonce must be 64 lowercase hex digits");
         if (!is_hex(proof, 64)) lease_refuse(&a, "400", "lease_proof must be 128 lowercase hex digits");
         if (ttl < 0 || retention < 0) lease_refuse(&a, "400", "lease_ttl and lease_retention must be positive integers");
-        if (entry_find(e, "lease_commissioner") >= 0) {
-            char *cchild = NULL;
-            if (!commissioner || !*commissioner || strlen(commissioner) > COMMISSIONER_MAX || !locator_valid(commissioner))
-                lease_refuse(&a, "400", "commissioner must be a nonempty agent address of at most %d bytes",
-                             COMMISSIONER_MAX);
-            free(cchild);
-        }
         if (!a.status && held) {
             a.status = "conflict";
             a.code = "409";
@@ -1912,11 +1937,8 @@ static int lease_request(valkeyContext *c, const char *stream, const entry_t *e,
             const char *lines[] = {entry_text(e, "lease_session"), entry_text(e, "lease_incarnation"),
                                    entry_text(e, "lease_machine"), pid, entry_text(e, "lease_cwd"),
                                    entry_text(e, "lease_name"), recorded ? recorded : ""};
-            size_t n = 1;
-            for (int i = 0; i < 7; i++) n += strlen(lines[i]) + 1;
-            encoded = xcheck(malloc(n));
-            char *p = encoded;
-            for (int i = 0; i < 7; i++) p += sprintf(p, i ? "\n%s" : "%s", lines[i]);
+            encoded = xasprintf("%s\n%s\n%s\n%s\n%s\n%s\n%s", lines[0], lines[1], lines[2], lines[3], lines[4],
+                                lines[5], lines[6]);
             rec_remove(&nrecs, nonce_index); /* used: a failed claim leaves it */
         }
     }
@@ -2844,7 +2866,7 @@ static int post_request(valkeyContext *c, const char *stream, const entry_t *e, 
     av_push(&xa, "XADD");
     av_push(&xa, target);
     av_push(&xa, idbuf);
-    const char *headf[] = {"mid", mid, "to", to, "from", owner, "from_id", bare_id(owner)};
+    const char *headf[] = {"mid", mid, "to", to, "from", owner, "from_id", bare_id(owner) ? bare_id(owner) : owner};
     for (int i = 0; i < 8; i++) av_push(&xa, headf[i]);
     int bi = entry_find(e, "body");
     av_push(&xa, "body");

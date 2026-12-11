@@ -340,6 +340,54 @@ int main(int argc, char **argv) {
             check(off.get("lease_status") == "refused" && off.get("lease_code") == "401" &&
                       c.call("GET", "agent-key:self/d").str() == kd.public_hex(),
                   "a key off the curve is refused");
+            // a commissioner that is no leaf of this node is refused before
+            // anything is built from it (review of 6f89634: bare_id() of "x"
+            // read past the field, heap overflow under ASan)
+            for (const char *bad : {"x", "s", "self", "selfx/y", "other/node/agent", "self/a/b"}) {
+                auto f2 = claim_fields(raw("lease_challenge", {}).get("lease_nonce"), kd);
+                f2.push_back({"lease_commissioner", bad});
+                auto r2 = raw("lease_claim", f2);
+                check(r2.get("lease_status") == "refused" && r2.get("lease_code") == "422",
+                      (std::string("a commissioner that is no agent of this node is refused: ") + bad).c_str());
+            }
+            // every claim field fuzzed: missing, empty, one byte, 128 bytes,
+            // an embedded NUL; each claim is answered and the router lives
+            {
+                const auto base = claim_fields(raw("lease_challenge", {}).get("lease_nonce"), kd);
+                std::vector<std::string> names;
+                for (const auto &p : base) names.push_back(p.first);
+                names.push_back("lease_commissioner");
+                const std::vector<std::optional<std::string>> values{std::nullopt, std::string(), std::string("x"),
+                                                                      std::string(128, 'a'), std::string("a\0b", 3)};
+                int answered = 0, cases = 0;
+                for (const auto &name : names)
+                    for (const auto &v : values) {
+                        vstreams::Fields f2;
+                        for (const auto &p : base)
+                            if (p.first != name) f2.push_back(p);
+                        if (v) f2.push_back({name, *v});
+                        cases++;
+                        auto r2 = raw("lease_claim", f2);
+                        const std::string st = r2.get("lease_status");
+                        answered += st == "refused" || st == "conflict" || st == "ok";
+                        if (st == "ok") // an empty cwd or a one-byte name is a valid identity
+                            directory.release(c, am::Lease{"self/d", token, 0, 30s});
+                    }
+                check(answered == cases, "a fuzzed claim is always answered (refused, or valid)");
+                // self/d's registration back as the wake test expects it
+                if (auto back = directory.claim(identity, kd.public_hex(), kd.signer()).lease) directory.release(c, *back);
+                // the fields that route the request: no answer, dead-lettered
+                for (const char *name : {"to", "lease_req", "lease_answer", "kind"})
+                    for (const auto &v : values) {
+                        vstreams::Args a("XADD", "lease-req", "*");
+                        for (const auto &p : base) a.add(p.first).add(p.second);
+                        for (const char *k : {"kind", "to", "lease_req", "lease_answer"})
+                            if (std::string(k) != name) a.add(k).add(std::string(k) == "kind" ? "lease_claim" : k == std::string("to") ? "self/d" : "z" + run);
+                        if (v) a.add(name).add(*v);
+                        claims.call(a);
+                    }
+                check(raw("lease_challenge", {}).get("lease_status") == "ok", "and the router still answers after them");
+            }
             // the claim user: write lease-req, read its own answer, nothing else
             check(nperm(claims, vstreams::Args("XRANGE", "lease-req", "-", "+")) &&
                       nperm(claims, vstreams::Args("XREADGROUP", "GROUP", "router", "x", "STREAMS", "lease-req", ">")) &&
@@ -399,6 +447,30 @@ int main(int argc, char **argv) {
         };
         check(reserve_status(*m1c, *m1, "self/m2", k2, stranger.signer()) == 401,
               "a reservation not signed by the commissioner's key is refused");
+        // every reservation field fuzzed, through the commissioner's own req:
+        {
+            const vstreams::Fields base{{"kind", "lease_reserve"}, {"to", "self/fz"}, {"lease_key", k2.public_hex()},
+                                        {"lease_nonce", std::string(64, 'a')}, {"lease_signature", std::string(128, 'b')}};
+            const std::vector<std::optional<std::string>> values{std::nullopt, std::string(), std::string("x"),
+                                                                  std::string(128, 'a'), std::string("a\0b", 3)};
+            int answered = 0, cases = 0;
+            for (const auto &field : base)
+                for (const auto &v : values) {
+                    if (field.first == "kind") continue; // the kind chooses the request
+                    vstreams::Fields f;
+                    for (const auto &p : base)
+                        if (p.first != field.first) f.push_back(p);
+                    if (v) f.push_back({field.first, *v});
+                    const std::string req = vstreams::random_hex(16);
+                    f.push_back({"lease_req", req});
+                    f.push_back({"post_req", req});
+                    cases++;
+                    auto m = vstreams::ask(*m1c, "req:self/m1", "ctl:self/m1", f, "lease_req", req, 10s);
+                    answered += m.get("lease_status") == "refused" || m.get("post_status") == "refused";
+                }
+            check(answered == cases && c.call("EXISTS", "agent-key:self/fz").integer() == 0,
+                  "a fuzzed reservation is always refused, and answered");
+        }
         check(reserve_status(*m1c, *m1, "self/m2", k2, k1.signer()) == 0, "the commissioner reserves its child's address");
         check(reserve_status(*m1c, *m1, "self/m2", k2, k1.signer()) == 0, "the same reservation again is accepted");
         check(c.call("GET", "agent-key:self/m2").str() == k2.public_hex() &&
