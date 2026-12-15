@@ -12,31 +12,6 @@
 #include <gtest/gtest.h>
 
 namespace vstreams::router {
-
-bool valid_locator(std::string_view locator) noexcept {
-  return !locator.empty() && locator.front() != '/' && locator.back() != '/' &&
-         locator.find("//") == std::string_view::npos &&
-         locator.find(',') == std::string_view::npos;
-}
-
-LockKeeper::LockKeeper(Runtime &runtime) : runtime_(&runtime) {}
-void LockKeeper::operator()() {}
-Sweeper::Sweeper(Runtime &runtime) : runtime_(&runtime) {}
-void Sweeper::operator()() {}
-InboxWorker::InboxWorker(Runtime &runtime) : runtime_(&runtime) {}
-void InboxWorker::operator()() {}
-AgentUsers::AgentUsers(Runtime &runtime) : runtime_(&runtime) {}
-ClaimStreams::ClaimStreams(Runtime &runtime) : runtime_(&runtime) {}
-LeaseService::LeaseService(Runtime &runtime)
-    : runtime_(&runtime), users_(runtime), claims_(runtime) {}
-void LeaseService::operator()() {}
-LinkWorker::LinkWorker(Runtime &runtime, std::string source_stream,
-                       Endpoint source, Endpoint destination, std::string name)
-    : runtime_(&runtime), source_stream_(std::move(source_stream)),
-      source_(std::move(source)), destination_(std::move(destination)),
-      name_(std::move(name)) {}
-void LinkWorker::operator()() {}
-
 namespace {
 
 int run_router(std::vector<std::string> arguments, std::string *error) {
