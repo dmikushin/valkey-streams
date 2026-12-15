@@ -424,7 +424,8 @@ Record record_of(const Message &m) {
   r.seq = Mail::seq_of(m.id);
   r.from = m.from();
   const std::string &kind = m.get("kind");
-  r.envelope = {m.mid(),        m.to(),           kind.empty() ? "text" : kind, m.body(), m.get("summary"),
+  const std::string &payload = kind == "system_receipt" ? m.get("payload") : m.body();
+  r.envelope = {m.mid(),        m.to(),           kind.empty() ? "text" : kind, payload, m.get("summary"),
                 m.get("sent_at"), m.get("control_type"), m.get("control_id")};
   r.sender.address = m.from();
   r.sender.machine = m.get("from_machine");
