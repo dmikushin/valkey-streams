@@ -77,6 +77,20 @@ bool message_state_command_allowed(std::string_view command) noexcept {
          command == "MULTI" || command == "EXEC";
 }
 
+std::optional<std::string>
+acknowledge_message_state(std::string_view encoded, std::string_view owner,
+                          std::string_view final_at) {
+  auto records = decode_records(encoded, 9);
+  if (!records || records->size() != 1 || records->front()[1] != owner ||
+      records->front()[3] != "pending")
+    return std::nullopt;
+  auto &state = records->front();
+  state[3] = "acked";
+  state[4].clear();
+  state[5] = final_at;
+  return encode_records(*records);
+}
+
 namespace {
 
 using Arguments = std::vector<std::string>;
@@ -788,6 +802,65 @@ int AgentRequests::message_status(valkeyContext &connection,
                         "message status");
 }
 
+int AgentRequests::acknowledge_messages(valkeyContext &connection,
+                                        std::string_view stream,
+                                        const Entry &entry,
+                                        std::string_view owner) {
+  const auto request = entry.text("ack_req");
+  const auto ids = entry.get("ids");
+  if (!request || request->empty() || !ids) {
+    return refuse(*runtime_, connection, stream, entry, owner, "message_ack",
+                  "refused", "message_ack requires ack_req and ids");
+  }
+  const auto records = decode_records(*ids, 1);
+  if (!records) {
+    return refuse(*runtime_, connection, stream, entry, owner, "message_ack",
+                  "refused", "message_ack ids are malformed");
+  }
+
+  struct Ack {
+    std::string key;
+    std::string state;
+    std::string mailbox_id;
+  };
+  std::vector<Ack> acknowledgements;
+  for (const auto &record : *records) {
+    const std::string key = runtime_->key("message-state:", record[0]);
+    auto watched = command(connection, Arguments{"WATCH", key});
+    if (!watched.get())
+      return -1;
+    auto current = command(connection, Arguments{"GET", key});
+    if (!current.get())
+      return -1;
+    if (!string_reply(current.get()))
+      continue;
+    const std::string_view encoded(current.get()->str, current.get()->len);
+    const auto state = acknowledge_message_state(
+        encoded, owner,
+        message_state_accepted_at(
+            std::chrono::duration_cast<std::chrono::seconds>(
+                std::chrono::system_clock::now().time_since_epoch())
+                .count()));
+    const auto mailbox_id = message_state_field(encoded, 2);
+    if (state && mailbox_id && !mailbox_id->empty())
+      acknowledgements.push_back({key, *state, *mailbox_id});
+  }
+
+  append(connection, Arguments{"MULTI"});
+  for (const auto &ack : acknowledgements) {
+    append(connection, Arguments{"SET", ack.key, ack.state, "EX", "2592000"});
+    append(connection, Arguments{"XACK", runtime_->key("mbox:", owner), "agent",
+                                 ack.mailbox_id});
+    append(connection,
+           Arguments{"XDEL", runtime_->key("mbox:", owner), ack.mailbox_id});
+  }
+  append(connection, Arguments{"XADD", runtime_->key("ctl:", owner), "*",
+                               "kind", "message_ack_reply", "ack_req",
+                               std::string(*request), "ack_status", "ok"});
+  return finish_request(*runtime_, connection, stream, entry,
+                        acknowledgements.size() * 3 + 1, "message ack");
+}
+
 int AgentRequests::acknowledge_wake_notice(valkeyContext &connection,
                                            std::string_view stream,
                                            const Entry &entry,
@@ -810,6 +883,8 @@ int AgentRequests::dispatch(valkeyContext &connection, std::string_view stream,
     return list_directory(connection, stream, entry, owner);
   if (kind == "message_status")
     return message_status(connection, stream, entry, owner);
+  if (kind == "message_ack")
+    return acknowledge_messages(connection, stream, entry, owner);
   if (kind == "wake_ack")
     return acknowledge_wake_notice(connection, stream, entry, owner);
   return refuse(*runtime_, connection, stream, entry, owner, kind, "refused",

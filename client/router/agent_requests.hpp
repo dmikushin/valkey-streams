@@ -31,6 +31,8 @@ public:
                      const Entry &entry, std::string_view owner);
   int message_status(valkeyContext &connection, std::string_view stream,
                      const Entry &entry, std::string_view owner);
+  int acknowledge_messages(valkeyContext &connection, std::string_view stream,
+                           const Entry &entry, std::string_view owner);
   int acknowledge_wake_notice(valkeyContext &connection,
                               std::string_view stream, const Entry &entry,
                               std::string_view owner);

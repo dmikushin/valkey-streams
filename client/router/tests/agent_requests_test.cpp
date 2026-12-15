@@ -27,6 +27,9 @@ encode_message_state(std::string_view sender, std::string_view recipient,
 std::optional<std::string> message_state_field(std::string_view encoded,
                                                std::size_t field);
 bool message_state_command_allowed(std::string_view command) noexcept;
+std::optional<std::string> acknowledge_message_state(std::string_view encoded,
+                                                     std::string_view owner,
+                                                     std::string_view final_at);
 
 TEST(AgentRequestsDedupTest, PostWindowStaysOneHour) {
   EXPECT_EQ(agent_post_dedup_ttl(), std::chrono::hours(1));
@@ -57,6 +60,23 @@ TEST(AgentRequestsStatusTest, RejectsEveryHashCommandFromStateWire) {
   EXPECT_FALSE(message_state_command_allowed("HGETALL"));
   EXPECT_FALSE(message_state_command_allowed("HMGET"));
   EXPECT_FALSE(message_state_command_allowed("HINCRBY"));
+}
+
+TEST(AgentRequestsAckTest, FinalizesOnlyOwnedPendingState) {
+  const std::string pending = encode_message_state(
+      "root/sender", "root/recipient", "1-0", "pending", "", "", "100", "", "");
+  const auto acked =
+      acknowledge_message_state(pending, "root/recipient", "200");
+  ASSERT_TRUE(acked);
+  EXPECT_EQ(message_state_field(*acked, 3), "acked");
+  EXPECT_EQ(message_state_field(*acked, 4), "");
+  EXPECT_EQ(message_state_field(*acked, 5), "200");
+  EXPECT_EQ(message_state_field(*acked, 2), "1-0");
+  EXPECT_FALSE(acknowledge_message_state(pending, "root/other", "200"));
+  const std::string expired =
+      encode_message_state("root/sender", "root/recipient", "1-0", "expired",
+                           "retention_expired", "190", "100", "", "");
+  EXPECT_FALSE(acknowledge_message_state(expired, "root/recipient", "200"));
 }
 
 TEST(AgentRequestsStatusTest, StoresAcceptedAtAsDecimalSeconds) {
