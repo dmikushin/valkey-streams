@@ -104,6 +104,7 @@ if (GTest_FOUND)
     add_executable(router-unit-tests
         "${CMAKE_CURRENT_SOURCE_DIR}/router/tests/crypto_test.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/router/tests/routing_test.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/router/tests/stream_test.cpp"
         $<TARGET_OBJECTS:router-cxx-skeleton>
         "${CMAKE_CURRENT_SOURCE_DIR}/src/serverassert.c")
     target_compile_features(router-unit-tests PRIVATE cxx_std_20)

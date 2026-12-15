@@ -36,6 +36,10 @@ std::string_view reply_string(const valkeyReply &reply) noexcept {
                               : std::string_view(reply.str, reply.len);
 }
 
+bool c_string_equal(std::string_view left, std::string_view right) noexcept {
+  return left.substr(0, left.find('\0')) == right.substr(0, right.find('\0'));
+}
+
 } // namespace
 
 std::vector<Entry> StreamCodec::parse_entry_list(const valkeyReply &reply) {
@@ -89,7 +93,7 @@ Arguments build_xadd(std::string_view stream, const Entry &entry,
   for (const Field &field : entry.fields) {
     bool overridden = false;
     for (const Field &replacement : extra) {
-      if (field.name == replacement.name) {
+      if (c_string_equal(field.name, replacement.name)) {
         overridden = true;
         break;
       }
