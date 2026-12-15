@@ -43,6 +43,11 @@ public:
   using std::runtime_error::runtime_error;
 };
 
+class PasswordFileError : public std::runtime_error {
+public:
+  using std::runtime_error::runtime_error;
+};
+
 void usage() {
   std::fputs("usage: valkey-router --id NAME [--socket PATH | --host H --port "
              "P] [--user U] [--pass-file F]\n"
@@ -68,15 +73,15 @@ std::string read_password_file(const char *path) {
   errno = 0;
   File file(std::fopen(path, "r"));
   if (!file)
-    throw ParseError("cannot read " + std::string(path) + ": " +
-                     std::strerror(errno));
+    throw PasswordFileError("cannot read " + std::string(path) + ": " +
+                            std::strerror(errno));
 
   char *raw = nullptr;
   std::size_t capacity = 0;
   const ssize_t length = getline(&raw, &capacity, file.get());
   std::unique_ptr<char, decltype(&std::free)> line(raw, &std::free);
   if (length < 0)
-    throw ParseError(std::string(path) + " is empty");
+    throw PasswordFileError(std::string(path) + " is empty");
 
   std::string password(line.get(), static_cast<std::size_t>(length));
   const auto newline = password.find_first_of("\r\n");
@@ -521,6 +526,9 @@ int router_main(int argc, char **argv) {
     std::signal(SIGINT, handle_signal);
     std::signal(SIGPIPE, SIG_IGN);
     return runtime.run();
+  } catch (const PasswordFileError &error) {
+    std::fprintf(stderr, "%s\n", error.what());
+    return 2;
   } catch (const ParseError &error) {
     if (*error.what() != '\0')
       std::fprintf(stderr, "%s\n", error.what());
