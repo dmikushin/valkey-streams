@@ -272,8 +272,16 @@ int Wakes::queue_machine_wake(valkeyContext &connection,
   auto state_value = reply_string(replies[1]);
   wakes_detail::WakeState wake_state =
       wakes_detail::decode_state(std::move(state_value));
-  if (wakes_detail::budget_exhausted(wake_state.attempts) ||
-      wake_state.next_at > now_seconds || !wake_state.last_wake.empty()) {
+  if (wakes_detail::budget_exhausted(wake_state.attempts)) {
+    command(connection, {"UNWATCH"});
+    const int finalized =
+        finalize_message(*runtime_, connection, reason_message, "undeliverable",
+                         "session_busy", now_seconds);
+    if (finalized < 0)
+      throw IoError("lost connection finalizing exhausted wake budget");
+    return 0;
+  }
+  if (wake_state.next_at > now_seconds || !wake_state.last_wake.empty()) {
     command(connection, {"UNWATCH"});
     return 0;
   }
@@ -412,7 +420,10 @@ int Wakes::consume_machine_outcomes(valkeyContext &connection,
       ensure_group(*runtime_, connection, stream);
       Reply read =
           command(connection, {"XREADGROUP", "GROUP", "router", "router",
-                               "COUNT", "100", "STREAMS", stream, ">"});
+                               "COUNT", "100", "STREAMS", stream, "0"});
+      if (read.get() && StreamCodec::parse_entries(*read.get()).empty())
+        read = command(connection, {"XREADGROUP", "GROUP", "router", "router",
+                                    "COUNT", "100", "STREAMS", stream, ">"});
       if (!read.get())
         throw IoError("lost connection reading machine wake outcomes");
       const std::vector<Entry> entries =
@@ -432,10 +443,11 @@ int Wakes::consume_machine_outcomes(valkeyContext &connection,
                          !wakes_detail::valid_machine_outcome(*outcome) ||
                          (detail && detail->size() > 4096);
         std::size_t attempt = 0;
+        std::int64_t outcome_at = 0;
         try {
           attempt =
               attempt_field ? std::stoull(std::string(*attempt_field)) : 0;
-          (void)std::stoll(at ? std::string(*at) : std::string{});
+          outcome_at = std::stoll(at ? std::string(*at) : std::string{});
         } catch (const std::exception &) {
           malformed = true;
         }
@@ -489,9 +501,9 @@ int Wakes::consume_machine_outcomes(valkeyContext &connection,
         } else {
           const std::int64_t next_at =
               *outcome == "session_busy"
-                  ? now_seconds + wakes_detail::busy_delay_seconds(attempt)
+                  ? outcome_at + wakes_detail::busy_delay_seconds(attempt)
               : (*outcome == "launch_failed" || *outcome == "started")
-                  ? now_seconds + 300
+                  ? outcome_at + 300
                   : 0;
           wake_state.next_at = next_at;
           wake_state.last_wake.clear();
@@ -502,9 +514,16 @@ int Wakes::consume_machine_outcomes(valkeyContext &connection,
           append_command(connection, {"XACK", stream, "router", entry.id});
           append_command(connection, {"XDEL", stream, entry.id});
           append_command(connection, {"EXEC"});
-          for (int reply_index = 0; reply_index < 5; ++reply_index)
-            if (!next_reply(connection).get())
+          Reply execution;
+          for (int reply_index = 0; reply_index < 5; ++reply_index) {
+            execution = next_reply(connection);
+            if (!execution.get())
               throw IoError("lost connection committing machine wake outcome");
+          }
+          if (execution.get()->type == VALKEY_REPLY_NIL)
+            continue;
+          if (execution.get()->type != VALKEY_REPLY_ARRAY)
+            throw IoError("machine wake outcome transaction failed");
         }
         ++processed;
       }
