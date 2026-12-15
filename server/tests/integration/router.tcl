@@ -505,7 +505,7 @@ start_server [list overrides $aof_overrides] {
         # The sweep lazily creates Phase-2 message-state for old mailbox rows;
         # an in-flight wake consumes one of the six attempts and is not repeated.
         register_agent 0 r/d/alice ""
-        r del wake:host wake-state:w1 message-state:w1
+        r del wake:host wake-state:w1:r/d/alice message-state:w1
         r xadd mbox:r/d/alice * mid w1 to r/d/alice from r/bob body x
         wait_for_condition 50 100 {
             [r xlen wake:host] == 1
@@ -519,7 +519,7 @@ start_server [list overrides $aof_overrides] {
         assert_equal 1 [r exists message-state:w1]
         after 1000
         assert_equal 1 [r xlen wake:host]
-        assert {[r get wake-state:w1] ne {}}
+        assert {[r get wake-state:w1:r/d/alice] ne {}}
         r set lease:r/d/alice agent px 60000
         after 1000
         assert_equal 1 [r xlen wake:host]
