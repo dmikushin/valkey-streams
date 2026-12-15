@@ -136,8 +136,7 @@ if (GTest_FOUND)
         ${VALKEY_CLIENT_PROGRAM_LIBS} ${VALKEY_CLIENT_LDFLAGS})
     set_target_properties(router-unit-tests PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${VALKEY_BINARY_DIR}/bin")
     add_executable(router-leases-tests
-        "${CMAKE_CURRENT_SOURCE_DIR}/router/tests/leases_test.cpp"
-        "${CMAKE_CURRENT_SOURCE_DIR}/router/crypto.cpp")
+        "${CMAKE_CURRENT_SOURCE_DIR}/router/tests/leases_test.cpp")
     target_compile_features(router-leases-tests PRIVATE cxx_std_20)
     target_include_directories(router-leases-tests PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/router"
