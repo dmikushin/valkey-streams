@@ -29,6 +29,12 @@ bool should_finalize_mail(bool recipient_leased) noexcept {
 
 bool should_emit_receipt(bool is_receipt) noexcept { return !is_receipt; }
 
+bool phase2_command_allowed(std::string_view command) noexcept {
+  return command.empty() || command.front() != 'H';
+}
+
+std::size_t radio_mirror_fields() noexcept { return 6; }
+
 bool should_archive_keyless(const KeylessArchiveFacts &facts) noexcept {
   return facts.keyless && !facts.leased && facts.stale &&
          !facts.commissions_child && !facts.has_wakes &&
@@ -80,7 +86,7 @@ public:
 };
 
 constexpr std::size_t kRadioSubsFields = 6;
-constexpr std::size_t kRadioMineFields = 6;
+const std::size_t kRadioMineFields = radio_mirror_fields();
 constexpr std::size_t kRadioActive = 3;
 constexpr std::size_t kRadioInactiveAt = 4;
 constexpr std::size_t kRadioMineId = 0;
@@ -352,21 +358,6 @@ std::string json_escape(std::string_view value) {
   return escaped;
 }
 
-std::optional<std::string_view> hash_field(const valkeyReply &reply,
-                                           std::string_view name) {
-  if (reply.type != VALKEY_REPLY_ARRAY)
-    return std::nullopt;
-  for (std::size_t index = 0; index + 1 < reply.elements; index += 2) {
-    const valkeyReply *field = reply.element[index];
-    const valkeyReply *value = reply.element[index + 1];
-    if (field && value && field->type == VALKEY_REPLY_STRING &&
-        value->type == VALKEY_REPLY_STRING &&
-        std::string_view(field->str, field->len) == name)
-      return std::string_view(value->str, value->len);
-  }
-  return std::nullopt;
-}
-
 void sweep_radio_copies(Runtime &runtime, valkeyContext &connection,
                         std::string_view mailbox) {
   const std::string address(mailbox.substr(runtime.config().prefix.size() + 5));
@@ -529,6 +520,13 @@ void trim_stream(valkeyContext &connection, std::string_view key,
           static_cast<long long>(cutoff));
 }
 
+int finalize_message_impl(Runtime &runtime, valkeyContext &connection,
+                          std::string_view msg_id, std::string_view outcome,
+                          std::string_view reason, std::int64_t now_seconds,
+                          bool honor_live_lease,
+                          std::string_view delete_stream = {},
+                          std::string_view delete_id = {});
+
 bool expire_mailbox(Runtime &runtime, valkeyContext &connection,
                     std::string_view mailbox, std::int64_t cutoff) {
   for (;;) {
@@ -545,17 +543,17 @@ bool expire_mailbox(Runtime &runtime, valkeyContext &connection,
       const auto message_id = entry.get("mid");
       if (!message_id)
         continue;
-      const int finalized = finalize_message(runtime, connection, *message_id,
-                                             "expired", "retention_expired",
-                                             sweep_now_milliseconds() / 1000);
+      const int finalized = finalize_message_impl(
+          runtime, connection, *message_id, "expired", "retention_expired",
+          sweep_now_milliseconds() / 1000, false, mailbox, entry.id);
       if (finalized < 0)
         return false;
-      if (finalized == 0)
-        continue;
-      Reply deleted = command(connection, "XDEL %s %s",
-                              std::string(mailbox).c_str(), entry.id.c_str());
-      if (!deleted.get())
-        return false;
+      if (finalized == 0) {
+        Reply deleted = command(connection, "XDEL %s %s",
+                                std::string(mailbox).c_str(), entry.id.c_str());
+        if (!deleted.get())
+          return false;
+      }
       ++removed;
     }
     if (entries.size() < 100 || removed == 0)
@@ -563,33 +561,46 @@ bool expire_mailbox(Runtime &runtime, valkeyContext &connection,
   }
 }
 
-} // namespace
-
-int finalize_message(Runtime &runtime, valkeyContext &connection,
-                     std::string_view msg_id, std::string_view outcome,
-                     std::string_view reason, std::int64_t now_seconds) {
+int finalize_message_impl(Runtime &runtime, valkeyContext &connection,
+                          std::string_view msg_id, std::string_view outcome,
+                          std::string_view reason, std::int64_t now_seconds,
+                          bool honor_live_lease, std::string_view delete_stream,
+                          std::string_view delete_id) {
   const std::string state = runtime.key("message-state:", msg_id);
   valkeyAppendCommand(&connection, "WATCH %s", state.c_str());
-  valkeyAppendCommand(&connection, "HGETALL %s", state.c_str());
+  valkeyAppendCommand(&connection, "GET %s", state.c_str());
   std::array<Reply, 2> replies;
   if (!get_replies(connection, replies))
     return -1;
-  valkeyReply *fields = replies[1].get();
-  if (!fields || fields->type != VALKEY_REPLY_ARRAY || fields->elements == 0) {
+  valkeyReply *value = replies[1].get();
+  if (!value || value->type == VALKEY_REPLY_NIL) {
     command(connection, "UNWATCH");
     return 0;
   }
-  const auto current = hash_field(*fields, "outcome");
-  const auto sender = hash_field(*fields, "sender");
-  const auto recipient = hash_field(*fields, "recipient");
-  const auto source_id = hash_field(*fields, "source_msg_id");
-  const auto receipt_sender = hash_field(*fields, "source_sender");
-  if (!current || *current != "pending" || !sender || !recipient) {
+  if (value->type != VALKEY_REPLY_STRING) {
+    command(connection, "UNWATCH");
+    return 0;
+  }
+  auto decoded = vstreams::router::decode_records(
+      std::string_view(value->str, value->len), 9);
+  if (!decoded || decoded->size() != 1) {
+    command(connection, "UNWATCH");
+    return 0;
+  }
+  std::vector<std::string> &fields = decoded->front();
+  constexpr std::size_t sender_field = 0;
+  constexpr std::size_t recipient_field = 1;
+  constexpr std::size_t outcome_field = 3;
+  constexpr std::size_t reason_field = 4;
+  constexpr std::size_t final_at_field = 5;
+  constexpr std::size_t source_id_field = 7;
+  constexpr std::size_t source_sender_field = 8;
+  if (fields[outcome_field] != "pending") {
     command(connection, "UNWATCH");
     return 0;
   }
 
-  const std::string lease = runtime.key("lease:", *recipient);
+  const std::string lease = runtime.key("lease:", fields[recipient_field]);
   valkeyAppendCommand(&connection, "WATCH %s", lease.c_str());
   valkeyAppendCommand(&connection, "EXISTS %s", lease.c_str());
   std::array<Reply, 2> lease_replies;
@@ -599,18 +610,20 @@ int finalize_message(Runtime &runtime, valkeyContext &connection,
   const bool recipient_leased =
       live && live->type == VALKEY_REPLY_INTEGER && live->integer == 1;
   const bool is_receipt = msg_id.starts_with("receipt:");
-  if (!should_finalize_mail(recipient_leased)) {
+  if (honor_live_lease && !should_finalize_mail(recipient_leased)) {
     command(connection, "UNWATCH");
     return 0;
   }
 
-  const std::string final_at = std::to_string(now_seconds);
-  const std::string state_ttl =
-      std::to_string(std::chrono::duration_cast<std::chrono::seconds>(
-                         std::chrono::hours(24 * 30))
-                         .count());
-  const std::string_view original_id = source_id.value_or(msg_id);
-  const std::string_view original_sender = receipt_sender.value_or(*sender);
+  fields[outcome_field] = outcome;
+  fields[reason_field] = reason;
+  fields[final_at_field] = std::to_string(now_seconds);
+  const std::string encoded = vstreams::router::encode_records(*decoded);
+  const std::string_view original_id =
+      fields[source_id_field].empty() ? msg_id : fields[source_id_field];
+  const std::string_view original_sender = fields[source_sender_field].empty()
+                                               ? fields[sender_field]
+                                               : fields[source_sender_field];
   const std::string mailbox = runtime.key("mbox:", original_sender);
   const std::string receipt_mid = "receipt:" + std::string(msg_id);
   const std::string payload = "{\"kind\":\"system_receipt\",\"msg_id\":\"" +
@@ -647,22 +660,24 @@ int finalize_message(Runtime &runtime, valkeyContext &connection,
 
   if (valkeyAppendCommand(&connection, "MULTI") != VALKEY_OK)
     return -1;
-  if (valkeyAppendCommand(
-          &connection, "HSET %s outcome %b reason %b final_at %s",
-          state.c_str(), outcome.data(), outcome.size(), reason.data(),
-          reason.size(), final_at.c_str()) != VALKEY_OK)
-    return -1;
-  if (valkeyAppendCommand(&connection, "EXPIRE %s %s", state.c_str(),
-                          state_ttl.c_str()) != VALKEY_OK)
+  if (valkeyAppendCommand(&connection, "SET %s %b EX 2592000", state.c_str(),
+                          encoded.data(), encoded.size()) != VALKEY_OK)
     return -1;
   if (outcome != "acked" && should_emit_receipt(is_receipt) &&
       !append_arguments(connection, receipt))
+    return -1;
+  const bool delete_queued = !delete_stream.empty() && !delete_id.empty();
+  if (delete_queued &&
+      valkeyAppendCommand(&connection, "XDEL %b %b", delete_stream.data(),
+                          delete_stream.size(), delete_id.data(),
+                          delete_id.size()) != VALKEY_OK)
     return -1;
   if (valkeyAppendCommand(&connection, "EXEC") != VALKEY_OK)
     return -1;
   const bool receipt_queued =
       outcome != "acked" && should_emit_receipt(is_receipt);
-  const std::size_t queued = receipt_queued ? 3 : 2;
+  const std::size_t queued = 1 + static_cast<std::size_t>(receipt_queued) +
+                             static_cast<std::size_t>(delete_queued);
   std::vector<Reply> transaction(queued + 2);
   if (!get_replies(connection, transaction))
     return -1;
@@ -672,6 +687,15 @@ int finalize_message(Runtime &runtime, valkeyContext &connection,
   if (executed->type != VALKEY_REPLY_ARRAY)
     return -1;
   return 1;
+}
+
+} // namespace
+
+int finalize_message(Runtime &runtime, valkeyContext &connection,
+                     std::string_view msg_id, std::string_view outcome,
+                     std::string_view reason, std::int64_t now_seconds) {
+  return finalize_message_impl(runtime, connection, msg_id, outcome, reason,
+                               now_seconds, true, {}, {});
 }
 
 LockKeeper::LockKeeper(Runtime &runtime) : runtime_(&runtime) {}
@@ -754,15 +778,15 @@ void Sweeper::sweep_links(valkeyContext &connection) {
           StreamCodec::parse_entry_list(*expired.get());
       for (const Entry &entry : entries) {
         const auto message_id = entry.get("mid");
-        if (!message_id)
-          continue;
-        const int finalized = finalize_message(*runtime_, current, *message_id,
-                                               "expired", "retention_expired",
-                                               sweep_now_milliseconds() / 1000);
-        if (finalized < 0)
+        if (message_id) {
+          const int finalized = finalize_message_impl(
+              *runtime_, current, *message_id, "expired", "retention_expired",
+              sweep_now_milliseconds() / 1000, false);
+          if (finalized < 0)
+            return;
+        }
+        if (!dead_letter(*runtime_, current, stream, entry, "expired"))
           return;
-        if (finalized > 0)
-          dead_letter(*runtime_, current, stream, entry, "expired");
       }
       if (entries.size() < 100)
         break;
@@ -959,35 +983,45 @@ void Sweeper::sweep_registrations(valkeyContext &connection) {
                 commissions_child = true;
             });
         bool has_wakes = false;
-        scan_keys(*runtime_, current, wake_pattern,
-                  [&](valkeyContext &scan_connection, std::string_view wake) {
-                    Reply recipient =
-                        command(scan_connection, "HGET %s recipient",
-                                std::string(wake).c_str());
-                    if (recipient.get() &&
-                        recipient.get()->type == VALKEY_REPLY_STRING &&
-                        std::string_view(recipient.get()->str,
-                                         recipient.get()->len) == address)
-                      has_wakes = true;
-                  });
-        scan_keys(*runtime_, current, state_pattern,
-                  [&](valkeyContext &scan_connection, std::string_view state) {
-                    Reply recipient =
-                        command(scan_connection, "HMGET %s recipient outcome",
-                                std::string(state).c_str());
-                    if (!recipient.get() ||
-                        recipient.get()->type != VALKEY_REPLY_ARRAY ||
-                        recipient.get()->elements != 2)
-                      return;
-                    const auto *to = recipient.get()->element[0];
-                    const auto *outcome = recipient.get()->element[1];
-                    if (to && outcome && to->type == VALKEY_REPLY_STRING &&
-                        outcome->type == VALKEY_REPLY_STRING &&
-                        std::string_view(to->str, to->len) == address &&
-                        std::string_view(outcome->str, outcome->len) ==
-                            "pending")
-                      pending = true;
-                  });
+        scan_keys(
+            *runtime_, current, wake_pattern,
+            [&](valkeyContext &scan_connection, std::string_view wake) {
+              Reply value =
+                  command(scan_connection, "GET %s", std::string(wake).c_str());
+              if (!value.get() || value.get()->type != VALKEY_REPLY_STRING)
+                return;
+              auto wake_state = vstreams::router::decode_records(
+                  std::string_view(value.get()->str, value.get()->len), 4);
+              if (!wake_state || wake_state->size() != 1)
+                return;
+              const std::string_view wake_key = wake;
+              const std::string_view message_id =
+                  wake_key.substr(runtime_->config().prefix.size() + 11);
+              Reply source =
+                  command(scan_connection, "GET %s",
+                          runtime_->key("message-state:", message_id).c_str());
+              if (!source.get() || source.get()->type != VALKEY_REPLY_STRING)
+                return;
+              auto message_state = vstreams::router::decode_records(
+                  std::string_view(source.get()->str, source.get()->len), 9);
+              if (message_state && message_state->size() == 1 &&
+                  (*message_state)[0][1] == address)
+                has_wakes = true;
+            });
+        scan_keys(
+            *runtime_, current, state_pattern,
+            [&](valkeyContext &scan_connection, std::string_view state) {
+              Reply value = command(scan_connection, "GET %s",
+                                    std::string(state).c_str());
+              if (!value.get() || value.get()->type != VALKEY_REPLY_STRING)
+                return;
+              auto message_state = vstreams::router::decode_records(
+                  std::string_view(value.get()->str, value.get()->len), 9);
+              if (message_state && message_state->size() == 1 &&
+                  (*message_state)[0][1] == address &&
+                  (*message_state)[0][3] == "pending")
+                pending = true;
+            });
 
         KeylessArchiveFacts facts{.keyless = keyless,
                                   .leased = leased || reserved,

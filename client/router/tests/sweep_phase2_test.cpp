@@ -11,6 +11,20 @@ TEST(SweepFinalizationTest, LeaseFenceAndReceiptsDoNotRecurse) {
   EXPECT_TRUE(should_emit_receipt(false));
 }
 
+TEST(SweepWireTest, RejectsHashCommands) {
+  EXPECT_TRUE(phase2_command_allowed("GET"));
+  EXPECT_TRUE(phase2_command_allowed("SET"));
+  EXPECT_FALSE(phase2_command_allowed("HSET"));
+  EXPECT_FALSE(phase2_command_allowed("HGET"));
+  EXPECT_FALSE(phase2_command_allowed("HGETALL"));
+  EXPECT_FALSE(phase2_command_allowed("HMGET"));
+  EXPECT_FALSE(phase2_command_allowed("HINCRBY"));
+}
+
+TEST(SweepRadioTest, MirrorHasSixFields) {
+  EXPECT_EQ(radio_mirror_fields(), 6U);
+}
+
 TEST(SweepArchiveTest, KeylessRegistrationRequiresNoOutstandingObligation) {
   KeylessArchiveFacts facts{.keyless = true, .leased = false, .stale = true};
   EXPECT_TRUE(should_archive_keyless(facts));
