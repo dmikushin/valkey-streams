@@ -77,6 +77,24 @@ bool message_state_command_allowed(std::string_view command) noexcept {
          command == "MULTI" || command == "EXEC";
 }
 
+std::vector<std::string>
+legacy_pending_entry_ids(std::span<const Entry> mailbox,
+                         std::span<const std::string> pending_ids,
+                         std::span<const std::string> requested_mids) {
+  std::vector<std::string> result;
+  for (const Entry &entry : mailbox) {
+    const auto mid = entry.text("mid");
+    if (!mid ||
+        std::find(pending_ids.begin(), pending_ids.end(), entry.id) ==
+            pending_ids.end() ||
+        std::find(requested_mids.begin(), requested_mids.end(), *mid) ==
+            requested_mids.end())
+      continue;
+    result.push_back(entry.id);
+  }
+  return result;
+}
+
 std::optional<std::string>
 acknowledge_message_state(std::string_view encoded, std::string_view owner,
                           std::string_view final_at) {
@@ -824,6 +842,7 @@ int AgentRequests::acknowledge_messages(valkeyContext &connection,
     std::string mailbox_id;
   };
   std::vector<Ack> acknowledgements;
+  std::vector<std::string> unresolved;
   for (const auto &record : *records) {
     const std::string key = runtime_->key("message-state:", record[0]);
     auto watched = command(connection, Arguments{"WATCH", key});
@@ -832,8 +851,10 @@ int AgentRequests::acknowledge_messages(valkeyContext &connection,
     auto current = command(connection, Arguments{"GET", key});
     if (!current.get())
       return -1;
-    if (!string_reply(current.get()))
+    if (!string_reply(current.get())) {
+      unresolved.push_back(record[0]);
       continue;
+    }
     const std::string_view encoded(current.get()->str, current.get()->len);
     const auto state = acknowledge_message_state(
         encoded, owner,
@@ -844,6 +865,33 @@ int AgentRequests::acknowledge_messages(valkeyContext &connection,
     const auto mailbox_id = message_state_field(encoded, 2);
     if (state && mailbox_id && !mailbox_id->empty())
       acknowledgements.push_back({key, *state, *mailbox_id});
+    else
+      unresolved.push_back(record[0]);
+  }
+
+  const std::string mailbox = runtime_->key("mbox:", owner);
+  std::vector<std::string> legacy_ids;
+  if (!unresolved.empty()) {
+    auto pending = command(
+        connection, Arguments{"XPENDING", mailbox, "agent", "-", "+", "10000"});
+    if (!pending.get())
+      return -1;
+    auto entries = command(connection, Arguments{"XRANGE", mailbox, "-", "+"});
+    if (!entries.get())
+      return -1;
+    std::vector<std::string> pending_ids;
+    if (pending.get()->type == VALKEY_REPLY_ARRAY) {
+      pending_ids.reserve(pending.get()->elements);
+      for (std::size_t index = 0; index < pending.get()->elements; ++index) {
+        const valkeyReply *row = pending.get()->element[index];
+        if (row && row->type == VALKEY_REPLY_ARRAY && row->elements > 0 &&
+            string_reply(row->element[0]))
+          pending_ids.emplace_back(row->element[0]->str, row->element[0]->len);
+      }
+    }
+    const auto mailbox_entries = StreamCodec::parse_entry_list(*entries.get());
+    legacy_ids =
+        legacy_pending_entry_ids(mailbox_entries, pending_ids, unresolved);
   }
 
   append(connection, Arguments{"MULTI"});
@@ -854,11 +902,16 @@ int AgentRequests::acknowledge_messages(valkeyContext &connection,
     append(connection,
            Arguments{"XDEL", runtime_->key("mbox:", owner), ack.mailbox_id});
   }
+  for (const auto &id : legacy_ids) {
+    append(connection, Arguments{"XACK", mailbox, "agent", id});
+    append(connection, Arguments{"XDEL", mailbox, id});
+  }
   append(connection, Arguments{"XADD", runtime_->key("ctl:", owner), "*",
                                "kind", "message_ack_reply", "ack_req",
                                std::string(*request), "ack_status", "ok"});
   return finish_request(*runtime_, connection, stream, entry,
-                        acknowledgements.size() * 3 + 1, "message ack");
+                        acknowledgements.size() * 3 + legacy_ids.size() * 2 + 1,
+                        "message ack");
 }
 
 int AgentRequests::acknowledge_wake_notice(valkeyContext &connection,

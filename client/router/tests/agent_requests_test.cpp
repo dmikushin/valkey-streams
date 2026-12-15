@@ -30,6 +30,10 @@ bool message_state_command_allowed(std::string_view command) noexcept;
 std::optional<std::string> acknowledge_message_state(std::string_view encoded,
                                                      std::string_view owner,
                                                      std::string_view final_at);
+std::vector<std::string>
+legacy_pending_entry_ids(std::span<const Entry> mailbox,
+                         std::span<const std::string> pending_ids,
+                         std::span<const std::string> requested_mids);
 
 TEST(AgentRequestsDedupTest, PostWindowStaysOneHour) {
   EXPECT_EQ(agent_post_dedup_ttl(), std::chrono::hours(1));
@@ -60,6 +64,20 @@ TEST(AgentRequestsStatusTest, RejectsEveryHashCommandFromStateWire) {
   EXPECT_FALSE(message_state_command_allowed("HGETALL"));
   EXPECT_FALSE(message_state_command_allowed("HMGET"));
   EXPECT_FALSE(message_state_command_allowed("HINCRBY"));
+}
+
+TEST(AgentRequestsAckTest, FindsStatelessMailAndReceiptsOnlyWhenPending) {
+  const std::array mailbox{
+      Entry{.id = "1-0", .fields = {{"mid", "legacy"}, {"kind", "bounce"}}},
+      Entry{
+          .id = "2-0",
+          .fields = {{"mid", "receipt:original"}, {"kind", "system_receipt"}}},
+      Entry{.id = "3-0", .fields = {{"mid", "already-acked"}}}};
+  const std::array<std::string, 2> pending{"1-0", "2-0"};
+  const std::array<std::string, 3> requested{"legacy", "receipt:original",
+                                             "already-acked"};
+  EXPECT_EQ(legacy_pending_entry_ids(mailbox, pending, requested),
+            (std::vector<std::string>{"1-0", "2-0"}));
 }
 
 TEST(AgentRequestsAckTest, FinalizesOnlyOwnedPendingState) {
