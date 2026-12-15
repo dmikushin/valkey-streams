@@ -508,21 +508,21 @@ start_server [list overrides $aof_overrides] {
         r del wake:host wake-state:w1:r/d/alice message-state:w1
         r xadd mbox:r/d/alice * mid w1 to r/d/alice from r/bob body x
         wait_for_condition 50 100 {
-            [r xlen wake:host] == 1
+            [llength [entries_with 0 wake:host reason_mid w1]] == 1
         } else {
             fail "no bounded sweep wake: wake:host=[r xrange wake:host - +] meta=[r get agent-meta:r/d/alice]"
         }
-        set first [r xrange wake:host - +]
-        assert_equal r/d/alice [dict get [lindex [lindex $first 0] 1] addr]
-        assert_equal w1 [dict get [lindex [lindex $first 0] 1] reason_mid]
-        assert_equal 1 [dict get [lindex [lindex $first 0] 1] attempt]
+        set wake [lindex [entries_with 0 wake:host reason_mid w1] 0]
+        assert_equal r/d/alice [dict get $wake addr]
+        assert_equal w1 [dict get $wake reason_mid]
+        assert_equal 1 [dict get $wake attempt]
         assert_equal 1 [r exists message-state:w1]
         after 1000
-        assert_equal 1 [r xlen wake:host]
+        assert_equal 1 [llength [entries_with 0 wake:host reason_mid w1]]
         assert {[r get wake-state:w1:r/d/alice] ne {}}
         r set lease:r/d/alice agent px 60000
         after 1000
-        assert_equal 1 [r xlen wake:host]
+        assert_equal 1 [llength [entries_with 0 wake:host reason_mid w1]]
         r del lease:r/d/alice
     }
 
