@@ -21,6 +21,40 @@
 #include <vector>
 
 namespace vstreams::router {
+
+std::int64_t sweep_atoll(std::string_view text);
+
+bool radio_expiry_due(std::string_view expires, std::int64_t now) noexcept {
+  return sweep_atoll(expires) <= now;
+}
+
+bool radio_tombstone_due(std::string_view inactive_at,
+                         std::int64_t cutoff) noexcept {
+  return sweep_atoll(inactive_at) <= cutoff;
+}
+
+bool radio_sweep_should_log(bool aborted, bool) noexcept { return !aborted; }
+
+void require_radio_append(int status) {
+  if (status != VALKEY_OK)
+    throw IoError("failed to append a radio/control command");
+}
+
+bool radio_reply_fields_valid(const Entry &entry) noexcept {
+  return entry.text("from").has_value() && entry.text("radio_req").has_value();
+}
+
+std::size_t radio_reply_reads_before_failure(
+    std::span<const bool> reply_available) noexcept {
+  std::size_t reads = 0;
+  for (const bool available : reply_available) {
+    ++reads;
+    if (!available)
+      break;
+  }
+  return reads;
+}
+
 namespace {
 
 constexpr std::size_t kSubscriptionFields = 6;
@@ -124,8 +158,8 @@ void append(valkeyContext &connection, std::span<const std::string> arguments) {
     values.push_back(argument.data());
     lengths.push_back(argument.size());
   }
-  valkeyAppendCommandArgv(&connection, static_cast<int>(values.size()),
-                          values.data(), lengths.data());
+  require_radio_append(valkeyAppendCommandArgv(
+      &connection, static_cast<int>(values.size()), values.data(), lengths.data()));
 }
 
 Reply next_reply(valkeyContext &connection) {
@@ -169,8 +203,13 @@ void queue_copy(Runtime &runtime, valkeyContext &connection,
 void queue_radio_reply(
     Runtime &runtime, valkeyContext &connection, const Entry &request,
     std::span<const std::pair<std::string, std::string>> result) {
-  const std::string from = *text_field(request, "from");
-  const std::string request_id = *text_field(request, "radio_req");
+  const auto from_field = text_field(request, "from");
+  const auto request_field = text_field(request, "radio_req");
+  if (!radio_reply_fields_valid(request))
+    throw std::invalid_argument(
+        "queue_radio_reply requires text from and radio_req fields");
+  const std::string &from = *from_field;
+  const std::string &request_id = *request_field;
   std::vector<std::string> arguments{
       "XADD",
       runtime.key("inbox"),
@@ -626,8 +665,10 @@ void RadioControl::sweep_mailbox_copies(valkeyContext &connection,
     bool io_error = false;
     for (auto &response : replies) {
       response = next_reply(connection);
-      if (!response.get())
+      if (!response.get()) {
         io_error = true;
+        break;
+      }
     }
     if (io_error)
       throw IoError("radio copy sweep reply lost");
@@ -666,13 +707,7 @@ void RadioControl::sweep_mailbox_copies(valkeyContext &connection,
     for (const Entry &candidate : entries) {
       const auto expires = field(candidate, "radio_expires");
       const auto subscription = field(candidate, "radio_sub");
-      std::int64_t expires_at = 0;
-      if (!expires || !subscription)
-        continue;
-      const auto parsed = std::from_chars(
-          expires->data(), expires->data() + expires->size(), expires_at);
-      if (parsed.ec != std::errc{} ||
-          parsed.ptr != expires->data() + expires->size() || expires_at > now)
+      if (!expires || !subscription || !radio_expiry_due(*expires, now))
         continue;
       remove.push_back(candidate.id);
       bool unacknowledged =
@@ -693,12 +728,8 @@ void RadioControl::sweep_mailbox_copies(valkeyContext &connection,
         for (auto &record : mirror_records) {
           if (record[kMirrorId] != *subscription)
             continue;
-          std::int64_t count = 0;
-          std::from_chars(record[kMirrorExpired].data(),
-                          record[kMirrorExpired].data() +
-                              record[kMirrorExpired].size(),
-                          count);
-          record[kMirrorExpired] = std::to_string(count + 1);
+          record[kMirrorExpired] =
+              std::to_string(sweep_atoll(record[kMirrorExpired]) + 1);
         }
       }
       expired += unacknowledged ? 1 : 0;
@@ -718,17 +749,22 @@ void RadioControl::sweep_mailbox_copies(valkeyContext &connection,
         ++queued;
       }
       append(connection, std::array<std::string, 1>{"EXEC"});
+      bool transaction_io_error = false;
       for (std::size_t index = 0; index < queued + 2; ++index) {
         Reply response = next_reply(connection);
-        if (!response.get())
-          throw IoError("radio sweep transaction reply lost");
+        if (!response.get()) {
+          transaction_io_error = true;
+          break;
+        }
         if (index == queued + 1)
           aborted = response.get()->type == VALKEY_REPLY_NIL;
       }
-      if (!aborted)
+      if (radio_sweep_should_log(aborted, transaction_io_error))
         runtime_->log("expired " + std::to_string(remove.size() - 2) +
                       " radio copies in " + mailbox_key + " (" +
                       std::to_string(expired) + " unacknowledged)");
+      if (transaction_io_error)
+        throw IoError("radio sweep transaction reply lost");
     } else {
       append(connection, std::array<std::string, 1>{"UNWATCH"});
       (void)next_reply(connection);
@@ -774,12 +810,7 @@ void RadioControl::sweep_subscription_record(valkeyContext &connection,
         ++iterator;
         continue;
       }
-      std::int64_t inactive = 0;
-      std::from_chars((*iterator)[inactive_field].data(),
-                      (*iterator)[inactive_field].data() +
-                          (*iterator)[inactive_field].size(),
-                      inactive);
-      if (inactive <= cutoff) {
+      if (radio_tombstone_due((*iterator)[inactive_field], cutoff)) {
         iterator =
             decltype(iterator)(records.erase(std::next(iterator).base()));
         ++retired;
