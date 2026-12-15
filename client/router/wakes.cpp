@@ -80,6 +80,20 @@ std::string encode_state(const WakeState &state) {
       {{std::to_string(state.attempts), std::to_string(state.launch_failures),
         std::to_string(state.next_at), state.last_wake}});
 }
+
+bool machine_wake_due(const WakeState &state,
+                      std::int64_t now_seconds) noexcept {
+  return state.attempts < 6 && state.next_at <= now_seconds &&
+         state.last_wake.empty();
+}
+
+bool abandoned_pending(std::int64_t idle_milliseconds) noexcept {
+  return idle_milliseconds >= 300000;
+}
+
+bool current_outcome(const WakeState &state, std::string_view token) noexcept {
+  return !token.empty() && state.last_wake == token;
+}
 } // namespace wakes_detail
 
 namespace {
@@ -281,7 +295,7 @@ int Wakes::queue_machine_wake(valkeyContext &connection,
       throw IoError("lost connection finalizing exhausted wake budget");
     return 0;
   }
-  if (wake_state.next_at > now_seconds || !wake_state.last_wake.empty()) {
+  if (!wakes_detail::machine_wake_due(wake_state, now_seconds)) {
     command(connection, {"UNWATCH"});
     return 0;
   }
@@ -474,7 +488,7 @@ int Wakes::consume_machine_outcomes(valkeyContext &connection,
         const bool live = integer_is(state_replies[2], 1);
         wakes_detail::WakeState wake_state =
             wakes_detail::decode_state(reply_string(state_replies[1]));
-        if (wake_state.last_wake != *wake_token) {
+        if (!wakes_detail::current_outcome(wake_state, *wake_token)) {
           command(connection, {"UNWATCH"});
           acknowledge_and_delete(*runtime_, connection, stream, entry.id);
           ++processed;

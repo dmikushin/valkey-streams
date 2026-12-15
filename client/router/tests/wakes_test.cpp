@@ -20,6 +20,10 @@ struct WakeState {
 };
 WakeState decode_state(std::optional<std::string> encoded);
 std::string encode_state(const WakeState &state);
+bool machine_wake_due(const WakeState &state,
+                      std::int64_t now_seconds) noexcept;
+bool abandoned_pending(std::int64_t idle_milliseconds) noexcept;
+bool current_outcome(const WakeState &state, std::string_view token) noexcept;
 } // namespace wakes_detail
 namespace {
 
@@ -46,6 +50,28 @@ TEST(RouterWakes, WakeStateUsesOneLengthPrefixedStringRecord) {
   EXPECT_EQ(decoded.next_at, 12345);
   EXPECT_EQ(decoded.last_wake, "token");
   EXPECT_EQ(encoded, "1:6,1:2,5:12345,5:token,");
+}
+
+TEST(RouterWakes, InFlightTokenBlocksQueueUntilOutcomeOrAbandonment) {
+  wakes_detail::WakeState state{1, 0, 0, "current"};
+  EXPECT_FALSE(wakes_detail::machine_wake_due(state, 1000));
+  EXPECT_FALSE(wakes_detail::abandoned_pending(299999));
+  EXPECT_TRUE(wakes_detail::abandoned_pending(300000));
+  EXPECT_TRUE(wakes_detail::current_outcome(state, "current"));
+  EXPECT_FALSE(wakes_detail::current_outcome(state, "duplicate"));
+  state.last_wake.clear();
+  state.next_at = 1300;
+  EXPECT_FALSE(wakes_detail::machine_wake_due(state, 1299));
+  EXPECT_TRUE(wakes_detail::machine_wake_due(state, 1300));
+}
+
+TEST(RouterWakes, DuplicateOutcomeCannotMutateClearedStateTwice) {
+  wakes_detail::WakeState state{2, 1, 0, "token"};
+  ASSERT_TRUE(wakes_detail::current_outcome(state, "token"));
+  state.last_wake.clear();
+  EXPECT_FALSE(wakes_detail::current_outcome(state, "token"));
+  EXPECT_EQ(state.attempts, 2u);
+  EXPECT_EQ(state.launch_failures, 1u);
 }
 
 TEST(RouterWakes, MachineWakeIsQueuedOnlyAfterCommittedDelivery) {
