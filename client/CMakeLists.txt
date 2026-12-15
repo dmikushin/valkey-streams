@@ -104,12 +104,15 @@ find_package(GTest QUIET)
 if (GTest_FOUND)
     add_executable(router-unit-tests
         "${CMAKE_CURRENT_SOURCE_DIR}/router/tests/crypto_test.cpp"
-        "${CMAKE_CURRENT_SOURCE_DIR}/router/crypto.cpp")
+        "${CMAKE_CURRENT_SOURCE_DIR}/router/tests/routing_test.cpp"
+        $<TARGET_OBJECTS:router-cxx-skeleton>
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/serverassert.c")
     target_compile_features(router-unit-tests PRIVATE cxx_std_20)
     target_include_directories(router-unit-tests PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/router"
         "${VALKEY_THIRD_PARTY_DIR}/libvalkey/include")
-    target_link_libraries(router-unit-tests PRIVATE GTest::gtest_main monocypher)
+    target_link_libraries(router-unit-tests PRIVATE GTest::gtest_main monocypher
+        ${VALKEY_CLIENT_PROGRAM_LIBS} ${VALKEY_CLIENT_LDFLAGS})
     set_target_properties(router-unit-tests PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${VALKEY_BINARY_DIR}/bin")
 endif ()
 

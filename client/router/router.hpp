@@ -123,7 +123,6 @@ class Runtime {
   std::string node_id_;
   Connection lock_connection_;
   std::atomic_bool stopping_{false};
-  std::vector<std::jthread> threads_;
 };
 
 Config parse_config(int argc, char** argv);
