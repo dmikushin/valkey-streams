@@ -1,15 +1,10 @@
 #include "wakes.hpp"
 
+#include "stream.hpp"
+
 #include <valkey/valkey.h>
 
 #include <array>
-#include <chrono>
-#include <cstdio>
-#include <cstdlib>
-#include <cstring>
-#include <fstream>
-#include <stdexcept>
-#include <thread>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -34,7 +29,7 @@ Reply command(valkeyContext &connection,
                         values.data(), lengths.data())));
 }
 
-bool append_command(valkeyContext &connection,
+void append_command(valkeyContext &connection,
                     std::initializer_list<std::string_view> arguments) {
   std::vector<const char *> values;
   std::vector<std::size_t> lengths;
@@ -44,8 +39,9 @@ bool append_command(valkeyContext &connection,
     values.push_back(argument.data());
     lengths.push_back(argument.size());
   }
-  return valkeyAppendCommandArgv(&connection, static_cast<int>(values.size()),
-                                 values.data(), lengths.data()) == VALKEY_OK;
+  if (valkeyAppendCommandArgv(&connection, static_cast<int>(values.size()),
+                              values.data(), lengths.data()) != VALKEY_OK)
+    throw IoError("lost connection appending wake command");
 }
 
 Reply next_reply(valkeyContext &connection) {
@@ -108,22 +104,6 @@ Registration registration(const Reply &metadata, const Reply &keyed) {
   return result;
 }
 
-std::string random_hex() {
-  std::array<unsigned char, 16> bytes{};
-  std::ifstream random("/dev/urandom", std::ios::binary);
-  if (!random.read(reinterpret_cast<char *>(bytes.data()), bytes.size())) {
-    std::fputs("valkey-router: cannot read /dev/urandom\n", stderr);
-    std::abort();
-  }
-  constexpr char hex[] = "0123456789abcdef";
-  std::string result(32, '0');
-  for (std::size_t i = 0; i < bytes.size(); ++i) {
-    result[2 * i] = hex[bytes[i] >> 4];
-    result[2 * i + 1] = hex[bytes[i] & 0x0f];
-  }
-  return result;
-}
-
 void append_notice_reply(Runtime &runtime, valkeyContext &connection,
                          std::string_view owner, std::string_view request,
                          std::optional<std::string_view> code,
@@ -137,49 +117,6 @@ void append_notice_reply(Runtime &runtime, valkeyContext &connection,
     append_command(connection, {"XADD", control, "*", "kind", "wake_reply",
                                 "wake_req", request, "wake_status", "ok"});
   }
-}
-
-int finish_request(Runtime &runtime, valkeyContext &connection,
-                   std::string_view stream, const Entry &entry,
-                   std::size_t queued, std::string_view what) {
-  append_command(connection, {"XACK", stream, "router", entry.id});
-  append_command(connection, {"XDEL", stream, entry.id});
-  append_command(connection, {"EXEC"});
-  queued += 2;
-  bool aborted = false;
-  bool failed = false;
-  for (std::size_t index = 0; index < queued + 2; ++index) {
-    auto reply = next_reply(connection);
-    const auto *raw = reply.get();
-    if (!raw)
-      throw IoError(std::string("lost connection finishing ") +
-                    std::string(what));
-    if (index > 0 && index <= queued && raw->type == VALKEY_REPLY_ERROR) {
-      runtime.log(std::string(what) + " " + entry.id + ": command " +
-                  std::to_string(index - 1) + " not queued: " + raw->str);
-    }
-    if (index == queued + 1) {
-      aborted = raw->type == VALKEY_REPLY_NIL;
-      failed = raw->type == VALKEY_REPLY_ERROR;
-      if (failed)
-        runtime.log(std::string(what) + " " + entry.id +
-                    " failed: " + raw->str);
-      if (raw->type == VALKEY_REPLY_ARRAY) {
-        for (std::size_t command_index = 0; command_index < raw->elements;
-             ++command_index) {
-          const auto *result = raw->element[command_index];
-          if (result->type == VALKEY_REPLY_ERROR) {
-            runtime.log(std::string(what) + " " + entry.id + ": command " +
-                        std::to_string(command_index) +
-                        " failed: " + result->str);
-          }
-        }
-      }
-    }
-  }
-  if (failed)
-    std::this_thread::sleep_for(std::chrono::seconds(1));
-  return aborted || failed ? 0 : 1;
 }
 
 } // namespace
@@ -258,7 +195,7 @@ std::size_t Wakes::append(valkeyContext &connection, const WakeTarget &target,
   if (target.kind != WakeKind::notice)
     return 0;
 
-  const auto id = random_hex();
+  const auto id = random_hex(16);
   const auto id_key = runtime_->key("wake-id:", id);
   const auto control = runtime_->key("ctl:", target.target);
   const auto notice = target.target + "\n" + target.agent;
