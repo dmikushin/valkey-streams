@@ -100,6 +100,19 @@ target_compile_features(router-cxx-skeleton PRIVATE cxx_std_20)
 target_compile_options(router-cxx-skeleton PRIVATE -Wall -Wextra -Wpedantic)
 target_include_directories(router-cxx-skeleton PRIVATE "${VALKEY_THIRD_PARTY_DIR}/libvalkey/include")
 
+find_package(GTest QUIET)
+if (GTest_FOUND)
+    add_executable(router-unit-tests
+        "${CMAKE_CURRENT_SOURCE_DIR}/router/tests/crypto_test.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/router/crypto.cpp")
+    target_compile_features(router-unit-tests PRIVATE cxx_std_20)
+    target_include_directories(router-unit-tests PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/router"
+        "${VALKEY_THIRD_PARTY_DIR}/libvalkey/include")
+    target_link_libraries(router-unit-tests PRIVATE GTest::gtest_main monocypher)
+    set_target_properties(router-unit-tests PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${VALKEY_BINARY_DIR}/bin")
+endif ()
+
 add_executable(valkey-router "${CMAKE_CURRENT_SOURCE_DIR}/router/valkey-router.c"
                              "${CMAKE_CURRENT_SOURCE_DIR}/src/serverassert.c")
 target_include_directories(valkey-router PRIVATE "${VALKEY_THIRD_PARTY_DIR}/libvalkey/include")
