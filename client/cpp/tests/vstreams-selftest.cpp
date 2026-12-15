@@ -68,8 +68,10 @@ int main(int argc, char **argv) {
         // seeded with sha256("test-agent-key:" + name).
         {
             std::ifstream in(vectors);
+            if (!in) throw std::runtime_error("cannot open contract vectors: " + vectors);
             const std::string json((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
             const std::size_t at = json.find("\"reserve_vector\"");
+            if (at == std::string::npos) throw std::runtime_error("contract vectors have no reserve_vector: " + vectors);
             auto field = [&](const std::string &name) {
                 const std::string k = "\"" + name + "\": \"";
                 std::size_t p = json.find(k, at);

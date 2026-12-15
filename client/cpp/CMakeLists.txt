@@ -44,7 +44,11 @@ if (BUILD_SANITIZER)
     target_compile_options(vstreams PRIVATE ${VALKEY_SANITIZER_CFLAGS})
 endif ()
 
-# Edge cases of the interface (run by server/tests/integration/cpp-examples.tcl)
+# Edge cases of the interface (run by server/tests/integration/cpp-examples.tcl).
+# Keep the shared gateway contract beside the test binary so an out-of-tree or
+# relocated test run does not depend on the source tree's relative layout.
+configure_file("${CMAKE_CURRENT_SOURCE_DIR}/../../design-docs/contracts/agent-mail-v2.json"
+               "${VALKEY_BINARY_DIR}/bin/agent-mail-v2.json" COPYONLY)
 add_executable(vstreams-selftest "${CMAKE_CURRENT_SOURCE_DIR}/tests/vstreams-selftest.cpp")
 target_compile_options(vstreams-selftest PRIVATE -Wall -Wextra -Wpedantic)
 target_link_libraries(vstreams-selftest PRIVATE ${VSTREAMS_LIBS} monocypher ${VALKEY_CLIENT_LDFLAGS})
