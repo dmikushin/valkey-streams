@@ -106,7 +106,8 @@ if (GTest_FOUND)
         "${CMAKE_CURRENT_SOURCE_DIR}/router/radio_control.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/router/router.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/router/stream.cpp"
-        "${CMAKE_CURRENT_SOURCE_DIR}/router/sweep.cpp")
+        "${CMAKE_CURRENT_SOURCE_DIR}/router/sweep.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/serverassert.c")
     target_compile_features(radio-control-tests PRIVATE cxx_std_20)
     target_compile_options(radio-control-tests PRIVATE -ffunction-sections -fdata-sections)
     target_link_options(radio-control-tests PRIVATE -Wl,--gc-sections)
@@ -150,6 +151,12 @@ if (GTest_FOUND)
         "${VALKEY_THIRD_PARTY_DIR}/libvalkey/include")
     target_link_libraries(router-stream-tests PRIVATE GTest::gtest_main)
     set_target_properties(router-stream-tests PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${VALKEY_BINARY_DIR}/bin")
+    if (BUILD_SANITIZER)
+        foreach (t router-unit-tests router-leases-tests radio-control-tests router-stream-tests)
+            target_compile_options(${t} PRIVATE ${VALKEY_SANITIZER_CFLAGS})
+            target_link_options(${t} PRIVATE ${VALKEY_SANITIZER_LDFLAGS})
+        endforeach ()
+    endif ()
 endif ()
 
 add_executable(valkey-router
