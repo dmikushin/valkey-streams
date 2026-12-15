@@ -24,6 +24,8 @@ bool machine_wake_due(const WakeState &state,
                       std::int64_t now_seconds) noexcept;
 bool abandoned_pending(std::int64_t idle_milliseconds) noexcept;
 bool current_outcome(const WakeState &state, std::string_view token) noexcept;
+std::string wake_state_key(Runtime &runtime, std::string_view reason_message,
+                           std::string_view recipient);
 } // namespace wakes_detail
 namespace {
 
@@ -50,6 +52,20 @@ TEST(RouterWakes, WakeStateUsesOneLengthPrefixedStringRecord) {
   EXPECT_EQ(decoded.next_at, 12345);
   EXPECT_EQ(decoded.last_wake, "token");
   EXPECT_EQ(encoded, "1:6,1:2,5:12345,5:token,");
+}
+
+TEST(RouterWakes, SameMessageHasIndependentRecipientWakeState) {
+  Config config;
+  config.prefix = "p:";
+  Runtime runtime(std::move(config));
+  const std::string first =
+      wakes_detail::wake_state_key(runtime, "same-mid", "a");
+  const std::string second =
+      wakes_detail::wake_state_key(runtime, "same-mid", "b");
+  EXPECT_EQ(first, "p:wake-state:same-mid:a");
+  EXPECT_EQ(second, "p:wake-state:same-mid:b");
+  EXPECT_NE(first, second);
+  EXPECT_EQ(first, wakes_detail::wake_state_key(runtime, "same-mid", "a"));
 }
 
 TEST(RouterWakes, InFlightTokenBlocksQueueUntilOutcomeOrAbandonment) {

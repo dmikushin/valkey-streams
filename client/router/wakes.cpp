@@ -94,6 +94,12 @@ bool abandoned_pending(std::int64_t idle_milliseconds) noexcept {
 bool current_outcome(const WakeState &state, std::string_view token) noexcept {
   return !token.empty() && state.last_wake == token;
 }
+
+std::string wake_state_key(Runtime &runtime, std::string_view reason_message,
+                           std::string_view recipient) {
+  return runtime.key("wake-state:", std::string(reason_message) + ":" +
+                                        std::string(recipient));
+}
 } // namespace wakes_detail
 
 namespace {
@@ -268,8 +274,8 @@ int Wakes::queue_machine_wake(valkeyContext &connection,
                               std::int64_t now_seconds) {
   if (target.kind != WakeKind::machine)
     return 0;
-  const std::string state = runtime_->key(
-      "wake-state:", std::string(reason_message) + ":" + std::string(recipient));
+  const std::string state =
+      wakes_detail::wake_state_key(*runtime_, reason_message, recipient);
   const std::string lease = runtime_->key("lease:", recipient);
   append_command(connection, {"WATCH", state, lease});
   append_command(connection, {"GET", state});
@@ -314,10 +320,12 @@ int Wakes::queue_machine_wake(valkeyContext &connection,
                   std::to_string(attempt), "wake_token", token});
   append_command(connection, {"EXEC"});
   std::array<Reply, 4> commit;
-  for (Reply &reply : commit) {
-    reply = next_reply(connection);
-    if (!reply.get())
-      throw IoError("lost connection queuing machine wake");
+  for (std::size_t reply_index = 0; reply_index < commit.size();
+       ++reply_index) {
+    commit[reply_index] = next_reply(connection);
+    if (!commit[reply_index].get())
+      throw IoError("lost connection queuing machine wake reply " +
+                    std::to_string(reply_index));
   }
   const valkeyReply *execution = commit.back().get();
   if (execution->type == VALKEY_REPLY_NIL)
@@ -391,7 +399,8 @@ int Wakes::consume_machine_outcomes(valkeyContext &connection,
           if (finalized < 0)
             throw IoError("lost connection finalizing abandoned wake budget");
         } else {
-          const std::string state = runtime_->key("wake-state:", std::string(*reason_mid) + ":" + std::string(*recipient));
+          const std::string state =
+              wakes_detail::wake_state_key(*runtime_, *reason_mid, *recipient);
           wakes_detail::WakeState wake_state = wakes_detail::decode_state(
               reply_string(command(connection, {"GET", state})));
           wake_state.next_at =
@@ -475,7 +484,8 @@ int Wakes::consume_machine_outcomes(valkeyContext &connection,
           ++processed;
           continue;
         }
-        const std::string state = runtime_->key("wake-state:", std::string(*reason_mid) + ":" + std::string(*recipient));
+        const std::string state =
+            wakes_detail::wake_state_key(*runtime_, *reason_mid, *recipient);
         const std::string lease = runtime_->key("lease:", *recipient);
         append_command(connection, {"WATCH", state, lease});
         append_command(connection, {"GET", state});

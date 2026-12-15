@@ -636,15 +636,24 @@ int AgentRequests::post(valkeyContext &connection, std::string_view stream,
   const std::array<std::string, 8> pairs{
       "post_status", "ok", "post_stream", target,
       "post_id",     id,   "post_live",   leased ? "1" : "0"};
-  append_post_reply(*runtime_, connection, owner, *request, pairs);
+  const bool machine_wake = wake.kind == WakeKind::machine;
+  if (!machine_wake) {
+    append_post_reply(*runtime_, connection, owner, *request, pairs);
+    ++queued;
+  }
   const int result =
-      finish_request(*runtime_, connection, stream, entry, queued + 1, "post");
-  if (wakes_detail::queue_after_delivery(wake.kind, result))
+      finish_request(*runtime_, connection, stream, entry, queued, "post");
+  if (wakes_detail::queue_after_delivery(wake.kind, result)) {
     Wakes(*runtime_).queue_machine_wake(
         connection, wake, *recipient, *mid,
         std::chrono::duration_cast<std::chrono::seconds>(
             std::chrono::system_clock::now().time_since_epoch())
             .count());
+    append(connection, Arguments{"MULTI"});
+    append_post_reply(*runtime_, connection, owner, *request, pairs);
+    return finish_request(*runtime_, connection, stream, entry, 1,
+                          "post reply after wake");
+  }
   return result;
 }
 
