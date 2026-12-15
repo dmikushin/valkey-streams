@@ -7,19 +7,22 @@ All keys below are prefixed by Config::prefix. Unix times are decimal seconds.
 Final state and sender status
 -----------------------------
 
-Every accepted source message has a persistent hash `message-state:<msg_id>`:
+Every accepted source message has a persistent STRING `message-state:<msg_id>`.
+The server deliberately has no hash data type; HSET/HGET/HMGET are invalid wire.
+The string is the router's length-prefixed `Records` encoding with one record
+and exactly nine fields in this fixed order:
 
-    sender <address>
-    recipient <address>
-    mailbox_id <stream id, or empty while routed>
-    outcome pending|acked|expired|undeliverable
-    reason <empty>|retention_expired|orphan_registration|session_busy|invalid_target|launch_failed
-    final_at <empty or Unix seconds>
-    accepted_at <acceptance time as decimal Unix seconds>
+    sender, recipient, mailbox_id, outcome, reason, final_at, accepted_at,
+    source_msg_id, source_sender
 
-The hash expires 30 days after a final transition. While pending it expires no
-sooner than 7 days after acceptance. A final transition is idempotent: once not
-pending, it cannot change and cannot make another receipt.
+`mailbox_id` is empty while routed; `outcome` is
+pending|acked|expired|undeliverable; `reason` is empty or
+retention_expired|orphan_registration|session_busy|invalid_target|launch_failed;
+times are empty or decimal Unix seconds. The two source fields are empty for an
+ordinary message and carry radio provenance for a copy. Pending state is written
+with `SET key value EX 604800`; final state with `SET key value EX 2592000`.
+A final transition is idempotent: once not pending, it cannot change and cannot
+make another receipt.
 
 A leased sender asks on `req:<sender>` with fields:
 
@@ -46,7 +49,7 @@ Receipts and finalisation helper
 It WATCHes `message-state:<msg_id>` and the recipient lease, returns -1 on I/O,
 0 if absent/already final, 1 on commit. If recipient is live at commit time it
 leaves a pending source pending: live delivery wins over every wake failure.
-Otherwise it atomically changes the hash and appends exactly one ordinary
+Otherwise it atomically changes the state string and appends exactly one ordinary
 mailbox entry to `mbox:<sender>` (group `agent`), with:
 
     kind system_receipt
@@ -65,7 +68,7 @@ mailbox entry to `mbox:<sender>` (group `agent`), with:
 Normal mailbox sequence/size quota and ACK/XDEL paths apply. Receipts are
 returned separately by the client, never radio-copied, never wake anyone, and
 expiry/failure of a receipt creates no receipt. `acked` writes state but creates
-no receipt. Radio copies have their own state hash and use the same helper;
+no receipt. Radio copies have their own state string and use the same helper;
 finalising a copy receipts the original sender. A radio copy state also carries
 `source_msg_id` and `source_sender`: the receipt entry id remains
 `receipt:<copy msg id>` for per-copy deduplication, while its destination is
@@ -93,10 +96,15 @@ and XACKs atomically. Outcome entry fields are:
     at <Unix seconds>
 
 `wakes.cpp` adds `int consume_machine_outcomes(valkeyContext&, now_seconds)`;
-the sweeper calls it before issuing wakes. Persistent per-source state is the
-hash `wake-state:<reason_mid>` with `attempts`, `launch_failures`, `next_at` and
-`last_wake`; `last_wake` is the stable `wake_token`, not the stream ID. TTL is
-7 days and every mutation refreshes it. A delivered wake
+the sweeper calls it before issuing wakes. Persistent per-source state is a
+STRING `wake-state:<reason_mid>`, encoded as one length-prefixed `Records`
+record with exactly four fields in this order:
+
+    attempts, launch_failures, next_at, last_wake
+
+The first three are decimal integers and `last_wake` is the stable `wake_token`,
+not the stream ID. Every mutation uses `SET key value EX 604800`; hash commands
+are invalid. A delivered wake
 with no outcome is charged when it is no longer pending for group `waker`.
 `session_busy` schedules attempt N+1 after 300,600,1200,2400,3600 seconds.
 `launch_failed` schedules after 300 seconds and finalises after the third such
