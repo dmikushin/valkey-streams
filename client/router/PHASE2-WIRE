@@ -15,6 +15,7 @@ Every accepted source message has a persistent hash `message-state:<msg_id>`:
     outcome pending|acked|expired|undeliverable
     reason <empty>|retention_expired|orphan_registration|session_busy|invalid_target|launch_failed
     final_at <empty or Unix seconds>
+    accepted_at <acceptance time as decimal Unix seconds>
 
 The hash expires 30 days after a final transition. While pending it expires no
 sooner than 7 days after acceptance. A final transition is idempotent: once not

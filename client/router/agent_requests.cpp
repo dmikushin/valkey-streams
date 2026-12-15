@@ -45,6 +45,10 @@ bool message_status_owned_by(std::optional<std::string_view> sender,
   return sender && *sender == owner;
 }
 
+std::string message_state_accepted_at(std::int64_t accepted_at) {
+  return std::to_string(accepted_at);
+}
+
 namespace {
 
 using Arguments = std::vector<std::string>;
@@ -365,13 +369,13 @@ std::size_t append_message_state(Runtime &runtime, valkeyContext &connection,
                                  std::string_view recipient,
                                  std::string_view mailbox_id,
                                  std::int64_t accepted_at) {
-  (void)accepted_at;
   const std::string state = runtime.key("message-state:", msg_id);
   append_checked(connection,
                  Arguments{"HSET", state, "sender", std::string(sender),
                            "recipient", std::string(recipient), "mailbox_id",
                            std::string(mailbox_id), "outcome", "pending",
-                           "reason", "", "final_at", ""});
+                           "reason", "", "final_at", "", "accepted_at",
+                           message_state_accepted_at(accepted_at)});
   append_checked(connection, Arguments{"EXPIRE", state, "604800"});
   return 2;
 }
