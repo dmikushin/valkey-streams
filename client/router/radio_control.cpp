@@ -198,6 +198,7 @@ void queue_copy(Runtime &runtime, valkeyContext &connection,
       {"mid", "radio:" + std::string(subscription) + ":" + source_mid, "to",
        std::string(subscriber), "radio_sub", std::string(subscription),
        "radio_src", source_mid, "radio_to", std::string(target),
+       "radio_source_sender", text_field(source, "from").value_or(""),
        "radio_expires", std::to_string(expires)});
   append(connection, arguments);
 }
@@ -613,14 +614,11 @@ std::size_t RadioControl::append_copy(valkeyContext &connection,
   const auto sender = text_field(source, "from");
   if (!source_mid || !sender)
     return 0;
-  const std::string copy_mid =
-      "radio:" + subscription[kSubId] + ":" + *source_mid;
+  (void)now_seconds;
   queue_copy(*runtime_, connection, source, source_id, subscription[kSubId],
              subscription[kSubSubscriber],
              text_field(source, "to").value_or(""));
-  return 1 + append_message_state(*runtime_, connection, copy_mid, *sender,
-                                  subscription[kSubSubscriber], "", now_seconds,
-                                  *source_mid, *sender);
+  return 1;
 }
 
 std::optional<std::string>
