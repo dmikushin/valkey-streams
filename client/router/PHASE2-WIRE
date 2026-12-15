@@ -1,0 +1,110 @@
+Agent-mail outcome wire (Phase 2)
+=================================
+
+This file fixes the Valkey representation used by the C++ router and client.
+All keys below are prefixed by Config::prefix. Unix times are decimal seconds.
+
+Final state and sender status
+-----------------------------
+
+Every accepted source message has a persistent hash `message-state:<msg_id>`:
+
+    sender <address>
+    recipient <address>
+    mailbox_id <stream id, or empty while routed>
+    outcome pending|acked|expired|undeliverable
+    reason <empty>|retention_expired|orphan_registration|session_busy|invalid_target|launch_failed
+    final_at <empty or Unix seconds>
+
+The hash expires 30 days after a final transition. While pending it expires no
+sooner than 7 days after acceptance. A final transition is idempotent: once not
+pending, it cannot change and cannot make another receipt.
+
+A leased sender asks on `req:<sender>` with fields:
+
+    kind message_status
+    status_req <random correlation id>
+    msg_id <original id>
+
+The answer on `ctl:<sender>` echoes `status_req`. Success fields are
+`message_status=ok`, `outcome`, and `reason` (empty for pending/acked). Unknown
+and another sender's ids are indistinguishable:
+`message_status=refused`, `message_code=403`,
+`message_reason="message status is unknown or belongs to another sender"`.
+Malformed requests use the same refused shape with code 400.
+
+Receipts and finalisation helper
+--------------------------------
+
+`sweep.cpp` owns:
+
+    int finalize_message(Runtime&, valkeyContext&, std::string_view msg_id,
+                         std::string_view outcome, std::string_view reason,
+                         std::int64_t now_seconds);
+
+It WATCHes `message-state:<msg_id>` and the recipient lease, returns -1 on I/O,
+0 if absent/already final, 1 on commit. If recipient is live at commit time it
+leaves a pending source pending: live delivery wins over every wake failure.
+Otherwise it atomically changes the hash and appends exactly one ordinary
+mailbox entry to `mbox:<sender>` (group `agent`), with:
+
+    kind system_receipt
+    mid receipt:<original msg_id>
+    from system
+    from_machine gateway
+    from_session_id <empty>
+    from_pid 0
+    from_incarnation <empty>
+    from_name agent_mail
+    to <sender>
+    payload {"kind":"system_receipt","msg_id":"<original>","outcome":"<outcome>","reason":"<reason>"}
+    summary <empty>
+    sent_at <empty>
+
+Normal mailbox sequence/size quota and ACK/XDEL paths apply. Receipts are
+returned separately by the client, never radio-copied, never wake anyone, and
+expiry/failure of a receipt creates no receipt. `acked` writes state but creates
+no receipt. Radio copies have their own state hash and use the same helper;
+finalising a copy receipts the original sender.
+
+Machine wakes
+-------------
+
+Agent wake notices (`kind=wake_ack` on req/ctl) are separate and retain their
+started|failed vocabulary and 60-second hold.
+
+Machine wakes use `wake:<machine>` group `waker`. Each entry carries the
+existing `addr`, `for`, `reason_mid`, plus `attempt` (1..6). Waker ACK writes to
+`wake-outcome:<machine>` and XACKs atomically. Outcome entry fields are:
+
+    wake <wake stream id>
+    addr <root address>
+    for <recipient>
+    reason_mid <source msg id>
+    attempt <1..6>
+    outcome started|session_busy|invalid_target|launch_failed
+    detail <opaque, at most 4096 bytes>
+    at <Unix seconds>
+
+`wakes.cpp` adds `int consume_machine_outcomes(valkeyContext&, now_seconds)`;
+the sweeper calls it before issuing wakes. Persistent per-source state is the
+hash `wake-state:<reason_mid>` with `attempts`, `launch_failures`, `next_at` and
+`last_wake`; TTL is 7 days and every mutation refreshes it. A delivered wake
+with no outcome is charged when it is no longer pending for group `waker`.
+`session_busy` schedules attempt N+1 after 300,600,1200,2400,3600 seconds.
+`launch_failed` schedules after 300 seconds and finalises after the third such
+outcome. `invalid_target` finalises immediately. No source gets more than six
+machine wake entries; exhaustion finalises as undeliverable/session_busy unless
+its recipient is live. `started` does not finalise; live delivery remains
+pending until ACK. Outcome processing and wake issue WATCH recipient lease and
+call `finalize_message`, so a concurrently live recipient wins.
+
+Registration archive
+--------------------
+
+`agent-meta:<address>` remains the registration record. `agent-seen:<address>`
+is a Unix-seconds string written whenever registration/lease metadata is
+created or renewed. Archive may delete `agent-meta:`, `agent-key:`,
+`agent-seen:` and stale wake state only when there is no lease, mailbox,
+pending message state, reservation, or child registration whose commissioner
+is that address. Thus a keyless parent with a child is not archived.
