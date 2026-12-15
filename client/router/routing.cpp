@@ -7,7 +7,6 @@
 #include <valkey/valkey.h>
 
 #include <array>
-#include <charconv>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -26,9 +25,35 @@ extern "C" std::uint64_t siphash(const std::uint8_t *input, std::size_t length,
                                  const std::uint8_t *key);
 
 namespace vstreams::router {
+namespace routing_detail {
+
+int atoi_compatible(std::string_view text) noexcept {
+  const std::size_t nul = text.find('\0');
+  const std::string terminated(text.substr(0, nul));
+  return std::atoi(terminated.c_str());
+}
+
+std::string_view c_string_view(std::string_view text) noexcept {
+  return text.substr(0, text.find('\0'));
+}
+
+std::chrono::milliseconds
+next_link_backoff(std::chrono::milliseconds current) noexcept {
+  return current < std::chrono::milliseconds(5000) ? current * 2 : current;
+}
+
+void require_append_success(int result) {
+  if (result != VALKEY_OK)
+    throw IoError("lost connection appending router command");
+}
+
+} // namespace routing_detail
+
 namespace {
 
 using Arguments = std::vector<std::string>;
+using routing_detail::atoi_compatible;
+using routing_detail::c_string_view;
 
 constexpr std::array<std::uint8_t, 16> kForwardKey1 = {
     'v', 'a', 'l', 'k', 'e', 'y', '-', 's',
@@ -46,8 +71,11 @@ bool append(valkeyContext &connection, const Arguments &arguments) {
     values.push_back(argument.data());
     lengths.push_back(argument.size());
   }
-  return valkeyAppendCommandArgv(&connection, static_cast<int>(values.size()),
-                                 values.data(), lengths.data()) == VALKEY_OK;
+  const int result =
+      valkeyAppendCommandArgv(&connection, static_cast<int>(values.size()),
+                              values.data(), lengths.data());
+  routing_detail::require_append_success(result);
+  return true;
 }
 
 Reply command(valkeyContext &connection, const Arguments &arguments) {
@@ -125,13 +153,6 @@ std::string forward_key(const Runtime &runtime, const Entry &entry) {
   return result;
 }
 
-bool parse_integer(std::string_view text, int &value) {
-  const char *begin = text.data();
-  const char *end = begin + text.size();
-  const auto conversion = std::from_chars(begin, end, value);
-  return conversion.ec == std::errc() && conversion.ptr == end;
-}
-
 enum class MessageKind {
   text,
   control,
@@ -148,7 +169,8 @@ enum class MessageKind {
 };
 
 MessageKind message_kind(const Entry &entry) {
-  const std::string_view kind = entry.get("kind").value_or("text");
+  const std::string_view kind =
+      c_string_view(entry.get("kind").value_or("text"));
   if (kind == "text")
     return MessageKind::text;
   if (kind == "bounce")
@@ -391,9 +413,7 @@ int route_entry(Runtime &runtime, valkeyContext &connection,
   else if (path && path_contains(*path, runtime.config().id))
     reason = "loop";
   else {
-    int hop_count = 0;
-    if (hops)
-      parse_integer(*hops, hop_count);
+    const int hop_count = hops ? atoi_compatible(*hops) : 0;
     if (hops && hop_count > runtime.config().max_hops)
       reason = "hops";
     else {
@@ -559,12 +579,11 @@ int route_entry(Runtime &runtime, valkeyContext &connection,
       write = build_xadd(target, entry);
     }
   } else {
-    new_path = path && !path->empty()
-                   ? std::string(*path) + "," + runtime.config().id
-                   : runtime.config().id;
-    int hop_count = 0;
-    if (hops)
-      parse_integer(*hops, hop_count);
+    const std::string_view c_path =
+        path ? c_string_view(*path) : std::string_view{};
+    new_path = !c_path.empty() ? std::string(c_path) + "," + runtime.config().id
+                               : runtime.config().id;
+    const int hop_count = hops ? atoi_compatible(*hops) : 0;
     hop_text = std::to_string(hop_count + 1);
     std::vector<Field> extra{{"path", new_path}, {"hops", hop_text}};
     if (decision.decided)
@@ -713,6 +732,8 @@ Route classify(const Config &config, std::string_view address) {
 }
 
 bool path_contains(std::string_view path, std::string_view node) noexcept {
+  path = c_string_view(path);
+  node = c_string_view(node);
   while (!path.empty()) {
     const std::size_t comma = path.find(',');
     const std::string_view component = path.substr(0, comma);
@@ -797,7 +818,7 @@ void LinkWorker::operator()() {
       if (result == 0) {
         from_id = "0";
         std::this_thread::sleep_for(backoff);
-        backoff = std::min(backoff * 2, std::chrono::milliseconds(5000));
+        backoff = routing_detail::next_link_backoff(backoff);
         break;
       }
       backoff = std::chrono::milliseconds(100);
