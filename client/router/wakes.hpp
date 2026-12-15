@@ -10,6 +10,11 @@ namespace vstreams::router {
 
 enum class WakeKind { none, machine, notice };
 
+namespace wakes_detail {
+bool append_inside_delivery(WakeKind kind) noexcept;
+bool queue_after_delivery(WakeKind kind, int delivery_result) noexcept;
+} // namespace wakes_detail
+
 struct WakeTarget {
   WakeKind kind = WakeKind::none;
   std::string stream;

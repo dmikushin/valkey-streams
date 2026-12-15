@@ -10,6 +10,16 @@ bool valid_machine_outcome(std::string_view outcome) noexcept;
 std::int64_t busy_delay_seconds(std::size_t attempt) noexcept;
 bool should_finalize_launch_failed(std::size_t failures) noexcept;
 bool budget_exhausted(std::size_t attempts) noexcept;
+bool append_inside_delivery(WakeKind kind) noexcept;
+bool queue_after_delivery(WakeKind kind, int delivery_result) noexcept;
+struct WakeState {
+  std::size_t attempts;
+  std::size_t launch_failures;
+  std::int64_t next_at;
+  std::string last_wake;
+};
+WakeState decode_state(std::optional<std::string> encoded);
+std::string encode_state(const WakeState &state);
 } // namespace wakes_detail
 namespace {
 
@@ -25,6 +35,25 @@ TEST(RouterWakes, MachineOutcomeVocabularyMatchesGateway) {
   EXPECT_TRUE(wakes_detail::valid_machine_outcome("launch_failed"));
   EXPECT_FALSE(wakes_detail::valid_machine_outcome("failed"));
   EXPECT_FALSE(wakes_detail::valid_machine_outcome(""));
+}
+
+TEST(RouterWakes, WakeStateUsesOneLengthPrefixedStringRecord) {
+  const wakes_detail::WakeState state{6, 2, 12345, "token"};
+  const std::string encoded = wakes_detail::encode_state(state);
+  const auto decoded = wakes_detail::decode_state(encoded);
+  EXPECT_EQ(decoded.attempts, 6u);
+  EXPECT_EQ(decoded.launch_failures, 2u);
+  EXPECT_EQ(decoded.next_at, 12345);
+  EXPECT_EQ(decoded.last_wake, "token");
+  EXPECT_EQ(encoded, "1:6,1:2,5:12345,5:token,");
+}
+
+TEST(RouterWakes, MachineWakeIsQueuedOnlyAfterCommittedDelivery) {
+  EXPECT_TRUE(wakes_detail::append_inside_delivery(WakeKind::notice));
+  EXPECT_FALSE(wakes_detail::append_inside_delivery(WakeKind::machine));
+  EXPECT_TRUE(wakes_detail::queue_after_delivery(WakeKind::machine, 1));
+  EXPECT_FALSE(wakes_detail::queue_after_delivery(WakeKind::machine, 0));
+  EXPECT_FALSE(wakes_detail::queue_after_delivery(WakeKind::notice, 1));
 }
 
 TEST(RouterWakes, BusyBackoffAndBudgetsAreBounded) {

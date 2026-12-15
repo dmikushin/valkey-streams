@@ -618,7 +618,9 @@ int route_entry(Runtime &runtime, valkeyContext &connection,
     return -1;
   std::size_t queued = 1;
   const std::size_t wake_count =
-      Wakes(runtime).append(connection, wake, recipient, mid);
+      wakes_detail::append_inside_delivery(wake.kind)
+          ? Wakes(runtime).append(connection, wake, recipient, mid)
+          : 0;
   queued += wake_count;
   if (reason.empty() && mirror) {
     if (!append(connection, Arguments{"SET", radio_mine, *mirror}))
@@ -710,6 +712,9 @@ int route_entry(Runtime &runtime, valkeyContext &connection,
   if (!reason.empty() && !aborted && !failed)
     runtime.log("dead-lettered " + entry.id + " (mid " +
                 std::string(mid.value_or("-")) + "): " + reason);
+  if (wakes_detail::queue_after_delivery(wake.kind, aborted || failed ? 0 : 1))
+    Wakes(runtime).queue_machine_wake(connection, wake, recipient, *mid,
+                                      now_milliseconds() / 1000);
   return aborted || failed ? 0 : 1;
 }
 

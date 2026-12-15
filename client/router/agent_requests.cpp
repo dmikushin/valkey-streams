@@ -597,15 +597,22 @@ int AgentRequests::post(valkeyContext &connection, std::string_view stream,
       std::chrono::duration_cast<std::chrono::seconds>(
           std::chrono::system_clock::now().time_since_epoch())
           .count()));
-  if (wake.kind != WakeKind::none)
+  if (wakes_detail::append_inside_delivery(wake.kind))
     queued += static_cast<int>(
         Wakes(*runtime_).append(connection, wake, *recipient, *mid));
   const std::array<std::string, 8> pairs{
       "post_status", "ok", "post_stream", target,
       "post_id",     id,   "post_live",   leased ? "1" : "0"};
   append_post_reply(*runtime_, connection, owner, *request, pairs);
-  return finish_request(*runtime_, connection, stream, entry, queued + 1,
-                        "post");
+  const int result =
+      finish_request(*runtime_, connection, stream, entry, queued + 1, "post");
+  if (wakes_detail::queue_after_delivery(wake.kind, result))
+    Wakes(*runtime_).queue_machine_wake(
+        connection, wake, *recipient, *mid,
+        std::chrono::duration_cast<std::chrono::seconds>(
+            std::chrono::system_clock::now().time_since_epoch())
+            .count());
+  return result;
 }
 
 int AgentRequests::radio(valkeyContext &connection, std::string_view stream,

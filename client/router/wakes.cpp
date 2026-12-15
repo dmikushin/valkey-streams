@@ -41,6 +41,45 @@ bool should_finalize_launch_failed(std::size_t failures) noexcept {
 }
 
 bool budget_exhausted(std::size_t attempts) noexcept { return attempts >= 6; }
+
+bool append_inside_delivery(WakeKind kind) noexcept {
+  return kind == WakeKind::notice;
+}
+
+bool queue_after_delivery(WakeKind kind, int delivery_result) noexcept {
+  return kind == WakeKind::machine && delivery_result == 1;
+}
+
+struct WakeState {
+  std::size_t attempts;
+  std::size_t launch_failures;
+  std::int64_t next_at;
+  std::string last_wake;
+};
+
+WakeState decode_state(std::optional<std::string> encoded) {
+  WakeState state{0, 0, 0, {}};
+  if (!encoded)
+    return state;
+  const auto records = decode_records(*encoded, 4);
+  if (!records || records->size() != 1)
+    throw IoError("invalid wake-state record");
+  try {
+    state.attempts = std::stoull((*records)[0][0]);
+    state.launch_failures = std::stoull((*records)[0][1]);
+    state.next_at = std::stoll((*records)[0][2]);
+    state.last_wake = (*records)[0][3];
+  } catch (const std::exception &) {
+    throw IoError("invalid wake-state numbers");
+  }
+  return state;
+}
+
+std::string encode_state(const WakeState &state) {
+  return encode_records(
+      {{std::to_string(state.attempts), std::to_string(state.launch_failures),
+        std::to_string(state.next_at), state.last_wake}});
+}
 } // namespace wakes_detail
 
 namespace {
@@ -218,7 +257,7 @@ int Wakes::queue_machine_wake(valkeyContext &connection,
   const std::string state = runtime_->key("wake-state:", reason_message);
   const std::string lease = runtime_->key("lease:", recipient);
   append_command(connection, {"WATCH", state, lease});
-  append_command(connection, {"HMGET", state, "attempts", "next_at"});
+  append_command(connection, {"GET", state});
   append_command(connection, {"EXISTS", lease});
   std::array<Reply, 3> replies;
   for (Reply &reply : replies) {
@@ -230,33 +269,28 @@ int Wakes::queue_machine_wake(valkeyContext &connection,
     command(connection, {"UNWATCH"});
     return 0;
   }
-  const valkeyReply *state_reply = replies[1].get();
-  std::size_t attempts = 0;
-  std::int64_t next_at = 0;
-  if (state_reply->type == VALKEY_REPLY_ARRAY && state_reply->elements == 2) {
-    if (state_reply->element[0]->type == VALKEY_REPLY_STRING)
-      attempts = std::stoull(std::string(state_reply->element[0]->str,
-                                         state_reply->element[0]->len));
-    if (state_reply->element[1]->type == VALKEY_REPLY_STRING)
-      next_at = std::stoll(std::string(state_reply->element[1]->str,
-                                       state_reply->element[1]->len));
-  }
-  if (wakes_detail::budget_exhausted(attempts) || next_at > now_seconds) {
+  auto state_value = reply_string(replies[1]);
+  wakes_detail::WakeState wake_state =
+      wakes_detail::decode_state(std::move(state_value));
+  if (wakes_detail::budget_exhausted(wake_state.attempts) ||
+      wake_state.next_at > now_seconds || !wake_state.last_wake.empty()) {
     command(connection, {"UNWATCH"});
     return 0;
   }
-  const std::size_t attempt = attempts + 1;
+  const std::size_t attempt = wake_state.attempts + 1;
   const std::string token = random_hex(16);
+  wake_state.attempts = attempt;
+  wake_state.last_wake = token;
   append_command(connection, {"MULTI"});
-  append_command(connection, {"HSET", state, "attempts",
-                              std::to_string(attempt), "last_wake", token});
-  append_command(connection, {"EXPIRE", state, "604800"});
+  append_command(
+      connection,
+      {"SET", state, wakes_detail::encode_state(wake_state), "EX", "604800"});
   append_command(connection,
                  {"XADD", target.stream, "*", "addr", target.target, "for",
                   recipient, "reason_mid", reason_message, "attempt",
                   std::to_string(attempt), "wake_token", token});
   append_command(connection, {"EXEC"});
-  std::array<Reply, 5> commit;
+  std::array<Reply, 4> commit;
   for (Reply &reply : commit) {
     reply = next_reply(connection);
     if (!reply.get())
@@ -265,7 +299,7 @@ int Wakes::queue_machine_wake(valkeyContext &connection,
   const valkeyReply *execution = commit.back().get();
   if (execution->type == VALKEY_REPLY_NIL)
     return 0;
-  if (execution->type != VALKEY_REPLY_ARRAY || execution->elements != 3)
+  if (execution->type != VALKEY_REPLY_ARRAY || execution->elements != 2)
     throw IoError("machine wake transaction failed");
   for (std::size_t index = 0; index < execution->elements; ++index)
     if (execution->element[index]->type == VALKEY_REPLY_ERROR)
@@ -335,16 +369,18 @@ int Wakes::consume_machine_outcomes(valkeyContext &connection,
             throw IoError("lost connection finalizing abandoned wake budget");
         } else {
           const std::string state = runtime_->key("wake-state:", *reason_mid);
+          wakes_detail::WakeState wake_state = wakes_detail::decode_state(
+              reply_string(command(connection, {"GET", state})));
+          wake_state.next_at =
+              now_seconds + wakes_detail::busy_delay_seconds(attempt);
+          wake_state.last_wake.clear();
           append_command(connection, {"MULTI"});
-          append_command(
-              connection,
-              {"HSET", state, "next_at",
-               std::to_string(now_seconds +
-                              wakes_detail::busy_delay_seconds(attempt))});
-          append_command(connection, {"EXPIRE", state, "604800"});
+          append_command(connection,
+                         {"SET", state, wakes_detail::encode_state(wake_state),
+                          "EX", "604800"});
           append_command(connection, {"XACK", stream, "waker", id});
           append_command(connection, {"EXEC"});
-          for (int reply_index = 0; reply_index < 5; ++reply_index)
+          for (int reply_index = 0; reply_index < 4; ++reply_index)
             if (!next_reply(connection).get())
               throw IoError("lost connection charging abandoned machine wake");
         }
@@ -415,8 +451,7 @@ int Wakes::consume_machine_outcomes(valkeyContext &connection,
         const std::string state = runtime_->key("wake-state:", *reason_mid);
         const std::string lease = runtime_->key("lease:", *recipient);
         append_command(connection, {"WATCH", state, lease});
-        append_command(connection, {"HMGET", state, "attempts",
-                                    "launch_failures", "last_wake"});
+        append_command(connection, {"GET", state});
         append_command(connection, {"EXISTS", lease});
         std::array<Reply, 3> state_replies;
         for (Reply &reply : state_replies) {
@@ -425,19 +460,9 @@ int Wakes::consume_machine_outcomes(valkeyContext &connection,
             throw IoError("lost connection validating machine wake outcome");
         }
         const bool live = integer_is(state_replies[2], 1);
-        valkeyReply *state_reply = state_replies[1].get();
-        std::size_t failures = 0;
-        std::string last_wake;
-        if (state_reply->type == VALKEY_REPLY_ARRAY &&
-            state_reply->elements == 3) {
-          if (state_reply->element[1]->type == VALKEY_REPLY_STRING)
-            failures = std::stoull(std::string(state_reply->element[1]->str,
-                                               state_reply->element[1]->len));
-          if (state_reply->element[2]->type == VALKEY_REPLY_STRING)
-            last_wake.assign(state_reply->element[2]->str,
-                             state_reply->element[2]->len);
-        }
-        if (last_wake != *wake_token) {
+        wakes_detail::WakeState wake_state =
+            wakes_detail::decode_state(reply_string(state_replies[1]));
+        if (wake_state.last_wake != *wake_token) {
           command(connection, {"UNWATCH"});
           acknowledge_and_delete(*runtime_, connection, stream, entry.id);
           ++processed;
@@ -446,8 +471,9 @@ int Wakes::consume_machine_outcomes(valkeyContext &connection,
         bool terminal = *outcome == "invalid_target";
         std::string_view reason = "invalid_target";
         if (*outcome == "launch_failed") {
-          ++failures;
-          terminal = wakes_detail::should_finalize_launch_failed(failures);
+          ++wake_state.launch_failures;
+          terminal = wakes_detail::should_finalize_launch_failed(
+              wake_state.launch_failures);
           reason = "launch_failed";
         }
         if (terminal && !live) {
@@ -467,15 +493,16 @@ int Wakes::consume_machine_outcomes(valkeyContext &connection,
               : (*outcome == "launch_failed" || *outcome == "started")
                   ? now_seconds + 300
                   : 0;
+          wake_state.next_at = next_at;
+          wake_state.last_wake.clear();
           append_command(connection, {"MULTI"});
-          append_command(connection, {"HSET", state, "launch_failures",
-                                      std::to_string(failures), "next_at",
-                                      std::to_string(next_at)});
-          append_command(connection, {"EXPIRE", state, "604800"});
+          append_command(connection,
+                         {"SET", state, wakes_detail::encode_state(wake_state),
+                          "EX", "604800"});
           append_command(connection, {"XACK", stream, "router", entry.id});
           append_command(connection, {"XDEL", stream, entry.id});
           append_command(connection, {"EXEC"});
-          for (int reply_index = 0; reply_index < 6; ++reply_index)
+          for (int reply_index = 0; reply_index < 5; ++reply_index)
             if (!next_reply(connection).get())
               throw IoError("lost connection committing machine wake outcome");
         }
