@@ -132,6 +132,15 @@ proc entries_with {level stream field value} {
     return $out
 }
 
+proc entries_with_after {level stream id field value} {
+    set out {}
+    foreach entry [r $level xrange $stream ($id +] {
+        set f [lindex $entry 1]
+        if {[dict exists $f $field] && [dict get $f $field] eq $value} { lappend out $f }
+    }
+    return $out
+}
+
 # A registration as the router writes it on a proven lease: session,
 # incarnation, machine, pid, cwd, name, commissioner, and the bound key (a
 # registration without one has no commissioner). These tests are about
@@ -512,17 +521,27 @@ start_server [list overrides $aof_overrides] {
         } else {
             fail "no bounded sweep wake: wake:host=[r xrange wake:host - +] meta=[r get agent-meta:r/d/alice]"
         }
-        set wake [lindex [entries_with 0 wake:host reason_mid w1] 0]
+        set wake_entry {}
+        foreach candidate [r xrange wake:host - +] {
+            set fields [lindex $candidate 1]
+            if {[dict exists $fields reason_mid] && [dict get $fields reason_mid] eq "w1"} {
+                set wake_entry $candidate
+                break
+            }
+        }
+        assert {$wake_entry ne {}}
+        set wake_id [lindex $wake_entry 0]
+        set wake [lindex $wake_entry 1]
         assert_equal r/d/alice [dict get $wake addr]
         assert_equal w1 [dict get $wake reason_mid]
         assert_equal 1 [dict get $wake attempt]
         assert_equal 1 [r exists message-state:w1]
         after 1000
-        assert_equal 1 [llength [entries_with 0 wake:host reason_mid w1]]
+        assert_equal 0 [llength [entries_with_after 0 wake:host $wake_id reason_mid w1]]
         assert {[r get wake-state:w1:r/d/alice] ne {}}
         r set lease:r/d/alice agent px 60000
         after 1000
-        assert_equal 1 [llength [entries_with 0 wake:host reason_mid w1]]
+        assert_equal 0 [llength [entries_with_after 0 wake:host $wake_id reason_mid w1]]
         r del lease:r/d/alice
     }
 
