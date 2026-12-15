@@ -132,7 +132,7 @@ std::string content_digest(const Entry &entry, std::string_view kind) {
 }
 
 std::string bare_id(const Runtime &runtime, std::string_view address) {
-  const auto &node = runtime.config().id;
+  const std::string_view node = runtime.config().id;
   if (!address.starts_with(node) || address.size() <= node.size() + 1 ||
       address[node.size()] != '/' ||
       address.find('/', node.size() + 1) != std::string_view::npos)
