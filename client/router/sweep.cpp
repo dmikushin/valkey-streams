@@ -45,10 +45,11 @@ std::int64_t sweep_retention_cutoff(std::int64_t now,
   return now - retention.count();
 }
 
-const std::array<SweepStep, 6> &sweep_schedule() {
-  static const std::array<SweepStep, 6> schedule{
-      SweepStep::links, SweepStep::mailboxes, SweepStep::wakes,
-      SweepStep::radio, SweepStep::memory,    SweepStep::wake_log};
+const std::array<SweepStep, 7> &sweep_schedule() {
+  static const std::array<SweepStep, 7> schedule{
+      SweepStep::links,   SweepStep::mailboxes,     SweepStep::wakes,
+      SweepStep::radio,   SweepStep::registrations, SweepStep::memory,
+      SweepStep::wake_log};
   return schedule;
 }
 
@@ -528,6 +529,40 @@ void trim_stream(valkeyContext &connection, std::string_view key,
           static_cast<long long>(cutoff));
 }
 
+bool expire_mailbox(Runtime &runtime, valkeyContext &connection,
+                    std::string_view mailbox, std::int64_t cutoff) {
+  for (;;) {
+    Reply expired =
+        command(connection, "XRANGE %s - (%lld-0 COUNT 100",
+                std::string(mailbox).c_str(), static_cast<long long>(cutoff));
+    if (!expired.get())
+      return false;
+    if (expired.get()->type != VALKEY_REPLY_ARRAY)
+      return true;
+    std::vector<Entry> entries = StreamCodec::parse_entry_list(*expired.get());
+    std::size_t removed = 0;
+    for (const Entry &entry : entries) {
+      const auto message_id = entry.get("mid");
+      if (!message_id)
+        continue;
+      const int finalized = finalize_message(runtime, connection, *message_id,
+                                             "expired", "retention_expired",
+                                             sweep_now_milliseconds() / 1000);
+      if (finalized < 0)
+        return false;
+      if (finalized == 0)
+        continue;
+      Reply deleted = command(connection, "XDEL %s %s",
+                              std::string(mailbox).c_str(), entry.id.c_str());
+      if (!deleted.get())
+        return false;
+      ++removed;
+    }
+    if (entries.size() < 100 || removed == 0)
+      return true;
+  }
+}
+
 } // namespace
 
 int finalize_message(Runtime &runtime, valkeyContext &connection,
@@ -547,6 +582,8 @@ int finalize_message(Runtime &runtime, valkeyContext &connection,
   const auto current = hash_field(*fields, "outcome");
   const auto sender = hash_field(*fields, "sender");
   const auto recipient = hash_field(*fields, "recipient");
+  const auto source_id = hash_field(*fields, "source_msg_id");
+  const auto receipt_sender = hash_field(*fields, "source_sender");
   if (!current || *current != "pending" || !sender || !recipient) {
     command(connection, "UNWATCH");
     return 0;
@@ -555,16 +592,12 @@ int finalize_message(Runtime &runtime, valkeyContext &connection,
   const std::string lease = runtime.key("lease:", *recipient);
   valkeyAppendCommand(&connection, "WATCH %s", lease.c_str());
   valkeyAppendCommand(&connection, "EXISTS %s", lease.c_str());
-  Reply watch;
-  Reply live;
   std::array<Reply, 2> lease_replies;
   if (!get_replies(connection, lease_replies))
     return -1;
-  watch = std::move(lease_replies[0]);
-  live = std::move(lease_replies[1]);
-  const bool recipient_leased = live.get() &&
-                                live.get()->type == VALKEY_REPLY_INTEGER &&
-                                live.get()->integer == 1;
+  valkeyReply *live = lease_replies[1].get();
+  const bool recipient_leased =
+      live && live->type == VALKEY_REPLY_INTEGER && live->integer == 1;
   const bool is_receipt = msg_id.starts_with("receipt:");
   if (!should_finalize_mail(recipient_leased)) {
     command(connection, "UNWATCH");
@@ -576,10 +609,12 @@ int finalize_message(Runtime &runtime, valkeyContext &connection,
       std::to_string(std::chrono::duration_cast<std::chrono::seconds>(
                          std::chrono::hours(24 * 30))
                          .count());
-  const std::string mailbox = runtime.key("mbox:", *sender);
-  const std::string receipt_mid = "receipt:" + std::string(msg_id);
+  const std::string_view original_id = source_id.value_or(msg_id);
+  const std::string_view original_sender = receipt_sender.value_or(*sender);
+  const std::string mailbox = runtime.key("mbox:", original_sender);
+  const std::string receipt_mid = "receipt:" + std::string(original_id);
   const std::string payload = "{\"kind\":\"system_receipt\",\"msg_id\":\"" +
-                              json_escape(msg_id) + "\",\"outcome\":\"" +
+                              json_escape(original_id) + "\",\"outcome\":\"" +
                               json_escape(outcome) + "\",\"reason\":\"" +
                               json_escape(reason) + "\"}";
   std::vector<std::string> receipt{"XADD",
@@ -602,7 +637,7 @@ int finalize_message(Runtime &runtime, valkeyContext &connection,
                                    "from_name",
                                    "agent_mail",
                                    "to",
-                                   std::string(*sender),
+                                   std::string(original_sender),
                                    "payload",
                                    payload,
                                    "summary",
@@ -717,8 +752,18 @@ void Sweeper::sweep_links(valkeyContext &connection) {
         break;
       std::vector<Entry> entries =
           StreamCodec::parse_entry_list(*expired.get());
-      for (const Entry &entry : entries)
-        dead_letter(*runtime_, current, stream, entry, "expired");
+      for (const Entry &entry : entries) {
+        const auto message_id = entry.get("mid");
+        if (!message_id)
+          continue;
+        const int finalized = finalize_message(*runtime_, current, *message_id,
+                                               "expired", "retention_expired",
+                                               sweep_now_milliseconds() / 1000);
+        if (finalized < 0)
+          return;
+        if (finalized > 0)
+          dead_letter(*runtime_, current, stream, entry, "expired");
+      }
       if (entries.size() < 100)
         break;
     }
@@ -789,7 +834,10 @@ void Sweeper::sweep_mailboxes(valkeyContext &connection) {
             mailbox.substr(runtime_->config().prefix.size() + 5));
         const std::string subscription = runtime_->key("sub:", address);
         sweep_radio_copies(*runtime_, current, mailbox);
-        trim_stream(current, mailbox, cutoff);
+        if (!expire_mailbox(*runtime_, current, mailbox, cutoff)) {
+          current_round->scans_ok = false;
+          return;
+        }
         Reply exists = command(current, "EXISTS %s", subscription.c_str());
         Reply length =
             command(current, "XLEN %s", std::string(mailbox).c_str());
@@ -833,6 +881,115 @@ void Sweeper::sweep_wakes(valkeyContext &connection) {
       scan_keys(*runtime_, connection, runtime_->key("wake:*"), trim);
   current_round->scans_ok &=
       scan_keys(*runtime_, connection, runtime_->key("wake-outcome:*"), trim);
+}
+
+void Sweeper::sweep_registrations(valkeyContext &connection) {
+  constexpr std::int64_t archive_age_seconds = 30LL * 24 * 60 * 60;
+  const std::int64_t now_seconds = sweep_now_milliseconds() / 1000;
+  current_round->scans_ok &= scan_keys(
+      *runtime_, connection, runtime_->key("agent-meta:*"),
+      [&](valkeyContext &current, std::string_view metadata) {
+        const std::string address(
+            metadata.substr(runtime_->config().prefix.size() + 11));
+        const std::string agent_key = runtime_->key("agent-key:", address);
+        const std::string seen_key = runtime_->key("agent-seen:", address);
+        const std::string lease = runtime_->key("lease:", address);
+        const std::string mailbox = runtime_->key("mbox:", address);
+        const std::string reservation =
+            runtime_->key("agent-reserved-by:", address);
+        const std::string state_pattern = runtime_->key("message-state:*");
+        const std::string child_pattern = runtime_->key("agent-meta:*");
+        const std::string wake_pattern = runtime_->key("wake-state:*");
+
+        valkeyAppendCommand(&current, "EXISTS %s", agent_key.c_str());
+        valkeyAppendCommand(&current, "EXISTS %s", lease.c_str());
+        valkeyAppendCommand(&current, "GET %s", seen_key.c_str());
+        valkeyAppendCommand(&current, "EXISTS %s", mailbox.c_str());
+        valkeyAppendCommand(&current, "EXISTS %s", reservation.c_str());
+        std::array<Reply, 5> replies;
+        if (!get_replies(current, replies)) {
+          current_round->scans_ok = false;
+          return;
+        }
+        const bool keyless = replies[0].get() &&
+                             replies[0].get()->type == VALKEY_REPLY_INTEGER &&
+                             replies[0].get()->integer == 0;
+        const bool leased = replies[1].get() &&
+                            replies[1].get()->type == VALKEY_REPLY_INTEGER &&
+                            replies[1].get()->integer != 0;
+        const auto seen =
+            replies[2].get() && replies[2].get()->type == VALKEY_REPLY_STRING
+                ? sweep_atoll(std::string_view(replies[2].get()->str,
+                                               replies[2].get()->len))
+                : now_seconds;
+        bool pending = replies[3].get() &&
+                       replies[3].get()->type == VALKEY_REPLY_INTEGER &&
+                       replies[3].get()->integer != 0;
+        const bool reserved = replies[4].get() &&
+                              replies[4].get()->type == VALKEY_REPLY_INTEGER &&
+                              replies[4].get()->integer != 0;
+
+        bool commissions_child = false;
+        scan_keys(
+            *runtime_, current, child_pattern,
+            [&](valkeyContext &scan_connection, std::string_view child) {
+              Reply value = command(scan_connection, "GET %s",
+                                    std::string(child).c_str());
+              if (!value.get() || value.get()->type != VALKEY_REPLY_STRING)
+                return;
+              const std::string_view meta(value.get()->str, value.get()->len);
+              const std::size_t commissioner = meta.rfind('\n');
+              if (commissioner != std::string_view::npos &&
+                  meta.substr(commissioner + 1) == address)
+                commissions_child = true;
+            });
+        bool has_wakes = false;
+        scan_keys(*runtime_, current, wake_pattern,
+                  [&](valkeyContext &scan_connection, std::string_view wake) {
+                    Reply recipient =
+                        command(scan_connection, "HGET %s recipient",
+                                std::string(wake).c_str());
+                    if (recipient.get() &&
+                        recipient.get()->type == VALKEY_REPLY_STRING &&
+                        std::string_view(recipient.get()->str,
+                                         recipient.get()->len) == address)
+                      has_wakes = true;
+                  });
+        scan_keys(*runtime_, current, state_pattern,
+                  [&](valkeyContext &scan_connection, std::string_view state) {
+                    Reply recipient =
+                        command(scan_connection, "HMGET %s recipient outcome",
+                                std::string(state).c_str());
+                    if (!recipient.get() ||
+                        recipient.get()->type != VALKEY_REPLY_ARRAY ||
+                        recipient.get()->elements != 2)
+                      return;
+                    const auto *to = recipient.get()->element[0];
+                    const auto *outcome = recipient.get()->element[1];
+                    if (to && outcome && to->type == VALKEY_REPLY_STRING &&
+                        outcome->type == VALKEY_REPLY_STRING &&
+                        std::string_view(to->str, to->len) == address &&
+                        std::string_view(outcome->str, outcome->len) ==
+                            "pending")
+                      pending = true;
+                  });
+
+        KeylessArchiveFacts facts{.keyless = keyless,
+                                  .leased = leased || reserved,
+                                  .stale =
+                                      now_seconds - seen >= archive_age_seconds,
+                                  .commissions_child = commissions_child,
+                                  .has_wakes = has_wakes,
+                                  .has_pending_mail = pending};
+        if (!should_archive_keyless(facts))
+          return;
+        Reply removed = command(current, "DEL %s %s %s", metadata.data(),
+                                agent_key.c_str(), seen_key.c_str());
+        if (!removed.get())
+          current_round->scans_ok = false;
+        else
+          runtime_->log("archived stale keyless registration " + address);
+      });
 }
 
 void Sweeper::sweep_memory(valkeyContext &connection) {
@@ -898,6 +1055,9 @@ void Sweeper::operator()() {
         break;
       case SweepStep::radio:
         sweep_radio(*connection.get());
+        break;
+      case SweepStep::registrations:
+        sweep_registrations(*connection.get());
         break;
       case SweepStep::memory:
         sweep_memory(*connection.get());

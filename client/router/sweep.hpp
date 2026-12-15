@@ -28,6 +28,7 @@ private:
   void sweep_mailboxes(valkeyContext &connection);
   void sweep_radio(valkeyContext &connection);
   void sweep_wakes(valkeyContext &connection);
+  void sweep_registrations(valkeyContext &connection);
   void sweep_memory(valkeyContext &connection);
 };
 

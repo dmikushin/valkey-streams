@@ -29,7 +29,8 @@ TEST(SweepRoundTest, UsesOneCutoffAndLogsWakesAfterMemory) {
   const auto &schedule = sweep_schedule();
   EXPECT_EQ(schedule, (std::array{SweepStep::links, SweepStep::mailboxes,
                                   SweepStep::wakes, SweepStep::radio,
-                                  SweepStep::memory, SweepStep::wake_log}));
+                                  SweepStep::registrations, SweepStep::memory,
+                                  SweepStep::wake_log}));
 }
 
 } // namespace vstreams::router
