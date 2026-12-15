@@ -17,7 +17,7 @@ struct valkeyReply;
 namespace vstreams::router {
 
 struct Endpoint {
-  std::string host{"127.0.0.1"};
+  std::string host;
   int port = 6379;
   std::optional<std::string> socket;
   std::optional<std::string> user;
@@ -27,8 +27,8 @@ struct Endpoint {
 struct Config {
   std::string id;
   std::string prefix;
-  Endpoint local;
-  Endpoint upstream;
+  Endpoint local{"127.0.0.1"};
+  std::optional<Endpoint> upstream;
   std::chrono::milliseconds dedup_ttl{std::chrono::hours(1)};
   int max_hops = 16;
   std::chrono::milliseconds block{1000};
@@ -101,6 +101,10 @@ class Runtime {
   void stop() noexcept;
   bool stopping() const noexcept;
   const Config& config() const noexcept;
+  std::string_view lock_token() const noexcept;
+  std::string_view node_id() const noexcept;
+  Connection take_lock_connection() noexcept;
+  void set_lock_state(std::string token, std::string node_id, Connection connection);
   std::string key(std::string_view kind, std::string_view suffix = {}) const;
   void log(std::string_view message) const;
   Connection connect(const Endpoint& endpoint, std::string_view purpose) const;
@@ -108,6 +112,9 @@ class Runtime {
 
  private:
   Config config_;
+  std::string lock_token_;
+  std::string node_id_;
+  Connection lock_connection_;
   std::atomic_bool stopping_{false};
   std::vector<std::jthread> threads_;
 };

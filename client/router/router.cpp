@@ -48,6 +48,14 @@ Runtime::~Runtime() { stop(); }
 void Runtime::stop() noexcept { stopping_.store(true); }
 bool Runtime::stopping() const noexcept { return stopping_.load(); }
 const Config& Runtime::config() const noexcept { return config_; }
+std::string_view Runtime::lock_token() const noexcept { return lock_token_; }
+std::string_view Runtime::node_id() const noexcept { return node_id_; }
+Connection Runtime::take_lock_connection() noexcept { return std::move(lock_connection_); }
+void Runtime::set_lock_state(std::string token, std::string node_id, Connection connection) {
+  lock_token_ = std::move(token);
+  node_id_ = std::move(node_id);
+  lock_connection_ = std::move(connection);
+}
 std::string Runtime::key(std::string_view kind, std::string_view suffix) const {
   return config_.prefix + std::string(kind) + std::string(suffix);
 }

@@ -18,6 +18,16 @@ class StreamCodec {
   static int compare_ids(std::string_view left, std::string_view right) noexcept;
 };
 
+using Arguments = std::vector<std::string>;
+using Records = std::vector<std::vector<std::string>>;
+
+Arguments build_xadd(std::string_view stream, const Entry& entry,
+                     std::span<const Field> extra = {});
+std::optional<Records> decode_records(std::string_view encoded, std::size_t fields_per_record);
+std::string encode_records(const Records& records);
+std::int64_t now_milliseconds() noexcept;
+std::string random_hex(std::size_t bytes);
+
 class Transaction {
  public:
   explicit Transaction(valkeyContext& connection);
@@ -38,5 +48,10 @@ class Transaction {
 void ensure_group(Runtime& runtime, valkeyContext& connection, std::string_view stream);
 bool acknowledge_and_delete(Runtime& runtime, valkeyContext& connection, std::string_view stream,
                             std::string_view id);
+int finish_request(Runtime& runtime, valkeyContext& connection, std::string_view stream,
+                   const Entry& entry, std::size_t queued, std::string_view operation);
+int refuse_request(Runtime& runtime, valkeyContext& connection, std::string_view stream,
+                   const Entry& entry, std::string_view owner, std::string_view kind,
+                   std::string_view status, std::string_view reason);
 
 }  // namespace vstreams::router

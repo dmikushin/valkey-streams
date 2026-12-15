@@ -5,6 +5,7 @@
 #include <chrono>
 #include <optional>
 #include <set>
+#include <string_view>
 #include <string>
 #include <string_view>
 
@@ -41,6 +42,9 @@ class LeaseService {
  public:
   explicit LeaseService(Runtime& runtime);
   void operator()();
+  int dispatch(valkeyContext& connection, std::string_view stream, const Entry& entry,
+               std::optional<std::string_view> owner,
+               std::optional<std::string_view> claim_address);
 
  private:
   Runtime* runtime_;

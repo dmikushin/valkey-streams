@@ -33,6 +33,9 @@ class LinkWorker {
   std::string name_;
 };
 
+bool dead_letter(Runtime& runtime, valkeyContext& connection, std::string_view stream,
+                 const Entry& entry, std::string_view reason);
+
 class InboxWorker {
  public:
   explicit InboxWorker(Runtime& runtime);
