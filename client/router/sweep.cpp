@@ -983,7 +983,8 @@ void Sweeper::sweep_registrations(valkeyContext &connection) {
                                   .has_pending_mail = pending};
         if (!should_archive_keyless(facts))
           return;
-        Reply removed = command(current, "DEL %s %s %s", metadata.data(),
+        const std::string metadata_key(metadata);
+        Reply removed = command(current, "DEL %s %s %s", metadata_key.c_str(),
                                 agent_key.c_str(), seen_key.c_str());
         if (!removed.get())
           current_round->scans_ok = false;
