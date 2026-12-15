@@ -14,7 +14,7 @@ namespace vstreams::router {
 class AgentUsers {
  public:
   explicit AgentUsers(Runtime& runtime);
-  void rebuild(valkeyContext& connection);
+  int rebuild(valkeyContext& connection);
   void sweep_expired(valkeyContext& connection);
   void append_create(valkeyContext& connection, std::string_view address, std::string_view token_hash);
   void append_delete(valkeyContext& connection, std::string_view address);
