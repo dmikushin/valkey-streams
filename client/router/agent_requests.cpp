@@ -33,11 +33,38 @@ bool agent_post_has_dedup_record(
   return record.has_value();
 }
 
+std::string normalize_message_status_reason(std::string_view outcome,
+                                            std::string_view reason) {
+  if (outcome == "expired" && reason.empty())
+    return "retention_expired";
+  return std::string(reason);
+}
+
+bool message_status_owned_by(std::optional<std::string_view> sender,
+                             std::string_view owner) noexcept {
+  return sender && *sender == owner;
+}
+
 namespace {
 
 using Arguments = std::vector<std::string>;
 constexpr std::array<std::string_view, 5> kPostFields{
     "summary", "sent_at", "control_type", "control_id", "to_id"};
+
+void append_checked(valkeyContext &connection,
+                    std::span<const std::string> arguments) {
+  std::vector<const char *> argv;
+  std::vector<std::size_t> lengths;
+  argv.reserve(arguments.size());
+  lengths.reserve(arguments.size());
+  for (const auto &argument : arguments) {
+    argv.push_back(argument.data());
+    lengths.push_back(argument.size());
+  }
+  if (valkeyAppendCommandArgv(&connection, static_cast<int>(argv.size()),
+                              argv.data(), lengths.data()) != VALKEY_OK)
+    throw IoError("agent request command append failed");
+}
 
 void append(valkeyContext &connection, std::span<const std::string> arguments) {
   std::vector<const char *> argv;
@@ -332,6 +359,33 @@ std::string next_id(const valkeyReply *info) {
 
 } // namespace
 
+std::size_t append_message_state(Runtime &runtime, valkeyContext &connection,
+                                 std::string_view msg_id,
+                                 std::string_view sender,
+                                 std::string_view recipient,
+                                 std::string_view mailbox_id,
+                                 std::int64_t accepted_at) {
+  (void)accepted_at;
+  const std::string state = runtime.key("message-state:", msg_id);
+  append_checked(connection,
+                 Arguments{"HSET", state, "sender", std::string(sender),
+                           "recipient", std::string(recipient), "mailbox_id",
+                           std::string(mailbox_id), "outcome", "pending",
+                           "reason", "", "final_at", ""});
+  append_checked(connection, Arguments{"EXPIRE", state, "604800"});
+  return 2;
+}
+
+std::size_t append_message_mailbox_id(Runtime &runtime,
+                                      valkeyContext &connection,
+                                      std::string_view msg_id,
+                                      std::string_view mailbox_id) {
+  append_checked(connection,
+                 Arguments{"HSET", runtime.key("message-state:", msg_id),
+                           "mailbox_id", std::string(mailbox_id)});
+  return 1;
+}
+
 AgentRequests::AgentRequests(Runtime &runtime) : runtime_(&runtime) {}
 
 int AgentRequests::post(valkeyContext &connection, std::string_view stream,
@@ -498,6 +552,11 @@ int AgentRequests::post(valkeyContext &connection, std::string_view stream,
                                std::to_string(agent_post_dedup_ttl().count())});
   append(connection, xadd);
   int queued = 2;
+  queued += static_cast<int>(append_message_state(
+      *runtime_, connection, *mid, owner, *recipient, here ? id : "",
+      std::chrono::duration_cast<std::chrono::seconds>(
+          std::chrono::system_clock::now().time_since_epoch())
+          .count()));
   if (wake.kind != WakeKind::none)
     queued += static_cast<int>(
         Wakes(*runtime_).append(connection, wake, *recipient, *mid));
@@ -612,6 +671,77 @@ int AgentRequests::list_directory(valkeyContext &connection,
                         "directory list");
 }
 
+int AgentRequests::message_status(valkeyContext &connection,
+                                  std::string_view stream, const Entry &entry,
+                                  std::string_view owner) {
+  const auto request = entry.text("status_req");
+  const auto message = entry.text("msg_id");
+  const auto append_reply = [&](std::span<const std::string> fields) {
+    Arguments reply{"XADD",
+                    runtime_->key("ctl:", owner),
+                    "*",
+                    "kind",
+                    "message_status_reply",
+                    "status_req",
+                    std::string(request.value_or(std::string_view{}))};
+    reply.insert(reply.end(), fields.begin(), fields.end());
+    append(connection, reply);
+  };
+  if (!request || request->empty() || !message || message->empty()) {
+    append(connection, Arguments{"MULTI"});
+    const std::array<std::string, 6> fields{
+        "message_status",
+        "refused",
+        "message_code",
+        "400",
+        "message_reason",
+        "message status requires nonempty status_req and msg_id"};
+    append_reply(fields);
+    return finish_request(*runtime_, connection, stream, entry, 1,
+                          "message status");
+  }
+
+  auto state = command(
+      connection, Arguments{"HMGET", runtime_->key("message-state:", *message),
+                            "sender", "outcome", "reason"});
+  if (!state.get())
+    return -1;
+  std::optional<std::string_view> sender;
+  std::string outcome;
+  std::string reason;
+  if (state.get()->type == VALKEY_REPLY_ARRAY && state.get()->elements == 3) {
+    if (string_reply(state.get()->element[0]))
+      sender = std::string_view(state.get()->element[0]->str,
+                                state.get()->element[0]->len);
+    if (string_reply(state.get()->element[1]))
+      outcome.assign(state.get()->element[1]->str,
+                     state.get()->element[1]->len);
+    if (string_reply(state.get()->element[2]))
+      reason.assign(state.get()->element[2]->str, state.get()->element[2]->len);
+  }
+
+  append(connection, Arguments{"MULTI"});
+  if (!message_status_owned_by(sender, owner)) {
+    const std::array<std::string, 6> fields{
+        "message_status",
+        "refused",
+        "message_code",
+        "403",
+        "message_reason",
+        "message status is unknown or belongs to another sender"};
+    append_reply(fields);
+  } else {
+    if (outcome.empty())
+      outcome = "pending";
+    reason = normalize_message_status_reason(outcome, reason);
+    const std::array<std::string, 6> fields{
+        "message_status", "ok", "outcome", outcome, "reason", reason};
+    append_reply(fields);
+  }
+  return finish_request(*runtime_, connection, stream, entry, 1,
+                        "message status");
+}
+
 int AgentRequests::acknowledge_wake_notice(valkeyContext &connection,
                                            std::string_view stream,
                                            const Entry &entry,
@@ -632,6 +762,8 @@ int AgentRequests::dispatch(valkeyContext &connection, std::string_view stream,
     return radio(connection, stream, entry, owner);
   if (kind == "directory_list")
     return list_directory(connection, stream, entry, owner);
+  if (kind == "message_status")
+    return message_status(connection, stream, entry, owner);
   if (kind == "wake_ack")
     return acknowledge_wake_notice(connection, stream, entry, owner);
   return refuse(*runtime_, connection, stream, entry, owner, kind, "refused",

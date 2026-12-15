@@ -2,26 +2,41 @@
 
 #include "router.hpp"
 
+#include <cstdint>
 #include <string_view>
 
 namespace vstreams::router {
 
-class AgentRequests {
- public:
-  explicit AgentRequests(Runtime& runtime);
-  int dispatch(valkeyContext& connection, std::string_view stream, const Entry& entry,
-               std::string_view owner);
-  int post(valkeyContext& connection, std::string_view stream, const Entry& entry,
-           std::string_view owner);
-  int radio(valkeyContext& connection, std::string_view stream, const Entry& entry,
-            std::string_view owner);
-  int list_directory(valkeyContext& connection, std::string_view stream, const Entry& entry,
-                     std::string_view owner);
-  int acknowledge_wake_notice(valkeyContext& connection, std::string_view stream,
-                              const Entry& entry, std::string_view owner);
+std::size_t append_message_state(Runtime &runtime, valkeyContext &connection,
+                                 std::string_view msg_id,
+                                 std::string_view sender,
+                                 std::string_view recipient,
+                                 std::string_view mailbox_id,
+                                 std::int64_t accepted_at);
+std::size_t append_message_mailbox_id(Runtime &runtime,
+                                      valkeyContext &connection,
+                                      std::string_view msg_id,
+                                      std::string_view mailbox_id);
 
- private:
-  Runtime* runtime_;
+class AgentRequests {
+public:
+  explicit AgentRequests(Runtime &runtime);
+  int dispatch(valkeyContext &connection, std::string_view stream,
+               const Entry &entry, std::string_view owner);
+  int post(valkeyContext &connection, std::string_view stream,
+           const Entry &entry, std::string_view owner);
+  int radio(valkeyContext &connection, std::string_view stream,
+            const Entry &entry, std::string_view owner);
+  int list_directory(valkeyContext &connection, std::string_view stream,
+                     const Entry &entry, std::string_view owner);
+  int message_status(valkeyContext &connection, std::string_view stream,
+                     const Entry &entry, std::string_view owner);
+  int acknowledge_wake_notice(valkeyContext &connection,
+                              std::string_view stream, const Entry &entry,
+                              std::string_view owner);
+
+private:
+  Runtime *runtime_;
 };
 
-}  // namespace vstreams::router
+} // namespace vstreams::router
