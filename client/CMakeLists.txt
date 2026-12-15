@@ -101,6 +101,21 @@ target_include_directories(router-cxx-skeleton PRIVATE "${VALKEY_THIRD_PARTY_DIR
 
 find_package(GTest QUIET)
 if (GTest_FOUND)
+    add_executable(radio-control-tests
+        "${CMAKE_CURRENT_SOURCE_DIR}/router/tests/radio_control_test.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/router/radio_control.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/router/router.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/router/stream.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/router/sweep.cpp")
+    target_compile_features(radio-control-tests PRIVATE cxx_std_20)
+    target_compile_options(radio-control-tests PRIVATE -ffunction-sections -fdata-sections)
+    target_link_options(radio-control-tests PRIVATE -Wl,--gc-sections)
+    target_include_directories(radio-control-tests PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/router"
+        "${VALKEY_THIRD_PARTY_DIR}/libvalkey/include")
+    target_link_libraries(radio-control-tests PRIVATE GTest::gtest_main monocypher
+        ${VALKEY_CLIENT_PROGRAM_LIBS} ${VALKEY_CLIENT_LDFLAGS})
+    set_target_properties(radio-control-tests PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${VALKEY_BINARY_DIR}/bin")
     add_executable(router-unit-tests
         "${CMAKE_CURRENT_SOURCE_DIR}/router/tests/agent_requests_test.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/router/tests/crypto_test.cpp"

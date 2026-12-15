@@ -158,8 +158,9 @@ void append(valkeyContext &connection, std::span<const std::string> arguments) {
     values.push_back(argument.data());
     lengths.push_back(argument.size());
   }
-  require_radio_append(valkeyAppendCommandArgv(
-      &connection, static_cast<int>(values.size()), values.data(), lengths.data()));
+  require_radio_append(valkeyAppendCommandArgv(&connection,
+                                               static_cast<int>(values.size()),
+                                               values.data(), lengths.data()));
 }
 
 Reply next_reply(valkeyContext &connection) {
