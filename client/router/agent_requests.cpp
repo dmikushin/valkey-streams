@@ -2,6 +2,7 @@
 
 #include "leases.hpp"
 #include "routing.hpp"
+#include "stream.hpp"
 #include "wakes.hpp"
 
 #include <valkey/valkey.h>
@@ -47,6 +48,33 @@ bool message_status_owned_by(std::optional<std::string_view> sender,
 
 std::string message_state_accepted_at(std::int64_t accepted_at) {
   return std::to_string(accepted_at);
+}
+
+std::string
+encode_message_state(std::string_view sender, std::string_view recipient,
+                     std::string_view mailbox_id, std::string_view outcome,
+                     std::string_view reason, std::string_view final_at,
+                     std::string_view accepted_at,
+                     std::string_view source_msg_id,
+                     std::string_view source_sender) {
+  return encode_records(Records{
+      {std::string(sender), std::string(recipient), std::string(mailbox_id),
+       std::string(outcome), std::string(reason), std::string(final_at),
+       std::string(accepted_at), std::string(source_msg_id),
+       std::string(source_sender)}});
+}
+
+std::optional<std::string> message_state_field(std::string_view encoded,
+                                               std::size_t field) {
+  const auto records = decode_records(encoded, 9);
+  if (!records || records->size() != 1 || field >= records->front().size())
+    return std::nullopt;
+  return records->front()[field];
+}
+
+bool message_state_command_allowed(std::string_view command) noexcept {
+  return command == "GET" || command == "SET" || command == "WATCH" ||
+         command == "MULTI" || command == "EXEC";
 }
 
 namespace {
@@ -370,23 +398,31 @@ std::size_t append_message_state(Runtime &runtime, valkeyContext &connection,
                                  std::string_view mailbox_id,
                                  std::int64_t accepted_at) {
   const std::string state = runtime.key("message-state:", msg_id);
-  append_checked(connection,
-                 Arguments{"HSET", state, "sender", std::string(sender),
-                           "recipient", std::string(recipient), "mailbox_id",
-                           std::string(mailbox_id), "outcome", "pending",
-                           "reason", "", "final_at", "", "accepted_at",
-                           message_state_accepted_at(accepted_at)});
-  append_checked(connection, Arguments{"EXPIRE", state, "604800"});
-  return 2;
+  const std::string encoded =
+      encode_message_state(sender, recipient, mailbox_id, "pending", "", "",
+                           message_state_accepted_at(accepted_at), "", "");
+  append_checked(connection, Arguments{"SET", state, encoded, "EX", "604800"});
+  return 1;
 }
 
 std::size_t append_message_mailbox_id(Runtime &runtime,
                                       valkeyContext &connection,
                                       std::string_view msg_id,
                                       std::string_view mailbox_id) {
+  const std::string key = runtime.key("message-state:", msg_id);
+  Reply current = command(connection, Arguments{"GET", key});
+  if (!current.get())
+    throw IoError("message state mailbox update read failed");
+  if (!string_reply(current.get()))
+    return 0;
+  const auto records = decode_records(
+      std::string_view(current.get()->str, current.get()->len), 9);
+  if (!records || records->size() != 1)
+    return 0;
+  Records updated = *records;
+  updated.front()[2] = mailbox_id;
   append_checked(connection,
-                 Arguments{"HSET", runtime.key("message-state:", msg_id),
-                           "mailbox_id", std::string(mailbox_id)});
+                 Arguments{"SET", key, encode_records(updated), "KEEPTTL"});
   return 1;
 }
 
@@ -706,23 +742,21 @@ int AgentRequests::message_status(valkeyContext &connection,
   }
 
   auto state = command(
-      connection, Arguments{"HMGET", runtime_->key("message-state:", *message),
-                            "sender", "outcome", "reason"});
+      connection, Arguments{"GET", runtime_->key("message-state:", *message)});
   if (!state.get())
     return -1;
-  std::optional<std::string_view> sender;
+  std::optional<std::string> sender_value;
   std::string outcome;
   std::string reason;
-  if (state.get()->type == VALKEY_REPLY_ARRAY && state.get()->elements == 3) {
-    if (string_reply(state.get()->element[0]))
-      sender = std::string_view(state.get()->element[0]->str,
-                                state.get()->element[0]->len);
-    if (string_reply(state.get()->element[1]))
-      outcome.assign(state.get()->element[1]->str,
-                     state.get()->element[1]->len);
-    if (string_reply(state.get()->element[2]))
-      reason.assign(state.get()->element[2]->str, state.get()->element[2]->len);
+  if (string_reply(state.get())) {
+    const std::string_view encoded(state.get()->str, state.get()->len);
+    sender_value = message_state_field(encoded, 0);
+    outcome = message_state_field(encoded, 3).value_or("");
+    reason = message_state_field(encoded, 4).value_or("");
   }
+  const std::optional<std::string_view> sender =
+      sender_value ? std::optional<std::string_view>(*sender_value)
+                   : std::nullopt;
 
   append(connection, Arguments{"MULTI"});
   if (!message_status_owned_by(sender, owner)) {

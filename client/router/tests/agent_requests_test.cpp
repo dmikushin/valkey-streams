@@ -17,6 +17,16 @@ std::string normalize_message_status_reason(std::string_view outcome,
 bool message_status_owned_by(std::optional<std::string_view> sender,
                              std::string_view owner) noexcept;
 std::string message_state_accepted_at(std::int64_t accepted_at);
+std::string
+encode_message_state(std::string_view sender, std::string_view recipient,
+                     std::string_view mailbox_id, std::string_view outcome,
+                     std::string_view reason, std::string_view final_at,
+                     std::string_view accepted_at,
+                     std::string_view source_msg_id,
+                     std::string_view source_sender);
+std::optional<std::string> message_state_field(std::string_view encoded,
+                                               std::size_t field);
+bool message_state_command_allowed(std::string_view command) noexcept;
 
 TEST(AgentRequestsDedupTest, PostWindowStaysOneHour) {
   EXPECT_EQ(agent_post_dedup_ttl(), std::chrono::hours(1));
@@ -26,6 +36,27 @@ TEST(AgentRequestsDedupTest, EmptyStoredValueStillMeansExistingRecord) {
   EXPECT_FALSE(agent_post_has_dedup_record(std::nullopt));
   EXPECT_TRUE(agent_post_has_dedup_record(std::string_view{}));
   EXPECT_TRUE(agent_post_has_dedup_record(std::string_view{"digest"}));
+}
+
+TEST(AgentRequestsStatusTest, StateUsesNineFieldLengthPrefixedRecord) {
+  const std::string encoded =
+      encode_message_state("root/sender", "root/recipient", "1-0", "pending",
+                           "", "", "1797344158", "", "");
+  EXPECT_EQ(message_state_field(encoded, 0), "root/sender");
+  EXPECT_EQ(message_state_field(encoded, 2), "1-0");
+  EXPECT_EQ(message_state_field(encoded, 3), "pending");
+  EXPECT_EQ(message_state_field(encoded, 6), "1797344158");
+  EXPECT_EQ(message_state_field(encoded, 8), "");
+  EXPECT_FALSE(message_state_field(encoded, 9));
+}
+
+TEST(AgentRequestsStatusTest, RejectsEveryHashCommandFromStateWire) {
+  EXPECT_TRUE(message_state_command_allowed("GET"));
+  EXPECT_TRUE(message_state_command_allowed("SET"));
+  EXPECT_FALSE(message_state_command_allowed("HSET"));
+  EXPECT_FALSE(message_state_command_allowed("HGETALL"));
+  EXPECT_FALSE(message_state_command_allowed("HMGET"));
+  EXPECT_FALSE(message_state_command_allowed("HINCRBY"));
 }
 
 TEST(AgentRequestsStatusTest, StoresAcceptedAtAsDecimalSeconds) {
