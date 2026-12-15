@@ -501,23 +501,28 @@ start_server [list overrides $aof_overrides] {
         r -1 select 0
     }
 
-    test {Sweep: an unleased mailbox with unread entries is woken again on every sweep} {
-        # into the wake stream of the machine the agent runs on ("host")
+    test {Sweep: an unleased mailbox gets one bounded wake while it is in flight} {
+        # The sweep lazily creates Phase-2 message-state for old mailbox rows;
+        # an in-flight wake consumes one of the six attempts and is not repeated.
         register_agent 0 r/d/alice ""
-        r del wake:host
+        r del wake:host wake-state:w1 message-state:w1
         r xadd mbox:r/d/alice * mid w1 to r/d/alice from r/bob body x
         wait_for_condition 50 100 {
-            [count_field 0 wake:host sweep reason] >= 2
+            [r xlen wake:host] == 1
         } else {
-            fail "no repeated sweep wake: wake:host=[r xrange wake:host - +] meta=[r get agent-meta:r/d/alice] lease=[r exists lease:r/d/alice] groups=[r xinfo groups mbox:r/d/alice]"
+            fail "no bounded sweep wake: wake:host=[r xrange wake:host - +] meta=[r get agent-meta:r/d/alice]"
         }
-        set wl [r xrange wake:host - +]
-        assert_equal r/d/alice [dict get [lindex [lindex $wl end] 1] addr]
-        r set lease:r/d/alice agent px 60000
-        after 500
-        set last [lindex [lindex [r xrevrange wake:host + - count 1] 0] 0]
+        set first [r xrange wake:host - +]
+        assert_equal r/d/alice [dict get [lindex [lindex $first 0] 1] addr]
+        assert_equal w1 [dict get [lindex [lindex $first 0] 1] reason_mid]
+        assert_equal 1 [dict get [lindex [lindex $first 0] 1] attempt]
+        assert_equal 1 [r exists message-state:w1]
         after 1000
-        assert_equal {} [r xrange wake:host ($last +]
+        assert_equal 1 [r xlen wake:host]
+        assert {[r get wake-state:w1] ne {}}
+        r set lease:r/d/alice agent px 60000
+        after 1000
+        assert_equal 1 [r xlen wake:host]
         r del lease:r/d/alice
     }
 

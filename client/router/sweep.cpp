@@ -43,6 +43,17 @@ bool sweep_queue_machine_after_transaction(
   return kind == WakeKind::machine && transaction_committed;
 }
 
+std::string lazy_message_state(const Entry &entry, std::string_view recipient) {
+  const auto sender = entry.get("from").value_or(std::string_view{});
+  const auto source = entry.get("radio_src").value_or(std::string_view{});
+  const auto source_sender =
+      entry.get("radio_source_sender").value_or(std::string_view{});
+  return vstreams::router::encode_records(Records{
+      {std::string(sender), std::string(recipient), entry.id, "pending", "", "",
+       std::to_string(StreamCodec::id_milliseconds(entry.id) / 1000),
+       std::string(source), std::string(source_sender)}});
+}
+
 bool should_archive_keyless(const KeylessArchiveFacts &facts) noexcept {
   return facts.keyless && !facts.leased && facts.stale &&
          !facts.commissions_child && !facts.has_wakes &&
@@ -207,8 +218,8 @@ std::string encode_records(const Records &records) {
   return encoded;
 }
 
-std::optional<std::string> oldest_mailbox_entry(valkeyContext &connection,
-                                                std::string_view mailbox) {
+std::optional<Entry> oldest_mailbox_entry(valkeyContext &connection,
+                                          std::string_view mailbox) {
   Reply oldest = command(connection, "XRANGE %s - + COUNT 1",
                          std::string(mailbox).c_str());
   if (!oldest.get() || oldest.get()->type != VALKEY_REPLY_ARRAY ||
@@ -217,8 +228,10 @@ std::optional<std::string> oldest_mailbox_entry(valkeyContext &connection,
       oldest.get()->element[0]->elements == 0 ||
       oldest.get()->element[0]->element[0]->type != VALKEY_REPLY_STRING)
     return std::nullopt;
-  valkeyReply *id = oldest.get()->element[0]->element[0];
-  return std::string(id->str, id->len);
+  std::vector<Entry> entries = StreamCodec::parse_entry_list(*oldest.get());
+  if (entries.size() != 1)
+    return std::nullopt;
+  return std::move(entries.front());
 }
 
 bool mailbox_needs_reader(valkeyContext &connection, std::string_view mailbox) {
@@ -881,11 +894,32 @@ void Sweeper::sweep_mailboxes(valkeyContext &connection) {
             ++current_round->woken;
           return;
         }
-        const auto reason = oldest_mailbox_entry(current, mailbox);
-        if (!reason)
+        const auto entry = oldest_mailbox_entry(current, mailbox);
+        if (!entry)
           return;
-        const int queued = wakes.queue_machine_wake(
-            current, target, address, *reason, sweep_now_milliseconds() / 1000);
+        const auto message_id = entry->get("mid");
+        if (!message_id)
+          return;
+        const std::string state_key =
+            runtime_->key("message-state:", *message_id);
+        Reply state = command(current, "GET %s", state_key.c_str());
+        if (!state.get()) {
+          current_round->scans_ok = false;
+          return;
+        }
+        if (state.get()->type == VALKEY_REPLY_NIL) {
+          const std::string encoded = lazy_message_state(*entry, address);
+          Reply created =
+              command(current, "SET %s %b NX EX 604800", state_key.c_str(),
+                      encoded.data(), encoded.size());
+          if (!created.get()) {
+            current_round->scans_ok = false;
+            return;
+          }
+        }
+        const int queued =
+            wakes.queue_machine_wake(current, target, address, *message_id,
+                                     sweep_now_milliseconds() / 1000);
         if (sweep_queue_machine_after_transaction(target.kind, queued > 0))
           ++current_round->woken;
         if (queued < 0)

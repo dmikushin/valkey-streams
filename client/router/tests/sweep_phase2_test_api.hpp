@@ -1,5 +1,6 @@
 #pragma once
 
+#include "../stream.hpp"
 #include "../wakes.hpp"
 
 #include <string_view>
@@ -22,5 +23,6 @@ bool radio_mirror_decodes(std::string_view encoded);
 bool sweep_wake_inside_transaction(WakeKind kind) noexcept;
 bool sweep_queue_machine_after_transaction(WakeKind kind,
                                            bool transaction_committed) noexcept;
+std::string lazy_message_state(const Entry &entry, std::string_view recipient);
 
 } // namespace vstreams::router
