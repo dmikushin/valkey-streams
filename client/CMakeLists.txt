@@ -104,9 +104,12 @@ if (GTest_FOUND)
     add_executable(router-unit-tests
         "${CMAKE_CURRENT_SOURCE_DIR}/router/tests/crypto_test.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/router/tests/routing_test.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/router/tests/sweep_test.cpp"
         $<TARGET_OBJECTS:router-cxx-skeleton>
         "${CMAKE_CURRENT_SOURCE_DIR}/src/serverassert.c")
     target_compile_features(router-unit-tests PRIVATE cxx_std_20)
+    target_compile_options(router-unit-tests PRIVATE -ffunction-sections -fdata-sections)
+    target_link_options(router-unit-tests PRIVATE -Wl,--gc-sections)
     target_include_directories(router-unit-tests PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/router"
         "${VALKEY_THIRD_PARTY_DIR}/libvalkey/include")

@@ -8,7 +8,6 @@
 
 #include <algorithm>
 #include <array>
-#include <charconv>
 #include <chrono>
 #include <cstdlib>
 #include <functional>
@@ -21,6 +20,26 @@
 #include <vector>
 
 namespace vstreams::router {
+
+enum class SweepStep { links, mailboxes, wakes, radio, memory, wake_log };
+
+std::int64_t sweep_atoll(std::string_view text) {
+  std::string copy(text);
+  return std::atoll(copy.c_str());
+}
+
+std::int64_t sweep_retention_cutoff(std::int64_t now,
+                                    std::chrono::milliseconds retention) {
+  return now - retention.count();
+}
+
+const std::array<SweepStep, 6> &sweep_schedule() {
+  static const std::array<SweepStep, 6> schedule{
+      SweepStep::links, SweepStep::mailboxes, SweepStep::wakes,
+      SweepStep::radio, SweepStep::memory,    SweepStep::wake_log};
+  return schedule;
+}
+
 namespace {
 
 using Clock = std::chrono::system_clock;
@@ -28,6 +47,14 @@ using Milliseconds = std::chrono::milliseconds;
 using ScanCallback = std::function<void(valkeyContext &, std::string_view)>;
 using Record = std::vector<std::string>;
 using Records = std::vector<Record>;
+
+struct SweepRoundState {
+  std::int64_t retention_cutoff;
+  int woken = 0;
+  bool scans_ok = true;
+};
+
+thread_local SweepRoundState *current_round = nullptr;
 
 constexpr std::size_t kRadioSubsFields = 6;
 constexpr std::size_t kRadioMineFields = 7;
@@ -46,7 +73,7 @@ std::int64_t sweep_now_milliseconds() {
 void sleep_stoppable(Runtime &runtime, Milliseconds duration) {
   for (Milliseconds waited{0}; waited < duration && !runtime.stopping();
        waited += Milliseconds{100}) {
-    std::this_thread::sleep_for(std::min(Milliseconds{100}, duration - waited));
+    std::this_thread::sleep_for(Milliseconds{100});
   }
 }
 
@@ -90,22 +117,6 @@ void alert(Runtime &runtime, std::int64_t &last, std::string message) {
     return;
   last = now;
   runtime.log("ALERT " + std::move(message));
-}
-
-std::optional<std::int64_t> integer(std::string_view text) {
-  std::int64_t value = 0;
-  const auto [end, error] =
-      std::from_chars(text.data(), text.data() + text.size(), value);
-  if (error != std::errc{} || end != text.data() + text.size())
-    return std::nullopt;
-  return value;
-}
-
-std::int64_t c_integer(std::string_view text) {
-  std::string copy(text);
-  char *end = nullptr;
-  const long long value = std::strtoll(copy.c_str(), &end, 10);
-  return end == copy.c_str() ? 0 : value;
 }
 
 bool decode_records(std::string_view encoded, std::size_t fields,
@@ -306,8 +317,7 @@ void sweep_radio_copies(Runtime &runtime, valkeyContext &connection,
     for (const Entry &entry : entries) {
       const auto expires_text = entry.get("radio_expires");
       const auto subscription = entry.get("radio_sub");
-      const auto expires = expires_text ? integer(*expires_text) : std::nullopt;
-      if (!expires || !subscription || *expires > now)
+      if (!expires_text || !subscription || sweep_atoll(*expires_text) > now)
         continue;
       remove.push_back(entry.id);
       bool unacknowledged =
@@ -320,7 +330,7 @@ void sweep_radio_copies(Runtime &runtime, valkeyContext &connection,
       if (unacknowledged && have_mirror) {
         for (Record &record : records) {
           if (record[kRadioMineId] == *subscription) {
-            const std::int64_t count = c_integer(record[kRadioMineExpired]);
+            const std::int64_t count = sweep_atoll(record[kRadioMineExpired]);
             record[kRadioMineExpired] = std::to_string(count + 1);
           }
         }
@@ -348,9 +358,9 @@ void sweep_radio_copies(Runtime &runtime, valkeyContext &connection,
     valkeyAppendCommand(&connection, "EXEC");
     std::vector<Reply> transaction_replies(
         static_cast<std::size_t>(queued + 2));
-    if (!get_replies(connection, transaction_replies))
-      break;
+    const bool replies_complete = get_replies(connection, transaction_replies);
     const bool aborted =
+        replies_complete && transaction_replies.back().get() &&
         transaction_replies.back().get()->type == VALKEY_REPLY_NIL;
     if (!aborted) {
       runtime.log("expired " + std::to_string(remove.size() - 2) +
@@ -388,7 +398,7 @@ void sweep_radio_records(Runtime &runtime, valkeyContext &connection,
       if ((*iterator)[kRadioActive] == "1") {
         any_active = true;
         ++iterator;
-      } else if (c_integer((*iterator)[kRadioInactiveAt]) <= cutoff) {
+      } else if (sweep_atoll((*iterator)[kRadioInactiveAt]) <= cutoff) {
         iterator =
             decltype(iterator)(records.erase(std::next(iterator).base()));
         ++retired;
@@ -449,6 +459,7 @@ void LockKeeper::operator()() {
                   token.c_str());
     }
     if (!reply.get()) {
+      connection = Connection{};
       connection =
           runtime_->connect_retry(runtime_->config().local, "local (lock)");
       if (!connection)
@@ -530,42 +541,47 @@ void Sweeper::sweep_links(valkeyContext &connection) {
     }
   };
   sweep(connection, runtime_->key("outbox"));
-  scan_keys(*runtime_, connection, runtime_->key("down:*"), sweep);
+  current_round->scans_ok &=
+      scan_keys(*runtime_, connection, runtime_->key("down:*"), sweep);
 }
 
 void Sweeper::sweep_mailboxes(valkeyContext &connection) {
-  int woken = 0;
   Wakes wakes(*runtime_);
-  scan_keys(*runtime_, connection, runtime_->key("sub:*"),
-            [&](valkeyContext &current, std::string_view subscription) {
-              const std::string address(
-                  subscription.substr(runtime_->config().prefix.size() + 4));
-              const std::string lease = runtime_->key("lease:", address);
-              const std::string mailbox = runtime_->key("mbox:", address);
-              Reply exists = command(current, "EXISTS %s", lease.c_str());
-              const bool leased = exists.get() &&
-                                  exists.get()->type == VALKEY_REPLY_INTEGER &&
-                                  exists.get()->integer == 1;
-              if (leased || !mailbox_needs_reader(current, mailbox))
-                return;
-              const WakeTarget target = wakes.resolve(current, address);
-              if (target.kind == WakeKind::none) {
-                command(current, "UNWATCH");
-                return;
-              }
-              valkeyAppendCommand(&current, "MULTI");
-              const std::size_t count =
-                  wakes.append(current, target, address, std::nullopt);
-              valkeyAppendCommand(&current, "EXEC");
-              std::vector<Reply> replies(count + 2);
-              if (get_replies(current, replies) &&
-                  replies.back().get()->type == VALKEY_REPLY_ARRAY)
-                ++woken;
-            });
+  current_round->scans_ok &= scan_keys(
+      *runtime_, connection, runtime_->key("sub:*"),
+      [&](valkeyContext &current, std::string_view subscription) {
+        const std::string address(
+            subscription.substr(runtime_->config().prefix.size() + 4));
+        const std::string lease = runtime_->key("lease:", address);
+        const std::string mailbox = runtime_->key("mbox:", address);
+        Reply exists = command(current, "EXISTS %s", lease.c_str());
+        const bool leased = exists.get() &&
+                            exists.get()->type == VALKEY_REPLY_INTEGER &&
+                            exists.get()->integer == 1;
+        if (leased || !mailbox_needs_reader(current, mailbox))
+          return;
+        WakeTarget target;
+        try {
+          target = wakes.resolve(current, address);
+        } catch (const IoError &) {
+          return;
+        }
+        if (target.kind == WakeKind::none) {
+          command(current, "UNWATCH");
+          return;
+        }
+        valkeyAppendCommand(&current, "MULTI");
+        const std::size_t count =
+            wakes.append(current, target, address, std::nullopt);
+        valkeyAppendCommand(&current, "EXEC");
+        std::vector<Reply> replies(count + 2);
+        if (get_replies(current, replies) &&
+            replies.back().get()->type == VALKEY_REPLY_ARRAY)
+          ++current_round->woken;
+      });
 
-  const std::int64_t cutoff =
-      sweep_now_milliseconds() - runtime_->config().retention.count();
-  scan_keys(
+  const std::int64_t cutoff = current_round->retention_cutoff;
+  current_round->scans_ok &= scan_keys(
       *runtime_, connection, runtime_->key("mbox:*"),
       [&](valkeyContext &current, std::string_view mailbox) {
         const std::string address(
@@ -586,36 +602,36 @@ void Sweeper::sweep_mailboxes(valkeyContext &connection) {
         }
       });
   trim_stream(connection, runtime_->key("dead"), cutoff);
-  if (woken != 0)
-    runtime_->log("sweep woke " + std::to_string(woken) +
-                  " unleased mailbox(es)");
 }
 
 void Sweeper::sweep_radio(valkeyContext &connection) {
-  const std::int64_t cutoff =
-      sweep_now_milliseconds() - runtime_->config().retention.count();
-  scan_keys(*runtime_, connection, runtime_->key("ctl:*"),
-            [cutoff](valkeyContext &current, std::string_view key) {
-              trim_stream(current, key, cutoff);
-            });
-  scan_keys(*runtime_, connection, runtime_->key("radio-subs:*"),
-            [this](valkeyContext &current, std::string_view key) {
-              sweep_radio_records(*runtime_, current, key, true);
-            });
-  scan_keys(*runtime_, connection, runtime_->key("radio-mine:*"),
-            [this](valkeyContext &current, std::string_view key) {
-              sweep_radio_records(*runtime_, current, key, false);
-            });
+  const std::int64_t cutoff = current_round->retention_cutoff;
+  current_round->scans_ok &=
+      scan_keys(*runtime_, connection, runtime_->key("ctl:*"),
+                [cutoff](valkeyContext &current, std::string_view key) {
+                  trim_stream(current, key, cutoff);
+                });
+  current_round->scans_ok &=
+      scan_keys(*runtime_, connection, runtime_->key("radio-subs:*"),
+                [this](valkeyContext &current, std::string_view key) {
+                  sweep_radio_records(*runtime_, current, key, true);
+                });
+  current_round->scans_ok &=
+      scan_keys(*runtime_, connection, runtime_->key("radio-mine:*"),
+                [this](valkeyContext &current, std::string_view key) {
+                  sweep_radio_records(*runtime_, current, key, false);
+                });
 }
 
 void Sweeper::sweep_wakes(valkeyContext &connection) {
-  const std::int64_t cutoff =
-      sweep_now_milliseconds() - runtime_->config().retention.count();
+  const std::int64_t cutoff = current_round->retention_cutoff;
   const auto trim = [cutoff](valkeyContext &current, std::string_view key) {
     trim_stream(current, key, cutoff);
   };
-  scan_keys(*runtime_, connection, runtime_->key("wake:*"), trim);
-  scan_keys(*runtime_, connection, runtime_->key("wake-outcome:*"), trim);
+  current_round->scans_ok &=
+      scan_keys(*runtime_, connection, runtime_->key("wake:*"), trim);
+  current_round->scans_ok &=
+      scan_keys(*runtime_, connection, runtime_->key("wake-outcome:*"), trim);
 }
 
 void Sweeper::sweep_memory(valkeyContext &connection) {
@@ -629,7 +645,7 @@ void Sweeper::sweep_memory(valkeyContext &connection) {
       return 0;
     const std::size_t start = position + name.size();
     const std::size_t end = information.find_first_of("\r\n", start);
-    return integer(information.substr(start, end - start)).value_or(0);
+    return sweep_atoll(information.substr(start, end - start));
   };
   const std::int64_t used = read_value("used_memory:");
   const std::int64_t maximum = read_value("maxmemory:");
@@ -666,12 +682,36 @@ void Sweeper::operator()() {
                           runtime_->lock_token();
     if (!mine)
       continue;
-    sweep_links(*connection.get());
-    sweep_mailboxes(*connection.get());
-    sweep_wakes(*connection.get());
-    sweep_radio(*connection.get());
-    sweep_memory(*connection.get());
-    if (connection.get()->err)
+    SweepRoundState round{
+        .retention_cutoff = sweep_retention_cutoff(
+            sweep_now_milliseconds(), runtime_->config().retention)};
+    current_round = &round;
+    for (const SweepStep step : sweep_schedule()) {
+      switch (step) {
+      case SweepStep::links:
+        sweep_links(*connection.get());
+        break;
+      case SweepStep::mailboxes:
+        sweep_mailboxes(*connection.get());
+        break;
+      case SweepStep::wakes:
+        sweep_wakes(*connection.get());
+        break;
+      case SweepStep::radio:
+        sweep_radio(*connection.get());
+        break;
+      case SweepStep::memory:
+        sweep_memory(*connection.get());
+        break;
+      case SweepStep::wake_log:
+        if (round.woken != 0)
+          runtime_->log("sweep woke " + std::to_string(round.woken) +
+                        " unleased mailbox(es)");
+        break;
+      }
+    }
+    current_round = nullptr;
+    if (!round.scans_ok || connection.get()->err)
       connection = Connection{};
   }
 }
