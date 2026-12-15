@@ -2,6 +2,7 @@
 
 #include "routing.hpp"
 #include "stream.hpp"
+#include "tests/sweep_phase2_test_api.hpp"
 #include "tests/sweep_test_api.hpp"
 #include "wakes.hpp"
 
@@ -21,6 +22,18 @@
 #include <vector>
 
 namespace vstreams::router {
+
+bool should_finalize_mail(bool recipient_leased) noexcept {
+  return !recipient_leased;
+}
+
+bool should_emit_receipt(bool is_receipt) noexcept { return !is_receipt; }
+
+bool should_archive_keyless(const KeylessArchiveFacts &facts) noexcept {
+  return facts.keyless && !facts.leased && facts.stale &&
+         !facts.commissions_child && !facts.has_wakes &&
+         !facts.has_pending_mail;
+}
 
 std::int64_t sweep_atoll(std::string_view text) {
   std::string copy(text);
@@ -66,7 +79,7 @@ public:
 };
 
 constexpr std::size_t kRadioSubsFields = 6;
-constexpr std::size_t kRadioMineFields = 7;
+constexpr std::size_t kRadioMineFields = 6;
 constexpr std::size_t kRadioActive = 3;
 constexpr std::size_t kRadioInactiveAt = 4;
 constexpr std::size_t kRadioMineId = 0;
@@ -271,6 +284,20 @@ bool pending_contains(const valkeyReply &pending, std::string_view id) {
   return false;
 }
 
+bool append_arguments(valkeyContext &connection,
+                      const std::vector<std::string> &arguments) {
+  std::vector<const char *> argv;
+  std::vector<std::size_t> lengths;
+  argv.reserve(arguments.size());
+  lengths.reserve(arguments.size());
+  for (const std::string &argument : arguments) {
+    argv.push_back(argument.data());
+    lengths.push_back(argument.size());
+  }
+  return valkeyAppendCommandArgv(&connection, static_cast<int>(argv.size()),
+                                 argv.data(), lengths.data()) == VALKEY_OK;
+}
+
 void append_argv(valkeyContext &connection,
                  const std::vector<std::string> &arguments) {
   std::vector<const char *> argv;
@@ -283,6 +310,60 @@ void append_argv(valkeyContext &connection,
   }
   valkeyAppendCommandArgv(&connection, static_cast<int>(argv.size()),
                           argv.data(), lengths.data());
+}
+
+std::string json_escape(std::string_view value) {
+  constexpr char digits[] = "0123456789abcdef";
+  std::string escaped;
+  for (const unsigned char byte : value) {
+    switch (byte) {
+    case '"':
+      escaped += "\\\"";
+      break;
+    case '\\':
+      escaped += "\\\\";
+      break;
+    case '\b':
+      escaped += "\\b";
+      break;
+    case '\f':
+      escaped += "\\f";
+      break;
+    case '\n':
+      escaped += "\\n";
+      break;
+    case '\r':
+      escaped += "\\r";
+      break;
+    case '\t':
+      escaped += "\\t";
+      break;
+    default:
+      if (byte < 0x20) {
+        escaped += "\\u00";
+        escaped.push_back(digits[byte >> 4]);
+        escaped.push_back(digits[byte & 0x0f]);
+      } else {
+        escaped.push_back(static_cast<char>(byte));
+      }
+    }
+  }
+  return escaped;
+}
+
+std::optional<std::string_view> hash_field(const valkeyReply &reply,
+                                           std::string_view name) {
+  if (reply.type != VALKEY_REPLY_ARRAY)
+    return std::nullopt;
+  for (std::size_t index = 0; index + 1 < reply.elements; index += 2) {
+    const valkeyReply *field = reply.element[index];
+    const valkeyReply *value = reply.element[index + 1];
+    if (field && value && field->type == VALKEY_REPLY_STRING &&
+        value->type == VALKEY_REPLY_STRING &&
+        std::string_view(field->str, field->len) == name)
+      return std::string_view(value->str, value->len);
+  }
+  return std::nullopt;
 }
 
 void sweep_radio_copies(Runtime &runtime, valkeyContext &connection,
@@ -448,6 +529,115 @@ void trim_stream(valkeyContext &connection, std::string_view key,
 }
 
 } // namespace
+
+int finalize_message(Runtime &runtime, valkeyContext &connection,
+                     std::string_view msg_id, std::string_view outcome,
+                     std::string_view reason, std::int64_t now_seconds) {
+  const std::string state = runtime.key("message-state:", msg_id);
+  valkeyAppendCommand(&connection, "WATCH %s", state.c_str());
+  valkeyAppendCommand(&connection, "HGETALL %s", state.c_str());
+  std::array<Reply, 2> replies;
+  if (!get_replies(connection, replies))
+    return -1;
+  valkeyReply *fields = replies[1].get();
+  if (!fields || fields->type != VALKEY_REPLY_ARRAY || fields->elements == 0) {
+    command(connection, "UNWATCH");
+    return 0;
+  }
+  const auto current = hash_field(*fields, "outcome");
+  const auto sender = hash_field(*fields, "sender");
+  const auto recipient = hash_field(*fields, "recipient");
+  if (!current || *current != "pending" || !sender || !recipient) {
+    command(connection, "UNWATCH");
+    return 0;
+  }
+
+  const std::string lease = runtime.key("lease:", *recipient);
+  valkeyAppendCommand(&connection, "WATCH %s", lease.c_str());
+  valkeyAppendCommand(&connection, "EXISTS %s", lease.c_str());
+  Reply watch;
+  Reply live;
+  std::array<Reply, 2> lease_replies;
+  if (!get_replies(connection, lease_replies))
+    return -1;
+  watch = std::move(lease_replies[0]);
+  live = std::move(lease_replies[1]);
+  const bool recipient_leased = live.get() &&
+                                live.get()->type == VALKEY_REPLY_INTEGER &&
+                                live.get()->integer == 1;
+  const bool is_receipt = msg_id.starts_with("receipt:");
+  if (!should_finalize_mail(recipient_leased)) {
+    command(connection, "UNWATCH");
+    return 0;
+  }
+
+  const std::string final_at = std::to_string(now_seconds);
+  const std::string state_ttl =
+      std::to_string(std::chrono::duration_cast<std::chrono::seconds>(
+                         std::chrono::hours(24 * 30))
+                         .count());
+  const std::string mailbox = runtime.key("mbox:", *sender);
+  const std::string receipt_mid = "receipt:" + std::string(msg_id);
+  const std::string payload = "{\"kind\":\"system_receipt\",\"msg_id\":\"" +
+                              json_escape(msg_id) + "\",\"outcome\":\"" +
+                              json_escape(outcome) + "\",\"reason\":\"" +
+                              json_escape(reason) + "\"}";
+  std::vector<std::string> receipt{"XADD",
+                                   mailbox,
+                                   "*",
+                                   "kind",
+                                   "system_receipt",
+                                   "mid",
+                                   receipt_mid,
+                                   "from",
+                                   "system",
+                                   "from_machine",
+                                   "gateway",
+                                   "from_session_id",
+                                   "",
+                                   "from_pid",
+                                   "0",
+                                   "from_incarnation",
+                                   "",
+                                   "from_name",
+                                   "agent_mail",
+                                   "to",
+                                   std::string(*sender),
+                                   "payload",
+                                   payload,
+                                   "summary",
+                                   "",
+                                   "sent_at",
+                                   ""};
+
+  if (valkeyAppendCommand(&connection, "MULTI") != VALKEY_OK)
+    return -1;
+  if (valkeyAppendCommand(
+          &connection, "HSET %s outcome %b reason %b final_at %s",
+          state.c_str(), outcome.data(), outcome.size(), reason.data(),
+          reason.size(), final_at.c_str()) != VALKEY_OK)
+    return -1;
+  if (valkeyAppendCommand(&connection, "EXPIRE %s %s", state.c_str(),
+                          state_ttl.c_str()) != VALKEY_OK)
+    return -1;
+  if (outcome != "acked" && should_emit_receipt(is_receipt) &&
+      !append_arguments(connection, receipt))
+    return -1;
+  if (valkeyAppendCommand(&connection, "EXEC") != VALKEY_OK)
+    return -1;
+  const bool receipt_queued =
+      outcome != "acked" && should_emit_receipt(is_receipt);
+  const std::size_t queued = receipt_queued ? 3 : 2;
+  std::vector<Reply> transaction(queued + 2);
+  if (!get_replies(connection, transaction))
+    return -1;
+  valkeyReply *executed = transaction.back().get();
+  if (!executed || executed->type == VALKEY_REPLY_NIL)
+    return 0;
+  if (executed->type != VALKEY_REPLY_ARRAY)
+    return -1;
+  return 1;
+}
 
 LockKeeper::LockKeeper(Runtime &runtime) : runtime_(&runtime) {}
 
