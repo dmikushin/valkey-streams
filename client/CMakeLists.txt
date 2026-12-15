@@ -83,9 +83,8 @@ if (BUILD_SANITIZER)
 endif ()
 
 # valkey-router: the routing process of a mailbox server (design-docs/hierarchical-routing.md),
-# a client of its own server and of its upstream. During the behaviour-preserving
-# C++ port, router-cxx-skeleton keeps the new ownership/interfaces compiling while
-# the old C translation unit remains the executable and equivalence reference.
+# a client of its own server and of its upstream. router-cxx-skeleton keeps the
+# reviewable module boundaries independently compilable.
 add_library(router-cxx-skeleton OBJECT
     "${CMAKE_CURRENT_SOURCE_DIR}/router/router.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/router/stream.cpp"
@@ -116,8 +115,11 @@ if (GTest_FOUND)
     set_target_properties(router-unit-tests PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${VALKEY_BINARY_DIR}/bin")
 endif ()
 
-add_executable(valkey-router "${CMAKE_CURRENT_SOURCE_DIR}/router/valkey-router.c"
-                             "${CMAKE_CURRENT_SOURCE_DIR}/src/serverassert.c")
+add_executable(valkey-router
+    "${CMAKE_CURRENT_SOURCE_DIR}/router/main.cpp"
+    $<TARGET_OBJECTS:router-cxx-skeleton>
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/serverassert.c")
+target_compile_features(valkey-router PRIVATE cxx_std_20)
 target_include_directories(valkey-router PRIVATE "${VALKEY_THIRD_PARTY_DIR}/libvalkey/include")
 target_link_libraries(valkey-router PRIVATE monocypher ${VALKEY_CLIENT_PROGRAM_LIBS} ${VALKEY_CLIENT_LDFLAGS})
 set_target_properties(valkey-router PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${VALKEY_BINARY_DIR}/bin")
