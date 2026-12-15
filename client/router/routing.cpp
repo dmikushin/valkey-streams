@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <optional>
 #include <span>
@@ -45,6 +46,22 @@ next_link_backoff(std::chrono::milliseconds current) noexcept {
 void require_append_success(int result) {
   if (result != VALKEY_OK)
     throw IoError("lost connection appending router command");
+}
+
+int link_io_result(const std::function<int()> &operation) noexcept {
+  try {
+    return operation();
+  } catch (const IoError &) {
+    return -1;
+  }
+}
+
+bool dead_letter_result(const std::function<bool()> &operation) noexcept {
+  try {
+    return operation();
+  } catch (const IoError &) {
+    return false;
+  }
 }
 
 } // namespace routing_detail
@@ -701,7 +718,9 @@ int route_entry(Runtime &runtime, valkeyContext &connection,
 bool dead_letter(Runtime &runtime, valkeyContext &connection,
                  std::string_view stream, const Entry &entry,
                  std::string_view reason) {
-  return dead_letter_impl(runtime, connection, stream, entry, reason);
+  return routing_detail::dead_letter_result([&] {
+    return dead_letter_impl(runtime, connection, stream, entry, reason);
+  });
 }
 
 bool valid_locator(std::string_view locator) noexcept {
@@ -797,10 +816,10 @@ void LinkWorker::operator()() {
       if (runtime_->stopping())
         break;
       if (entry.gone || !entry.text("mid") || !entry.text("to")) {
-        const bool ok =
-            entry.gone ? acknowledge_and_delete(*runtime_, *source.get(),
-                                                source_stream_, entry.id)
-                       : dead_letter_impl(*runtime_, *source.get(),
+        const bool ok = entry.gone
+                            ? acknowledge_and_delete(*runtime_, *source.get(),
+                                                     source_stream_, entry.id)
+                            : dead_letter(*runtime_, *source.get(),
                                           source_stream_, entry, "malformed");
         if (!ok) {
           source = Connection();
@@ -808,7 +827,8 @@ void LinkWorker::operator()() {
         }
         continue;
       }
-      const int result = forward(*runtime_, *destination.get(), name_, entry);
+      const int result = routing_detail::link_io_result(
+          [&] { return forward(*runtime_, *destination.get(), name_, entry); });
       if (result < 0) {
         runtime_->log(name_ + ": " + destination.get()->errstr + "; retrying");
         destination = Connection();

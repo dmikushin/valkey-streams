@@ -3,6 +3,7 @@
 #include <gtest/gtest.h>
 
 #include <chrono>
+#include <functional>
 
 namespace vstreams::router {
 namespace routing_detail {
@@ -11,6 +12,8 @@ std::string_view c_string_view(std::string_view text) noexcept;
 std::chrono::milliseconds
 next_link_backoff(std::chrono::milliseconds current) noexcept;
 void require_append_success(int result);
+int link_io_result(const std::function<int()> &operation) noexcept;
+bool dead_letter_result(const std::function<bool()> &operation) noexcept;
 } // namespace routing_detail
 namespace {
 
@@ -80,6 +83,22 @@ TEST(RouterRouting, LinkBackoffMatchesTheC6400MillisecondCeiling) {
 TEST(RouterRouting, AppendFailureStopsBeforeReplyCounting) {
   EXPECT_NO_THROW(routing_detail::require_append_success(0));
   EXPECT_THROW(routing_detail::require_append_success(-1), IoError);
+}
+
+TEST(RouterRouting, ForwardAppendFailureBecomesReconnectResult) {
+  const int result = routing_detail::link_io_result([]() -> int {
+    routing_detail::require_append_success(-1);
+    return 1;
+  });
+  EXPECT_EQ(result, -1);
+}
+
+TEST(RouterRouting, DeadLetterAppendFailureReturnsFalse) {
+  const bool result = routing_detail::dead_letter_result([]() -> bool {
+    routing_detail::require_append_success(-1);
+    return true;
+  });
+  EXPECT_FALSE(result);
 }
 
 } // namespace
