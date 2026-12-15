@@ -18,6 +18,8 @@ class AgentUsers {
   void sweep_expired(valkeyContext& connection);
   void append_create(valkeyContext& connection, std::string_view address, std::string_view token_hash);
   void append_delete(valkeyContext& connection, std::string_view address);
+  void add_request_address(std::string_view address);
+  void remove_request_address(std::string_view address);
   const std::set<std::string, std::less<>>& request_addresses() const noexcept;
 
  private:
