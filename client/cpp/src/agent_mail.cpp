@@ -546,6 +546,7 @@ void Mail::wake_notice_ack(const Lease &lease, std::string_view wake_id, bool st
 }
 
 void Mail::ack(const Lease &lease, const std::vector<std::string> &msg_ids) {
+  fence(lease);
   const std::string req = random_hex(16);
   std::string ids;
   for (const auto &id : msg_ids) {
