@@ -217,7 +217,7 @@ private:
 // A wake: mail arrived for an address nobody holds, and the agent registered
 // under it runs on the machine that asked.
 struct WakeRequest {
-  std::string wake_id, address, session_id, cwd, reason_msg_id;
+  std::string wake_id, wake_token, address, recipient, session_id, cwd, reason_msg_id, attempt;
 };
 
 // The mail of agents that hold a Directory lease, through the agent's own
@@ -270,11 +270,12 @@ public:
   // already named in the batch are acknowledged and dropped.
   std::vector<WakeRequest> wakes(std::string_view machine,
                                  std::chrono::milliseconds wait);
-  // Records the outcome in the 7-day wake-outcome:<machine> stream and acknowledges
-  // the wake, in one transaction. Rejected for a wake id this machine was
-  // not given (or acknowledged already).
-  void wake_ack(std::string_view machine, std::string_view wake_id,
-                bool started, std::string_view detail);
+  // Records the exact handed wake and its bounded outcome in
+  // wake-outcome:<machine>, then acknowledges it in one transaction. Rejected
+  // for a wake this machine was not given (or acknowledged already).
+  void wake_ack(std::string_view machine, const WakeRequest &wake,
+                std::string_view outcome, std::string_view detail,
+                std::int64_t at);
 
   // A stream entry id as the transport's positive sequence number.
   static std::uint64_t seq_of(const std::string &stream_id);

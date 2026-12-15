@@ -10,6 +10,7 @@ extern "C" {
 }
 
 #include <chrono>
+#include <ctime>
 #include <cstdlib>
 #include <cstring>
 #include <dirent.h>
@@ -742,12 +743,12 @@ int main(int argc, char **argv) {
               "a waker of another machine can neither read, acknowledge, forge nor answer this machine's wakes");
         bool foreign_ack = false;
         try {
-            waker.wake_ack("host-d", w.at(0).wake_id, true, "not mine");
+            waker.wake_ack("host-d", w.at(0), "started", "not mine", std::time(nullptr));
         } catch (const vstreams::Error &) {
             foreign_ack = true;
         }
         check(foreign_ack, "nor through the library");
-        waker_d.wake_ack("host-d", w.at(0).wake_id, true, "started pid 99");
+        waker_d.wake_ack("host-d", w.at(0), "started", "started pid 99", std::time(nullptr));
         // mail for a stopped child wakes up its commissioner chain: m2's is
         // m1, which is live, so nobody
         mail1.post(*m1, {"mw2-" + run, "self/m2", "text", "{}", "", "", "", ""});
@@ -895,7 +896,7 @@ int main(int argc, char **argv) {
         auto wr = waker.wakes("host-m", 1000ms);
         check(wr.size() == 1 && wr[0].address == "self/r0" && wr[0].session_id == "sr0" && wr[0].reason_msg_id == "mg-" + run,
               "mail to a stopped grandchild wakes the root of its commissioner chain");
-        waker.wake_ack("host-m", wr.at(0).wake_id, true, "");
+        waker.wake_ack("host-m", wr.at(0), "started", "", std::time(nullptr));
         // a live root is not woken
         auto r0b = directory.claim({"self/r0", "sr0", "ir0", "host-m", "/wr0", "R0", 20, std::nullopt}, kr0.public_hex(),
                                    kr0.signer()).lease;
@@ -921,7 +922,7 @@ int main(int argc, char **argv) {
         if (k0l) directory.release(c, *k0l);
         bool unknown_wake = false;
         try {
-            waker_d.wake_ack("host-d", w.at(0).wake_id, true, "again");
+            waker_d.wake_ack("host-d", w.at(0), "started", "again", std::time(nullptr));
         } catch (const vstreams::Rejected &) {
             unknown_wake = true;
         }

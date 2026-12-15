@@ -611,22 +611,32 @@ std::vector<WakeRequest> Mail::wakes(std::string_view machine, std::chrono::mill
       continue;
     }
     seen.push_back(address);
-    out.push_back({w.id, address, who->session_id, who->cwd, w.get("reason_mid")});
+    const std::string token = w.get("wake_token"), recipient = w.get("for"), reason = w.get("reason_mid"),
+                      attempt = w.get("attempt");
+    if (token.empty() || recipient.empty() || reason.empty() || attempt.empty())
+      throw Error("machine wake " + w.id + " lacks wake_token, for, reason_mid, or attempt");
+    out.push_back({w.id, token, address, recipient, who->session_id, who->cwd, reason, attempt});
   }
   return out;
 }
 
-void Mail::wake_ack(std::string_view machine, std::string_view wake_id, bool started, std::string_view detail) {
+void Mail::wake_ack(std::string_view machine, const WakeRequest &wake, std::string_view outcome,
+                    std::string_view detail, std::int64_t at) {
+  if (outcome != "started" && outcome != "session_busy" && outcome != "invalid_target" && outcome != "launch_failed")
+    throw std::invalid_argument("machine wake outcome is started, session_busy, invalid_target, or launch_failed");
+  if (detail.size() > 4096)
+    throw std::invalid_argument("machine wake detail exceeds 4096 bytes");
   const std::string stream = key("wake:", machine);
-  // Only a wake this machine was given and has not acknowledged.
-  Reply pending = connection_->command("XPENDING", stream, "waker", wake_id, wake_id, 1);
+  // Only the exact wake this machine was given and has not acknowledged.
+  Reply pending = connection_->command("XPENDING", stream, "waker", wake.wake_id, wake.wake_id, 1);
   if (!pending.is_array() || pending.size() == 0)
-    throw Rejected("wake " + std::string(wake_id) + " is not pending for machine " + std::string(machine));
+    throw Rejected("wake " + wake.wake_id + " is not pending for machine " + std::string(machine));
   Pipeline p = connection_->pipeline();
   p.add("MULTI");
-  p.add("XADD", key("wake-outcome:", machine), "*", "wake", wake_id, "outcome", started ? "started" : "failed",
-        "detail", detail);
-  p.add("XACK", stream, "waker", wake_id);
+  p.add("XADD", key("wake-outcome:", machine), "*", "wake", wake.wake_id, "wake_token", wake.wake_token,
+        "addr", wake.address, "for", wake.recipient, "reason_mid", wake.reason_msg_id, "attempt", wake.attempt,
+        "outcome", outcome, "detail", detail, "at", std::to_string(at));
+  p.add("XACK", stream, "waker", wake.wake_id);
   p.add("EXEC");
   std::vector<Reply> r = p.run();
   if (r.back().is_error())
