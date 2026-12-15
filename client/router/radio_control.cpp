@@ -614,10 +614,10 @@ std::size_t RadioControl::append_copy(valkeyContext &connection,
   const auto sender = text_field(source, "from");
   if (!source_mid || !sender)
     return 0;
-  (void)now_seconds;
   queue_copy(*runtime_, connection, source, source_id, subscription[kSubId],
              subscription[kSubSubscriber],
              text_field(source, "to").value_or(""));
+  (void)now_seconds;
   return 1;
 }
 

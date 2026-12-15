@@ -1,5 +1,6 @@
 #include "routing.hpp"
 
+#include "agent_requests.hpp"
 #include "radio_control.hpp"
 #include "stream.hpp"
 #include "wakes.hpp"
@@ -414,6 +415,40 @@ int forward(Runtime &runtime, valkeyContext &destination, std::string_view what,
 
 bool has_upstream(const Config &config) { return config.upstream.has_value(); }
 
+std::optional<std::string> last_generated_id(const valkeyReply *reply) {
+  if (!reply ||
+      (reply->type != VALKEY_REPLY_ARRAY && reply->type != VALKEY_REPLY_MAP))
+    return std::nullopt;
+  for (std::size_t index = 0; index + 1 < reply->elements; index += 2) {
+    const auto *name = reply->element[index];
+    const auto *value = reply->element[index + 1];
+    if (name->str &&
+        std::string_view(name->str, name->len) == "last-generated-id" &&
+        value->str)
+      return std::string(value->str, value->len);
+  }
+  return std::nullopt;
+}
+
+std::string next_stream_id(const valkeyReply *info, std::int64_t now) {
+  std::uint64_t last_ms = 0;
+  std::uint64_t last_sequence = 0;
+  if (const auto id = last_generated_id(info)) {
+    const auto dash = id->find('-');
+    try {
+      last_ms = std::stoull(id->substr(0, dash));
+      if (dash != std::string::npos)
+        last_sequence = std::stoull(id->substr(dash + 1));
+    } catch (...) {
+      last_ms = last_sequence = 0;
+    }
+  }
+  const auto milliseconds = static_cast<std::uint64_t>(now);
+  if (milliseconds > last_ms)
+    return std::to_string(milliseconds) + "-0";
+  return std::to_string(last_ms) + "-" + std::to_string(last_sequence + 1);
+}
+
 int route_entry(Runtime &runtime, valkeyContext &connection,
                 const Entry &entry) {
   const auto to = entry.text("to");
@@ -508,10 +543,11 @@ int route_entry(Runtime &runtime, valkeyContext &connection,
       !append(connection, Arguments{"TYPE", dead}) ||
       !append(connection, Arguments{"XLEN", *link}) ||
       !append(connection, Arguments{"GET", radio_subs}) ||
-      !append(connection, Arguments{"GET", radio_mine})) {
+      !append(connection, Arguments{"GET", radio_mine}) ||
+      !append(connection, Arguments{"XINFO", "STREAM", *link})) {
     return -1;
   }
-  std::array<Reply, 10> queries;
+  std::array<Reply, 11> queries;
   for (Reply &query : queries) {
     query = next_reply(connection);
     if (!query.get())
@@ -608,6 +644,18 @@ int route_entry(Runtime &runtime, valkeyContext &connection,
     write = build_xadd(target, entry, extra);
   }
 
+  const auto radio_source = entry.text("radio_src");
+  const auto radio_source_sender = entry.text("radio_source_sender");
+  const bool local_radio_copy =
+      reason.empty() && route.kind == RouteKind::local &&
+      radio.is_copy(entry) && radio_source && radio_source_sender && mid && to;
+  const std::int64_t routed_now = now_milliseconds();
+  std::string mailbox_id;
+  if (local_radio_copy) {
+    mailbox_id = next_stream_id(queries[10].get(), routed_now);
+    write[2] = mailbox_id;
+  }
+
   WakeTarget wake;
   if (reason.empty() && route.kind == RouteKind::local && local && !leased &&
       kind != MessageKind::radio_reply &&
@@ -617,6 +665,11 @@ int route_entry(Runtime &runtime, valkeyContext &connection,
   if (!append(connection, Arguments{"MULTI"}) || !append(connection, write))
     return -1;
   std::size_t queued = 1;
+  if (local_radio_copy) {
+    queued += append_message_state(
+        runtime, connection, *mid, *radio_source_sender, *to, mailbox_id,
+        routed_now / 1000, *radio_source, *radio_source_sender);
+  }
   const std::size_t wake_count =
       wakes_detail::append_inside_delivery(wake.kind)
           ? Wakes(runtime).append(connection, wake, recipient, mid)
