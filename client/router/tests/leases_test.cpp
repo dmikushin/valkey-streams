@@ -46,6 +46,10 @@ static std::function<valkeyReply *(const std::vector<std::string> &)> handler;
 static std::deque<valkeyReply *> pending;
 static std::vector<std::string> loglines;
 static valkeyReply *next_exec_reply = nullptr;
+static bool runtime_stopping = false;
+static valkeyContext scripted_context{};
+static int connect_count = 0;
+static bool print_unwatch = false;
 
 static valkeyReply *r_str(const std::string &s) {
   auto *r = new valkeyReply{};
@@ -121,6 +125,8 @@ extern "C" void *mock_valkeyCommandArgv(valkeyContext *, int argc,
                                         const char **argv, const size_t *len) {
   auto a = collect(argc, argv, len);
   record(a);
+  if (a.size() == 1 && a[0] == "UNWATCH" && print_unwatch)
+    std::fputs("WIRED_UNWATCH\n", stderr);
   return handler ? handler(a) : r_ok();
 }
 extern "C" int mock_valkeyAppendCommandArgv(valkeyContext *, int argc,
@@ -178,14 +184,16 @@ Connection &Connection::operator=(Connection &&o) noexcept {
 valkeyContext *Connection::get() const noexcept { return context_; }
 Connection::operator bool() const noexcept { return context_ != nullptr; }
 Connection Runtime::connect_retry(const Endpoint &, std::string_view) const {
-  return {};
+  ++connect_count;
+  scripted_context.err = 0;
+  return Connection(&scripted_context);
 }
 
 Runtime::Runtime(Config c) : config_(std::move(c)) {}
 Runtime::~Runtime() {}
 int Runtime::run() { return 0; }
-void Runtime::stop() noexcept {}
-bool Runtime::stopping() const noexcept { return false; }
+void Runtime::stop() noexcept { runtime_stopping = true; }
+bool Runtime::stopping() const noexcept { return runtime_stopping; }
 const Config &Runtime::config() const noexcept { return config_; }
 std::string_view Runtime::lock_token() const noexcept { return lock_token_; }
 std::string_view Runtime::node_id() const noexcept { return node_id_; }
@@ -450,6 +458,184 @@ TEST(Leases, RefusesUnregisteredCommissionerChain) {
   ASSERT_NE(reply, loglines.end());
   EXPECT_NE(reply->find("has never registered on this node"),
             std::string::npos);
+}
+
+TEST(LeaseServiceLoop, ClaimStreamsAreThrottledByWiredBudget) {
+  pending.clear();
+  loglines.clear();
+  runtime_stopping = false;
+  bool supplied_claims = false;
+  handler = [&](const std::vector<std::string> &arguments) -> valkeyReply * {
+    if (arguments[0] == "SCAN") {
+      const auto pattern =
+          std::find(arguments.begin(), arguments.end(), "MATCH");
+      if (pattern != arguments.end() && std::next(pattern) != arguments.end() &&
+          *std::next(pattern) == "lease-req:*")
+        return r_array({r_str("0"), r_array({r_str("lease-req:self/a")})});
+      return r_array({r_str("0"), r_array({})});
+    }
+    if (arguments[0] == "ACL" && arguments.size() > 1 &&
+        arguments[1] == "USERS")
+      return r_array({});
+    if (arguments[0] == "XLEN")
+      return r_int(1);
+    if (arguments[0] == "XREADGROUP" && !supplied_claims) {
+      supplied_claims = true;
+      std::vector<valkeyReply *> entries;
+      for (int index = 0; index < 300; ++index)
+        entries.push_back(
+            r_array({r_str(std::to_string(index + 1) + "-0"),
+                     r_array({r_str("kind"), r_str("lease_claim")})}));
+      runtime_stopping = true;
+      return r_array(
+          {r_array({r_str("lease-req:self/a"), r_array(std::move(entries))})});
+    }
+    return r_ok();
+  };
+  Config config;
+  config.id = "node1";
+  Runtime runtime(config);
+  LeaseService service(runtime);
+  const auto started = std::chrono::steady_clock::now();
+  service();
+  EXPECT_GE(std::chrono::steady_clock::now() - started,
+            std::chrono::milliseconds(450));
+}
+
+TEST(LeaseServiceLoop, ConnectionLossForcesRebuildOnReconnect) {
+  pending.clear();
+  loglines.clear();
+  runtime_stopping = false;
+  connect_count = 0;
+  int request_groups = 0;
+  int reads = 0;
+  handler = [&](const std::vector<std::string> &arguments) -> valkeyReply * {
+    if (arguments[0] == "SCAN") {
+      const auto pattern =
+          std::find(arguments.begin(), arguments.end(), "MATCH");
+      if (pattern != arguments.end() && std::next(pattern) != arguments.end() &&
+          *std::next(pattern) == "lease:*")
+        return r_array({r_str("0"), r_array({r_str("lease:self/a")})});
+      return r_array({r_str("0"), r_array({})});
+    }
+    if (arguments[0] == "GET" && arguments.size() > 1 &&
+        arguments[1] == "lease:self/a")
+      return r_str(H64);
+    if (arguments[0] == "ACL" && arguments.size() > 1 &&
+        arguments[1] == "USERS")
+      return r_array({});
+    if (arguments[0] == "XGROUP" && arguments.size() > 2 &&
+        arguments[2] == "req:self/a")
+      ++request_groups;
+    if (arguments[0] == "XREADGROUP") {
+      ++reads;
+      if (reads == 1)
+        return nullptr;
+      runtime_stopping = true;
+      return r_nil();
+    }
+    return r_ok();
+  };
+  Config config;
+  config.id = "node1";
+  config.sweep_interval = std::chrono::hours(1);
+  Runtime runtime(config);
+  LeaseService service(runtime);
+  service();
+  EXPECT_EQ(connect_count, 2);
+  EXPECT_EQ(request_groups, 2);
+}
+
+TEST(LeaseServiceLoop, ReconnectForcesRebuildAndRetriesXgroupLoading) {
+  pending.clear();
+  loglines.clear();
+  runtime_stopping = false;
+  connect_count = 0;
+  int scans = 0;
+  int reads = 0;
+  int request_groups = 0;
+  handler = [&](const std::vector<std::string> &arguments) -> valkeyReply * {
+    if (arguments[0] == "SCAN") {
+      ++scans;
+      const auto pattern =
+          std::find(arguments.begin(), arguments.end(), "MATCH");
+      if (pattern != arguments.end() && std::next(pattern) != arguments.end() &&
+          *std::next(pattern) == "lease:*")
+        return r_array({r_str("0"), r_array({r_str("lease:self/a")})});
+      return r_array({r_str("0"), r_array({})});
+    }
+    if (arguments[0] == "GET" && arguments.size() > 1 &&
+        arguments[1] == "lease:self/a")
+      return r_str(H64);
+    if (arguments[0] == "ACL" && arguments.size() > 1 &&
+        arguments[1] == "USERS")
+      return r_array({});
+    if (arguments[0] == "XGROUP" && arguments.size() > 2 &&
+        arguments[2] == "req:self/a") {
+      ++request_groups;
+      if (request_groups == 1)
+        return r_err("LOADING dataset");
+    }
+    if (arguments[0] == "XREADGROUP") {
+      ++reads;
+      if (reads == 1)
+        return r_err("NOGROUP missing");
+      runtime_stopping = true;
+      return r_nil();
+    }
+    return r_ok();
+  };
+  Config config;
+  config.id = "node1";
+  config.sweep_interval = std::chrono::hours(1);
+  Runtime runtime(config);
+  LeaseService service(runtime);
+  service();
+  EXPECT_EQ(connect_count, 1);
+  EXPECT_GE(scans, 2);
+  EXPECT_GE(request_groups, 2);
+  EXPECT_TRUE(
+      std::any_of(loglines.begin(), loglines.end(), [](const auto &line) {
+        return line.starts_with("XGROUP CREATE req:self/a");
+      }));
+}
+
+TEST(LeaseServiceLoop, FencedDispatchUnwatchesBeforeOneSecondRetry) {
+  pending.clear();
+  loglines.clear();
+  runtime_stopping = false;
+  print_unwatch = true;
+  handler = [&](const std::vector<std::string> &arguments) -> valkeyReply * {
+    if (arguments[0] == "GET" && arguments.size() > 1 &&
+        arguments[1] == "router-lock")
+      return r_str("other");
+    return r_nil();
+  };
+  Config config;
+  config.id = "node1";
+  Runtime runtime(config);
+  runtime.set_lock_state("ours", "node", Connection{});
+  LeaseService service(runtime);
+  valkeyContext connection{};
+  Entry entry;
+  entry.id = "4-0";
+  entry.fields = {{"kind", "lease_renew"},
+                  {"lease_req", "m4"},
+                  {"lease_ttl", "1000"},
+                  {"lease_retention", "1000"}};
+  EXPECT_EXIT(
+      {
+        const auto started = std::chrono::steady_clock::now();
+        const int result =
+            service.dispatch(connection, "req:self/a", entry,
+                             std::string_view("self/a"), std::nullopt);
+        const auto elapsed = std::chrono::steady_clock::now() - started;
+        std::fputs("WIRED_DELAY\n", stderr);
+        std::_Exit(
+            result == -2 && elapsed >= std::chrono::milliseconds(900) ? 0 : 1);
+      },
+      ::testing::ExitedWithCode(0), "WIRED_UNWATCH.*WIRED_DELAY");
+  print_unwatch = false;
 }
 
 TEST(Leases, ReconnectForcesImmediateUserRebuild) {
