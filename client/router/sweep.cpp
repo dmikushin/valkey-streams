@@ -612,7 +612,7 @@ int finalize_message(Runtime &runtime, valkeyContext &connection,
   const std::string_view original_id = source_id.value_or(msg_id);
   const std::string_view original_sender = receipt_sender.value_or(*sender);
   const std::string mailbox = runtime.key("mbox:", original_sender);
-  const std::string receipt_mid = "receipt:" + std::string(original_id);
+  const std::string receipt_mid = "receipt:" + std::string(msg_id);
   const std::string payload = "{\"kind\":\"system_receipt\",\"msg_id\":\"" +
                               json_escape(original_id) + "\",\"outcome\":\"" +
                               json_escape(outcome) + "\",\"reason\":\"" +

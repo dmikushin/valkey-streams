@@ -65,7 +65,10 @@ Normal mailbox sequence/size quota and ACK/XDEL paths apply. Receipts are
 returned separately by the client, never radio-copied, never wake anyone, and
 expiry/failure of a receipt creates no receipt. `acked` writes state but creates
 no receipt. Radio copies have their own state hash and use the same helper;
-finalising a copy receipts the original sender.
+finalising a copy receipts the original sender. A radio copy state also carries
+`source_msg_id` and `source_sender`: the receipt entry id remains
+`receipt:<copy msg id>` for per-copy deduplication, while its destination is
+`source_sender` and its payload `msg_id` is `source_msg_id`.
 
 Machine wakes
 -------------
