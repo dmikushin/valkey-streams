@@ -763,6 +763,8 @@ start_server [list overrides $aof_overrides] {
         mailbox_send -2 x2 r/e/carol r/bob x
         set sid [dict get [radio 0 subscribe r/d/sam r/e/carol] radio_sub]
         wait_delivered 0 mbox:r/d/sam radio:$sid:x2 "x2 copy"
+        set state [r get message-state:radio:$sid:x2]
+        assert_match "5:r/bob,7:r/d/sam,0:,7:pending,0:,0:,*2:x2,5:r/bob," $state
         wait_for_condition 50 100 {
             [count_field -1 mbox:r/e/carol b1 orig_mid] == 1 && [count_mids -1 mbox:r/e/carol k1] == 1
         } else {

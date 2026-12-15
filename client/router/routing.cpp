@@ -644,9 +644,11 @@ int route_entry(Runtime &runtime, valkeyContext &connection,
     queued += radio.append_verdict(connection, entry, "accepted", "");
   }
   if (reason.empty() && copies != 0) {
-    const std::string source_id = std::to_string(now_milliseconds()) + "-0";
+    const std::int64_t now = now_milliseconds();
+    const std::string source_id = std::to_string(now) + "-0";
     for (const std::vector<std::string> &subscription : subscriptions->records)
-      queued += radio.append_copy(connection, entry, source_id, subscription);
+      queued += radio.append_copy(connection, entry, source_id, subscription,
+                                  now / 1000);
   }
   if (!reason.empty() && reason != "malformed" &&
       append_bounce(runtime, connection, entry, reason))

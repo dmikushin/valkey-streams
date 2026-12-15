@@ -1,5 +1,6 @@
 #include "radio_control.hpp"
 
+#include "agent_requests.hpp"
 #include "routing.hpp"
 #include "stream.hpp"
 
@@ -601,16 +602,25 @@ RadioControl::active_subscriptions(const valkeyReply &reply) const {
   return ActiveSubscriptions{std::move(records)};
 }
 
-std::size_t
-RadioControl::append_copy(valkeyContext &connection, const Entry &source,
-                          std::string_view source_id,
-                          std::span<const std::string> subscription) {
+std::size_t RadioControl::append_copy(valkeyContext &connection,
+                                      const Entry &source,
+                                      std::string_view source_id,
+                                      std::span<const std::string> subscription,
+                                      std::int64_t now_seconds) {
   if (subscription.size() != kSubscriptionFields)
     return 0;
+  const auto source_mid = text_field(source, "mid");
+  const auto sender = text_field(source, "from");
+  if (!source_mid || !sender)
+    return 0;
+  const std::string copy_mid =
+      "radio:" + subscription[kSubId] + ":" + *source_mid;
   queue_copy(*runtime_, connection, source, source_id, subscription[kSubId],
              subscription[kSubSubscriber],
              text_field(source, "to").value_or(""));
-  return 1;
+  return 1 + append_message_state(*runtime_, connection, copy_mid, *sender,
+                                  subscription[kSubSubscriber], "", now_seconds,
+                                  *source_mid, *sender);
 }
 
 std::optional<std::string>

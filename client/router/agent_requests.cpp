@@ -391,16 +391,16 @@ std::string next_id(const valkeyReply *info) {
 
 } // namespace
 
-std::size_t append_message_state(Runtime &runtime, valkeyContext &connection,
-                                 std::string_view msg_id,
-                                 std::string_view sender,
-                                 std::string_view recipient,
-                                 std::string_view mailbox_id,
-                                 std::int64_t accepted_at) {
+std::size_t
+append_message_state(Runtime &runtime, valkeyContext &connection,
+                     std::string_view msg_id, std::string_view sender,
+                     std::string_view recipient, std::string_view mailbox_id,
+                     std::int64_t accepted_at, std::string_view source_msg_id,
+                     std::string_view source_sender) {
   const std::string state = runtime.key("message-state:", msg_id);
-  const std::string encoded =
-      encode_message_state(sender, recipient, mailbox_id, "pending", "", "",
-                           message_state_accepted_at(accepted_at), "", "");
+  const std::string encoded = encode_message_state(
+      sender, recipient, mailbox_id, "pending", "", "",
+      message_state_accepted_at(accepted_at), source_msg_id, source_sender);
   append_checked(connection, Arguments{"SET", state, encoded, "EX", "604800"});
   return 1;
 }
@@ -596,7 +596,8 @@ int AgentRequests::post(valkeyContext &connection, std::string_view stream,
       *runtime_, connection, *mid, owner, *recipient, here ? id : "",
       std::chrono::duration_cast<std::chrono::seconds>(
           std::chrono::system_clock::now().time_since_epoch())
-          .count()));
+          .count(),
+      "", ""));
   if (wakes_detail::append_inside_delivery(wake.kind))
     queued += static_cast<int>(
         Wakes(*runtime_).append(connection, wake, *recipient, *mid));

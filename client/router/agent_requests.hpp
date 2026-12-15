@@ -7,12 +7,12 @@
 
 namespace vstreams::router {
 
-std::size_t append_message_state(Runtime &runtime, valkeyContext &connection,
-                                 std::string_view msg_id,
-                                 std::string_view sender,
-                                 std::string_view recipient,
-                                 std::string_view mailbox_id,
-                                 std::int64_t accepted_at);
+std::size_t
+append_message_state(Runtime &runtime, valkeyContext &connection,
+                     std::string_view msg_id, std::string_view sender,
+                     std::string_view recipient, std::string_view mailbox_id,
+                     std::int64_t accepted_at, std::string_view source_msg_id,
+                     std::string_view source_sender);
 std::size_t append_message_mailbox_id(Runtime &runtime,
                                       valkeyContext &connection,
                                       std::string_view msg_id,
