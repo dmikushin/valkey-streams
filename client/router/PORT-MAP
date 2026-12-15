@@ -1,0 +1,39 @@
+C router source mapping for the behaviour-preserving C++20 port
+
+The old client/router/valkey-router.c remains the built valkey-router until all modules below are complete and the equivalence gates pass. Line ranges refer to 3099ebed5fbaa665174986a4e72be0555cc54f22.
+
+1. router.cpp + router.hpp: lines 30-191, 4124-4345
+   Owns Config, Endpoint, Runtime, valkeyContext/valkeyReply RAII, CLI, password files, logging, signal lifecycle, startup identity/operator-user/key validation, thread creation/join.
+   Preserve 7aa10e9 lock/signal CLI; 617e566 LOADING distinction; 9941c0f thread join/leak fixes; e5097c6 aclfile operator-user startup refusal; 0722d06 key validation at startup.
+
+2. stream.cpp + stream.hpp: lines 192-363, 548-660, 2872-2937
+   Owns binary-safe Entry/Field parsing, command argument storage, record netstrings, transaction cleanup, stream ACK+delete, ids/time/random helpers, common request completion/refusal.
+   Preserve 8b36a1a binary bodies/per-command errors; abf52f4 embedded-NUL rules; 0874e73 records overflow/leak fixes; e77bc37 sequence/cap safety.
+
+3. routing.cpp + routing.hpp: lines 332-547, 2100-2796
+   Owns locator classification, link workers, fwd dedup, dead letters/bounces, inbox routing and local/down/up delivery.
+   Preserve 7aa10e9 custody/lock; 8b36a1a wrong-type and fencing; e93be9e down-routing/bounces/link cap; 95be253 expiry premise; 2bd641e one-hour fwd keys; abf52f4 locator/NUL/bounce ids; 359cb02 immediate unknown-leaf refusal (shared with agent_requests).
+
+4. crypto.cpp + crypto.hpp: lines 1219-1310 plus ed25519-small-order.h
+   Owns strict hex decoding, usable Ed25519 keys, signature verification and injective lease/reservation signed texts.
+   Preserve 85397b7 proof protocol; 29beabc token-hash boundary; a76b6c6 small-order and control-character refusal; 927c5a6 validate local commissioner before signed text; 0722d06 curve-point checks and agreed reserve vector.
+
+5. leases.cpp + leases.hpp: lines 1295-2100, 3394-3677, 4189-4223
+   Owns effective commissioner, lease decisions, reservations, nonces, per-agent ACL users, claim streams, request/claim thread and 500 ms expired-user deletion.
+   Preserve 85397b7 keyed claims; 29beabc client-made tokens/write-only claims; 0722d06 per-agent users/reservations; 927c5a6 malformed fields; 61c90cc per-address claims+recovery scan; 2b618da 500 ms deletion; 00817ff reconnect-only claim reset; e77bc37 ACL selectors/backoff/caps; 600a4d0 24 h reservations consumed by first lease.
+
+6. agent_requests.cpp + agent_requests.hpp: lines 2798-3274, 3394-3405
+   Owns fenced/idempotent agent posts, identity stamping, radio forwarding, directory listing and dispatch. Wake notice ACK delegates to Wakes.
+   Preserve 0722d06 all agent writes via router/field allowlist/dedup per sender; 00817ff directory request (no SCAN for agents); e77bc37 no own-mailbox writes and retry backoff; 359cb02 synchronous unknown local recipient rejection.
+
+7. wakes.cpp + wakes.hpp: lines 2331-2457, 3275-3392, wake portions of sweep/post/route
+   Owns commissioner-chain resolution, machine wakes, live-ancestor notices, holds and notice ACK validation.
+   Preserve c8f4a4a root commissioner chain; 791366e per-machine streams/ACL isolation; 34ba96a nearest live commissioner, 60 s durable hold and exact 400/403/404/422 notice outcomes.
+
+8. radio_control.cpp + radio_control.hpp: lines 661-1218, radio/control portions of route/sweep
+   Owns radio copy/provenance/subscription state and control authority/correlation/verdicts.
+   Preserve 0874e73 atomic fanout, no forged provenance, no copies of controls/bounces, routed management, backlog/expiry/tombstones; c8f4a4a commissioner authority and retained correlation.
+
+9. sweep.cpp + sweep.hpp: lines 3678-4188
+   Owns router-lock renewal, SCAN RAII, link/mailbox/radio/wake retention and GC, memory/age alerts.
+   Preserve 95be253 link expiry/wake sweep/retention/alerts; 617e566 LOADING retry; 9941c0f clean thread lifecycle; 2bd641e retention independent of one-hour transport dedup; 791366e trim per-machine wake streams; 0874e73 radio expiry/tombstone retirement.

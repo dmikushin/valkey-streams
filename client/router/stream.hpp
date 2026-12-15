@@ -1,0 +1,42 @@
+#pragma once
+
+#include "router.hpp"
+
+#include <cstddef>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace vstreams::router {
+
+class StreamCodec {
+ public:
+  static std::vector<Entry> parse_entries(const valkeyReply& reply);
+  static std::vector<Entry> parse_entry_list(const valkeyReply& reply);
+  static std::uint64_t id_milliseconds(std::string_view id);
+  static int compare_ids(std::string_view left, std::string_view right) noexcept;
+};
+
+class Transaction {
+ public:
+  explicit Transaction(valkeyContext& connection);
+  ~Transaction();
+  Transaction(const Transaction&) = delete;
+  Transaction& operator=(const Transaction&) = delete;
+
+  void append(std::span<const std::string_view> arguments);
+  std::vector<Reply> execute();
+  void discard() noexcept;
+
+ private:
+  valkeyContext* connection_;
+  bool open_ = true;
+  std::size_t queued_ = 0;
+};
+
+void ensure_group(Runtime& runtime, valkeyContext& connection, std::string_view stream);
+bool acknowledge_and_delete(Runtime& runtime, valkeyContext& connection, std::string_view stream,
+                            std::string_view id);
+
+}  // namespace vstreams::router

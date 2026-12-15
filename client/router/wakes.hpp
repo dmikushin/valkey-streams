@@ -1,0 +1,33 @@
+#pragma once
+
+#include "router.hpp"
+
+#include <optional>
+#include <string>
+#include <string_view>
+
+namespace vstreams::router {
+
+enum class WakeKind { none, machine, notice };
+
+struct WakeTarget {
+  WakeKind kind = WakeKind::none;
+  std::string stream;
+  std::string target;
+  std::string agent;
+};
+
+class Wakes {
+ public:
+  explicit Wakes(Runtime& runtime);
+  WakeTarget resolve(valkeyContext& connection, std::string_view address);
+  std::size_t append(valkeyContext& connection, const WakeTarget& target,
+                     std::string_view recipient, std::optional<std::string_view> reason_message);
+  int acknowledge_notice(valkeyContext& connection, std::string_view request_stream,
+                         const Entry& entry, std::string_view owner);
+
+ private:
+  Runtime* runtime_;
+};
+
+}  // namespace vstreams::router

@@ -83,7 +83,23 @@ if (BUILD_SANITIZER)
 endif ()
 
 # valkey-router: the routing process of a mailbox server (design-docs/hierarchical-routing.md),
-# a client of its own server and of its upstream.
+# a client of its own server and of its upstream. During the behaviour-preserving
+# C++ port, router-cxx-skeleton keeps the new ownership/interfaces compiling while
+# the old C translation unit remains the executable and equivalence reference.
+add_library(router-cxx-skeleton OBJECT
+    "${CMAKE_CURRENT_SOURCE_DIR}/router/router.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/router/stream.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/router/routing.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/router/crypto.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/router/leases.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/router/agent_requests.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/router/wakes.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/router/radio_control.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/router/sweep.cpp")
+target_compile_features(router-cxx-skeleton PRIVATE cxx_std_20)
+target_compile_options(router-cxx-skeleton PRIVATE -Wall -Wextra -Wpedantic)
+target_include_directories(router-cxx-skeleton PRIVATE "${VALKEY_THIRD_PARTY_DIR}/libvalkey/include")
+
 add_executable(valkey-router "${CMAKE_CURRENT_SOURCE_DIR}/router/valkey-router.c"
                              "${CMAKE_CURRENT_SOURCE_DIR}/src/serverassert.c")
 target_include_directories(valkey-router PRIVATE "${VALKEY_THIRD_PARTY_DIR}/libvalkey/include")
