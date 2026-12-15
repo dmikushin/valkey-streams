@@ -4,6 +4,7 @@
 
 #include <valkey/valkey.h>
 
+#include <algorithm>
 #include <array>
 #include <unordered_set>
 #include <utility>
@@ -21,6 +22,24 @@ void require_append_success(int result) {
   if (result != VALKEY_OK)
     throw IoError("lost connection appending wake command");
 }
+
+bool valid_machine_outcome(std::string_view outcome) noexcept {
+  return outcome == "started" || outcome == "session_busy" ||
+         outcome == "invalid_target" || outcome == "launch_failed";
+}
+
+std::int64_t busy_delay_seconds(std::size_t attempt) noexcept {
+  constexpr std::array<std::int64_t, 5> delays = {300, 600, 1200, 2400, 3600};
+  const std::size_t index =
+      attempt == 0 ? 0 : std::min(attempt - 1, delays.size() - 1);
+  return delays[index];
+}
+
+bool should_finalize_launch_failed(std::size_t failures) noexcept {
+  return failures >= 3;
+}
+
+bool budget_exhausted(std::size_t attempts) noexcept { return attempts >= 6; }
 } // namespace wakes_detail
 
 namespace {

@@ -23,6 +23,10 @@ class Wakes {
   WakeTarget resolve(valkeyContext& connection, std::string_view address);
   std::size_t append(valkeyContext& connection, const WakeTarget& target,
                      std::string_view recipient, std::optional<std::string_view> reason_message);
+  int queue_machine_wake(valkeyContext& connection, const WakeTarget& target,
+                         std::string_view recipient, std::string_view reason_message,
+                         std::int64_t now_seconds);
+  int consume_machine_outcomes(valkeyContext& connection, std::int64_t now_seconds);
   int acknowledge_notice(valkeyContext& connection, std::string_view request_stream,
                          const Entry& entry, std::string_view owner);
 
