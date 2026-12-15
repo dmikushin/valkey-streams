@@ -901,6 +901,8 @@ void Sweeper::sweep_registrations(valkeyContext &connection) {
             runtime_->key("agent-reserved-by:", address);
         const std::string state_pattern = runtime_->key("message-state:*");
         const std::string child_pattern = runtime_->key("agent-meta:*");
+        const std::string reservation_pattern =
+            runtime_->key("agent-reserved-by:*");
         const std::string wake_pattern = runtime_->key("wake-state:*");
 
         valkeyAppendCommand(&current, "EXISTS %s", agent_key.c_str());
@@ -927,9 +929,20 @@ void Sweeper::sweep_registrations(valkeyContext &connection) {
         bool pending = replies[3].get() &&
                        replies[3].get()->type == VALKEY_REPLY_INTEGER &&
                        replies[3].get()->integer != 0;
-        const bool reserved = replies[4].get() &&
-                              replies[4].get()->type == VALKEY_REPLY_INTEGER &&
-                              replies[4].get()->integer != 0;
+        bool reserved = replies[4].get() &&
+                        replies[4].get()->type == VALKEY_REPLY_INTEGER &&
+                        replies[4].get()->integer != 0;
+        scan_keys(*runtime_, current, reservation_pattern,
+                  [&](valkeyContext &scan_connection,
+                      std::string_view reservation_key) {
+                    Reply owner = command(scan_connection, "GET %s",
+                                          std::string(reservation_key).c_str());
+                    if (owner.get() &&
+                        owner.get()->type == VALKEY_REPLY_STRING &&
+                        std::string_view(owner.get()->str, owner.get()->len) ==
+                            address)
+                      reserved = true;
+                  });
 
         bool commissions_child = false;
         scan_keys(
