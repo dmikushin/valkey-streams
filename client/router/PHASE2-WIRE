@@ -74,10 +74,12 @@ Agent wake notices (`kind=wake_ack` on req/ctl) are separate and retain their
 started|failed vocabulary and 60-second hold.
 
 Machine wakes use `wake:<machine>` group `waker`. Each entry carries the
-existing `addr`, `for`, `reason_mid`, plus `attempt` (1..6). Waker ACK writes to
-`wake-outcome:<machine>` and XACKs atomically. Outcome entry fields are:
+existing `addr`, `for`, `reason_mid`, plus `attempt` (1..6) and a router-generated
+`wake_token` (32 lowercase hex digits). Waker ACK writes to `wake-outcome:<machine>`
+and XACKs atomically. Outcome entry fields are:
 
-    wake <wake stream id>
+    wake <wake stream id, used for XACK>
+    wake_token <stable router-generated token>
     addr <root address>
     for <recipient>
     reason_mid <source msg id>
@@ -89,7 +91,8 @@ existing `addr`, `for`, `reason_mid`, plus `attempt` (1..6). Waker ACK writes to
 `wakes.cpp` adds `int consume_machine_outcomes(valkeyContext&, now_seconds)`;
 the sweeper calls it before issuing wakes. Persistent per-source state is the
 hash `wake-state:<reason_mid>` with `attempts`, `launch_failures`, `next_at` and
-`last_wake`; TTL is 7 days and every mutation refreshes it. A delivered wake
+`last_wake`; `last_wake` is the stable `wake_token`, not the stream ID. TTL is
+7 days and every mutation refreshes it. A delivered wake
 with no outcome is charged when it is no longer pending for group `waker`.
 `session_busy` schedules attempt N+1 after 300,600,1200,2400,3600 seconds.
 `launch_failed` schedules after 300 seconds and finalises after the third such

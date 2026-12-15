@@ -1,6 +1,7 @@
 #include "wakes.hpp"
 
 #include "stream.hpp"
+#include "sweep.hpp"
 
 #include <valkey/valkey.h>
 
@@ -205,6 +206,284 @@ WakeTarget Wakes::resolve(valkeyContext &connection, std::string_view address) {
             {}};
   }
   return {};
+}
+
+int Wakes::queue_machine_wake(valkeyContext &connection,
+                              const WakeTarget &target,
+                              std::string_view recipient,
+                              std::string_view reason_message,
+                              std::int64_t now_seconds) {
+  if (target.kind != WakeKind::machine)
+    return 0;
+  const std::string state = runtime_->key("wake-state:", reason_message);
+  const std::string lease = runtime_->key("lease:", recipient);
+  append_command(connection, {"WATCH", state, lease});
+  append_command(connection, {"HMGET", state, "attempts", "next_at"});
+  append_command(connection, {"EXISTS", lease});
+  std::array<Reply, 3> replies;
+  for (Reply &reply : replies) {
+    reply = next_reply(connection);
+    if (!reply.get())
+      throw IoError("lost connection reading machine wake state");
+  }
+  if (integer_is(replies[2], 1)) {
+    command(connection, {"UNWATCH"});
+    return 0;
+  }
+  const valkeyReply *state_reply = replies[1].get();
+  std::size_t attempts = 0;
+  std::int64_t next_at = 0;
+  if (state_reply->type == VALKEY_REPLY_ARRAY && state_reply->elements == 2) {
+    if (state_reply->element[0]->type == VALKEY_REPLY_STRING)
+      attempts = std::stoull(std::string(state_reply->element[0]->str,
+                                         state_reply->element[0]->len));
+    if (state_reply->element[1]->type == VALKEY_REPLY_STRING)
+      next_at = std::stoll(std::string(state_reply->element[1]->str,
+                                       state_reply->element[1]->len));
+  }
+  if (wakes_detail::budget_exhausted(attempts) || next_at > now_seconds) {
+    command(connection, {"UNWATCH"});
+    return 0;
+  }
+  const std::size_t attempt = attempts + 1;
+  const std::string token = random_hex(16);
+  append_command(connection, {"MULTI"});
+  append_command(connection, {"HSET", state, "attempts",
+                              std::to_string(attempt), "last_wake", token});
+  append_command(connection, {"EXPIRE", state, "604800"});
+  append_command(connection,
+                 {"XADD", target.stream, "*", "addr", target.target, "for",
+                  recipient, "reason_mid", reason_message, "attempt",
+                  std::to_string(attempt), "wake_token", token});
+  append_command(connection, {"EXEC"});
+  std::array<Reply, 5> commit;
+  for (Reply &reply : commit) {
+    reply = next_reply(connection);
+    if (!reply.get())
+      throw IoError("lost connection queuing machine wake");
+  }
+  const valkeyReply *execution = commit.back().get();
+  if (execution->type == VALKEY_REPLY_NIL)
+    return 0;
+  if (execution->type != VALKEY_REPLY_ARRAY || execution->elements != 3)
+    throw IoError("machine wake transaction failed");
+  for (std::size_t index = 0; index < execution->elements; ++index)
+    if (execution->element[index]->type == VALKEY_REPLY_ERROR)
+      throw IoError("machine wake command failed");
+  return 1;
+}
+
+int Wakes::consume_machine_outcomes(valkeyContext &connection,
+                                    std::int64_t now_seconds) {
+  int processed = 0;
+  std::string wake_cursor = "0";
+  do {
+    Reply scan = command(connection, {"SCAN", wake_cursor, "MATCH",
+                                      runtime_->key("wake:*"), "COUNT", "100"});
+    if (!scan.get())
+      throw IoError("lost connection listing machine wake streams");
+    valkeyReply *raw = scan.get();
+    if (raw->type != VALKEY_REPLY_ARRAY || raw->elements != 2 ||
+        raw->element[0]->type != VALKEY_REPLY_STRING ||
+        raw->element[1]->type != VALKEY_REPLY_ARRAY)
+      throw IoError("invalid SCAN reply listing machine wake streams");
+    wake_cursor.assign(raw->element[0]->str, raw->element[0]->len);
+    for (std::size_t index = 0; index < raw->element[1]->elements; ++index) {
+      valkeyReply *key_reply = raw->element[1]->element[index];
+      if (!key_reply || key_reply->type != VALKEY_REPLY_STRING)
+        continue;
+      const std::string stream(key_reply->str, key_reply->len);
+      Reply pending = command(connection, {"XPENDING", stream, "waker", "IDLE",
+                                           "300000", "-", "+", "100"});
+      if (!pending.get() || pending.get()->type != VALKEY_REPLY_ARRAY)
+        continue;
+      for (std::size_t pending_index = 0;
+           pending_index < pending.get()->elements; ++pending_index) {
+        valkeyReply *row = pending.get()->element[pending_index];
+        if (!row || row->type != VALKEY_REPLY_ARRAY || row->elements < 1 ||
+            row->element[0]->type != VALKEY_REPLY_STRING)
+          continue;
+        const std::string id(row->element[0]->str, row->element[0]->len);
+        Reply range = command(connection, {"XRANGE", stream, id, id});
+        if (!range.get())
+          throw IoError("lost connection reading abandoned machine wake");
+        const std::vector<Entry> entries =
+            StreamCodec::parse_entry_list(*range.get());
+        if (entries.empty())
+          continue;
+        const Entry &wake = entries.front();
+        const auto recipient = wake.text("for");
+        const auto reason_mid = wake.text("reason_mid");
+        const auto attempt_field = wake.text("attempt");
+        if (!recipient || !reason_mid || !attempt_field)
+          continue;
+        std::size_t attempt = 0;
+        try {
+          attempt = std::stoull(std::string(*attempt_field));
+        } catch (const std::exception &) {
+          continue;
+        }
+        const bool live =
+            integer_is(command(connection,
+                               {"EXISTS", runtime_->key("lease:", *recipient)}),
+                       1);
+        if (wakes_detail::budget_exhausted(attempt) && !live) {
+          const int finalized =
+              finalize_message(*runtime_, connection, *reason_mid,
+                               "undeliverable", "session_busy", now_seconds);
+          if (finalized < 0)
+            throw IoError("lost connection finalizing abandoned wake budget");
+        } else {
+          const std::string state = runtime_->key("wake-state:", *reason_mid);
+          append_command(connection, {"MULTI"});
+          append_command(
+              connection,
+              {"HSET", state, "next_at",
+               std::to_string(now_seconds +
+                              wakes_detail::busy_delay_seconds(attempt))});
+          append_command(connection, {"EXPIRE", state, "604800"});
+          append_command(connection, {"XACK", stream, "waker", id});
+          append_command(connection, {"EXEC"});
+          for (int reply_index = 0; reply_index < 5; ++reply_index)
+            if (!next_reply(connection).get())
+              throw IoError("lost connection charging abandoned machine wake");
+        }
+        ++processed;
+      }
+    }
+  } while (wake_cursor != "0");
+
+  std::string cursor = "0";
+  do {
+    Reply scan =
+        command(connection, {"SCAN", cursor, "MATCH",
+                             runtime_->key("wake-outcome:*"), "COUNT", "100"});
+    if (!scan.get())
+      throw IoError("lost connection listing machine wake outcomes");
+    valkeyReply *scan_reply = scan.get();
+    if (scan_reply->type != VALKEY_REPLY_ARRAY || scan_reply->elements != 2 ||
+        scan_reply->element[0]->type != VALKEY_REPLY_STRING ||
+        scan_reply->element[1]->type != VALKEY_REPLY_ARRAY)
+      throw IoError("invalid SCAN reply listing machine wake outcomes");
+    cursor.assign(scan_reply->element[0]->str, scan_reply->element[0]->len);
+    valkeyReply *streams = scan_reply->element[1];
+    for (std::size_t stream_index = 0; stream_index < streams->elements;
+         ++stream_index) {
+      valkeyReply *stream_reply = streams->element[stream_index];
+      if (!stream_reply || stream_reply->type != VALKEY_REPLY_STRING)
+        continue;
+      const std::string stream(stream_reply->str, stream_reply->len);
+      ensure_group(*runtime_, connection, stream);
+      Reply read =
+          command(connection, {"XREADGROUP", "GROUP", "router", "router",
+                               "COUNT", "100", "STREAMS", stream, ">"});
+      if (!read.get())
+        throw IoError("lost connection reading machine wake outcomes");
+      const std::vector<Entry> entries =
+          StreamCodec::parse_entries(*read.get());
+      for (const Entry &entry : entries) {
+        const auto wake_token = entry.text("wake_token");
+        const auto recipient = entry.text("for");
+        const auto reason_mid = entry.text("reason_mid");
+        const auto attempt_field = entry.text("attempt");
+        const auto outcome = entry.text("outcome");
+        const auto detail = entry.text("detail");
+        const auto at = entry.text("at");
+        bool malformed = !wake_token || wake_token->empty() || !recipient ||
+                         recipient->empty() || !reason_mid ||
+                         reason_mid->empty() || !attempt_field || !outcome ||
+                         !at ||
+                         !wakes_detail::valid_machine_outcome(*outcome) ||
+                         (detail && detail->size() > 4096);
+        std::size_t attempt = 0;
+        try {
+          attempt =
+              attempt_field ? std::stoull(std::string(*attempt_field)) : 0;
+          (void)std::stoll(at ? std::string(*at) : std::string{});
+        } catch (const std::exception &) {
+          malformed = true;
+        }
+        if (attempt == 0 || attempt > 6)
+          malformed = true;
+        if (malformed) {
+          runtime_->log("machine wake outcome " + entry.id +
+                        " refused: wake outcome fields are invalid (422)");
+          acknowledge_and_delete(*runtime_, connection, stream, entry.id);
+          ++processed;
+          continue;
+        }
+        const std::string state = runtime_->key("wake-state:", *reason_mid);
+        const std::string lease = runtime_->key("lease:", *recipient);
+        append_command(connection, {"WATCH", state, lease});
+        append_command(connection, {"HMGET", state, "attempts",
+                                    "launch_failures", "last_wake"});
+        append_command(connection, {"EXISTS", lease});
+        std::array<Reply, 3> state_replies;
+        for (Reply &reply : state_replies) {
+          reply = next_reply(connection);
+          if (!reply.get())
+            throw IoError("lost connection validating machine wake outcome");
+        }
+        const bool live = integer_is(state_replies[2], 1);
+        valkeyReply *state_reply = state_replies[1].get();
+        std::size_t failures = 0;
+        std::string last_wake;
+        if (state_reply->type == VALKEY_REPLY_ARRAY &&
+            state_reply->elements == 3) {
+          if (state_reply->element[1]->type == VALKEY_REPLY_STRING)
+            failures = std::stoull(std::string(state_reply->element[1]->str,
+                                               state_reply->element[1]->len));
+          if (state_reply->element[2]->type == VALKEY_REPLY_STRING)
+            last_wake.assign(state_reply->element[2]->str,
+                             state_reply->element[2]->len);
+        }
+        if (last_wake != *wake_token) {
+          command(connection, {"UNWATCH"});
+          acknowledge_and_delete(*runtime_, connection, stream, entry.id);
+          ++processed;
+          continue;
+        }
+        bool terminal = *outcome == "invalid_target";
+        std::string_view reason = "invalid_target";
+        if (*outcome == "launch_failed") {
+          ++failures;
+          terminal = wakes_detail::should_finalize_launch_failed(failures);
+          reason = "launch_failed";
+        }
+        if (terminal && !live) {
+          command(connection, {"UNWATCH"});
+          const int finalized =
+              finalize_message(*runtime_, connection, *reason_mid,
+                               "undeliverable", reason, now_seconds);
+          if (finalized < 0)
+            throw IoError("lost connection finalizing wake failure");
+          if (!acknowledge_and_delete(*runtime_, connection, stream, entry.id))
+            throw IoError(
+                "lost connection acknowledging terminal wake outcome");
+        } else {
+          const std::int64_t next_at =
+              *outcome == "session_busy"
+                  ? now_seconds + wakes_detail::busy_delay_seconds(attempt)
+              : (*outcome == "launch_failed" || *outcome == "started")
+                  ? now_seconds + 300
+                  : 0;
+          append_command(connection, {"MULTI"});
+          append_command(connection, {"HSET", state, "launch_failures",
+                                      std::to_string(failures), "next_at",
+                                      std::to_string(next_at)});
+          append_command(connection, {"EXPIRE", state, "604800"});
+          append_command(connection, {"XACK", stream, "router", entry.id});
+          append_command(connection, {"XDEL", stream, entry.id});
+          append_command(connection, {"EXEC"});
+          for (int reply_index = 0; reply_index < 6; ++reply_index)
+            if (!next_reply(connection).get())
+              throw IoError("lost connection committing machine wake outcome");
+        }
+        ++processed;
+      }
+    }
+  } while (cursor != "0");
+  return processed;
 }
 
 std::size_t Wakes::append(valkeyContext &connection, const WakeTarget &target,

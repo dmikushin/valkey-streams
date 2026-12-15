@@ -873,6 +873,8 @@ void Sweeper::sweep_radio(valkeyContext &connection) {
 }
 
 void Sweeper::sweep_wakes(valkeyContext &connection) {
+  Wakes(*runtime_).consume_machine_outcomes(connection,
+                                            sweep_now_milliseconds() / 1000);
   const std::int64_t cutoff = current_round->retention_cutoff;
   const auto trim = [cutoff](valkeyContext &current, std::string_view key) {
     trim_stream(current, key, cutoff);
