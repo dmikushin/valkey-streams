@@ -4,7 +4,6 @@
 
 
 #include <cstdio>
-#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <utility>
@@ -546,39 +545,22 @@ void Mail::wake_notice_ack(const Lease &lease, std::string_view wake_id, bool st
 }
 
 void Mail::ack(const Lease &lease, const std::vector<std::string> &msg_ids) {
-  const std::string lease_key = key("lease:", lease.address), mbox = key("mbox:", lease.address);
-  const std::string hash = lease_token_hash(lease.token);
-  bool ours = true;
-  // Only the lease is watched: XACK of an id acknowledged meanwhile is
-  // harmless, and the reads below are read-only (a history XREADGROUP would
-  // count as a modification of the mailbox and abort the EXEC every time).
-  connection_->transaction({lease_key}, [&](Tx &tx) {
-    ours = tx.call("GET", lease_key).as_optional_string() == hash;
-    if (!ours)
-      return false;
-    Reply pending = connection_->command("XPENDING", mbox, "agent", "-", "+", 1000000);
-    if (!pending.is_array() || pending.size() == 0)
-      return false;
-    std::set<std::string> ids;
-    for (Reply p : pending)
-      ids.insert(p[0].str());
-    Reply span = tx.call("XRANGE", mbox, *ids.begin(), *ids.rbegin());
-    Args xack("XACK", mbox, "agent");
-    std::size_t n = 0;
-    for (const auto &m : parse_entries(span))
-      if (ids.count(m.id))
-        for (const auto &id : msg_ids)
-          if (m.mid() == id) {
-            xack.add(m.id);
-            n++;
-          }
-    if (!n)
-      return false;
-    tx.queue(std::move(xack));
-    return true;
-  });
-  if (!ours)
+  const std::string req = random_hex(16);
+  std::string ids;
+  for (const auto &id : msg_ids) {
+    ids += std::to_string(id.size());
+    ids.push_back(':');
+    ids += id;
+    ids.push_back(',');
+  }
+  const Message reply = ask(*connection_, key("req:", lease.address), key("ctl:", lease.address),
+                            {{"kind", "message_ack"}, {"ack_req", req}, {"ids", ids}},
+                            "ack_req", req, control_timeout_);
+  if (reply.get("ack_status") == "ok")
+    return;
+  if (reply.get("ack_status") == "fenced")
     throw Fenced("the lease of " + lease.address + " was taken over or has expired");
+  throw Rejected("message acknowledgement refused: " + reply.get("ack_reason"));
 }
 
 std::vector<WakeRequest> Mail::wakes(std::string_view machine, std::chrono::milliseconds wait) {
