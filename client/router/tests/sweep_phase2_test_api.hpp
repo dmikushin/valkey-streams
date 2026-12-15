@@ -1,5 +1,7 @@
 #pragma once
 
+#include "../wakes.hpp"
+
 #include <string_view>
 
 namespace vstreams::router {
@@ -16,7 +18,9 @@ struct KeylessArchiveFacts {
 bool should_finalize_mail(bool recipient_leased) noexcept;
 bool should_emit_receipt(bool is_receipt) noexcept;
 bool should_archive_keyless(const KeylessArchiveFacts &facts) noexcept;
-bool phase2_command_allowed(std::string_view command) noexcept;
-std::size_t radio_mirror_fields() noexcept;
+bool radio_mirror_decodes(std::string_view encoded);
+bool sweep_wake_inside_transaction(WakeKind kind) noexcept;
+bool sweep_queue_machine_after_transaction(WakeKind kind,
+                                           bool transaction_committed) noexcept;
 
 } // namespace vstreams::router

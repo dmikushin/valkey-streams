@@ -29,11 +29,19 @@ bool should_finalize_mail(bool recipient_leased) noexcept {
 
 bool should_emit_receipt(bool is_receipt) noexcept { return !is_receipt; }
 
-bool phase2_command_allowed(std::string_view command) noexcept {
-  return command.empty() || command.front() != 'H';
+bool radio_mirror_decodes(std::string_view encoded) {
+  const auto records = vstreams::router::decode_records(encoded, 6);
+  return records && records->size() == 1;
 }
 
-std::size_t radio_mirror_fields() noexcept { return 6; }
+bool sweep_wake_inside_transaction(WakeKind kind) noexcept {
+  return kind == WakeKind::notice;
+}
+
+bool sweep_queue_machine_after_transaction(
+    WakeKind kind, bool transaction_committed) noexcept {
+  return kind == WakeKind::machine && transaction_committed;
+}
 
 bool should_archive_keyless(const KeylessArchiveFacts &facts) noexcept {
   return facts.keyless && !facts.leased && facts.stale &&
@@ -86,7 +94,7 @@ public:
 };
 
 constexpr std::size_t kRadioSubsFields = 6;
-const std::size_t kRadioMineFields = radio_mirror_fields();
+constexpr std::size_t kRadioMineFields = 6;
 constexpr std::size_t kRadioActive = 3;
 constexpr std::size_t kRadioInactiveAt = 4;
 constexpr std::size_t kRadioMineId = 0;
@@ -197,6 +205,20 @@ std::string encode_records(const Records &records) {
     }
   }
   return encoded;
+}
+
+std::optional<std::string> oldest_mailbox_entry(valkeyContext &connection,
+                                                std::string_view mailbox) {
+  Reply oldest = command(connection, "XRANGE %s - + COUNT 1",
+                         std::string(mailbox).c_str());
+  if (!oldest.get() || oldest.get()->type != VALKEY_REPLY_ARRAY ||
+      oldest.get()->elements != 1 ||
+      oldest.get()->element[0]->type != VALKEY_REPLY_ARRAY ||
+      oldest.get()->element[0]->elements == 0 ||
+      oldest.get()->element[0]->element[0]->type != VALKEY_REPLY_STRING)
+    return std::nullopt;
+  valkeyReply *id = oldest.get()->element[0]->element[0];
+  return std::string(id->str, id->len);
 }
 
 bool mailbox_needs_reader(valkeyContext &connection, std::string_view mailbox) {
@@ -525,7 +547,7 @@ int finalize_message_impl(Runtime &runtime, valkeyContext &connection,
                           std::string_view reason, std::int64_t now_seconds,
                           bool honor_live_lease,
                           std::string_view delete_stream = {},
-                          std::string_view delete_id = {});
+                          std::string_view delete_id = {}, int retries = 5);
 
 bool expire_mailbox(Runtime &runtime, valkeyContext &connection,
                     std::string_view mailbox, std::int64_t cutoff) {
@@ -565,7 +587,7 @@ int finalize_message_impl(Runtime &runtime, valkeyContext &connection,
                           std::string_view msg_id, std::string_view outcome,
                           std::string_view reason, std::int64_t now_seconds,
                           bool honor_live_lease, std::string_view delete_stream,
-                          std::string_view delete_id) {
+                          std::string_view delete_id, int retries) {
   const std::string state = runtime.key("message-state:", msg_id);
   valkeyAppendCommand(&connection, "WATCH %s", state.c_str());
   valkeyAppendCommand(&connection, "GET %s", state.c_str());
@@ -600,15 +622,18 @@ int finalize_message_impl(Runtime &runtime, valkeyContext &connection,
     return 0;
   }
 
-  const std::string lease = runtime.key("lease:", fields[recipient_field]);
-  valkeyAppendCommand(&connection, "WATCH %s", lease.c_str());
-  valkeyAppendCommand(&connection, "EXISTS %s", lease.c_str());
-  std::array<Reply, 2> lease_replies;
-  if (!get_replies(connection, lease_replies))
-    return -1;
-  valkeyReply *live = lease_replies[1].get();
-  const bool recipient_leased =
-      live && live->type == VALKEY_REPLY_INTEGER && live->integer == 1;
+  bool recipient_leased = false;
+  if (honor_live_lease) {
+    const std::string lease = runtime.key("lease:", fields[recipient_field]);
+    valkeyAppendCommand(&connection, "WATCH %s", lease.c_str());
+    valkeyAppendCommand(&connection, "EXISTS %s", lease.c_str());
+    std::array<Reply, 2> lease_replies;
+    if (!get_replies(connection, lease_replies))
+      return -1;
+    valkeyReply *live = lease_replies[1].get();
+    recipient_leased =
+        live && live->type == VALKEY_REPLY_INTEGER && live->integer == 1;
+  }
   const bool is_receipt = msg_id.starts_with("receipt:");
   if (honor_live_lease && !should_finalize_mail(recipient_leased)) {
     command(connection, "UNWATCH");
@@ -682,8 +707,15 @@ int finalize_message_impl(Runtime &runtime, valkeyContext &connection,
   if (!get_replies(connection, transaction))
     return -1;
   valkeyReply *executed = transaction.back().get();
-  if (!executed || executed->type == VALKEY_REPLY_NIL)
-    return 0;
+  if (!executed)
+    return -1;
+  if (executed->type == VALKEY_REPLY_NIL) {
+    if (retries <= 1)
+      return -1;
+    return finalize_message_impl(runtime, connection, msg_id, outcome, reason,
+                                 now_seconds, honor_live_lease, delete_stream,
+                                 delete_id, retries - 1);
+  }
   if (executed->type != VALKEY_REPLY_ARRAY)
     return -1;
   return 1;
@@ -695,7 +727,7 @@ int finalize_message(Runtime &runtime, valkeyContext &connection,
                      std::string_view msg_id, std::string_view outcome,
                      std::string_view reason, std::int64_t now_seconds) {
   return finalize_message_impl(runtime, connection, msg_id, outcome, reason,
-                               now_seconds, true, {}, {});
+                               now_seconds, true, {}, {}, 5);
 }
 
 LockKeeper::LockKeeper(Runtime &runtime) : runtime_(&runtime) {}
@@ -838,14 +870,26 @@ void Sweeper::sweep_mailboxes(valkeyContext &connection) {
           command(current, "UNWATCH");
           return;
         }
-        valkeyAppendCommand(&current, "MULTI");
-        const std::size_t count =
-            wakes.append(current, target, address, std::nullopt);
-        valkeyAppendCommand(&current, "EXEC");
-        std::vector<Reply> replies(count + 2);
-        if (get_replies(current, replies) &&
-            replies.back().get()->type == VALKEY_REPLY_ARRAY)
+        if (sweep_wake_inside_transaction(target.kind)) {
+          valkeyAppendCommand(&current, "MULTI");
+          const std::size_t count =
+              wakes.append(current, target, address, std::nullopt);
+          valkeyAppendCommand(&current, "EXEC");
+          std::vector<Reply> replies(count + 2);
+          if (get_replies(current, replies) && replies.back().get() &&
+              replies.back().get()->type == VALKEY_REPLY_ARRAY)
+            ++current_round->woken;
+          return;
+        }
+        const auto reason = oldest_mailbox_entry(current, mailbox);
+        if (!reason)
+          return;
+        const int queued = wakes.queue_machine_wake(
+            current, target, address, *reason, sweep_now_milliseconds() / 1000);
+        if (sweep_queue_machine_after_transaction(target.kind, queued > 0))
           ++current_round->woken;
+        if (queued < 0)
+          current_round->scans_ok = false;
       });
 
   current_round->retention_cutoff = sweep_retention_cutoff(

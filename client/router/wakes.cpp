@@ -268,7 +268,8 @@ int Wakes::queue_machine_wake(valkeyContext &connection,
                               std::int64_t now_seconds) {
   if (target.kind != WakeKind::machine)
     return 0;
-  const std::string state = runtime_->key("wake-state:", reason_message);
+  const std::string state = runtime_->key(
+      "wake-state:", std::string(reason_message) + ":" + std::string(recipient));
   const std::string lease = runtime_->key("lease:", recipient);
   append_command(connection, {"WATCH", state, lease});
   append_command(connection, {"GET", state});
@@ -390,7 +391,7 @@ int Wakes::consume_machine_outcomes(valkeyContext &connection,
           if (finalized < 0)
             throw IoError("lost connection finalizing abandoned wake budget");
         } else {
-          const std::string state = runtime_->key("wake-state:", *reason_mid);
+          const std::string state = runtime_->key("wake-state:", std::string(*reason_mid) + ":" + std::string(*recipient));
           wakes_detail::WakeState wake_state = wakes_detail::decode_state(
               reply_string(command(connection, {"GET", state})));
           wake_state.next_at =
@@ -474,7 +475,7 @@ int Wakes::consume_machine_outcomes(valkeyContext &connection,
           ++processed;
           continue;
         }
-        const std::string state = runtime_->key("wake-state:", *reason_mid);
+        const std::string state = runtime_->key("wake-state:", std::string(*reason_mid) + ":" + std::string(*recipient));
         const std::string lease = runtime_->key("lease:", *recipient);
         append_command(connection, {"WATCH", state, lease});
         append_command(connection, {"GET", state});

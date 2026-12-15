@@ -98,7 +98,7 @@ and XACKs atomically. Outcome entry fields are:
 
 `wakes.cpp` adds `int consume_machine_outcomes(valkeyContext&, now_seconds)`;
 the sweeper calls it before issuing wakes. Persistent per-source state is a
-STRING `wake-state:<reason_mid>`, encoded as one length-prefixed `Records`
+STRING `wake-state:<reason_mid>:<recipient>`, encoded as one length-prefixed `Records`
 record with exactly four fields in this order:
 
     attempts, launch_failures, next_at, last_wake
