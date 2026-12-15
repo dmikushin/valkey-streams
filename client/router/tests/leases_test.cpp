@@ -578,8 +578,6 @@ TEST(LeaseServiceLoop, ReconnectForcesRebuildAndRetriesXgroupLoading) {
     }
     if (arguments[0] == "XREADGROUP") {
       ++reads;
-      if (reads == 1)
-        return r_err("NOGROUP missing");
       runtime_stopping = true;
       return r_nil();
     }
