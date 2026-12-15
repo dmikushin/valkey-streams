@@ -27,7 +27,7 @@ struct Endpoint {
 struct Config {
   std::string id;
   std::string prefix;
-  Endpoint local{"127.0.0.1"};
+  Endpoint local{.host = "127.0.0.1"};
   std::optional<Endpoint> upstream;
   std::chrono::milliseconds dedup_ttl{std::chrono::hours(1)};
   int max_hops = 16;

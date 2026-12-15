@@ -27,6 +27,8 @@ class RadioControl {
   explicit RadioControl(Runtime& runtime);
   int handle_radio_request(valkeyContext& connection, const Entry& entry);
   bool request_answerable(const Entry& entry) const noexcept;
+  std::size_t append_error_reply(valkeyContext& connection, const Entry& entry,
+                                 std::string_view reason);
   bool copyable(const Entry& entry) const noexcept;
   bool is_copy(const Entry& entry) const noexcept;
   std::optional<ActiveSubscriptions> active_subscriptions(const valkeyReply& reply) const;
