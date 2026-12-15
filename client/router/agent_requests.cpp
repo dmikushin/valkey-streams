@@ -24,6 +24,15 @@ extern "C" std::uint64_t siphash(const std::uint8_t *, std::size_t,
 
 namespace vstreams::router {
 
+std::chrono::milliseconds agent_post_dedup_ttl() noexcept {
+  return std::chrono::hours(1);
+}
+
+bool agent_post_has_dedup_record(
+    const std::optional<std::string_view> &record) noexcept {
+  return record.has_value();
+}
+
 namespace {
 
 using Arguments = std::vector<std::string>;
@@ -377,10 +386,13 @@ int AgentRequests::post(valkeyContext &connection, std::string_view stream,
                       std::string_view(held_lock->str, held_lock->len) !=
                           runtime_->lock_token();
   const bool holds = integer_one(replies[2].get());
-  const std::string previous =
+  const std::optional<std::string_view> previous_reply =
       string_reply(replies[3].get())
-          ? std::string(replies[3].get()->str, replies[3].get()->len)
-          : std::string{};
+          ? std::optional<std::string_view>(
+                std::string_view(replies[3].get()->str, replies[3].get()->len))
+          : std::nullopt;
+  const bool has_previous = agent_post_has_dedup_record(previous_reply);
+  const std::string previous(previous_reply.value_or(std::string_view{}));
   const bool registered = integer_one(replies[4].get());
   const bool channel = integer_one(replies[6].get());
   const bool here = kind != "control" && leaf && registered && !channel;
@@ -406,7 +418,7 @@ int AgentRequests::post(valkeyContext &connection, std::string_view stream,
   }
 
   const auto digest = content_digest(entry, kind);
-  if (!previous.empty()) {
+  if (has_previous) {
     const auto first = previous.find('\n');
     const auto second =
         first == std::string::npos ? first : previous.find('\n', first + 1);
@@ -482,9 +494,8 @@ int AgentRequests::post(valkeyContext &connection, std::string_view stream,
   const std::string record =
       digest + "\n" + target + "\n" + id + "\n" + (leased ? "1" : "0");
   append(connection, Arguments{"MULTI"});
-  append(connection,
-         Arguments{"SET", dedup, record, "NX", "PX",
-                   std::to_string(runtime_->config().dedup_ttl.count())});
+  append(connection, Arguments{"SET", dedup, record, "NX", "PX",
+                               std::to_string(agent_post_dedup_ttl().count())});
   append(connection, xadd);
   int queued = 2;
   if (wake.kind != WakeKind::none)

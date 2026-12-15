@@ -102,6 +102,7 @@ target_include_directories(router-cxx-skeleton PRIVATE "${VALKEY_THIRD_PARTY_DIR
 find_package(GTest QUIET)
 if (GTest_FOUND)
     add_executable(router-unit-tests
+        "${CMAKE_CURRENT_SOURCE_DIR}/router/tests/agent_requests_test.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/router/tests/crypto_test.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/router/tests/router_test.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/router/tests/routing_test.cpp"
