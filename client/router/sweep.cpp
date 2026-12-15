@@ -2,6 +2,7 @@
 
 #include "routing.hpp"
 #include "stream.hpp"
+#include "tests/sweep_test_api.hpp"
 #include "wakes.hpp"
 
 #include <valkey/valkey.h>
@@ -20,8 +21,6 @@
 #include <vector>
 
 namespace vstreams::router {
-
-enum class SweepStep { links, mailboxes, wakes, radio, memory, wake_log };
 
 std::int64_t sweep_atoll(std::string_view text) {
   std::string copy(text);
@@ -49,12 +48,22 @@ using Record = std::vector<std::string>;
 using Records = std::vector<Record>;
 
 struct SweepRoundState {
-  std::int64_t retention_cutoff;
+  std::int64_t retention_cutoff = 0;
   int woken = 0;
   bool scans_ok = true;
 };
 
 thread_local SweepRoundState *current_round = nullptr;
+
+class CurrentRoundScope {
+public:
+  explicit CurrentRoundScope(SweepRoundState &round) noexcept {
+    current_round = &round;
+  }
+  ~CurrentRoundScope() { current_round = nullptr; }
+  CurrentRoundScope(const CurrentRoundScope &) = delete;
+  CurrentRoundScope &operator=(const CurrentRoundScope &) = delete;
+};
 
 constexpr std::size_t kRadioSubsFields = 6;
 constexpr std::size_t kRadioMineFields = 7;
@@ -580,6 +589,8 @@ void Sweeper::sweep_mailboxes(valkeyContext &connection) {
           ++current_round->woken;
       });
 
+  current_round->retention_cutoff = sweep_retention_cutoff(
+      sweep_now_milliseconds(), runtime_->config().retention);
   const std::int64_t cutoff = current_round->retention_cutoff;
   current_round->scans_ok &= scan_keys(
       *runtime_, connection, runtime_->key("mbox:*"),
@@ -682,10 +693,8 @@ void Sweeper::operator()() {
                           runtime_->lock_token();
     if (!mine)
       continue;
-    SweepRoundState round{
-        .retention_cutoff = sweep_retention_cutoff(
-            sweep_now_milliseconds(), runtime_->config().retention)};
-    current_round = &round;
+    SweepRoundState round;
+    const CurrentRoundScope round_scope(round);
     for (const SweepStep step : sweep_schedule()) {
       switch (step) {
       case SweepStep::links:
@@ -710,7 +719,6 @@ void Sweeper::operator()() {
         break;
       }
     }
-    current_round = nullptr;
     if (!round.scans_ok || connection.get()->err)
       connection = Connection{};
   }
