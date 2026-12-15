@@ -36,6 +36,50 @@ constexpr auto kNonceTtl = 60s;
 constexpr auto kExpiredUserSweep = 500ms;
 constexpr double kClaimAnswersPerSecond = 200.0;
 
+class RebuildSchedule {
+public:
+  void reconnect() noexcept {
+    completed_at_ = std::chrono::steady_clock::time_point::min();
+  }
+  bool due(std::chrono::steady_clock::time_point now,
+           std::chrono::milliseconds interval) const noexcept {
+    return completed_at_ == std::chrono::steady_clock::time_point::min() ||
+           now - completed_at_ >= interval;
+  }
+  void completed(std::chrono::steady_clock::time_point now) noexcept {
+    completed_at_ = now;
+  }
+
+private:
+  std::chrono::steady_clock::time_point completed_at_ =
+      std::chrono::steady_clock::time_point::min();
+};
+
+class ClaimBudget {
+public:
+  ClaimBudget() : updated_at_(std::chrono::steady_clock::now()) {}
+
+  void consume() {
+    const auto now = std::chrono::steady_clock::now();
+    tokens_ += std::chrono::duration<double>(now - updated_at_).count() *
+               kClaimAnswersPerSecond;
+    tokens_ = std::min(tokens_, kClaimAnswersPerSecond);
+    updated_at_ = now;
+    if (tokens_ < 1.0) {
+      const auto wait = std::chrono::duration<double>((1.0 - tokens_) /
+                                                      kClaimAnswersPerSecond);
+      std::this_thread::sleep_for(wait + 1ms);
+      tokens_ = 1.0;
+      updated_at_ = std::chrono::steady_clock::now();
+    }
+    tokens_ -= 1.0;
+  }
+
+private:
+  std::chrono::steady_clock::time_point updated_at_;
+  double tokens_ = kClaimAnswersPerSecond;
+};
+
 struct LeaseAnswer {
   std::string status;
   std::string code;
@@ -288,10 +332,11 @@ effective_commissioner(Runtime &runtime, valkeyContext &connection,
   return commissioner;
 }
 
-std::optional<bool> commissioner_cycle(Runtime &runtime,
-                                       valkeyContext &connection,
-                                       std::string_view commissioner,
-                                       std::string_view address) {
+enum class CommissionerChain { clear, cycle, unregistered };
+
+std::optional<CommissionerChain>
+commissioner_chain(Runtime &runtime, valkeyContext &connection,
+                   std::string_view commissioner, std::string_view address) {
   std::string current(commissioner);
   for (std::size_t depth = 0; depth <= 1000; ++depth) {
     bool registered = false;
@@ -300,15 +345,17 @@ std::optional<bool> commissioner_cycle(Runtime &runtime,
         effective_commissioner(runtime, connection, current, registered, keyed);
     if (!next)
       return std::nullopt;
-    if (!registered || next->empty())
-      return false;
+    if (!registered)
+      return CommissionerChain::unregistered;
+    if (next->empty())
+      return CommissionerChain::clear;
     if (*next == address)
-      return true;
+      return CommissionerChain::cycle;
     if (classify(runtime.config(), *next).kind != RouteKind::local)
-      return false;
+      return CommissionerChain::clear;
     current = *next;
   }
-  return true;
+  return CommissionerChain::cycle;
 }
 
 std::optional<Records> nonce_records(const valkeyReply *reply,
@@ -329,22 +376,6 @@ std::optional<Records> nonce_records(const valkeyReply *reply,
            expiry <= now;
   });
   return records;
-}
-
-void drain(valkeyContext &connection, std::size_t count, Runtime &runtime,
-           std::string_view operation, bool ignore_busy_group = false) {
-  for (std::size_t index = 0; index < count; ++index) {
-    valkeyReply *raw = nullptr;
-    if (valkeyGetReply(&connection, reinterpret_cast<void **>(&raw)) !=
-        VALKEY_OK)
-      return;
-    Reply reply(raw);
-    if (reply_is_error(reply.get()) &&
-        !(ignore_busy_group && reply_is_error(reply.get(), "BUSYGROUP"))) {
-      runtime.log(std::string(operation) + ": " +
-                  std::string(reply.get()->str, reply.get()->len));
-    }
-  }
 }
 
 } // namespace
@@ -869,11 +900,14 @@ int LeaseService::dispatch(valkeyContext &connection, std::string_view stream,
     if (answer.status.empty() && !nonce_ok)
       answer.refuse("401", "unknown, used or expired nonce");
     if (answer.status.empty()) {
-      const auto cycle =
-          commissioner_cycle(*runtime_, connection, address, target);
-      if (!cycle)
+      const auto chain =
+          commissioner_chain(*runtime_, connection, address, target);
+      if (!chain)
         return -1;
-      if (*cycle)
+      if (*chain == CommissionerChain::unregistered)
+        answer.refuse("422", "commissioner " + std::string(address) +
+                                 " has never registered on this node");
+      else if (*chain == CommissionerChain::cycle)
         answer.refuse("422", "commissioner " + std::string(address) + " of " +
                                  target + " would close a commissioner cycle");
     }
@@ -1091,20 +1125,14 @@ int LeaseService::dispatch(valkeyContext &connection, std::string_view stream,
   }
   if (execution->type != VALKEY_REPLY_ARRAY)
     return 0;
-  bool command_failed = false;
   for (std::size_t index = 0; index < execution->elements; ++index) {
     const valkeyReply *result = execution->element[index];
     if (result && result->type == VALKEY_REPLY_ERROR &&
         !std::string_view(result->str, result->len).starts_with("BUSYGROUP")) {
-      command_failed = true;
       runtime_->log("lease " + std::string(operation) + " " + entry.id +
                     ": command " + std::to_string(index) +
                     " failed: " + std::string(result->str, result->len));
     }
-  }
-  if (command_failed) {
-    std::this_thread::sleep_for(1s);
-    return 0;
   }
   if (ok && kind == "lease_claim")
     users_.add_request_address(address);
@@ -1118,10 +1146,9 @@ int LeaseService::dispatch(valkeyContext &connection, std::string_view stream,
 }
 
 void LeaseService::operator()() {
-  auto last_rebuild = std::chrono::steady_clock::time_point::min();
+  RebuildSchedule rebuild_schedule;
   auto last_user_sweep = std::chrono::steady_clock::time_point::min();
-  auto claim_tokens_at = std::chrono::steady_clock::now();
-  double claim_tokens = kClaimAnswersPerSecond;
+  ClaimBudget claim_budget;
   const std::string hints = runtime_->key("lease-req");
   const std::string claim_prefix = runtime_->key("lease-req:");
   const std::string request_prefix = runtime_->key("req:");
@@ -1137,13 +1164,12 @@ void LeaseService::operator()() {
     ensure_group(*runtime_, *connection.get(), hints);
     claims_.clear(); // Claim discovery state is reset only on reconnect or
                      // NOGROUP.
-    last_rebuild = std::chrono::steady_clock::time_point::min();
+    rebuild_schedule.reconnect();
     std::string cursor = "0";
     std::string from_id = "0";
     while (!runtime_->stopping() && connection.get()->err == 0) {
       const auto now = std::chrono::steady_clock::now();
-      if (last_rebuild == std::chrono::steady_clock::time_point::min() ||
-          now - last_rebuild >= runtime_->config().sweep_interval) {
+      if (rebuild_schedule.due(now, runtime_->config().sweep_interval)) {
         const int rebuilt = users_.rebuild(*connection.get());
         if (rebuilt < 0)
           break;
@@ -1151,7 +1177,7 @@ void LeaseService::operator()() {
           std::this_thread::sleep_for(500ms);
           continue;
         }
-        last_rebuild = now;
+        rebuild_schedule.completed(now);
       }
       if (last_user_sweep == std::chrono::steady_clock::time_point::min() ||
           now - last_user_sweep >= kExpiredUserSweep) {
@@ -1218,7 +1244,7 @@ void LeaseService::operator()() {
         claims_.clear();
         cursor = "0";
         from_id = "0";
-        last_rebuild = std::chrono::steady_clock::time_point::min();
+        rebuild_schedule.reconnect();
         continue;
       }
       std::size_t total = 0;
@@ -1273,23 +1299,8 @@ void LeaseService::operator()() {
                              ? 1
                              : -1);
             } else {
-              if (is_claim) {
-                const auto token_time = std::chrono::steady_clock::now();
-                claim_tokens +=
-                    std::chrono::duration<double>(token_time - claim_tokens_at)
-                        .count() *
-                    kClaimAnswersPerSecond;
-                claim_tokens = std::min(claim_tokens, kClaimAnswersPerSecond);
-                claim_tokens_at = token_time;
-                if (claim_tokens < 1.0) {
-                  const auto wait = std::chrono::duration<double>(
-                      (1.0 - claim_tokens) / kClaimAnswersPerSecond);
-                  std::this_thread::sleep_for(wait + 1ms);
-                  claim_tokens = 1.0;
-                  claim_tokens_at = std::chrono::steady_clock::now();
-                }
-                claim_tokens -= 1.0;
-              }
+              if (is_claim)
+                claim_budget.consume();
               std::chrono::milliseconds pause{1};
               do {
                 const auto kind = entry.text("kind");

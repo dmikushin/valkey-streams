@@ -45,6 +45,7 @@ static std::deque<valkeyContext> contexts; // storage only; never dereferenced
 static std::function<valkeyReply *(const std::vector<std::string> &)> handler;
 static std::deque<valkeyReply *> pending;
 static std::vector<std::string> loglines;
+static valkeyReply *next_exec_reply = nullptr;
 
 static valkeyReply *r_str(const std::string &s) {
   auto *r = new valkeyReply{};
@@ -81,9 +82,10 @@ static valkeyReply *r_err(const std::string &s) {
 }
 extern "C" int mock_valkeyAppendCommand(valkeyContext *, const char *format,
                                         ...) {
-  if (std::string_view(format) == "EXEC")
-    pending.push_back(r_array({}));
-  else
+  if (std::string_view(format) == "EXEC") {
+    pending.push_back(next_exec_reply ? next_exec_reply : r_array({}));
+    next_exec_reply = nullptr;
+  } else
     pending.push_back(r_ok());
   return VALKEY_OK;
 }
@@ -211,6 +213,31 @@ Entry::text(std::string_view name) const noexcept {
   return get(name);
 }
 
+std::optional<PublicKey> decode_public_key(std::string_view value) noexcept {
+  return value.size() == 64 ? std::optional<PublicKey>(PublicKey{})
+                            : std::nullopt;
+}
+std::optional<Signature> decode_signature(std::string_view value) noexcept {
+  return value.size() == 128 ? std::optional<Signature>(Signature{})
+                             : std::nullopt;
+}
+bool usable_ed25519_key(const PublicKey &) noexcept { return true; }
+bool verify_ed25519(const Signature &, const PublicKey &,
+                    std::string_view) noexcept {
+  return true;
+}
+std::optional<std::string>
+lease_proof_message(std::string_view, std::string_view, std::string_view,
+                    std::string_view, std::string_view,
+                    std::optional<std::string_view>, std::string_view) {
+  return std::string("proof");
+}
+std::optional<std::string> reserve_message(std::string_view, std::string_view,
+                                           std::string_view, std::string_view,
+                                           std::string_view, std::string_view) {
+  return std::string("reservation");
+}
+
 bool valid_locator(std::string_view s) noexcept { return !s.empty(); }
 Route classify(const Config &, std::string_view address) {
   if (address.starts_with("self/"))
@@ -220,8 +247,10 @@ Route classify(const Config &, std::string_view address) {
 bool path_contains(std::string_view, std::string_view) noexcept {
   return false;
 }
-bool dead_letter(Runtime &, valkeyContext &, std::string_view, const Entry &,
-                 std::string_view) {
+bool dead_letter(Runtime &, valkeyContext &, std::string_view stream,
+                 const Entry &entry, std::string_view reason) {
+  loglines.push_back("DEAD " + std::string(stream) + " " + entry.id + " " +
+                     std::string(reason));
   return true;
 }
 
@@ -256,16 +285,19 @@ struct DispatchResult {
   std::string reply;
 };
 
-DispatchResult reserve(bool with_stale_reservations, bool self_target = false) {
+DispatchResult reserve(bool with_stale_reservations, bool self_target = false,
+                       bool cycle = true) {
   pending.clear();
   loglines.clear();
   std::map<std::string, std::string> values;
   values["router-lock"] = "tok";
   values["lease:self/a"] = "deadbeef";
-  values["lease-nonces:self/a"] = encode_records({{H64, "2000000"}});
-  values["agent-meta:self/a"] = "s\ninc\nm\n1\ncwd\nname\nself/b";
+  values["lease-nonces:self/a"] = encode_records({{H64, "9999999999999"}});
+  values["agent-meta:self/a"] =
+      cycle ? "s\ninc\nm\n1\ncwd\nname\nself/b" : "s\ninc\nm\n1\ncwd\nname\n";
   values["agent-key:self/a"] = H64;
-  values["agent-meta:self/b"] = "s\ninc\nm\n1\ncwd\nname\nself/a";
+  values["agent-meta:self/b"] =
+      cycle ? "s\ninc\nm\n1\ncwd\nname\nself/a" : "s\ninc\nm\n1\ncwd\nname\n";
   values["agent-key:self/b"] = H64;
   if (with_stale_reservations) {
     Records records;
@@ -314,9 +346,9 @@ TEST(Leases, RejectsCommissionerCycle) {
 }
 
 TEST(Leases, PrunesStaleReservationsBeforeApplyingCap) {
-  const DispatchResult result = reserve(true);
+  const DispatchResult result = reserve(true, false, false);
   EXPECT_EQ(result.result, 1);
-  EXPECT_NE(result.reply.find("lease_status refused"), std::string::npos);
+  EXPECT_NE(result.reply.find("lease_status ok"), std::string::npos);
   EXPECT_EQ(result.reply.find("16 reservations waiting"), std::string::npos);
 }
 
@@ -335,6 +367,120 @@ TEST(Leases, MalformedRequestIsDeadLettered) {
   EXPECT_EQ(service.dispatch(connection, "lease-req:self/a", entry,
                              std::nullopt, std::string_view("self/a")),
             1);
+  ASSERT_FALSE(loglines.empty());
+  EXPECT_EQ(loglines.back(), "DEAD lease-req:self/a 1-0 malformed");
+}
+
+TEST(Leases, ClaimBudgetLimitsAnswersToTwoHundredPerSecond) {
+  const auto started = std::chrono::steady_clock::now();
+  ClaimBudget budget;
+  for (int index = 0; index < 300; ++index)
+    budget.consume();
+  EXPECT_GE(std::chrono::steady_clock::now() - started,
+            std::chrono::milliseconds(450));
+}
+
+TEST(Leases, ExecElementErrorIsLoggedButCompletes) {
+  pending.clear();
+  loglines.clear();
+  std::map<std::string, std::string> values{{"router-lock", "tok"},
+                                            {"lease:self/a", "hash"}};
+  handler = [&](const std::vector<std::string> &arguments) -> valkeyReply * {
+    if (arguments[0] == "GET" && arguments.size() > 1) {
+      const auto found = values.find(arguments[1]);
+      return found == values.end() ? r_nil() : r_str(found->second);
+    }
+    return r_ok();
+  };
+  Config config;
+  config.id = "node1";
+  Runtime runtime(config);
+  runtime.set_lock_state("tok", "node1", Connection{});
+  valkeyContext connection{};
+  LeaseService service(runtime);
+  Entry entry;
+  entry.id = "2-0";
+  entry.fields = {{"kind", "lease_renew"},
+                  {"lease_req", "m2"},
+                  {"lease_ttl", "1000"},
+                  {"lease_retention", "1000"}};
+  next_exec_reply = r_array({r_ok(), r_err("NOPROTO"), r_ok()});
+  const auto started = std::chrono::steady_clock::now();
+  EXPECT_EQ(service.dispatch(connection, "req:self/a", entry,
+                             std::string_view("self/a"), std::nullopt),
+            1);
+  EXPECT_LT(std::chrono::steady_clock::now() - started,
+            std::chrono::milliseconds(500));
+}
+
+TEST(Leases, RefusesUnregisteredCommissionerChain) {
+  pending.clear();
+  loglines.clear();
+  std::map<std::string, std::string> values{
+      {"router-lock", "tok"},
+      {"lease:self/a", "hash"},
+      {"lease-nonces:self/a", encode_records({{H64, "9999999999999"}})},
+      {"agent-key:self/a", H64}};
+  handler = [&](const std::vector<std::string> &arguments) -> valkeyReply * {
+    if (arguments[0] == "GET" && arguments.size() > 1) {
+      const auto found = values.find(arguments[1]);
+      return found == values.end() ? r_nil() : r_str(found->second);
+    }
+    if (arguments[0] == "EXISTS")
+      return r_int(0);
+    return r_ok();
+  };
+  Config config;
+  config.id = "node1";
+  Runtime runtime(config);
+  runtime.set_lock_state("tok", "node1", Connection{});
+  valkeyContext connection{};
+  LeaseService service(runtime);
+  Entry entry;
+  entry.id = "3-0";
+  entry.fields = {{"kind", "lease_reserve"}, {"lease_req", "m3"},
+                  {"to", "self/b"},          {"lease_key", H64},
+                  {"lease_signature", H128}, {"lease_nonce", H64}};
+  EXPECT_EQ(service.dispatch(connection, "req:self/a", entry,
+                             std::string_view("self/a"), std::nullopt),
+            1);
+  const auto reply =
+      std::find_if(loglines.begin(), loglines.end(),
+                   [](const auto &line) { return line.starts_with("XADD"); });
+  ASSERT_NE(reply, loglines.end());
+  EXPECT_NE(reply->find("has never registered on this node"),
+            std::string::npos);
+}
+
+TEST(Leases, ReconnectForcesImmediateUserRebuild) {
+  RebuildSchedule schedule;
+  const auto now = std::chrono::steady_clock::now();
+  schedule.completed(now);
+  EXPECT_FALSE(schedule.due(now, std::chrono::hours(1)));
+  schedule.reconnect();
+  EXPECT_TRUE(schedule.due(now, std::chrono::hours(1)));
+}
+
+TEST(AgentUsers, LoadingRebuildRetriesAndThenSucceeds) {
+  pending.clear();
+  loglines.clear();
+  int scans = 0;
+  handler = [&](const std::vector<std::string> &arguments) -> valkeyReply * {
+    if (arguments[0] == "SCAN") {
+      ++scans;
+      if (scans == 1)
+        return r_err("LOADING dataset");
+      return r_array({r_str("0"), r_array({})});
+    }
+    return r_ok();
+  };
+  Config config;
+  Runtime runtime(config);
+  valkeyContext connection{};
+  AgentUsers users(runtime);
+  EXPECT_EQ(users.rebuild(connection), 0);
+  EXPECT_EQ(users.rebuild(connection), 1);
+  EXPECT_EQ(scans, 2);
 }
 
 TEST(AgentUsers, RequestSetChangesOnlyWhenExplicitlyCommitted) {
