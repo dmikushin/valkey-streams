@@ -13,6 +13,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <span>
@@ -33,6 +34,7 @@ constexpr std::size_t kNonceMax = 4;
 constexpr std::size_t kReservationMax = 16;
 constexpr auto kNonceTtl = 60s;
 constexpr auto kExpiredUserSweep = 500ms;
+constexpr double kClaimAnswersPerSecond = 200.0;
 
 struct LeaseAnswer {
   std::string status;
@@ -286,6 +288,29 @@ effective_commissioner(Runtime &runtime, valkeyContext &connection,
   return commissioner;
 }
 
+std::optional<bool> commissioner_cycle(Runtime &runtime,
+                                       valkeyContext &connection,
+                                       std::string_view commissioner,
+                                       std::string_view address) {
+  std::string current(commissioner);
+  for (std::size_t depth = 0; depth <= 1000; ++depth) {
+    bool registered = false;
+    bool keyed = false;
+    const auto next =
+        effective_commissioner(runtime, connection, current, registered, keyed);
+    if (!next)
+      return std::nullopt;
+    if (!registered || next->empty())
+      return false;
+    if (*next == address)
+      return true;
+    if (classify(runtime.config(), *next).kind != RouteKind::local)
+      return false;
+    current = *next;
+  }
+  return true;
+}
+
 std::optional<Records> nonce_records(const valkeyReply *reply,
                                      std::int64_t now) {
   Records records;
@@ -340,7 +365,7 @@ void AgentUsers::append_delete(valkeyContext &connection,
   append(connection, std::array<std::string_view, 3>{"ACL", "DELUSER", user});
 }
 
-void AgentUsers::rebuild(valkeyContext &connection) {
+int AgentUsers::rebuild(valkeyContext &connection) {
   std::set<std::string, std::less<>> rebuilt;
   const std::string pattern = runtime_->key("lease:*");
   std::string cursor = "0";
@@ -349,14 +374,14 @@ void AgentUsers::rebuild(valkeyContext &connection) {
         connection, std::array<std::string_view, 6>{"SCAN", cursor, "MATCH",
                                                     pattern, "COUNT", "1000"});
     if (!scan.get())
-      return;
+      return -1;
     if (scan.get()->type != VALKEY_REPLY_ARRAY || scan.get()->elements != 2 ||
         scan.get()->element[0]->type != VALKEY_REPLY_STRING ||
         scan.get()->element[1]->type != VALKEY_REPLY_ARRAY) {
       if (reply_is_error(scan.get()))
         runtime_->log("rebuilding agent users: " +
                       std::string(scan.get()->str, scan.get()->len));
-      return;
+      return 0;
     }
     cursor.assign(scan.get()->element[0]->str, scan.get()->element[0]->len);
     const valkeyReply *keys = scan.get()->element[1];
@@ -368,6 +393,8 @@ void AgentUsers::rebuild(valkeyContext &connection) {
           key_name->substr(runtime_->key("lease:").size()));
       Reply hash = command(connection,
                            std::array<std::string_view, 2>{"GET", *key_name});
+      if (!hash.get())
+        return -1;
       const auto value = reply_string(hash.get());
       if (!value || !valid_token_hash(*value))
         continue;
@@ -376,12 +403,25 @@ void AgentUsers::rebuild(valkeyContext &connection) {
       append(connection,
              std::array<std::string_view, 6>{"XGROUP", "CREATE", request,
                                              "router", "0", "MKSTREAM"});
-      drain(connection, 2, *runtime_, "rebuilding the user of " + address,
-            true);
+      for (int reply_index = 0; reply_index < 2; ++reply_index) {
+        valkeyReply *raw = nullptr;
+        if (valkeyGetReply(&connection, reinterpret_cast<void **>(&raw)) !=
+            VALKEY_OK)
+          return -1;
+        Reply reply(raw);
+        if (reply_is_error(reply.get()) &&
+            !reply_is_error(reply.get(), "BUSYGROUP")) {
+          runtime_->log("rebuilding the user of " + address + ": " +
+                        std::string(reply.get()->str, reply.get()->len));
+          if (reply_is_error(reply.get(), "LOADING"))
+            return 0;
+        }
+      }
       rebuilt.insert(address);
     }
   } while (cursor != "0");
   request_addresses_ = std::move(rebuilt);
+  return 1;
 }
 
 void AgentUsers::sweep_expired(valkeyContext &connection) {
@@ -412,16 +452,29 @@ void AgentUsers::sweep_expired(valkeyContext &connection) {
       command(connection, std::array<std::string_view, 1>{"UNWATCH"});
       continue;
     }
-    append(connection, std::array<std::string_view, 1>{"MULTI"});
-    append(connection,
-           std::array<std::string_view, 3>{"ACL", "DELUSER", *user});
-    append(connection, std::array<std::string_view, 2>{"DEL", request});
-    append(connection, std::array<std::string_view, 1>{"EXEC"});
-    drain(connection, 4, *runtime_, "removing expired agent user");
-    request_addresses_.erase(*address);
-    runtime_->log("removed the user of " + *address +
-                  ": its lease has expired");
+    Transaction transaction(connection);
+    transaction.append(
+        std::array<std::string_view, 3>{"ACL", "DELUSER", *user});
+    transaction.append(std::array<std::string_view, 2>{"DEL", request});
+    const std::vector<Reply> results = transaction.execute();
+    const bool committed = !results.empty() && results.back().get() &&
+                           results.back().get()->type == VALKEY_REPLY_ARRAY;
+    if (committed) {
+      remove_request_address(*address);
+      runtime_->log("removed the user of " + *address +
+                    ": its lease has expired");
+    }
   }
+}
+
+void AgentUsers::add_request_address(std::string_view address) {
+  request_addresses_.emplace(address);
+}
+
+void AgentUsers::remove_request_address(std::string_view address) {
+  const auto found = request_addresses_.find(address);
+  if (found != request_addresses_.end())
+    request_addresses_.erase(found);
 }
 
 const std::set<std::string, std::less<>> &
@@ -516,16 +569,24 @@ int LeaseService::dispatch(valkeyContext &connection, std::string_view stream,
   const std::string_view address =
       owner ? *owner : claim_address.value_or(std::string_view{});
   const bool shared = !owner.has_value();
+  const auto dead_letter = [&](std::string_view reason) {
+    return vstreams::router::dead_letter(*runtime_, connection, stream, entry,
+                                         reason)
+               ? 1
+               : -1;
+  };
   if (!kind_value || !request_id || request_id->empty() || address.empty())
-    return 1;
+    return dead_letter("malformed");
   const std::string_view kind = *kind_value;
-  if ((shared && kind != "lease_challenge" && kind != "lease_claim") ||
-      (!shared && kind == "lease_claim") ||
-      (shared && (!answer_id || !valid_token_hash(*answer_id))) ||
-      classify(runtime_->config(), address).kind != RouteKind::local) {
-    return acknowledge_and_delete(*runtime_, connection, stream, entry.id) ? 1
-                                                                           : -1;
-  }
+  if (shared && kind != "lease_challenge" && kind != "lease_claim")
+    return dead_letter(
+        "lease-req:<address> takes lease_challenge and lease_claim only");
+  if (!shared && kind == "lease_claim")
+    return dead_letter("a claim goes to lease-req:<address>");
+  if (shared && (!answer_id || !valid_token_hash(*answer_id)))
+    return dead_letter("lease_answer must be 64 lowercase hex digits");
+  if (classify(runtime_->config(), address).kind != RouteKind::local)
+    return dead_letter("a lease request is for a leaf of this node");
 
   const std::string_view operation = kind == "lease_challenge" ? "challenge"
                                      : kind == "lease_claim"   ? "claim"
@@ -577,8 +638,11 @@ int LeaseService::dispatch(valkeyContext &connection, std::string_view stream,
     std::this_thread::sleep_for(100ms);
     return 0;
   }
-  if (*held_lock != runtime_->lock_token())
+  if (*held_lock != runtime_->lock_token()) {
+    command(connection, std::array<std::string_view, 1>{"UNWATCH"});
+    std::this_thread::sleep_for(1s);
     return -2;
+  }
   const bool held = reply_string(values[1].get()).has_value();
   const auto bound_view = reply_string(values[2].get());
   const auto reserved_view = reply_string(values[6].get());
@@ -780,15 +844,17 @@ int LeaseService::dispatch(valkeyContext &connection, std::string_view stream,
                            "parenthesis, quote or backslash (ACL rules)");
     if (target == address)
       answer.refuse("422", "an agent cannot commission itself");
-    bool owner_registered = false, owner_keyed = false;
     std::optional<std::string> owner_key;
-    const auto owner_commissioner =
-        effective_commissioner(*runtime_, connection, address, owner_registered,
-                               owner_keyed, &owner_key);
-    if (!owner_commissioner)
-      return -1;
-    if (answer.status.empty() && !owner_key)
-      answer.refuse("422", std::string(address) + " has no bound key");
+    if (answer.status.empty()) {
+      bool owner_registered = false, owner_keyed = false;
+      const auto owner_commissioner =
+          effective_commissioner(*runtime_, connection, address,
+                                 owner_registered, owner_keyed, &owner_key);
+      if (!owner_commissioner)
+        return -1;
+      if (!owner_key)
+        answer.refuse("422", std::string(address) + " has no bound key");
+    }
     if (answer.status.empty()) {
       const auto decoded_owner = decode_public_key(*owner_key);
       const auto message =
@@ -802,6 +868,15 @@ int LeaseService::dispatch(valkeyContext &connection, std::string_view stream,
     }
     if (answer.status.empty() && !nonce_ok)
       answer.refuse("401", "unknown, used or expired nonce");
+    if (answer.status.empty()) {
+      const auto cycle =
+          commissioner_cycle(*runtime_, connection, address, target);
+      if (!cycle)
+        return -1;
+      if (*cycle)
+        answer.refuse("422", "commissioner " + std::string(address) + " of " +
+                                 target + " would close a commissioner cycle");
+    }
     same_reservation = bound && *bound == *public_key && reserved_by &&
                        *reserved_by == address;
     if (answer.status.empty() && !same_reservation) {
@@ -812,6 +887,12 @@ int LeaseService::dispatch(valkeyContext &connection, std::string_view stream,
       history.reserve(history_kinds.size());
       for (const auto history_kind : history_kinds)
         history.push_back(runtime_->key(history_kind, target));
+      std::vector<std::string_view> watch{"WATCH"};
+      for (const auto &key : history)
+        watch.push_back(key);
+      Reply history_watched = command(connection, watch);
+      if (!history_watched.get())
+        return -1;
       std::vector<std::string_view> exists{"EXISTS"};
       for (const auto &key : history)
         exists.push_back(key);
@@ -826,12 +907,44 @@ int LeaseService::dispatch(valkeyContext &connection, std::string_view stream,
     if (answer.status.empty() && !same_reservation) {
       const std::string reservation_key =
           runtime_->key("reservations:", address);
+      Reply reservations_watched =
+          command(connection,
+                  std::array<std::string_view, 2>{"WATCH", reservation_key});
+      if (!reservations_watched.get())
+        return -1;
       Reply current = command(
           connection, std::array<std::string_view, 2>{"GET", reservation_key});
       if (!current.get())
         return -1;
       if (const auto encoded = reply_string(current.get()))
         reservations = decode_records(*encoded, 1).value_or(Records{});
+      for (auto iterator = reservations.begin();
+           iterator != reservations.end();) {
+        if (iterator->size() != 1) {
+          iterator = reservations.erase(iterator);
+          continue;
+        }
+        const std::string generation_key =
+            runtime_->key("lease-gen:", iterator->front());
+        const std::string reserved_key =
+            runtime_->key("agent-reserved-by:", iterator->front());
+        Reply generation_exists =
+            command(connection,
+                    std::array<std::string_view, 2>{"EXISTS", generation_key});
+        Reply recorded = command(
+            connection, std::array<std::string_view, 2>{"GET", reserved_key});
+        if (!generation_exists.get() || !recorded.get())
+          return -1;
+        const auto recorded_by = reply_string(recorded.get());
+        const bool waiting =
+            generation_exists.get()->type == VALKEY_REPLY_INTEGER &&
+            generation_exists.get()->integer == 0 && recorded_by &&
+            *recorded_by == address;
+        if (!waiting)
+          iterator = reservations.erase(iterator);
+        else
+          ++iterator;
+      }
       if (reservations.size() >= kReservationMax)
         answer.refuse(
             "403",
@@ -964,10 +1077,39 @@ int LeaseService::dispatch(valkeyContext &connection, std::string_view stream,
   }
   const std::vector<Reply> results = transaction.execute();
   if (results.empty())
+    return -1;
+  const valkeyReply *execution = results.back().get();
+  if (!execution)
+    return -1;
+  if (execution->type == VALKEY_REPLY_NIL)
     return 0;
-  // Keep the in-memory request set in sync after the atomic claim/release.
-  if (ok && (kind == "lease_claim" || kind == "lease_release"))
-    users_.rebuild(connection);
+  if (execution->type == VALKEY_REPLY_ERROR) {
+    runtime_->log("lease " + std::string(operation) + " " + entry.id +
+                  " failed: " + std::string(execution->str, execution->len));
+    std::this_thread::sleep_for(1s);
+    return 0;
+  }
+  if (execution->type != VALKEY_REPLY_ARRAY)
+    return 0;
+  bool command_failed = false;
+  for (std::size_t index = 0; index < execution->elements; ++index) {
+    const valkeyReply *result = execution->element[index];
+    if (result && result->type == VALKEY_REPLY_ERROR &&
+        !std::string_view(result->str, result->len).starts_with("BUSYGROUP")) {
+      command_failed = true;
+      runtime_->log("lease " + std::string(operation) + " " + entry.id +
+                    ": command " + std::to_string(index) +
+                    " failed: " + std::string(result->str, result->len));
+    }
+  }
+  if (command_failed) {
+    std::this_thread::sleep_for(1s);
+    return 0;
+  }
+  if (ok && kind == "lease_claim")
+    users_.add_request_address(address);
+  if (ok && kind == "lease_release")
+    users_.remove_request_address(address);
   runtime_->log("lease " + std::string(operation) + " " + std::string(address) +
                 (kind == "lease_reserve" ? " -> " + target : "") + ": " +
                 answer.status +
@@ -978,6 +1120,8 @@ int LeaseService::dispatch(valkeyContext &connection, std::string_view stream,
 void LeaseService::operator()() {
   auto last_rebuild = std::chrono::steady_clock::time_point::min();
   auto last_user_sweep = std::chrono::steady_clock::time_point::min();
+  auto claim_tokens_at = std::chrono::steady_clock::now();
+  double claim_tokens = kClaimAnswersPerSecond;
   const std::string hints = runtime_->key("lease-req");
   const std::string claim_prefix = runtime_->key("lease-req:");
   const std::string request_prefix = runtime_->key("req:");
@@ -993,16 +1137,21 @@ void LeaseService::operator()() {
     ensure_group(*runtime_, *connection.get(), hints);
     claims_.clear(); // Claim discovery state is reset only on reconnect or
                      // NOGROUP.
+    last_rebuild = std::chrono::steady_clock::time_point::min();
     std::string cursor = "0";
     std::string from_id = "0";
     while (!runtime_->stopping() && connection.get()->err == 0) {
       const auto now = std::chrono::steady_clock::now();
       if (last_rebuild == std::chrono::steady_clock::time_point::min() ||
           now - last_rebuild >= runtime_->config().sweep_interval) {
-        users_.rebuild(*connection.get());
-        last_rebuild = now;
-        if (connection.get()->err != 0)
+        const int rebuilt = users_.rebuild(*connection.get());
+        if (rebuilt < 0)
           break;
+        if (rebuilt == 0) {
+          std::this_thread::sleep_for(500ms);
+          continue;
+        }
+        last_rebuild = now;
       }
       if (last_user_sweep == std::chrono::steady_clock::time_point::min() ||
           now - last_user_sweep >= kExpiredUserSweep) {
@@ -1124,6 +1273,23 @@ void LeaseService::operator()() {
                              ? 1
                              : -1);
             } else {
+              if (is_claim) {
+                const auto token_time = std::chrono::steady_clock::now();
+                claim_tokens +=
+                    std::chrono::duration<double>(token_time - claim_tokens_at)
+                        .count() *
+                    kClaimAnswersPerSecond;
+                claim_tokens = std::min(claim_tokens, kClaimAnswersPerSecond);
+                claim_tokens_at = token_time;
+                if (claim_tokens < 1.0) {
+                  const auto wait = std::chrono::duration<double>(
+                      (1.0 - claim_tokens) / kClaimAnswersPerSecond);
+                  std::this_thread::sleep_for(wait + 1ms);
+                  claim_tokens = 1.0;
+                  claim_tokens_at = std::chrono::steady_clock::now();
+                }
+                claim_tokens -= 1.0;
+              }
               std::chrono::milliseconds pause{1};
               do {
                 const auto kind = entry.text("kind");
@@ -1145,10 +1311,9 @@ void LeaseService::operator()() {
               } while (result == 0 && !runtime_->stopping());
             }
             if (result == -2) {
-              runtime_->log("router-lock no longer ours; stopping so that only "
+              runtime_->log("router-lock no longer ours; exiting so that only "
                             "one router runs");
-              runtime_->stop();
-              return;
+              std::_Exit(3);
             }
             if (result == -1) {
               lost = true;
