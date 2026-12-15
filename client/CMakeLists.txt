@@ -107,6 +107,7 @@ if (GTest_FOUND)
         "${CMAKE_CURRENT_SOURCE_DIR}/router/tests/router_test.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/router/tests/routing_test.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/router/tests/sweep_test.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/router/tests/wakes_test.cpp"
         $<TARGET_OBJECTS:router-cxx-skeleton>
         "${CMAKE_CURRENT_SOURCE_DIR}/src/serverassert.c")
     target_compile_features(router-unit-tests PRIVATE cxx_std_20)

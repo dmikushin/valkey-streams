@@ -14,6 +14,17 @@ namespace {
 
 constexpr std::size_t kMaximumCommissionerDepth = 64;
 
+} // namespace
+
+namespace wakes_detail {
+void require_append_success(int result) {
+  if (result != VALKEY_OK)
+    throw IoError("lost connection appending wake command");
+}
+} // namespace wakes_detail
+
+namespace {
+
 Reply command(valkeyContext &connection,
               std::initializer_list<std::string_view> arguments) {
   std::vector<const char *> values;
@@ -39,9 +50,9 @@ void append_command(valkeyContext &connection,
     values.push_back(argument.data());
     lengths.push_back(argument.size());
   }
-  if (valkeyAppendCommandArgv(&connection, static_cast<int>(values.size()),
-                              values.data(), lengths.data()) != VALKEY_OK)
-    throw IoError("lost connection appending wake command");
+  wakes_detail::require_append_success(
+      valkeyAppendCommandArgv(&connection, static_cast<int>(values.size()),
+                              values.data(), lengths.data()));
 }
 
 Reply next_reply(valkeyContext &connection) {
