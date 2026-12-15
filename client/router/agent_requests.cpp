@@ -1,5 +1,630 @@
 #include "agent_requests.hpp"
 
+#include "leases.hpp"
+#include "routing.hpp"
+#include "wakes.hpp"
+
+#include <valkey/valkey.h>
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <span>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <utility>
+#include <vector>
+
+extern "C" std::uint64_t siphash(const std::uint8_t *, std::size_t,
+                                 const std::uint8_t *);
+
 namespace vstreams::router {
-// Phase-1 implementation owner: post, directory and agent request dispatch.
+
+namespace {
+
+using Arguments = std::vector<std::string>;
+constexpr std::array<std::string_view, 5> kPostFields{
+    "summary", "sent_at", "control_type", "control_id", "to_id"};
+
+void append(valkeyContext &connection, std::span<const std::string> arguments) {
+  std::vector<const char *> argv;
+  std::vector<std::size_t> lengths;
+  argv.reserve(arguments.size());
+  lengths.reserve(arguments.size());
+  for (const auto &argument : arguments) {
+    argv.push_back(argument.data());
+    lengths.push_back(argument.size());
+  }
+  valkeyAppendCommandArgv(&connection, static_cast<int>(argv.size()),
+                          argv.data(), lengths.data());
 }
+
+Reply command(valkeyContext &connection,
+              std::span<const std::string> arguments) {
+  std::vector<const char *> argv;
+  std::vector<std::size_t> lengths;
+  argv.reserve(arguments.size());
+  lengths.reserve(arguments.size());
+  for (const auto &argument : arguments) {
+    argv.push_back(argument.data());
+    lengths.push_back(argument.size());
+  }
+  return Reply(static_cast<valkeyReply *>(
+      valkeyCommandArgv(&connection, static_cast<int>(argv.size()), argv.data(),
+                        lengths.data())));
+}
+
+Reply next(valkeyContext &connection) {
+  valkeyReply *reply = nullptr;
+  if (valkeyGetReply(&connection, reinterpret_cast<void **>(&reply)) !=
+      VALKEY_OK)
+    return {};
+  return Reply(reply);
+}
+
+bool string_reply(const valkeyReply *reply) {
+  return reply && reply->type == VALKEY_REPLY_STRING;
+}
+bool integer_one(const valkeyReply *reply) {
+  return reply && reply->type == VALKEY_REPLY_INTEGER && reply->integer == 1;
+}
+
+std::string hex_digest(std::span<const std::uint8_t> input,
+                       const std::array<std::uint8_t, 16> &first,
+                       const std::array<std::uint8_t, 16> &second) {
+  const auto h1 = siphash(input.data(), input.size(), first.data());
+  const auto h2 = siphash(input.data(), input.size(), second.data());
+  std::array<char, 33> text{};
+  std::snprintf(text.data(), text.size(), "%016llx%016llx",
+                static_cast<unsigned long long>(h1),
+                static_cast<unsigned long long>(h2));
+  return text.data();
+}
+
+std::string dedup_key(const Runtime &runtime, std::string_view from,
+                      std::string_view to, std::string_view mid) {
+  static constexpr std::array<std::uint8_t, 16> k1{'v', 's', '-', 'd', 'e', 'd',
+                                                   'u', 'p', '-', 'k', 'e', 'y',
+                                                   '-', '-', '-', '1'};
+  static constexpr std::array<std::uint8_t, 16> k2{'v', 's', '-', 'd', 'e', 'd',
+                                                   'u', 'p', '-', 'k', 'e', 'y',
+                                                   '-', '-', '-', '2'};
+  std::vector<std::uint8_t> input;
+  input.reserve(from.size() + to.size() + mid.size() + 2);
+  input.insert(input.end(), from.begin(), from.end());
+  input.push_back(0);
+  input.insert(input.end(), to.begin(), to.end());
+  input.push_back(0);
+  input.insert(input.end(), mid.begin(), mid.end());
+  const auto h1 = siphash(input.data(), input.size(), k1.data());
+  const auto h2 = siphash(input.data(), input.size(), k2.data());
+  std::string result = runtime.key("dedup:");
+  result.append(reinterpret_cast<const char *>(&h1), sizeof(h1));
+  result.append(reinterpret_cast<const char *>(&h2), sizeof(h2));
+  return result;
+}
+
+std::string content_digest(const Entry &entry, std::string_view kind) {
+  static constexpr std::array<std::uint8_t, 16> k1{'v', 's', '-', 'c', 'o', 'n',
+                                                   't', 'e', 'n', 't', '-', 'k',
+                                                   'e', 'y', '-', '1'};
+  static constexpr std::array<std::uint8_t, 16> k2{'v', 's', '-', 'c', 'o', 'n',
+                                                   't', 'e', 'n', 't', '-', 'k',
+                                                   'e', 'y', '-', '2'};
+  std::vector<std::uint8_t> input;
+  const auto put = [&input](std::string_view value) {
+    input.insert(input.end(), value.begin(), value.end());
+    input.push_back(0);
+  };
+  put(kind);
+  put(entry.get("body").value_or(std::string_view{}));
+  for (const auto field : kPostFields) {
+    if (const auto value = entry.get(field)) {
+      put(field);
+      put(*value);
+    }
+  }
+  return hex_digest(input, k1, k2);
+}
+
+std::string bare_id(const Runtime &runtime, std::string_view address) {
+  const auto node = runtime.node_id();
+  if (!address.starts_with(node) || address.size() <= node.size() + 1 ||
+      address[node.size()] != '/' ||
+      address.find('/', node.size() + 1) != std::string_view::npos)
+    return {};
+  return std::string(address.substr(node.size() + 1));
+}
+
+std::string meta_line(std::string_view meta, int wanted,
+                      std::size_t cap = std::string::npos) {
+  std::size_t begin = 0;
+  for (int line = 0; line < wanted; ++line) {
+    const auto newline = meta.find('\n', begin);
+    if (newline == std::string_view::npos)
+      return {};
+    begin = newline + 1;
+  }
+  const auto newline = meta.find('\n', begin);
+  const auto available =
+      (newline == std::string_view::npos ? meta.size() : newline) - begin;
+  return std::string(meta.substr(begin, std::min(available, cap)));
+}
+
+int push_identity(Runtime &runtime, valkeyContext &connection,
+                  std::string_view owner, Arguments &arguments) {
+  auto meta =
+      command(connection, Arguments{"GET", runtime.key("agent-meta:", owner)});
+  if (!meta.get())
+    return -1;
+  auto keyed = command(connection,
+                       Arguments{"EXISTS", runtime.key("agent-key:", owner)});
+  if (!keyed.get())
+    return -1;
+  if (!string_reply(meta.get()))
+    return 0;
+  const std::string_view value(meta.get()->str, meta.get()->len);
+  constexpr std::array<std::pair<std::string_view, int>, 5> fields{
+      {{"from_session", 0},
+       {"from_incarnation", 1},
+       {"from_machine", 2},
+       {"from_pid", 3},
+       {"from_name", 5}}};
+  for (const auto &[name, line] : fields) {
+    arguments.emplace_back(name);
+    arguments.push_back(meta_line(value, line, 255));
+  }
+  if (integer_one(keyed.get())) {
+    const auto commissioner = meta_line(value, 6);
+    if (!commissioner.empty()) {
+      arguments.emplace_back("from_commissioner");
+      arguments.push_back(commissioner);
+    }
+  }
+  return 0;
+}
+
+void append_post_reply(Runtime &runtime, valkeyContext &connection,
+                       std::string_view owner, std::string_view request,
+                       std::span<const std::string> pairs) {
+  Arguments args{
+      "XADD",     runtime.key("ctl:", owner), "*", "kind", "post_reply",
+      "post_req", std::string(request)};
+  args.insert(args.end(), pairs.begin(), pairs.end());
+  append(connection, args);
+}
+
+int finish_request(Runtime &runtime, valkeyContext &connection,
+                   std::string_view stream, const Entry &entry, int queued,
+                   std::string_view what) {
+  append(connection,
+         Arguments{"XACK", std::string(stream), "router", entry.id});
+  append(connection, Arguments{"XDEL", std::string(stream), entry.id});
+  append(connection, Arguments{"EXEC"});
+  queued += 2;
+  bool io = false;
+  bool aborted = false;
+  bool failed = false;
+  for (int index = 0; index < queued + 2; ++index) {
+    auto reply = next(connection);
+    if (!reply.get()) {
+      io = true;
+      break;
+    }
+    if (index > 0 && index <= queued &&
+        reply.get()->type == VALKEY_REPLY_ERROR) {
+      runtime.log(std::string(what) + " " + entry.id + ": command " +
+                  std::to_string(index - 1) +
+                  " not queued: " + reply.get()->str);
+    }
+    if (index == queued + 1) {
+      aborted = reply.get()->type == VALKEY_REPLY_NIL;
+      failed = reply.get()->type == VALKEY_REPLY_ERROR;
+      if (failed)
+        runtime.log(std::string(what) + " " + entry.id +
+                    " failed: " + reply.get()->str);
+      if (reply.get()->type == VALKEY_REPLY_ARRAY) {
+        for (std::size_t item = 0; item < reply.get()->elements; ++item) {
+          const auto *result = reply.get()->element[item];
+          if (result->type == VALKEY_REPLY_ERROR)
+            runtime.log(std::string(what) + " " + entry.id + ": command " +
+                        std::to_string(item) + " failed: " + result->str);
+        }
+      }
+    }
+  }
+  if (io)
+    return -1;
+  if (failed)
+    std::this_thread::sleep_for(std::chrono::seconds(1));
+  return aborted || failed ? 0 : 1;
+}
+
+int refuse(Runtime &runtime, valkeyContext &connection, std::string_view stream,
+           const Entry &entry, std::string_view owner,
+           std::optional<std::string_view> kind, std::string_view status,
+           std::string_view reason) {
+  const auto request = entry.text("post_req");
+  append(connection, Arguments{"MULTI"});
+  int queued = 0;
+  if (kind && (*kind == "radio_subscribe" || *kind == "radio_unsubscribe")) {
+    const auto radio_request =
+        entry.text("radio_req").value_or(std::string_view{});
+    append(connection, Arguments{"XADD", runtime.key("ctl:", owner), "*",
+                                 "kind", "radio_reply", "radio_req",
+                                 std::string(radio_request), "radio_status",
+                                 "error", "radio_error", std::string(reason)});
+    ++queued;
+  } else if (request) {
+    const std::array<std::string, 4> pairs{"post_status", std::string(status),
+                                           "post_reason", std::string(reason)};
+    append_post_reply(runtime, connection, owner, *request, pairs);
+    ++queued;
+  }
+  runtime.log("request " + entry.id + " of " + std::string(owner) +
+              " refused: " + std::string(reason));
+  return finish_request(runtime, connection, stream, entry, queued, "request");
+}
+
+std::string
+encode_records(const std::vector<std::array<std::string, 4>> &records) {
+  std::string encoded;
+  for (const auto &record : records) {
+    for (const auto &field : record) {
+      encoded += std::to_string(field.size());
+      encoded.push_back(':');
+      encoded += field;
+      encoded.push_back(',');
+    }
+  }
+  return encoded;
+}
+
+std::optional<std::string> last_generated_id(const valkeyReply *reply) {
+  if (!reply ||
+      (reply->type != VALKEY_REPLY_ARRAY && reply->type != VALKEY_REPLY_MAP))
+    return std::nullopt;
+  for (std::size_t index = 0; index + 1 < reply->elements; index += 2) {
+    const auto *name = reply->element[index];
+    const auto *value = reply->element[index + 1];
+    if (name->str &&
+        std::string_view(name->str, name->len) == "last-generated-id" &&
+        value->str)
+      return std::string(value->str, value->len);
+  }
+  return std::nullopt;
+}
+
+std::string next_id(const valkeyReply *info) {
+  std::uint64_t last_ms = 0;
+  std::uint64_t last_sequence = 0;
+  if (const auto id = last_generated_id(info)) {
+    const auto dash = id->find('-');
+    try {
+      last_ms = std::stoull(id->substr(0, dash));
+      if (dash != std::string::npos)
+        last_sequence = std::stoull(id->substr(dash + 1));
+    } catch (...) {
+      last_ms = last_sequence = 0;
+    }
+  }
+  const auto now = static_cast<std::uint64_t>(
+      std::chrono::duration_cast<std::chrono::milliseconds>(
+          std::chrono::system_clock::now().time_since_epoch())
+          .count());
+  if (now > last_ms)
+    return std::to_string(now) + "-0";
+  return std::to_string(last_ms) + "-" + std::to_string(last_sequence + 1);
+}
+
+} // namespace
+
+AgentRequests::AgentRequests(Runtime &runtime) : runtime_(&runtime) {}
+
+int AgentRequests::post(valkeyContext &connection, std::string_view stream,
+                        const Entry &entry, std::string_view owner) {
+  const auto request = entry.text("post_req");
+  const auto mid = entry.text("mid");
+  const auto recipient = entry.text("to");
+  const auto kind_field = entry.text("kind");
+  const auto kind =
+      !kind_field || kind_field->empty() ? std::string_view{} : *kind_field;
+  if (!request || request->empty())
+    return refuse(*runtime_, connection, stream, entry, owner, kind_field,
+                  "refused", "post_req missing");
+  if (!mid || mid->empty())
+    return refuse(*runtime_, connection, stream, entry, owner, kind_field,
+                  "refused", "a post needs a mid without NUL");
+  if (!recipient || !valid_locator(*recipient))
+    return refuse(*runtime_, connection, stream, entry, owner, kind_field,
+                  "refused", "invalid recipient address");
+  if (!kind.empty() && kind != "text" && kind != "control")
+    return refuse(*runtime_, connection, stream, entry, owner, kind_field,
+                  "refused", "kind is text or control");
+
+  const auto lock = runtime_->key("router-lock");
+  const auto own_lease = runtime_->key("lease:", owner);
+  const auto dedup = dedup_key(*runtime_, owner, *recipient, *mid);
+  const auto subscription = runtime_->key("sub:", *recipient);
+  const auto lease = runtime_->key("lease:", *recipient);
+  const auto radio_on = runtime_->key("radio-on:", *recipient);
+  const auto mailbox = runtime_->key("mbox:", *recipient);
+  const auto inbox = runtime_->key("inbox");
+  const bool leaf =
+      classify(runtime_->config(), *recipient).kind == RouteKind::local;
+
+  append(connection, Arguments{"WATCH", lock, own_lease, dedup, subscription,
+                               lease, radio_on});
+  append(connection, Arguments{"GET", lock});
+  append(connection, Arguments{"EXISTS", own_lease});
+  append(connection, Arguments{"GET", dedup});
+  append(connection, Arguments{"EXISTS", subscription});
+  append(connection, Arguments{"EXISTS", lease});
+  append(connection, Arguments{"EXISTS", radio_on});
+  std::array<Reply, 7> replies;
+  for (auto &reply : replies) {
+    reply = next(connection);
+    if (!reply.get())
+      return -1;
+  }
+  const auto *held_lock = replies[1].get();
+  const bool unlocked = !string_reply(held_lock);
+  const bool fenced = string_reply(held_lock) &&
+                      std::string_view(held_lock->str, held_lock->len) !=
+                          runtime_->lock_token();
+  const bool holds = integer_one(replies[2].get());
+  const std::string previous =
+      string_reply(replies[3].get())
+          ? std::string(replies[3].get()->str, replies[3].get()->len)
+          : std::string{};
+  const bool registered = integer_one(replies[4].get());
+  const bool channel = integer_one(replies[6].get());
+  const bool here = kind != "control" && leaf && registered && !channel;
+  const bool leased = here && integer_one(replies[5].get());
+  const bool unknown_leaf = leaf && !registered && !channel;
+
+  if (fenced || unlocked) {
+    command(connection, Arguments{"UNWATCH"});
+    std::this_thread::sleep_for(unlocked ? std::chrono::milliseconds(100)
+                                         : std::chrono::seconds(1));
+    return fenced ? -2 : 0;
+  }
+  if (!holds) {
+    command(connection, Arguments{"UNWATCH"});
+    return refuse(*runtime_, connection, stream, entry, owner, kind_field,
+                  "fenced", "the sender's lease has expired or was released");
+  }
+  if (unknown_leaf) {
+    command(connection, Arguments{"UNWATCH"});
+    return refuse(*runtime_, connection, stream, entry, owner, kind_field,
+                  "refused",
+                  "the recipient is not a registered agent of this node");
+  }
+
+  const auto digest = content_digest(entry, kind);
+  if (!previous.empty()) {
+    const auto first = previous.find('\n');
+    const auto second =
+        first == std::string::npos ? first : previous.find('\n', first + 1);
+    const auto third =
+        second == std::string::npos ? second : previous.find('\n', second + 1);
+    const bool same = first == digest.size() && second != std::string::npos &&
+                      third != std::string::npos &&
+                      previous.substr(0, first) == digest;
+    command(connection, Arguments{"UNWATCH"});
+    append(connection, Arguments{"MULTI"});
+    if (same) {
+      const std::array<std::string, 8> pairs{
+          "post_status", "duplicate",
+          "post_stream", previous.substr(first + 1, second - first - 1),
+          "post_id",     previous.substr(second + 1, third - second - 1),
+          "post_live",   previous.substr(third + 1)};
+      append_post_reply(*runtime_, connection, owner, *request, pairs);
+    } else {
+      const std::array<std::string, 4> pairs{
+          "post_status", "refused", "post_reason",
+          "this mid was already sent to this recipient with a different "
+          "content"};
+      append_post_reply(*runtime_, connection, owner, *request, pairs);
+    }
+    return finish_request(*runtime_, connection, stream, entry, 1, "post");
+  }
+
+  const auto &target = here ? mailbox : inbox;
+  auto watched = command(connection, Arguments{"WATCH", target});
+  if (!watched.get())
+    return -1;
+  auto info = command(connection, Arguments{"XINFO", "STREAM", target});
+  if (!info.get())
+    return -1;
+  if (info.get()->type == VALKEY_REPLY_ERROR && info.get()->str &&
+      std::string_view(info.get()->str, info.get()->len).find("WRONGTYPE") !=
+          std::string_view::npos) {
+    command(connection, Arguments{"UNWATCH"});
+    return refuse(*runtime_, connection, stream, entry, owner, kind_field,
+                  "refused", "the recipient's stream holds another type");
+  }
+  const auto id = next_id(info.get());
+  const auto owner_id = bare_id(*runtime_, owner);
+  Arguments xadd{"XADD",
+                 target,
+                 id,
+                 "mid",
+                 std::string(*mid),
+                 "to",
+                 std::string(*recipient),
+                 "from",
+                 std::string(owner),
+                 "from_id",
+                 owner_id.empty() ? std::string(owner) : owner_id,
+                 "body",
+                 std::string(entry.get("body").value_or(std::string_view{}))};
+  if (!kind.empty()) {
+    xadd.emplace_back("kind");
+    xadd.emplace_back(kind);
+  }
+  for (const auto field : kPostFields) {
+    if (const auto value = entry.get(field)) {
+      xadd.emplace_back(field);
+      xadd.emplace_back(*value);
+    }
+  }
+  if (push_identity(*runtime_, connection, owner, xadd) < 0)
+    return -1;
+
+  WakeTarget wake;
+  if (here && !leased)
+    wake = Wakes(*runtime_).resolve(connection, *recipient);
+  const std::string record =
+      digest + "\n" + target + "\n" + id + "\n" + (leased ? "1" : "0");
+  append(connection, Arguments{"MULTI"});
+  append(connection,
+         Arguments{"SET", dedup, record, "NX", "PX",
+                   std::to_string(runtime_->config().dedup_ttl.count())});
+  append(connection, xadd);
+  int queued = 2;
+  if (wake.kind != WakeKind::none)
+    queued += static_cast<int>(
+        Wakes(*runtime_).append(connection, wake, *recipient, *mid));
+  const std::array<std::string, 8> pairs{
+      "post_status", "ok", "post_stream", target,
+      "post_id",     id,   "post_live",   leased ? "1" : "0"};
+  append_post_reply(*runtime_, connection, owner, *request, pairs);
+  return finish_request(*runtime_, connection, stream, entry, queued + 1,
+                        "post");
+}
+
+int AgentRequests::radio(valkeyContext &connection, std::string_view stream,
+                         const Entry &entry, std::string_view owner) {
+  const auto kind = entry.text("kind");
+  const auto recipient = entry.text("to");
+  const auto request = entry.text("radio_req");
+  if (!recipient || !request || request->empty())
+    return refuse(*runtime_, connection, stream, entry, owner, kind, "refused",
+                  "malformed radio request");
+  const auto lock = runtime_->key("router-lock");
+  const auto lease = runtime_->key("lease:", owner);
+  append(connection, Arguments{"WATCH", lock, lease});
+  append(connection, Arguments{"GET", lock});
+  append(connection, Arguments{"EXISTS", lease});
+  std::array<Reply, 3> replies;
+  for (auto &reply : replies) {
+    reply = next(connection);
+    if (!reply.get())
+      return -1;
+  }
+  const bool unlocked = !string_reply(replies[1].get());
+  const bool fenced =
+      string_reply(replies[1].get()) &&
+      std::string_view(replies[1].get()->str, replies[1].get()->len) !=
+          runtime_->lock_token();
+  if (fenced || unlocked) {
+    command(connection, Arguments{"UNWATCH"});
+    std::this_thread::sleep_for(unlocked ? std::chrono::milliseconds(100)
+                                         : std::chrono::seconds(1));
+    return fenced ? -2 : 0;
+  }
+  if (!integer_one(replies[2].get())) {
+    command(connection, Arguments{"UNWATCH"});
+    return refuse(*runtime_, connection, stream, entry, owner, kind, "fenced",
+                  "the subscriber's lease has expired or was released");
+  }
+  append(connection, Arguments{"MULTI"});
+  append(connection,
+         Arguments{"XADD", runtime_->key("inbox"), "*", "kind",
+                   std::string(*kind), "mid",
+                   "radio-req:" + std::string(*request), "to",
+                   std::string(*recipient), "from", std::string(owner),
+                   "radio_req", std::string(*request)});
+  return finish_request(*runtime_, connection, stream, entry, 1,
+                        "radio request");
+}
+
+int AgentRequests::list_directory(valkeyContext &connection,
+                                  std::string_view stream, const Entry &entry,
+                                  std::string_view owner) {
+  const auto request = entry.text("lease_req");
+  if (!request || request->empty())
+    return refuse(*runtime_, connection, stream, entry, owner, "directory_list",
+                  "refused", "lease_req missing");
+  std::vector<std::array<std::string, 4>> records;
+  std::string cursor = "0";
+  const auto pattern = runtime_->key("sub:*");
+  const auto skip = runtime_->config().prefix.size() + 4;
+  do {
+    auto page = command(connection, Arguments{"SCAN", cursor, "MATCH", pattern,
+                                              "COUNT", "1000"});
+    if (!page.get())
+      return -1;
+    if (page.get()->type != VALKEY_REPLY_ARRAY || page.get()->elements != 2) {
+      return refuse(*runtime_, connection, stream, entry, owner,
+                    "directory_list", "refused",
+                    "the directory could not be read");
+    }
+    cursor.assign(page.get()->element[0]->str, page.get()->element[0]->len);
+    const auto *keys = page.get()->element[1];
+    for (std::size_t index = 0; index < keys->elements; ++index) {
+      const auto *key = keys->element[index];
+      if (!key->str || std::strlen(key->str) != key->len || key->len <= skip)
+        continue;
+      const std::string address(key->str + skip, key->len - skip);
+      append(connection,
+             Arguments{"GET", runtime_->key("agent-meta:", address)});
+      append(connection,
+             Arguments{"EXISTS", runtime_->key("agent-key:", address)});
+      append(connection, Arguments{"EXISTS", runtime_->key("lease:", address)});
+      std::array<Reply, 3> replies;
+      for (auto &reply : replies) {
+        reply = next(connection);
+        if (!reply.get())
+          return -1;
+      }
+      if (string_reply(replies[0].get()) &&
+          std::strlen(replies[0].get()->str) == replies[0].get()->len) {
+        records.push_back(
+            {address, std::string(replies[0].get()->str, replies[0].get()->len),
+             integer_one(replies[1].get()) ? "1" : "0",
+             integer_one(replies[2].get()) ? "1" : "0"});
+      }
+    }
+  } while (cursor != "0");
+  append(connection, Arguments{"MULTI"});
+  append(connection,
+         Arguments{"XADD", runtime_->key("ctl:", owner), "*", "kind",
+                   "list_reply", "lease_req", std::string(*request),
+                   "list_status", "ok", "list", encode_records(records)});
+  return finish_request(*runtime_, connection, stream, entry, 1,
+                        "directory list");
+}
+
+int AgentRequests::acknowledge_wake_notice(valkeyContext &connection,
+                                           std::string_view stream,
+                                           const Entry &entry,
+                                           std::string_view owner) {
+  return Wakes(*runtime_).acknowledge_notice(connection, stream, entry, owner);
+}
+
+int AgentRequests::dispatch(valkeyContext &connection, std::string_view stream,
+                            const Entry &entry, std::string_view owner) {
+  const auto kind = entry.get("kind");
+  if (kind == "lease_challenge" || kind == "lease_renew" ||
+      kind == "lease_release" || kind == "lease_reserve")
+    return LeaseService(*runtime_).dispatch(connection, stream, entry, owner,
+                                            std::nullopt);
+  if (!kind || kind == "text" || kind == "control")
+    return post(connection, stream, entry, owner);
+  if (kind == "radio_subscribe" || kind == "radio_unsubscribe")
+    return radio(connection, stream, entry, owner);
+  if (kind == "directory_list")
+    return list_directory(connection, stream, entry, owner);
+  if (kind == "wake_ack")
+    return acknowledge_wake_notice(connection, stream, entry, owner);
+  return refuse(*runtime_, connection, stream, entry, owner, kind, "refused",
+                "not a request an agent can make");
+}
+
+} // namespace vstreams::router
