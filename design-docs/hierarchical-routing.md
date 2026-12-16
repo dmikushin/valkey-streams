@@ -792,7 +792,11 @@ A answers through `req:<A>`: `kind wake_ack wake_req <id> wake_id <id>
 outcome started|failed detail <text>`. The router checks at that time: an
 outcome other than started or failed is 422, A's lease gone is 403, an
 unknown or expired (60 s) id is 404, a notice issued to another agent is
-403; then, in one transaction, `XADD wake-outcome:<A's machine (agent-meta
+403. The 403 codes keep the legacy notice wire (400/403/404/422): a client
+transport maps the lease-gone 403 to `Gone` (the gateway answers 410 for the
+same condition; the transport's contract calls a superseded or expired lease
+Gone), while the 403 of a notice issued to another agent stays `Rejected`;
+then, in one transaction, `XADD wake-outcome:<A's machine (agent-meta
 line 3)> * kind notice_outcome wake <id> outcome <o> detail <d> addr <A>
 for <C>` (every field the router's) and the answer `kind wake_reply wake_req
 <id> wake_status ok|refused [wake_code <status> wake_reason <why>]` in
