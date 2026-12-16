@@ -581,8 +581,6 @@ contract's `reserve_vector` byte for byte, and a key of OpenSSL
 
 Rules (`lease_claim_decide()`, `lease_request()`), with the gateway's
 status codes:
-- a live lease is a conflict (409), answered with the holder's machine, pid
-  and incarnation;
 - claim: the nonce must be one the router issued for this address, unused
   and younger than 60 s (401); an address with a bound key is leased only
   with that key (403); the proof must verify (401; a key of small order:
@@ -595,6 +593,14 @@ status codes:
   agent's address for its public key would adopt it); naming one for an
   address nobody reserved: 422 if that commissioner is unregistered or
   keyless, else 403;
+- then a live lease is a conflict (409), answered with the holder's machine,
+  pid and incarnation - so a claim with another key or a bad proof is
+  refused above (403/401) before any live holder is named. A claim that
+  repeats the live registration's session and incarnation is a retry of a
+  lease whose reply was lost: it recovers the lease with the caller's fresh
+  token and the same generation (as the gateway's registration retry);
+- every successful claim and renewal writes `agent-seen:<a>` (Unix seconds),
+  the age at which the sweep archives stale keyless registrations;
 - reservation, in the order agreed with the gateway: the commissioner has a
   bound key (422), the signature verifies (401), the nonce was issued for
   the commissioner's address (401, consumed on success), the request came

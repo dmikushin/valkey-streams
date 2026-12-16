@@ -648,6 +648,7 @@ int LeaseService::dispatch(valkeyContext &connection, std::string_view stream,
   const std::string control = shared ? runtime_->key("ctl-claim:", *answer_id)
                                      : runtime_->key("ctl:", *owner);
   const std::string request_stream = runtime_->key("req:", address);
+  const std::string seen = runtime_->key("agent-seen:", address);
   Reply watched =
       command(connection, std::array<std::string_view, 9>{
                               "WATCH", lock, lease, generation, subscription,
@@ -715,6 +716,7 @@ int LeaseService::dispatch(valkeyContext &connection, std::string_view stream,
   Records reservations;
   bool reservations_changed = false;
   bool same_reservation = false;
+  bool lease_reclaimed = false;
   if (kind == "lease_challenge") {
     while (nonce_list.size() >= kNonceMax)
       nonce_list.erase(nonce_list.begin());
@@ -796,19 +798,12 @@ int LeaseService::dispatch(valkeyContext &connection, std::string_view stream,
     if (!ttl || !retention)
       answer.refuse("400",
                     "lease_ttl and lease_retention must be positive integers");
-    if (answer.status.empty() && held) {
-      answer.status = "conflict";
-      answer.code = "409";
-      answer.reason = std::string(address) + " is held";
-      answer.fields.push_back({"lease_machine", meta_line(values[5].get(), 2)});
-      answer.fields.push_back({"lease_pid", meta_line(values[5].get(), 3)});
-      answer.fields.push_back(
-          {"lease_incarnation", meta_line(values[5].get(), 1)});
+    if (answer.status.empty()) {
+      if (!nonce_ok)
+        answer.refuse("401", "unknown, used or expired nonce");
+      else if (bound && *bound != *public_key)
+        answer.refuse("403", std::string(address) + " is bound to another key");
     }
-    if (answer.status.empty() && !nonce_ok)
-      answer.refuse("401", "unknown, used or expired nonce");
-    if (answer.status.empty() && bound && *bound != *public_key)
-      answer.refuse("403", std::string(address) + " is bound to another key");
     if (answer.status.empty()) {
       const auto message =
           lease_proof_message(runtime_->config().id, *nonce, address, *session,
@@ -840,11 +835,34 @@ int LeaseService::dispatch(valkeyContext &connection, std::string_view stream,
                           " is none: only a reservation records one");
       }
     }
+    if (answer.status.empty() && held) {
+      // A retry by the same process (session and incarnation, its key proven
+      // above) recovers the lease as the gateway's registration retry does:
+      // the token is the caller's fresh one, the generation unchanged. A
+      // different incarnation is a conflict, with the holder's record.
+      const bool retry = meta_line(values[5].get(), 0) == *session &&
+                         meta_line(values[5].get(), 1) == *incarnation;
+      if (retry) {
+        lease_reclaimed = true;
+      } else {
+        answer.status = "conflict";
+        answer.code = "409";
+        answer.reason = std::string(address) + " is held";
+        answer.fields.push_back(
+            {"lease_machine", meta_line(values[5].get(), 2)});
+        answer.fields.push_back({"lease_pid", meta_line(values[5].get(), 3)});
+        answer.fields.push_back(
+            {"lease_incarnation", meta_line(values[5].get(), 1)});
+      }
+    }
     if (answer.status.empty()) {
       nonce_list.erase(nonce_position);
       answer.fields.push_back(
-          {"lease_generation", std::to_string(next_generation)});
-      answer.fields.push_back({"lease_bound", bound ? "existing" : "new"});
+          {"lease_generation",
+           std::to_string(lease_reclaimed ? next_generation - 1
+                                          : next_generation)});
+      answer.fields.push_back(
+          {"lease_bound", (bound || lease_reclaimed) ? "existing" : "new"});
       metadata_value = std::string(*session) + '\n' +
                        std::string(*incarnation) + '\n' +
                        std::string(*machine) + '\n' + std::string(*pid) + '\n' +
@@ -1019,6 +1037,7 @@ int LeaseService::dispatch(valkeyContext &connection, std::string_view stream,
     const std::string ttl_text = std::to_string(*ttl);
     const std::string retention_text = std::to_string(*retention);
     const std::string generation_text = std::to_string(next_generation);
+    const std::string seen_text = std::to_string(now / 1000);
     if (!bound)
       transaction.append(std::array<std::string_view, 3>{
           "SET", agent_key, *entry.text("lease_key")});
@@ -1028,14 +1047,21 @@ int LeaseService::dispatch(valkeyContext &connection, std::string_view stream,
       transaction.append(
           std::array<std::string_view, 3>{"SET", reserved, *reserved_by});
     }
-    transaction.append(
-        std::array<std::string_view, 3>{"SET", generation, generation_text});
-    transaction.append(std::array<std::string_view, 6>{"SET", lease, hash, "NX",
-                                                       "PX", ttl_text});
+    if (!lease_reclaimed)
+      transaction.append(
+          std::array<std::string_view, 3>{"SET", generation, generation_text});
+    if (lease_reclaimed)
+      transaction.append(std::array<std::string_view, 5>{"SET", lease, hash,
+                                                         "PX", ttl_text});
+    else
+      transaction.append(std::array<std::string_view, 6>{"SET", lease, hash,
+                                                         "NX", "PX", ttl_text});
     transaction.append(std::array<std::string_view, 5>{
         "SET", subscription, address, "PX", retention_text});
     transaction.append(std::array<std::string_view, 5>{
         "SET", metadata, metadata_value, "PX", retention_text});
+    transaction.append(
+        std::array<std::string_view, 3>{"SET", seen, seen_text});
     const std::string user = agent_user_name(*runtime_, address);
     transaction.append(std::array<std::string_view, 3>{"ACL", "DELUSER", user});
     const std::vector<std::string> user_arguments =
@@ -1047,12 +1073,15 @@ int LeaseService::dispatch(valkeyContext &connection, std::string_view stream,
   } else if (ok && kind == "lease_renew") {
     const std::string ttl_text = std::to_string(*ttl);
     const std::string retention_text = std::to_string(*retention);
+    const std::string seen_text = std::to_string(now / 1000);
     transaction.append(
         std::array<std::string_view, 3>{"PEXPIRE", lease, ttl_text});
     transaction.append(std::array<std::string_view, 3>{"PEXPIRE", subscription,
                                                        retention_text});
     transaction.append(
         std::array<std::string_view, 3>{"PEXPIRE", metadata, retention_text});
+    transaction.append(
+        std::array<std::string_view, 3>{"SET", seen, seen_text});
   } else if (ok && kind == "lease_reserve" && !same_reservation) {
     const std::string reservation_ttl =
         std::to_string(runtime_->config().reservation_ttl.count());
