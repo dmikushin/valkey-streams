@@ -52,6 +52,7 @@ install_bin() { # source destination
 }
 
 mkdir -p "$bin_dir" "$conf_dir" "$data_dir" "$unit_dir"
+chmod 0700 "$conf_dir" # holds the passwords and the aclfile
 install_bin "$build_dir/bin/valkey-server" "$bin_dir/valkey-server"
 install_bin "$build_dir/bin/valkey-router" "$bin_dir/valkey-router"
 install_bin "$build_dir/bin/valkey-cli" "$bin_dir/valkey-cli"
