@@ -12,6 +12,8 @@ bool should_finalize_launch_failed(std::size_t failures) noexcept;
 bool budget_exhausted(std::size_t attempts) noexcept;
 bool append_inside_delivery(WakeKind kind) noexcept;
 bool queue_after_delivery(WakeKind kind, int delivery_result) noexcept;
+bool is_notice_outcome(const Entry &entry) noexcept;
+bool valid_notice_outcome(const Entry &entry) noexcept;
 struct WakeState {
   std::size_t attempts;
   std::size_t launch_failures;
@@ -106,6 +108,61 @@ TEST(RouterWakes, BusyBackoffAndBudgetsAreBounded) {
   EXPECT_TRUE(wakes_detail::should_finalize_launch_failed(3));
   EXPECT_FALSE(wakes_detail::budget_exhausted(5));
   EXPECT_TRUE(wakes_detail::budget_exhausted(6));
+}
+
+TEST(RouterWakes, NoticeOutcomeIsDiscriminatedFromMachineOutcome) {
+  const Entry notice{.id = "1-0",
+                     .fields = {{"kind", "notice_outcome"},
+                                {"wake", "w1"},
+                                {"outcome", "started"},
+                                {"detail", ""},
+                                {"addr", "node/a"},
+                                {"for", "node/c"}}};
+  const Entry legacy{.id = "1-1",
+                     .fields = {{"wake", "w1"},
+                                {"outcome", "failed"},
+                                {"detail", "why"},
+                                {"addr", "node/a"},
+                                {"for", "node/c"}}};
+  const Entry machine{.id = "1-2",
+                      .fields = {{"wake", "stream-id"},
+                                 {"wake_token", std::string(32, 'a')},
+                                 {"addr", "node/a"},
+                                 {"for", "node/b"},
+                                 {"reason_mid", "m"},
+                                 {"attempt", "1"},
+                                 {"outcome", "started"},
+                                 {"detail", ""},
+                                 {"at", "1"}}};
+  const Entry malformed_machine{.id = "1-3",
+                                .fields = {{"wake", "stream-id"},
+                                           {"outcome", "session_busy"},
+                                           {"addr", "node/a"},
+                                           {"for", "node/b"}}};
+  // A machine record cut short still carries machine fields, never notice shape.
+  const Entry truncated_machine{.id = "1-4",
+                                .fields = {{"wake", "stream-id"},
+                                           {"for", "node/b"},
+                                           {"reason_mid", "m"},
+                                           {"attempt", "1"},
+                                           {"outcome", "started"},
+                                           {"at", "1"}}};
+  const Entry bad_notice{.id = "1-5",
+                         .fields = {{"kind", "notice_outcome"},
+                                    {"wake", "w1"},
+                                    {"outcome", "maybe"},
+                                    {"addr", "node/a"},
+                                    {"for", "node/c"}}};
+  EXPECT_TRUE(wakes_detail::is_notice_outcome(notice));
+  EXPECT_TRUE(wakes_detail::valid_notice_outcome(notice));
+  EXPECT_TRUE(wakes_detail::is_notice_outcome(legacy));
+  EXPECT_TRUE(wakes_detail::valid_notice_outcome(legacy));
+  EXPECT_FALSE(wakes_detail::is_notice_outcome(machine));
+  EXPECT_FALSE(wakes_detail::valid_notice_outcome(machine));
+  EXPECT_FALSE(wakes_detail::is_notice_outcome(malformed_machine));
+  EXPECT_FALSE(wakes_detail::is_notice_outcome(truncated_machine));
+  EXPECT_TRUE(wakes_detail::is_notice_outcome(bad_notice));
+  EXPECT_FALSE(wakes_detail::valid_notice_outcome(bad_notice));
 }
 
 } // namespace

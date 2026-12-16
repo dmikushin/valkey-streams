@@ -50,6 +50,36 @@ bool queue_after_delivery(WakeKind kind, int delivery_result) noexcept {
   return kind == WakeKind::machine && delivery_result == 1;
 }
 
+bool is_notice_outcome(const Entry &entry) noexcept {
+  const auto kind = entry.text("kind");
+  if (kind && *kind == "notice_outcome")
+    return true;
+  // Notice outcomes written before the discriminant (the C router, and any
+  // entry already in the AOF): wake/outcome/detail/addr/for with the notice
+  // vocabulary, and none of the machine outcome's fields.
+  const auto wake = entry.get("wake");
+  const auto recipient = entry.get("for");
+  const auto addr = entry.get("addr");
+  const auto outcome = entry.text("outcome");
+  return wake && recipient && addr && outcome &&
+         (*outcome == "started" || *outcome == "failed") &&
+         !entry.get("wake_token") && !entry.get("reason_mid") &&
+         !entry.get("attempt") && !entry.get("at");
+}
+
+bool valid_notice_outcome(const Entry &entry) noexcept {
+  const auto wake = entry.text("wake");
+  const auto recipient = entry.text("for");
+  const auto addr = entry.text("addr");
+  const auto outcome = entry.text("outcome");
+  const auto detail = entry.get("detail");
+  return wake && !wake->empty() && recipient && !recipient->empty() && addr &&
+         !addr->empty() && outcome &&
+         (*outcome == "started" || *outcome == "failed") &&
+         (!detail || detail->size() <= 4096) && !entry.get("wake_token") &&
+         !entry.get("reason_mid") && !entry.get("attempt") && !entry.get("at");
+}
+
 struct WakeState {
   std::size_t attempts;
   std::size_t launch_failures;
@@ -453,6 +483,17 @@ int Wakes::consume_machine_outcomes(valkeyContext &connection,
       const std::vector<Entry> entries =
           StreamCodec::parse_entries(*read.get());
       for (const Entry &entry : entries) {
+        if (wakes_detail::is_notice_outcome(entry)) {
+          if (!wakes_detail::valid_notice_outcome(entry))
+            runtime_->log("wake notice outcome " + entry.id +
+                          " refused: notice outcome fields are invalid (422)");
+          Reply acked =
+              command(connection, {"XACK", stream, "router", entry.id});
+          if (!acked.get() || acked.get()->type == VALKEY_REPLY_ERROR)
+            throw IoError("lost connection acknowledging wake notice outcome");
+          ++processed;
+          continue;
+        }
         const auto wake_token = entry.text("wake_token");
         const auto recipient = entry.text("for");
         const auto reason_mid = entry.text("reason_mid");
@@ -685,8 +726,9 @@ int Wakes::acknowledge_notice(valkeyContext &connection,
   const auto outcomes = runtime_->key("wake-outcome:", machine);
   append_command(connection, {"MULTI"});
   append_command(connection,
-                 {"XADD", outcomes, "*", "wake", *id, "outcome", *outcome,
-                  "detail", detail, "addr", owner, "for", agent});
+                 {"XADD", outcomes, "*", "kind", "notice_outcome", "wake", *id,
+                  "outcome", *outcome, "detail", detail, "addr", owner, "for",
+                  agent});
   append_notice_reply(*runtime_, connection, owner, *request, std::nullopt, {});
   return finish_request(*runtime_, connection, request_stream, entry, 2,
                         "wake ack");

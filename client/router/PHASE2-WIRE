@@ -79,7 +79,13 @@ Machine wakes
 -------------
 
 Agent wake notices (`kind=wake_ack` on req/ctl) are separate and retain their
-started|failed vocabulary and 60-second hold.
+started|failed vocabulary and 60-second hold. Their outcomes share
+`wake-outcome:<machine>` with machine wake outcomes: the router writes
+`kind notice_outcome`, `wake <notice wake id>`, `outcome started|failed`,
+`detail`, `addr <A>`, `for <C>`; entries written before the discriminant
+carry the same fields without `kind`. The machine outcome consumer
+recognizes both, XACKs them for its group and never XDELs or validates them
+as machine outcomes.
 
 Machine wakes use `wake:<machine>` group `waker`. Each entry carries the
 existing `addr`, `for`, `reason_mid`, plus `attempt` (1..6) and a router-generated

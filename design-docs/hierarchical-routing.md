@@ -29,7 +29,7 @@ acknowledged.
 | `lease:<addr>` | string | the live lease of `<addr>`: SHA-256 of its token, written by the router (section 12) |
 | `mbox:<addr>` | stream | the mailbox of a local leaf, one consumer group per reader |
 | `wake:<machine>` | stream | agents of `<machine>` to start: mail arrived for a local address nobody leases, and this is the agent the router decided to wake (`addr`, `for`, `reason_mid`); written by the router, read by that machine's waker (group `waker`) |
-| `wake-outcome:<machine>` | stream | outcomes of `<machine>`'s wakes, written by its waker, and of the wake notices answered by its agents, written by the router (7 days) |
+| `wake-outcome:<machine>` | stream | outcomes of `<machine>`'s wakes, written by its waker, and of the wake notices answered by its agents, written by the router (`kind notice_outcome`, or its legacy field shape) (7 days) |
 | `wake-notice:<A>,<C>` | string | the hold of a wake notice to the live agent `<A>` for the stopped agent `<C>` it commissions: the wake id, PX 60 s, deleted by nobody (a comma is in no locator) |
 | `wake-id:<id>` | string | a wake notice handed out: `<A>\n<C>`, PX 60 s; what its ack is checked against |
 | `inbox` | stream | messages this server has to route: posts of its agents for non-local addresses (through the router), forwarded by its upstream or children, bounces; consumed by the router (group `router`) |
@@ -601,8 +601,9 @@ status codes:
   token and the same generation (as the gateway's registration retry);
 - every successful claim and renewal writes `agent-seen:<a>` (Unix seconds),
   the age at which the sweep archives stale keyless registrations;
-- reservation, in the order agreed with the gateway: the commissioner has a
-  bound key (422), the signature verifies (401), the nonce was issued for
+- reservation, in the order agreed with the gateway: the commissioner holds
+  its live lease (409, as the gateway's `Conflict`), then has a bound key
+  (422), the signature verifies (401), the nonce was issued for
   the commissioner's address (401, consumed on success), the request came
   through the commissioner's own `req:` (by construction), no cycle (422),
   self (422), at most 16 reservations of the commissioner waiting for their
@@ -792,9 +793,14 @@ outcome started|failed detail <text>`. The router checks at that time: an
 outcome other than started or failed is 422, A's lease gone is 403, an
 unknown or expired (60 s) id is 404, a notice issued to another agent is
 403; then, in one transaction, `XADD wake-outcome:<A's machine (agent-meta
-line 3)> * wake <id> outcome <o> detail <d> addr <A> for <C>` (every field
-the router's) and the answer `kind wake_reply wake_req <id> wake_status
-ok|refused [wake_code <status> wake_reason <why>]` in `ctl:<A>`. An agent's
+line 3)> * kind notice_outcome wake <id> outcome <o> detail <d> addr <A>
+for <C>` (every field the router's) and the answer `kind wake_reply wake_req
+<id> wake_status ok|refused [wake_code <status> wake_reason <why>]` in
+`ctl:<A>`. Notice outcomes share the stream with machine wake outcomes:
+the machine outcome consumer recognizes `kind notice_outcome` (and the
+legacy shape without `kind`, which the C router wrote) by their fields and
+notice vocabulary, XACKs them for its own group only, and never XDELs or
+validates them as machine outcomes. An agent's
 user reads `mbox:<A>` also in the selector of `ctl:<A>`, so that one
 XREAD BLOCK waits for both. `wake_ack` of a machine wake that is not
 pending for the machine is `Rejected`, as the gateway answers 404.

@@ -294,12 +294,13 @@ struct DispatchResult {
 };
 
 DispatchResult reserve(bool with_stale_reservations, bool self_target = false,
-                       bool cycle = true) {
+                       bool cycle = true, bool lease_present = true) {
   pending.clear();
   loglines.clear();
   std::map<std::string, std::string> values;
   values["router-lock"] = "tok";
-  values["lease:self/a"] = "deadbeef";
+  if (lease_present)
+    values["lease:self/a"] = "deadbeef";
   values["lease-nonces:self/a"] = encode_records({{H64, "9999999999999"}});
   values["agent-meta:self/a"] =
       cycle ? "s\ninc\nm\n1\ncwd\nname\nself/b" : "s\ninc\nm\n1\ncwd\nname\n";
@@ -358,6 +359,20 @@ TEST(Leases, PrunesStaleReservationsBeforeApplyingCap) {
   EXPECT_EQ(result.result, 1);
   EXPECT_NE(result.reply.find("lease_status ok"), std::string::npos);
   EXPECT_EQ(result.reply.find("16 reservations waiting"), std::string::npos);
+}
+
+// The gateway answers 409 Conflict when a registered commissioner holds no
+// live lease; renewal/release use 403 for the same gone lease. The contract
+// reports the reservation case as Conflict.
+TEST(Leases, ReserveWithoutALiveLeaseIsAConflict) {
+  const DispatchResult result = reserve(false, false, false, false);
+  EXPECT_EQ(result.result, 1);
+  EXPECT_NE(result.reply.find("lease_status refused"), std::string::npos);
+  EXPECT_NE(result.reply.find("lease_code 409"), std::string::npos)
+      << result.reply;
+  EXPECT_NE(result.reply.find("commissioner holds no live lease"),
+            std::string::npos)
+      << result.reply;
 }
 
 TEST(Leases, MalformedRequestIsDeadLettered) {

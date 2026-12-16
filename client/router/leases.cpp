@@ -873,8 +873,8 @@ int LeaseService::dispatch(valkeyContext &connection, std::string_view stream,
     const auto public_key = entry.text("lease_key");
     const auto signature = entry.text("lease_signature");
     if (!held)
-      answer.refuse("403", "the lease of " + std::string(address) +
-                               " has expired or was released");
+      answer.refuse("409", "commissioner holds no live lease; a reservation is "
+                           "made by a running commissioner");
     const auto decoded_key =
         public_key ? decode_public_key(*public_key) : std::nullopt;
     if (!decoded_key)
