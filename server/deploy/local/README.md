@@ -2,7 +2,7 @@
 
 A single self-contained valkey-streams node running as the invoking user's
 systemd services — no root, no system-wide directories. `install-local.sh`
-does what `server/deploy/debian/postinst` does for the package: builds
+is the deployment recipe: it builds
 `valkey-server`, `valkey-router` and `valkey-cli`, installs them, makes the
 operator users and their passwords, writes the configuration and the units,
 enables and starts them, and waits for `PING` and `router-lock`.

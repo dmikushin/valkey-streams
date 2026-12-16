@@ -20,10 +20,3 @@ endif ()
 if (BUILD_CLIENT)
     add_subdirectory(client)
 endif ()
-
-# The Debian package of the server; not when another project embeds
-# valkey-streams with add_subdirectory (it packages its own artefacts, and
-# CPack is configured once per build tree).
-if (PROJECT_IS_TOP_LEVEL)
-    include(Packaging)
-endif ()

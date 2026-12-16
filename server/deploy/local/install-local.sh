@@ -1,8 +1,8 @@
 #!/bin/sh
 # Local deployment of a valkey-streams node as systemd --user services.
 #
-# Does what server/deploy/debian/postinst does for the package, without root
-# and in the user's own directories: builds valkey-server, valkey-router (and
+# The deployment recipe for a valkey-streams node, without root, in the
+# user's own directories: builds valkey-server, valkey-router (and
 # valkey-cli), installs them in ~/.local/bin, makes the operator users'
 # passwords once (admin.pass, claim.pass, waker.pass; 0600) and writes
 # users.acl (default, vs-claim, vs-waker-<machine>) from them, writes the
@@ -78,7 +78,7 @@ for file in admin.pass claim.pass waker.pass; do
     chmod 0600 "$conf_dir/$file"
 done
 
-# The ACL users as postinst writes them, from the passwords. The file is
+# The ACL users, from the passwords. The file is
 # read-only (0400): ACL state is not in the AOF, and ACL SAVE must fail here
 # as it does under the package's ProtectSystem=strict (the router makes the
 # agent users in memory at every start and the server reloads the aclfile).

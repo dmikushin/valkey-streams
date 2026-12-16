@@ -694,8 +694,8 @@ ACL (with `--prefix`, every key pattern takes the prefix):
   reaches only its own machine's wakes; agents reach none.
 - the router and the operator's tooling: a user with full access.
 Provisioning: ACL state is not in the AOF, so the operator users come from
-the server's `aclfile`. The package (`server/deploy`) writes
-`/etc/valkey-streams/users.acl` with `default`, `vs-claim` and
+the server's `aclfile`. The deployment (`server/deploy/local`) writes
+`~/.config/valkey-streams/users.acl` with `default`, `vs-claim` and
 `vs-waker-<hostname>` (rules as above) from passwords it makes once
 (`admin.pass`, `claim.pass`, `waker.pass`, readable by the group
 `valkey-streams`, which claimants and the supervisor need for the socket

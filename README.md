@@ -18,7 +18,7 @@ The repository holds two programs that share one piece of code:
   and its `valkey-check-aof` / `valkey-check-rdb` modes), `server/src/unit`
   (GoogleTest unit tests), `server/tests` (the Tcl integration suite, including
   the mailbox acceptance test `unit/type/stream-mailbox.tcl`), `server/runtest`,
-  `server/valkey.conf`, `server/deploy` (systemd units and Debian maintainer scripts packaged by CPack), `server/utils` (test
+  `server/valkey.conf`, `server/deploy/local` (the local systemd --user node deployment, see CLAUDE.md), `server/utils` (test
   certificates, measurement and routing test-bed scripts).
 - `client/` is what talks to the server: `client/src` (`valkey-cli`),
   `client/router` (`valkey-router`), `client/cpp` (`vstreams`, the C++
@@ -66,15 +66,15 @@ directory (`build`, `build-static`, `build-debug`, `build-asan`):
     % cmake --preset release && cmake --build --preset release
     % cmake --preset debug   && cmake --build --preset debug
     % cmake --preset asan    && cmake --build --preset asan     # AddressSanitizer
-    % cmake --preset static  && cmake --build --preset static && cpack --preset static
+    % cmake --preset static  && cmake --build --preset static
 
 `static` is the release build for deployment: fully static against musl
 (`BUILD_STATIC=ON` with the toolchain file `common/cmake/toolchains/musl.cmake`,
 which uses `musl-gcc` when it is installed, otherwise the native compiler of a
-musl system), packaged as `build-static/valkey-streams_<version>_<arch>.deb`.
-On a host without musl, run the same preset in an Alpine container:
+musl system). On a host without musl, run the same preset in an Alpine
+container (the deployment recipe for an old-glibc host is in CLAUDE.md):
 
-    % docker run --rm -v "$PWD:/src" -w /src alpine:3.21 sh -c 'apk add build-base cmake linux-headers perl python3 git && cmake --preset static && cmake --build --preset static && cpack --preset static'
+    % docker run --rm -v "$PWD:/src" -w /src alpine:3.21 sh -c 'apk add build-base cmake linux-headers perl python3 git && cmake --preset static && cmake --build --preset static'
 
 `-DBUILD_CLIENT=OFF` builds only the server and `-DBUILD_SERVER=OFF` only the
 client. Each of `server/` and `client/` can also be configured on its own, and
@@ -238,54 +238,11 @@ library with its own sds, its CMake package and pkg-config file:
     % cmake -S third_party/libvalkey -B build-libvalkey -DDISABLE_TESTS=ON [-DBUILD_SHARED_LIBS=OFF]
     % cmake --build build-libvalkey && cmake --install build-libvalkey --prefix <dir>
 
-`cmake --install` also installs the service's configuration into
-`/etc/valkey-streams` and its systemd units into `/lib/systemd/system`
-(absolute paths, so run it as root or with `DESTDIR`), but it does not create
-the service user, the password or enable the units: for a production host,
-install the Debian package described next, which does.
+## Deploying the mailbox server
 
-## Deploying the mailbox server as a systemd service
-
-The server is deployed as the Debian package `valkey-streams`, which CPack
-builds from a static build on any host (no dpkg needed there):
-
-    % cmake --preset static && cmake --build --preset static && cpack --preset static
-    % scp build-static/valkey-streams_*_amd64.deb host:
-    % ssh host 'sudo dpkg -i valkey-streams_*_amd64.deb'
-
-The package installs the programs (`valkey-server` with its `valkey-check-aof`
-/ `valkey-check-rdb` links, `valkey-cli`, `valkey-router` and the units' helper
-`valkey-streams-ctl`) under `/opt/valkey-streams/bin`, the configuration
-`/etc/valkey-streams/valkey-streams.conf` (a conffile: local changes survive
-upgrades) and the systemd units `valkey-streams.service`,
-`valkey-streams-aofrw.service` and `valkey-streams-aofrw.timer`. Its maintainer
-scripts (`server/deploy/debian/`) create the `valkey-streams` system user,
-generate the passwords of the ACL users `default` (`admin.pass`), `vs-claim`
-(`claim.pass`) and `vs-waker-<hostname>` (`waker.pass`) once into
-`/etc/valkey-streams` (kept across upgrades; an `auth.conf` of an older
-package gives its `requirepass` to `default`; read them with `sudo cat`),
-write `/etc/valkey-streams/users.acl` (the server's `aclfile`; ACL state is
-not in the AOF) from them at every configure, enable the service and the timer and
-(re)start them; on a host without a running systemd (a container) the units
-are only enabled. `dpkg -r` stops and removes the service; `dpkg --purge` also
-removes the configuration, the passwords and the user, but keeps the data in
-`/var/lib/valkey-streams`.
-
-The server runs next to anything else on the host, with its own user, paths,
-port and socket: it keeps its data in `/var/lib/valkey-streams` and listens on
-`127.0.0.1:6390` and `/run/valkey-streams/valkey.sock`, with `appendonly yes`,
-`appendfsync always` and `maxmemory-policy noeviction`. If another process
-already holds the port, the package's configuration step fails without
-starting anything; free the port or change it in `valkey-streams.conf`, then
-`sudo dpkg --configure -a`.
-
-The unit caps the memory of the server and its AOF-rewrite child together
-(`MemoryMax=640M`, `OOMPolicy=stop`, then `Restart=on-failure`), and
-`systemctl start` returns only once the server answers PING and has loaded its
-AOF (`valkey-streams-ctl ready` as `ExecStartPost`; the static build has no
-libsystemd for `Type=notify`). Automatic AOF rewrite is off; the AOF is
-rewritten daily by `valkey-streams-aofrw.timer`, or by hand with
-`systemctl start valkey-streams-aofrw.service`.
+See [CLAUDE.md](CLAUDE.md) for the deployment of a node as systemd --user
+services (the recipe in `server/deploy/local/`), the ACL users and passwords,
+the smoke test and the client endpoint.
 
 # Code contributions
 

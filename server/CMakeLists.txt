@@ -196,4 +196,3 @@ set(VALKEY_SERVER_SRCS
     ${CMAKE_CURRENT_SOURCE_DIR}/src/vector.c)
 
 add_subdirectory(src)
-add_subdirectory(deploy)
