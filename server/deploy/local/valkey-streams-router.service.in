@@ -1,0 +1,18 @@
+# systemd user unit of the valkey-router of the local valkey-streams node
+# (@NODE_ID@), written by server/deploy/local/install-local.sh. It reconnects
+# to its server with backoff, so a restart of the server needs no restart of
+# the router; the router is restarted with it by the install script.
+[Unit]
+Description=valkey-router of @NODE_ID@
+After=valkey-streams-server.service
+Wants=valkey-streams-server.service
+
+[Service]
+Type=simple
+WorkingDirectory=@DATA_DIR@
+ExecStart=@BIN_DIR@/valkey-router --id @NODE_ID@ --host @BIND@ --port @PORT@ --user default --pass-file @CONF_DIR@/admin.pass --block 1000 --sweep-interval 60000 --claim-user @CLAIM_USER@ --waker-user @WAKER_USER@
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=default.target

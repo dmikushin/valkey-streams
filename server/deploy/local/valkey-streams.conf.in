@@ -1,0 +1,24 @@
+# valkey-streams configuration of a local (systemd --user) node, written by
+# server/deploy/local/install-local.sh from valkey-streams.conf.in. The
+# package's server/deploy/valkey-streams.conf documents the settings.
+
+bind @BIND@
+port @PORT@
+protected-mode yes
+unixsocket @STATE_DIR@/valkey.sock
+unixsocketperm 700
+
+daemonize no
+supervised no
+logfile ""
+dir @DATA_DIR@
+
+appendonly yes
+appendfsync always
+save ""
+auto-aof-rewrite-percentage 0
+
+maxmemory 256mb
+maxmemory-policy noeviction
+
+aclfile @CONF_DIR@/users.acl
