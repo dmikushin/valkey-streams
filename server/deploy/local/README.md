@@ -37,6 +37,28 @@ Every `VALKEY_*` variable listed at the top of the script overrides a default
 To enable without systemd available in the caller's environment, the script
 falls back to `XDG_RUNTIME_DIR=/run/user/$(id -u)` and the user bus there.
 
+### Hosts with an old glibc (oracle, glibc 2.31)
+
+Binaries built on a current host need glibc 2.34/2.38 and do not run there.
+Build static musl binaries on the target host in an Alpine container from a
+checkout of this tree and then install those:
+
+    docker run --rm \
+        -v "$HOME/forge/valkey-streams-src:/src" \
+        -v "$HOME/forge/scratch/valkey-streams-build-oracle:/build" \
+        -w /build alpine:latest sh -c '
+            apk add --no-cache cmake ninja g++ make python3 linux-headers &&
+            cmake -S /src -B /build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+                  -DBUILD_STATIC=ON -DBUILD_CLIENT_CXX=OFF &&
+            cmake --build /build -j"$(nproc)" \
+                  --target valkey-server valkey-router valkey-cli'
+
+Then run `install-local.sh` with `VALKEY_SKIP_BUILD=1` and
+`VALKEY_BUILD_DIR=$HOME/forge/scratch/valkey-streams-build-oracle`, and the
+node settings for that host (`VALKEY_NODE_MACHINE`, `VALKEY_NODE_ID`,
+`VALKEY_PORT`). On hosts where 6390 is already taken by another service,
+pick a free `VALKEY_PORT` (oracle uses 6391).
+
 ## Smoke test
 
     server/deploy/local/smoke.sh

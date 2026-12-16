@@ -20,6 +20,8 @@
 #   VALKEY_UNIT_DIR      systemd user units (~/.config/systemd/user)
 #   VALKEY_BUILD_DIR     cmake build dir, also TMPDIR
 #                        (default ~/forge/scratch/valkey-streams-build)
+#   VALKEY_CMAKE_GENERATOR  cmake generator (default Ninja when installed,
+#                        otherwise "Unix Makefiles")
 #   VALKEY_SKIP_BUILD=1  do not build: install the binaries in VALKEY_BUILD_DIR/bin
 set -eu
 
@@ -33,6 +35,15 @@ state_dir=${VALKEY_STATE_DIR:-$HOME/.local/state/valkey-streams}
 data_dir=$state_dir/data
 unit_dir=${VALKEY_UNIT_DIR:-$HOME/.config/systemd/user}
 build_dir=${VALKEY_BUILD_DIR:-$HOME/forge/scratch/valkey-streams-build}
+if [ -z "${VALKEY_CMAKE_GENERATOR:-}" ]; then
+    if command -v ninja >/dev/null 2>&1; then
+        generator=Ninja
+    else
+        generator="Unix Makefiles"
+    fi
+else
+    generator=$VALKEY_CMAKE_GENERATOR
+fi
 src_dir=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
 templates=$src_dir/server/deploy/local
 claim_user=vs-claim
@@ -41,7 +52,7 @@ waker_user=vs-waker-$machine
 if [ "${VALKEY_SKIP_BUILD:-0}" != 1 ]; then
     mkdir -p "$build_dir/tmp"
     export TMPDIR=$build_dir/tmp
-    cmake -S "$src_dir" -B "$build_dir" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+    cmake -S "$src_dir" -B "$build_dir" -G "$generator" -DCMAKE_BUILD_TYPE=Release \
         -DBUILD_SERVER=ON -DBUILD_CLIENT=ON
     cmake --build "$build_dir" -j"$(nproc)" --target valkey-server valkey-router valkey-cli
 fi
