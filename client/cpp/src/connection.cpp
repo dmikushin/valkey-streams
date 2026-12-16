@@ -2,6 +2,9 @@
 
 #include <valkey/valkey.h>
 
+#include <cerrno>
+#include <chrono>
+#include <poll.h>
 #include <string>
 #include <utility>
 
@@ -150,7 +153,45 @@ void Connection::append(const Args &args) {
 
 Reply Connection::read_reply() {
     void *r = nullptr;
-    if (valkeyGetReply(ctx_, &r) != VALKEY_OK || !r) fail("receive");
+    if (interrupt_ < 0) {
+        if (valkeyGetReply(ctx_, &r) != VALKEY_OK || !r) fail("receive");
+        return Reply::adopt(static_cast<valkeyReply *>(r));
+    }
+    // Interruptible wait: flush what is queued, take a reply already parsed,
+    // then poll the socket and the interrupt fd together. The command timeout
+    // a blocking socket carries as SO_RCVTIMEO is kept as our deadline.
+    const auto start = std::chrono::steady_clock::now();
+    auto remaining = [&]() -> int {
+        if (!ctx_->command_timeout) return -1;
+        const auto limit = std::chrono::seconds(ctx_->command_timeout->tv_sec) +
+                           std::chrono::microseconds(ctx_->command_timeout->tv_usec);
+        const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(limit - (std::chrono::steady_clock::now() - start)).count();
+        return left > 0 ? static_cast<int>(left) : 0;
+    };
+    int done = 0;
+    while (!done)
+        if (valkeyBufferWrite(ctx_, &done) != VALKEY_OK) fail("send");
+    if (valkeyGetReplyFromReader(ctx_, &r) != VALKEY_OK) fail("receive");
+    while (!r) {
+        struct pollfd fds[2] = {{ctx_->fd, POLLIN, 0}, {interrupt_, POLLIN, 0}};
+        const int ready = ::poll(fds, 2, remaining());
+        if (ready < 0) {
+            if (errno == EINTR) continue;
+            fail("poll");
+        }
+        if (ready == 0) {
+            // The reply did not come within the command timeout: the
+            // connection is no longer sound (as a timed-out socket read).
+            valkeyFree(ctx_);
+            ctx_ = nullptr;
+            throw Error("receive: reply did not arrive within the command timeout");
+        }
+        if (fds[1].revents) throw Interrupted("ended by the stop fd");
+        if (fds[0].revents) {
+            if (valkeyBufferRead(ctx_) != VALKEY_OK) fail("receive");
+            if (valkeyGetReplyFromReader(ctx_, &r) != VALKEY_OK) fail("receive");
+        }
+    }
     return Reply::adopt(static_cast<valkeyReply *>(r));
 }
 

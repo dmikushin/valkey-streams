@@ -51,6 +51,13 @@ class Rejected : public ReplyError {
   public:
     using ReplyError::ReplyError;
 };
+// A blocking read was ended by the connection's interrupt fd (interruptOn)
+// before its reply arrived. The reply to the command already sent is still
+// coming on the wire, so the connection cannot be reused: discard it.
+class Interrupted : public std::runtime_error {
+  public:
+    using std::runtime_error::runtime_error;
+};
 
 // Where and how to connect. A unix socket, when set, wins over host/port.
 struct Options {
@@ -212,6 +219,11 @@ class Connection {
 
     // The underlying libvalkey context, for anything not covered here.
     valkeyContext *raw() { return ctx_; }
+    // While `fd` (an eventfd the caller writes to cancel) is readable, a
+    // blocking reply wait ends at once with Interrupted instead of waiting
+    // for the server; -1 turns it off. A connection whose read was
+    // interrupted must be discarded, not reused (see Interrupted).
+    void interruptOn(int fd) { interrupt_ = fd; }
 
   private:
     friend class Pipeline;
@@ -220,6 +232,7 @@ class Connection {
     [[noreturn]] void fail(const char *what);
 
     valkeyContext *ctx_ = nullptr;
+    int interrupt_ = -1;
 };
 
 // Commands queued and sent together; run() returns their replies in order.
