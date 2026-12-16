@@ -1,0 +1,16 @@
+# systemd user unit of the local valkey-streams node (@NODE_ID@),
+# written by server/deploy/local/install-local.sh.
+[Unit]
+Description=valkey-streams agent mailbox server (@NODE_ID@)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=@DATA_DIR@
+ExecStart=@BIN_DIR@/valkey-server @CONF_DIR@/valkey-streams.conf
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=default.target
