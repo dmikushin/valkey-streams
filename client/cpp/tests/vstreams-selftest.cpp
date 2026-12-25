@@ -244,7 +244,10 @@ int main(int argc, char **argv) {
         check(c.call("GET", "agent-key:self/d").str() == kd.public_hex(), "first proven claim binds the key");
         auto d = connect_as(*first.lease);
         check(d->call("PING").str() == "PONG", "the agent connects as its own user with its token");
-        auto conflict = directory.claim(identity, kd.public_hex(), kd.signer());
+        // (the same incarnation again would be a retry of the same claim, 00101e5)
+        am::Identity rival = identity;
+        rival.incarnation = "inc-rival";
+        auto conflict = directory.claim(rival, kd.public_hex(), kd.signer());
         check(!conflict.lease && conflict.holder && conflict.holder->machine == "host-d" && conflict.holder->pid == 42 &&
                   conflict.holder->incarnation == "inc-d",
               "conflicting claim reports the holder's machine, pid and incarnation");
@@ -749,16 +752,16 @@ int main(int argc, char **argv) {
         }
         check(foreign_ack, "nor through the library");
         waker_d.wake_ack("host-d", w.at(0), "started", "started pid 99", std::time(nullptr));
-        // mail for a stopped child wakes up its commissioner chain: m2's is
-        // m1, which is live, so nobody
+        // mail for a stopped agent whose session runs (its root, m1, is
+        // live) wakes no machine
         mail1.post(*m1, {"mw2-" + run, "self/m2", "text", "{}", "", "", "", ""});
         check(waker.wakes("host-m", 300ms).empty() && c.call("XLEN", "wake:host-m").integer() == 0,
-              "a stopped child whose commissioner is live wakes no machine's waker");
-        // ... but its commissioner, through a notice in its own ctl:
+              "a stopped agent whose session's root is live wakes no machine's waker");
+        // ... but is named to that root, through a notice in its own ctl:
         auto noticed = mail1.receive(*m1, 1000ms);
         check(noticed.notices.size() == 1 && noticed.notices[0].agent_id == "self/m2" &&
                   noticed.notices[0].reason_msg_id == "mw2-" + run && noticed.notices[0].wake_id.size() == 32,
-              "mail to a stopped child of a live commissioner reaches the commissioner's receive as a notice");
+              "mail to a stopped agent of a live session reaches the root's receive as a notice naming the agent");
         // the cases below go on (and fail one by one) where notices are missing
         auto first_id = [](const std::vector<am::WakeNotice> &v) { return v.empty() ? std::string() : v[0].wake_id; };
         auto ack_status = [&](am::Mail &m, const am::Lease &l, const std::string &id, bool started = true,
@@ -773,14 +776,14 @@ int main(int argc, char **argv) {
             }
         };
         const std::string notice1 = first_id(noticed.notices);
-        // one notice per (commissioner, stopped child) per 60 s
+        // one notice per (root, stopped agent) per 60 s
         mail1.post(*m1, {"mw3-" + run, "self/m2", "text", "{}", "", "", "", ""});
         check(mail1.receive(*m1, 300ms).notices.empty() && c.call("PTTL", "wake-notice:self/m1,self/m2").integer() > 0,
               "a second mail within 60 s adds no second notice");
         // a notice is no request of the receiving Mail's own: an answer wait
         // on ctl: skips it, and receive skips the answers
         check(directory.renew(*m1c, *m1), "an answer wait on ctl: is not disturbed by notices");
-        check(ack_status(mail1, *m1, notice1, true, "started pid 77") == 200, "the commissioner answers the notice");
+        check(ack_status(mail1, *m1, notice1, true, "started pid 77") == 200, "the root answers the notice");
         {
             bool recorded = false;
             for (const auto &e : vstreams::parse_entries(c.call("XRANGE", "wake-outcome:host-m", "-", "+")))
@@ -849,7 +852,7 @@ int main(int argc, char **argv) {
             check(!leaked && c.call("XLEN", "wake:host-m").integer() == 0,
                   "a notice never appears in a mailbox or a radio copy, nor in the machine's wake stream");
         }
-        // wakes follow the commissioner chain to its root: r0 <- c1 <- g2
+        // the root of the commissioner chain is where an agent runs: r0 <- c1 <- g2
         c.call("DEL", "agent-meta:self/r0", "agent-meta:self/c1", "agent-meta:self/g2", "sub:self/r0", "sub:self/c1",
                "sub:self/g2", "lease-gen:self/r0", "lease-gen:self/c1", "lease-gen:self/g2", "mbox:self/g2");
         const Key kr0 = Key::generate(), kc1 = Key::generate(), kg2 = Key::generate();
@@ -873,16 +876,22 @@ int main(int argc, char **argv) {
               "a reservation that would close a commissioner cycle is refused");
         check(reserve_status(*g2c, *g2, "self/g2", kg2, kg2.signer()) == 422, "an agent cannot reserve itself");
         directory.release(*g2c, *g2);
-        directory.release(*c1c, *c1);
-        // the parent stopped, the grandparent live: the grandparent is noticed
-        vstreams::agent_mail::Mail mail_r0(*r0c, "self");
+        // the parent live or stopped: the root is noticed, naming the
+        // recipient itself; the parent is never asked
+        vstreams::agent_mail::Mail mail_r0(*r0c, "self"), mail_c1(*c1c, "self");
         mail_r0.receive(*r0, 0ms);
+        mail1.post(*m1, {"mgl-" + run, "self/g2", "text", "{}", "", "", "", ""});
+        auto past = mail_r0.receive(*r0, 1000ms);
+        check(past.notices.size() == 1 && past.notices[0].agent_id == "self/g2" && past.notices[0].reason_msg_id == "mgl-" + run &&
+                  mail_c1.receive(*c1, 300ms).notices.empty(),
+              "a stopped grandchild is named to the root of its session, not to its live parent");
+        directory.release(*c1c, *c1);
+        c.call("DEL", "wake-notice:self/r0,self/g2"); // its hold, ended early
         mail1.post(*m1, {"mgp-" + run, "self/g2", "text", "{}", "", "", "", ""});
         auto gp = mail_r0.receive(*r0, 1000ms);
-        check(gp.notices.size() == 1 && gp.notices[0].agent_id == "self/c1" && gp.notices[0].reason_msg_id == "mgp-" + run &&
+        check(gp.notices.size() == 1 && gp.notices[0].agent_id == "self/g2" && gp.notices[0].reason_msg_id == "mgp-" + run &&
                   waker.wakes("host-m", 0ms).empty(),
-              "a grandchild whose parent is stopped and grandparent live wakes the grandparent, naming the child it can "
-              "resume (the stopped parent)");
+              "and so it is with the parent stopped: the notice names the grandchild, never the parent");
         check(ack_status(mail1, *m1, first_id(gp.notices)) == 403, "an ack by another agent is refused (403)");
         check(ack_status(mail_r0, *r0, std::string(32, 'f')) == 404, "an ack of an unknown id is refused (404)");
         c.call("DEL", "lease:self/r0"); // the lease expires

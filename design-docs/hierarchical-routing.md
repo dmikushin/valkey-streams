@@ -30,8 +30,8 @@ acknowledged.
 | `mbox:<addr>` | stream | the mailbox of a local leaf, one consumer group per reader |
 | `wake:<machine>` | stream | agents of `<machine>` to start: mail arrived for a local address nobody leases, and this is the agent the router decided to wake (`addr`, `for`, `reason_mid`); written by the router, read by that machine's waker (group `waker`) |
 | `wake-outcome:<machine>` | stream | outcomes of `<machine>`'s wakes, written by its waker, and of the wake notices answered by its agents, written by the router (`kind notice_outcome`, or its legacy field shape) (7 days) |
-| `wake-notice:<A>,<C>` | string | the hold of a wake notice to the live agent `<A>` for the stopped agent `<C>` it commissions: the wake id, PX 60 s, deleted by nobody (a comma is in no locator) |
-| `wake-id:<id>` | string | a wake notice handed out: `<A>\n<C>`, PX 60 s; what its ack is checked against |
+| `wake-notice:<R>,<C>` | string | the hold of a wake notice to the live root agent `<R>` of a session for its stopped agent `<C>`: the wake id, PX 60 s, deleted by nobody (a comma is in no locator) |
+| `wake-id:<id>` | string | a wake notice handed out: `<R>\n<C>`, PX 60 s; what its ack is checked against |
 | `inbox` | stream | messages this server has to route: posts of its agents for non-local addresses (through the router), forwarded by its upstream or children, bounces; consumed by the router (group `router`) |
 | `outbox` | stream | the link up: messages for the upstream, consumed by this server's router |
 | `down:<child>` | stream | the link down: messages for the child server `<child>`, consumed by the child's router |
@@ -199,7 +199,7 @@ Every `--sweep-interval` (default 60 s) the router that holds `router-lock`:
   `maxmemory`; each at most every 10 minutes;
 - wakes every registered, unleased address whose mailbox has entries no
   group has read, or pending entries, or no group at all, resolved and held
-  as a mail's wake (section 12): a notice to the nearest live ancestor
+  as a mail's wake (section 12): a notice to the live root of its session
   (`reason_msg_id` empty) once its 60 s hold has run out, else `XADD
   wake:<machine> * addr <agent to start> for <addr> reason sweep`: the wake
   decided at routing time is repeated until someone takes the lease
@@ -761,46 +761,47 @@ with the requester as `from` and `control_decided` dropped), so authority
 holds against every agent of a node under the ACL of the agent keys above;
 only the router and the operator, trusted, could write a decided control.
 
-Wakes (live-ancestor wakes agreed with the gateway, dario-gateway
-0149c3e): mail to a stopped agent walks up its commissioner chain
-(`wake_resolve()`, by the router when the mail arrives - at a post and at
-routing - and at every sweep, from the registrations as they are then; at
-most 64 steps). The first agent A up the chain that holds its lease
-(`lease:<A>` exists) gets a notice in its own `ctl:<A>`, which only A's
-user reads:
+Wakes: an agent runs in the process of its session, whatever agent of that
+session spawned it, so mail to a stopped agent goes to the session and names
+the agent. `Wakes::resolve()` (by the router when the mail arrives - at a post
+and at routing - and at every sweep, from the registrations as they are then)
+finds the session through the commissioner chain, at most 64 steps: its root R
+is the first agent without a commissioner. If R holds its lease (`lease:<R>`
+exists), it gets a notice in its own `ctl:<R>`, which only R's user reads:
 
-    XADD ctl:<A> * kind wake_request wake_id <32 hex> agent_id <C> reason_msg_id <mid>
+    XADD ctl:<R> * kind wake_request wake_id <32 hex> agent_id <C> reason_msg_id <mid>
 
-C is the stopped agent A commissions directly on that chain - the one A
-can resume; for mail to a grandchild G under a stopped child C, A is
-noticed for C, and C, once started, is the live ancestor that resumes G
-(the gateway derives the same at A's poll). Stopped agents on the way are
-skipped. A notice is not mail: no mailbox, no radio copy, no sender. It is
-held 60 s from when it is written (`wake-notice:<A>,<C>` = the id and
-`wake-id:<id>` = `A\nC`, PX 60000, in the MULTI of the delivery): while
-held, further mail for C or below adds none; nobody deletes the hold, an
+C is the recipient itself, at any depth. The agents between R and C, live or
+stopped, are not asked, told or started: none of them handles another's mail.
+(Until 2026-12-25 the nearest live ancestor was told of its own stopped child
+on the way, 34ba96a, and mail to a grandchild had to pass through it. A client
+from then on understands only this form: update the router first, a client
+from before starts the named agent as well.) A notice is not mail: no mailbox,
+no radio copy, no sender. It is
+held 60 s from when it is written (`wake-notice:<R>,<C>` = the id and
+`wake-id:<id>` = `R\nC`, PX 60000, in the MULTI of the delivery): while
+held, further mail for C adds none; nobody deletes the hold, an
 ack included - "started" comes before C leases, and clearing the hold then
 would start C twice. After it the next mail, or the sweep while unread mail
-waits, notices again. A notice whose A lost its lease is not moved: the
-next mail resolves anew. With no live agent up the chain, the root (the
-first agent without a commissioner) is woken in `wake:<machine of the
+waits, notices again. A notice whose R lost its lease is not moved: the
+next mail resolves anew. With R not live, R is woken in `wake:<machine of the
 root>` as before; a chain through an address the node does not know, or a
 cycle, wakes nobody. The registration has no "wakeable" flag (the gateway's
 has one): every stopped agent is woken.
 
-A answers through `req:<A>`: `kind wake_ack wake_req <id> wake_id <id>
+R answers through `req:<R>`: `kind wake_ack wake_req <id> wake_id <id>
 outcome started|failed detail <text>`. The router checks at that time: an
-outcome other than started or failed is 422, A's lease gone is 403, an
+outcome other than started or failed is 422, R's lease gone is 403, an
 unknown or expired (60 s) id is 404, a notice issued to another agent is
 403. The 403 codes keep the legacy notice wire (400/403/404/422): a client
 transport maps the lease-gone 403 to `Gone` (the gateway answers 410 for the
 same condition; the transport's contract calls a superseded or expired lease
 Gone), while the 403 of a notice issued to another agent stays `Rejected`;
-then, in one transaction, `XADD wake-outcome:<A's machine (agent-meta
-line 3)> * kind notice_outcome wake <id> outcome <o> detail <d> addr <A>
+then, in one transaction, `XADD wake-outcome:<R's machine (agent-meta
+line 3)> * kind notice_outcome wake <id> outcome <o> detail <d> addr <R>
 for <C>` (every field the router's) and the answer `kind wake_reply wake_req
 <id> wake_status ok|refused [wake_code <status> wake_reason <why>]` in
-`ctl:<A>`. Notice outcomes share the stream with machine wake outcomes:
+`ctl:<R>`. Notice outcomes share the stream with machine wake outcomes:
 the machine outcome consumer recognizes `kind notice_outcome` (and the
 legacy shape without `kind`, which the C router wrote) by their fields and
 notice vocabulary, XACKs them for its own group only, and never XDELs or

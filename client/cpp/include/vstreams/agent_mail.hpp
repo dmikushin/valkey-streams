@@ -185,11 +185,10 @@ struct Accepted {
   bool duplicate = false;
 };
 
-// A wake notice for the lease holder: `agent_id` is a stopped agent it
-// commissions directly, and mail (`reason_msg_id`; empty for the sweep's
-// periodic re-wake) waits on it or on a stopped agent below it - the holder
-// is the nearest live agent up that chain, and `agent_id` the one it can
-// resume. Not mail: from ctl:<holder>, never from a mailbox. Held 60 s once
+// A wake notice for the lease holder, the root agent of a session: `agent_id`
+// is a stopped agent of that session, at any depth, and mail (`reason_msg_id`;
+// empty for the sweep's periodic re-wake) waits on it. The holder's process
+// hosts it and starts it; the agents between the two are never asked. Not mail: from ctl:<holder>, never from a mailbox. Held 60 s once
 // written: no second notice for the same agent meanwhile, acknowledged or
 // not. Answer it with Mail::wake_notice_ack within those 60 s.
 struct WakeNotice {
@@ -260,12 +259,12 @@ public:
 
   // Wakes for agents registered on `machine`, from that machine's own stream
   // wake:<machine> (group `waker`), on a connection as that machine's waker
-  // user. The router decides whom to wake when the mail arrives: the
-  // nearest live ancestor in the commissioner chain gets a WakeNotice
-  // instead; only with none live does the root of the chain (the first
-  // agent without a commissioner, the one a waker can start) come here; a
-  // chain through an address this node does not know, or a cycle, wakes
-  // nobody. Wakes whose
+  // user. The router decides when the mail arrives: a recipient whose
+  // session runs (the root of its commissioner chain, the first agent
+  // without a commissioner, holds its lease) is named to that root in a
+  // WakeNotice instead; otherwise the root, the one a waker can start, comes
+  // here; a chain through an address this node does not know, or a cycle,
+  // wakes nobody. Wakes whose
   // target has since moved to another machine, holds its lease, or was
   // already named in the batch are acknowledged and dropped.
   std::vector<WakeRequest> wakes(std::string_view machine,

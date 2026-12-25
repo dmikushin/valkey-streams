@@ -244,14 +244,14 @@ void append_notice_reply(Runtime &runtime, valkeyContext &connection,
 Wakes::Wakes(Runtime &runtime) : runtime_(&runtime) {}
 
 WakeTarget Wakes::resolve(valkeyContext &connection, std::string_view address) {
+  // The commissioner chain says only where `address` runs: its root is the
+  // agent of the session whose process hosts it. A live root is told of
+  // `address` itself; the agents between them, live or stopped, have no part.
   std::string current(address);
-  std::vector<std::string> chain;
-  chain.reserve(kMaximumCommissionerDepth);
   std::unordered_set<std::string> seen;
 
-  while (chain.size() < kMaximumCommissionerDepth &&
+  while (seen.size() < kMaximumCommissionerDepth &&
          seen.insert(current).second) {
-    chain.push_back(current);
     const auto metadata_key = runtime_->key("agent-meta:", current);
     const auto agent_key = runtime_->key("agent-key:", current);
     const auto lease_key = runtime_->key("lease:", current);
@@ -268,11 +268,15 @@ WakeTarget Wakes::resolve(valkeyContext &connection, std::string_view address) {
     const auto registered = registration(metadata, keyed);
     if (!registered.registered)
       return {};
+    if (registered.commissioner) {
+      current = std::move(*registered.commissioner);
+      continue;
+    }
     const bool live = integer_is(leased, 1);
-    if (live && chain.size() > 1) {
-      const auto &child = chain[chain.size() - 2];
-      const auto hold =
-          runtime_->config().prefix + "wake-notice:" + current + "," + child;
+    if (live && current != address) {
+      const std::string recipient(address);
+      const auto hold = runtime_->config().prefix + "wake-notice:" + current +
+                        "," + recipient;
       auto watched = command(connection, {"WATCH", hold});
       if (!watched.get())
         throw IoError("lost connection watching wake hold");
@@ -281,11 +285,7 @@ WakeTarget Wakes::resolve(valkeyContext &connection, std::string_view address) {
         throw IoError("lost connection reading wake hold");
       if (integer_is(outstanding, 1))
         return {};
-      return {WakeKind::notice, hold, current, child};
-    }
-    if (registered.commissioner) {
-      current = std::move(*registered.commissioner);
-      continue;
+      return {WakeKind::notice, hold, current, recipient};
     }
     if (live || registered.machine.empty())
       return {};
